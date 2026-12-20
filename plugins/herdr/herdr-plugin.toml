@@ -1,21 +1,59 @@
+id = "supersonic"
 name = "supersonic"
 version = "0.1.0"
 description = "Supersonic task cockpit, agent launcher, and autonomous queue runner for Herdr"
+min_herdr_version = "0.7.0"
+platforms = ["macos", "linux"]
 
 [[panes]]
-id = "supersonic-cockpit"
+id = "supersonic-cockpit-split"
 title = "Supersonic"
+placement = "split"
+command = "supersonic tui"
+
+[[panes]]
+id = "supersonic-cockpit-tab"
+title = "Supersonic Cockpit"
+placement = "tab"
+command = "supersonic tui"
+
+[[panes]]
+id = "supersonic-cockpit-popup"
+title = "Supersonic Quick Cockpit"
+placement = "popup"
 command = "supersonic tui"
 
 [[actions]]
 id = "supersonic-open-cockpit"
-title = "Open Supersonic Cockpit"
+title = "Open Cockpit"
+description = "Open the live Supersonic task cockpit in Herdr"
 command = "supersonic tui"
 
 [[actions]]
+id = "supersonic-quick-launch"
+title = "Quick Launch Task"
+description = "Claim a task and launch a connected agent in an isolated Git worktree"
+command = "supersonic tui --quick-launch"
+
+[[actions]]
 id = "supersonic-toggle-runner"
-title = "Toggle Supersonic Queue Runner"
+title = "Toggle Queue Runner"
+description = "Toggle the opt-in autonomous Supersonic queue runner"
 command = "supersonic runner"
 
+[[actions]]
+id = "supersonic-open-human-gates"
+title = "Open Human Gates in Browser"
+description = "Open human-gated tasks in the Supersonic web app for approval"
+command = "supersonic tui --open-human-gates"
+
+[[actions]]
+id = "supersonic-jump-blocked"
+title = "Jump to Blocked Agent"
+description = "Focus the Herdr pane of a blocked Supersonic agent"
+command = "supersonic tui --jump-blocked"
+
 [[startup]]
-command = "supersonic --version"
+id = "supersonic-restore-session"
+description = "Restore active Supersonic pane bindings and opt-in queue runner state"
+command = "supersonic status"
