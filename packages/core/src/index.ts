@@ -37,12 +37,18 @@ export {
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
   redactCredential,
+  resolveLoginMethod,
   saveCredential,
+  validateCallbackPort,
   type ApiKeyLoginOptions,
   type DeviceVerificationPrompt,
+  type LoginMethod,
   type OAuthDeviceLoginOptions,
+  type OAuthLoopbackCallbackInfo,
   type OAuthLoopbackLoginOptions,
   type RedactedCredential,
+  type ResolveLoginMethodOptions,
+  type ResolvedLoginMethod,
   type StoredCredential,
 } from './auth'
 
@@ -108,11 +114,16 @@ export { injectRunIdIntoMessage, runMcpStdioBridge, type McpStdioBridgeOptions }
 
 export {
   GitWorktreeManager,
+  isPosixAbsolutePath,
+  joinRemotePosixPath,
+  normalizeRemotePosixPath,
+  remoteWorktreeParentRepoRoot,
   sanitizeTaskKey,
   worktreePathForTask,
   type EnsureWorktreeOptions,
   type RemoveWorktreeResult,
   type WorktreeHandle,
+  type WorktreePathOptions,
   type WorktreeProvider,
 } from './worktree'
 
@@ -128,6 +139,7 @@ export {
 
 export {
   createInitialCockpitState,
+  deriveCockpitOsc7501State,
   getColumnTasks,
   getHumanGatedTasks,
   getSelectedTask,
@@ -137,10 +149,26 @@ export {
   renderCockpit,
   taskDeepLinkUrl,
   type CockpitAction,
+  type CockpitOsc7501Status,
+  type CockpitRenderOptions,
   type CockpitState,
   type HumanGatedItem,
   type LaunchTaskFromCockpitOptions,
 } from './tui'
+
+export {
+  detectTerminalEnvironment,
+  emitOsc7501,
+  encodeOsc7501,
+  formatOsc8Hyperlink,
+  formatSshPortForwardHint,
+  formatTerminalLinkLine,
+  isSshSession,
+  type Osc7501Metadata,
+  type Osc7501State,
+  type TerminalEnvOptions,
+  type TerminalEnvironment,
+} from './terminal'
 
 export {
   HerdrPluginManifestSchema,

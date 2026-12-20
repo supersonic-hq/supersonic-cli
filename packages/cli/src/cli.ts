@@ -6,7 +6,14 @@ import {
   McpClient,
   SUPERSONIC_VERSION,
   createInitialCockpitState,
+  deriveCockpitOsc7501State,
   detectAllMcpClients,
+  detectTerminalEnvironment,
+  emitOsc7501,
+  encodeOsc7501,
+  formatSshPortForwardHint,
+  formatTerminalLinkLine,
+  getHumanGatedTasks,
   handleCockpitKey,
   launchTaskFromCockpit,
   loadCredential,
@@ -18,9 +25,11 @@ import {
   redactCredential,
   renderCockpit,
   resolveConfigDir,
+  resolveLoginMethod,
   resolveProjectContext,
   runMcpStdioBridge,
   subscribeSep3415Events,
+  validateCallbackPort,
   type AgentSpawner,
   type SupersonicProjectConfig,
   type WorktreeProvider,
@@ -36,6 +45,8 @@ export interface CliRuntimeContext {
   cwd?: string
   configDir?: string
   homeDir?: string
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
   stdin?: Readable
   stdout?: Writable
   openBrowser?: (url: string) => void | Promise<void>
@@ -51,10 +62,10 @@ Usage:
   supersonic <command> [options]
 
 Commands:
-  login    Authenticate with Supersonic (OAuth loopback/device or --api-key)
+  login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
   mcp      Run the local MCP stdio bridge backed by stored credentials
-  tui      Open the live Supersonic task cockpit
-  runner   Run the opt-in autonomous queue runner
+  tui      Open the live Supersonic task cockpit (--once, --open-human-gates)
+  runner   Run the opt-in autonomous queue runner (--once)
   status   Show authentication, project config, and detected MCP clients
 
 Options:
@@ -86,6 +97,20 @@ function defaultOpenBrowser(url: string): void {
   execFile(cmd, cmdArgs, () => {})
 }
 
+function readStreamText(stream: Readable): Promise<string> {
+  return new Promise((resolveText, rejectText) => {
+    const chunks: string[] = []
+    stream.setEncoding('utf8')
+    stream.on('data', (chunk: string | Buffer) => {
+      chunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+    })
+    stream.once('end', () => {
+      resolveText(chunks.join(''))
+    })
+    stream.once('error', rejectText)
+  })
+}
+
 export async function runCli(
   argv: readonly string[],
   ctx: CliRuntimeContext = {},
@@ -101,14 +126,20 @@ export async function runCli(
   }
 
   const cwd = ctx.cwd ?? process.cwd()
-  const configDir = ctx.configDir ?? resolveConfigDir()
+  const env = ctx.env ?? process.env
+  const platform = ctx.platform ?? process.platform
+  const configDir = ctx.configDir ?? resolveConfigDir(env)
   const openBrowser = ctx.openBrowser ?? defaultOpenBrowser
 
   try {
     if (command === 'login') {
       return await runLoginCommand(rest, {
         configDir,
+        env,
+        platform,
         openBrowser,
+        ...(ctx.stdin ? { stdin: ctx.stdin } : {}),
+        ...(ctx.stdout ? { stdout: ctx.stdout } : {}),
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
     }
@@ -124,6 +155,7 @@ export async function runCli(
     if (command === 'mcp') {
       return await runMcpCommand(rest, {
         configDir,
+        env,
         input: ctx.stdin ?? process.stdin,
         output: ctx.stdout ?? process.stdout,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -135,6 +167,8 @@ export async function runCli(
         ...ctx,
         cwd,
         configDir,
+        env,
+        platform,
         openBrowser,
       })
     }
@@ -144,6 +178,8 @@ export async function runCli(
         ...ctx,
         cwd,
         configDir,
+        env,
+        platform,
       })
     }
 
@@ -162,19 +198,52 @@ export async function runCli(
   }
 }
 
+function parseCallbackPortFlag(args: readonly string[]): number | undefined {
+  const raw = parseFlagValue(args, '--callback-port')
+  if (raw === undefined) {
+    return undefined
+  }
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid --callback-port value "${raw}": expected an integer from 1 to 65535`)
+  }
+  return validateCallbackPort(Number(raw.trim()))
+}
+
 async function runLoginCommand(
   args: readonly string[],
   opts: {
     configDir: string
+    env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
     openBrowser: (url: string) => void | Promise<void>
+    stdin?: Readable
+    stdout?: Writable
     signal?: AbortSignal
   },
 ): Promise<CliResult> {
   const serverUrl = parseFlagValue(args, '--server') ?? DEFAULT_SERVER_URL
-  const apiKey = parseFlagValue(args, '--api-key')
+  const rawApiKeyFlag = parseFlagValue(args, '--api-key')
+  const apiKeyFromStdin = hasFlag(args, '--api-key-stdin') || rawApiKeyFlag === '-'
   const useDevice = hasFlag(args, '--device')
+  const useLoopback = hasFlag(args, '--loopback')
+  const callbackPort = parseCallbackPortFlag(args)
 
-  if (apiKey !== undefined) {
+  let explicitApiKey = apiKeyFromStdin ? undefined : rawApiKeyFlag
+  if (apiKeyFromStdin) {
+    explicitApiKey = (await readStreamText(opts.stdin ?? process.stdin)).trim()
+  }
+
+  const resolved = resolveLoginMethod({
+    ...(explicitApiKey !== undefined ? { apiKey: explicitApiKey } : {}),
+    deviceFlag: useDevice,
+    loopbackFlag: useLoopback,
+    ...(callbackPort !== undefined ? { callbackPort } : {}),
+    env: opts.env,
+    platform: opts.platform,
+  })
+
+  if (resolved.method === 'api_key') {
+    const apiKey = explicitApiKey ?? opts.env['SUPERSONIC_API_KEY']?.trim() ?? ''
     const cred = await loginWithApiKey({
       apiKey,
       serverUrl,
@@ -188,16 +257,33 @@ async function runLoginCommand(
     }
   }
 
-  if (useDevice) {
-    const notes: string[] = []
+  const notes: string[] = []
+  const emitNote = (line: string) => {
+    notes.push(line)
+    opts.stdout?.write(`${line}\n`)
+  }
+
+  if (resolved.method === 'device') {
+    if (resolved.environment.isHeadless && !useDevice) {
+      const envLabel = resolved.environment.isSsh ? 'SSH session' : 'Headless environment'
+      emitNote(`${envLabel} detected; using RFC 8628 device code login.`)
+    }
     const cred = await loginWithOAuthDevice({
       serverUrl,
       configDir: opts.configDir,
       ...(opts.signal ? { signal: opts.signal } : {}),
       onVerification: async (prompt) => {
         const target = prompt.verificationUriComplete ?? prompt.verificationUri
-        notes.push(`Visit ${target} and enter code ${prompt.userCode}`)
-        await opts.openBrowser(target)
+        if (resolved.environment.canOpenLocalBrowser) {
+          emitNote(`Visit ${target} and enter code ${prompt.userCode}`)
+          await opts.openBrowser(target)
+        } else {
+          emitNote(`Open ${formatTerminalLinkLine(prompt.verificationUri)} in your browser`)
+          emitNote(`Enter code: ${prompt.userCode}`)
+          if (prompt.verificationUriComplete) {
+            emitNote(`Direct link: ${formatTerminalLinkLine(prompt.verificationUriComplete)}`)
+          }
+        }
       },
     })
     return {
@@ -210,14 +296,25 @@ async function runLoginCommand(
   const cred = await loginWithOAuthLoopback({
     serverUrl,
     configDir: opts.configDir,
+    ...(resolved.callbackPort !== undefined ? { callbackPort: resolved.callbackPort } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
-    onAuthorizeUrl: async (url) => {
-      await opts.openBrowser(url)
+    onAuthorizeUrl: async (url, info) => {
+      if (resolved.environment.canOpenLocalBrowser) {
+        await opts.openBrowser(url)
+      } else {
+        if (resolved.environment.isSsh) {
+          emitNote(
+            `Forward the callback port from your local machine: ${formatSshPortForwardHint(info.port)}`,
+          )
+        }
+        emitNote(`Open in your browser: ${formatTerminalLinkLine(url)}`)
+      }
     },
   })
+  const prefix = notes.length > 0 ? `${notes.join('\n')}\n` : ''
   return {
     exitCode: 0,
-    stdout: `Signed in to ${cred.server_url} via OAuth browser flow (${cred.token_preview}).\n`,
+    stdout: `${prefix}Signed in to ${cred.server_url} via OAuth browser flow (${cred.token_preview}).\n`,
     stderr: '',
   }
 }
@@ -267,7 +364,13 @@ async function runStatusCommand(
 
 async function runMcpCommand(
   args: readonly string[],
-  opts: { configDir: string; input: Readable; output: Writable; signal?: AbortSignal },
+  opts: {
+    configDir: string
+    env: NodeJS.ProcessEnv
+    input: Readable
+    output: Writable
+    signal?: AbortSignal
+  },
 ): Promise<CliResult> {
   const cred = loadCredential(opts.configDir)
   if (!cred) {
@@ -280,7 +383,7 @@ async function runMcpCommand(
 
   const serverOverride = parseFlagValue(args, '--server')
   const endpoint = serverOverride ? mcpEndpointForServer(serverOverride) : cred.mcp_endpoint
-  const runId = parseFlagValue(args, '--run-id') ?? process.env['SUPERSONIC_RUN_ID']
+  const runId = parseFlagValue(args, '--run-id') ?? opts.env['SUPERSONIC_RUN_ID']
 
   await runMcpStdioBridge({
     endpoint,
@@ -350,6 +453,8 @@ async function runTuiCommand(
   ctx: CliRuntimeContext & {
     cwd: string
     configDir: string
+    env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
     openBrowser: (url: string) => void | Promise<void>
   },
 ): Promise<CliResult> {
@@ -362,6 +467,7 @@ async function runTuiCommand(
     }
   }
 
+  const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
   const client = new McpClient({ endpoint, token: cred.access_token })
@@ -376,12 +482,55 @@ async function runTuiCommand(
   const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
   let state = createInitialCockpitState({ serverUrl, projectId, boardId, snapshot })
 
+  if (hasFlag(args, '--open-human-gates')) {
+    const humanGated = getHumanGatedTasks(state)
+    if (humanGated.length === 0) {
+      return { exitCode: 0, stdout: 'No human-gated tasks found.\n', stderr: '' }
+    }
+
+    const lines: string[] = []
+    if (environment.canOpenLocalBrowser) {
+      for (const item of humanGated) {
+        await ctx.openBrowser(item.deepLink)
+        lines.push(`Opened ${item.task.key}: ${item.deepLink}`)
+      }
+    } else {
+      lines.push(`Human-Gated Tasks (${String(humanGated.length)}):`)
+      for (const item of humanGated) {
+        const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
+        lines.push(
+          `  ! ${item.task.key} [${assignee}] ${formatTerminalLinkLine(item.deepLink, item.task.title)}`,
+        )
+      }
+    }
+    return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
   if (hasFlag(args, '--once')) {
-    return { exitCode: 0, stdout: renderCockpit(state), stderr: '' }
+    return {
+      exitCode: 0,
+      stdout: renderCockpit(state, { hyperlink: environment.isHeadless }),
+      stderr: '',
+    }
   }
 
   const output = ctx.stdout ?? process.stdout
   const input = ctx.stdin ?? process.stdin
+  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
+  let lastOscSequence = ''
+
+  const syncOsc7501 = () => {
+    if (!emitOscStatus) {
+      return
+    }
+    const derived = deriveCockpitOsc7501State(state)
+    const seq = encodeOsc7501(derived.state, derived.meta)
+    if (seq !== lastOscSequence) {
+      lastOscSequence = seq
+      output.write(seq)
+    }
+  }
+
   const controller = new AbortController()
   const onExternalAbort = () => {
     controller.abort()
@@ -389,7 +538,8 @@ async function runTuiCommand(
   ctx.signal?.addEventListener('abort', onExternalAbort, { once: true })
 
   const redraw = () => {
-    output.write(`\u001b[2J\u001b[H${renderCockpit(state)}`)
+    output.write(`\u001b[2J\u001b[H${renderCockpit(state, { hyperlink: environment.isHeadless })}`)
+    syncOsc7501()
   }
 
   redraw()
@@ -422,14 +572,30 @@ async function runTuiCommand(
       const next = handleCockpitKey(state, key)
       state = next.state
       if (next.action.type === 'quit') {
+        if (emitOscStatus) {
+          emitOsc7501(output, 'done')
+        }
         controller.abort()
         input.off('data', onData)
         resolveLoop()
         return
       }
       if (next.action.type === 'open_link') {
-        void ctx.openBrowser(next.action.url)
+        if (environment.canOpenLocalBrowser) {
+          void ctx.openBrowser(next.action.url)
+        } else {
+          state = {
+            ...state,
+            statusMessage: `Open in browser: ${formatTerminalLinkLine(next.action.url, next.action.task.key)}`,
+          }
+        }
       } else if (next.action.type === 'launch') {
+        if (emitOscStatus) {
+          lastOscSequence = emitOsc7501(output, 'working', {
+            taskKey: next.action.task.key,
+            ...(next.action.task.role ? { role: next.action.task.role } : {}),
+          })
+        }
         const defaultAgent = userConfig.default_agent ?? 'claude-code'
         void launchTaskFromCockpit({
           client,
@@ -478,7 +644,12 @@ async function runTuiCommand(
 
 async function runRunnerCommand(
   args: readonly string[],
-  ctx: CliRuntimeContext & { cwd: string; configDir: string },
+  ctx: CliRuntimeContext & {
+    cwd: string
+    configDir: string
+    env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
+  },
 ): Promise<CliResult> {
   const cred = loadCredential(ctx.configDir)
   if (!cred) {
@@ -497,6 +668,10 @@ async function runRunnerCommand(
       stderr: `No runner roles configured in ${ctx.configDir}/config.json.\n`,
     }
   }
+
+  const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
+  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
+  const oscOutput = ctx.stdout ?? process.stdout
 
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
@@ -525,6 +700,13 @@ async function runRunnerCommand(
     onLog: (msg) => {
       logs.push(msg)
     },
+    ...(emitOscStatus
+      ? {
+          onStatusChange: (status, meta) => {
+            emitOsc7501(oscOutput, status, meta)
+          },
+        }
+      : {}),
   })
 
   const maxPolls = hasFlag(args, '--once') ? 1 : undefined

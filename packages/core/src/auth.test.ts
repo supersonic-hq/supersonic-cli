@@ -1,3 +1,4 @@
+import { createServer } from 'node:net'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,8 @@ import {
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
   redactCredential,
+  resolveLoginMethod,
+  validateCallbackPort,
 } from './auth'
 import { createMcpHandler, createTestServer } from './testing/msw'
 
@@ -199,5 +202,109 @@ describe('OAuth device and loopback flows', () => {
     const pair = createPkcePair()
     expect(pair.verifier).not.toBe(pair.challenge)
     expect(pair.challenge.length).toBeGreaterThan(30)
+  })
+
+  it('supports pinned callbackPort in OAuth loopback flow', async () => {
+    const configDir = makeConfigDir()
+    const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+      const probe = createServer()
+      probe.once('error', rejectPort)
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address()
+        if (!addr || typeof addr === 'string') {
+          rejectPort(new Error('no port'))
+          return
+        }
+        const port = addr.port
+        probe.close(() => {
+          resolvePort(port)
+        })
+      })
+    })
+
+    server.use(
+      http.get(`${TEST_SERVER}/.well-known/oauth-authorization-server`, () =>
+        HttpResponse.json({
+          issuer: TEST_SERVER,
+          registration_endpoint: `${TEST_SERVER}/api/mcp/register`,
+          authorization_endpoint: `${TEST_SERVER}/authorize`,
+          token_endpoint: `${TEST_SERVER}/oauth/token`,
+          scopes_supported: ['mcp'],
+        }),
+      ),
+      http.post(`${TEST_SERVER}/api/mcp/register`, () =>
+        HttpResponse.json({ client_id: 'cli-loopback-pinned' }, { status: 201 }),
+      ),
+      http.post(`${TEST_SERVER}/oauth/token`, () =>
+        HttpResponse.json({
+          access_token: 'oauth_tok_pinned_7777',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'mcp',
+        }),
+      ),
+    )
+
+    let seenPort = 0
+    const result = await loginWithOAuthLoopback({
+      serverUrl: TEST_SERVER,
+      configDir,
+      callbackPort: freePort,
+      onAuthorizeUrl: async (authorizeUrl, info) => {
+        seenPort = info.port
+        const parsed = new URL(authorizeUrl)
+        const state = parsed.searchParams.get('state')!
+        expect(info.redirectUri).toBe(`http://127.0.0.1:${String(freePort)}/callback`)
+        const cbRes = await fetch(
+          `${info.redirectUri}?code=pinned-code&state=${encodeURIComponent(state)}`,
+        )
+        expect(cbRes.status).toBe(200)
+      },
+    })
+
+    expect(seenPort).toBe(freePort)
+    expect(result.kind).toBe('oauth')
+    expect(loadCredential(configDir)?.access_token).toBe('oauth_tok_pinned_7777')
+  })
+
+  it('resolves login method cleanly across SSH, headless Linux, GUI, env API key, and pinned callback port', () => {
+    expect(
+      resolveLoginMethod({ env: { SSH_CONNECTION: '1.2.3.4 111 5.6.7.8 22' }, platform: 'linux' }),
+    ).toMatchObject({
+      method: 'device',
+      environment: { isSsh: true, isHeadless: true, canOpenLocalBrowser: false },
+    })
+
+    expect(resolveLoginMethod({ env: {}, platform: 'linux' })).toMatchObject({
+      method: 'device',
+      environment: { isSsh: false, isHeadless: true, reason: 'no_display' },
+    })
+
+    expect(resolveLoginMethod({ env: {}, platform: 'darwin' })).toMatchObject({
+      method: 'loopback',
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+    })
+
+    expect(
+      resolveLoginMethod({
+        env: { SSH_TTY: '/dev/pts/2' },
+        platform: 'linux',
+        callbackPort: 44123,
+      }),
+    ).toMatchObject({
+      method: 'loopback',
+      callbackPort: 44123,
+      sshForwardHint: 'ssh -L 127.0.0.1:44123:127.0.0.1:44123 <remote-host>',
+    })
+
+    expect(
+      resolveLoginMethod({
+        env: { SSH_CLIENT: '1.2.3.4 222 22', SUPERSONIC_API_KEY: 'sup_env_key' },
+        platform: 'linux',
+      }).method,
+    ).toBe('api_key')
+
+    expect(() => validateCallbackPort(0)).toThrow(/Invalid callback port/)
+    expect(() => validateCallbackPort(70000)).toThrow(/Invalid callback port/)
   })
 })

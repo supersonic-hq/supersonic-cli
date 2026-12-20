@@ -4,6 +4,7 @@ import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
 import { McpClient } from './mcp-client'
+import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
 export interface SpawnedAgentHandle {
@@ -71,6 +72,7 @@ export interface QueueRunnerOptions {
   spawner?: AgentSpawner
   now?: () => number
   onLog?: (message: string) => void
+  onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
 }
 
 export class AutonomousQueueRunner {
@@ -215,6 +217,7 @@ export class AutonomousQueueRunner {
       startedAt: currentTime,
     }
     this.activeSlots.set(taskId, slot)
+    this.notifyStatus('working', { taskKey, role, runId })
 
     const spawned = await this.spawner(launchSpec)
     const completion = this.monitorSlot(slot, spawned).finally(() => {
@@ -225,6 +228,7 @@ export class AutonomousQueueRunner {
   }
 
   async run(signal?: AbortSignal, maxFallbackPolls?: number): Promise<void> {
+    this.notifyStatus('idle')
     await subscribeSep3415Events({
       endpoint: this.options.endpoint,
       token: this.options.token,
@@ -239,6 +243,7 @@ export class AutonomousQueueRunner {
         await this.handleClaimableEvent(ev)
       },
       onRevoked: (reason) => {
+        this.notifyStatus('error', { reason })
         this.log(`Runner stopped: ${reason}`)
       },
     })
@@ -281,11 +286,23 @@ export class AutonomousQueueRunner {
           worktreePath: slot.worktreePath,
           reason,
         })
+        this.notifyStatus('blocked', {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason,
+        })
         this.log(
           `Paused role "${slot.role}" (${reason}) for ${slot.taskKey}; preserved pane and worktree at ${slot.worktreePath}.`,
         )
         return
       }
+
+      this.notifyStatus('done', {
+        taskKey: slot.taskKey,
+        role: slot.role,
+        runId: slot.runId,
+      })
 
       const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
         repoRoot: this.options.repoRoot,
@@ -305,5 +322,9 @@ export class AutonomousQueueRunner {
 
   private log(message: string): void {
     this.options.onLog?.(message)
+  }
+
+  private notifyStatus(state: Osc7501State, meta?: Osc7501Metadata): void {
+    this.options.onStatusChange?.(state, meta)
   }
 }
