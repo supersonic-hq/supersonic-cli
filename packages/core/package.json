@@ -8,6 +8,7 @@
     "./testing/msw": "./src/testing/msw.ts"
   },
   "dependencies": {
+    "ajv": "^8.20.0",
     "smol-toml": "^1.6.0",
     "zod": "^4.6.7"
   }

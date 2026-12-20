@@ -1,11 +1,12 @@
 import {
-  parseWorkerMessage,
+  parseActionResult,
+  parseSidebarState,
+  type ActionResult,
   type OrcaAlert,
   type SidebarBoardSnapshot,
   type SidebarState,
   type SidebarTaskSummary,
-  type SidebarToWorkerMessage,
-  type WorktreeBinding,
+  type WorkspaceBinding,
 } from './protocol'
 
 function isHumanGated(task: SidebarTaskSummary, snapshot: SidebarBoardSnapshot): boolean {
@@ -26,9 +27,29 @@ function buildTaskDeepLink(
   return `${base}/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/tasks/${encodeURIComponent(taskId)}`
 }
 
-export interface SidebarBridge {
-  send(message: SidebarToWorkerMessage): void
-  onMessage(listener: (message: unknown) => void): () => void
+/**
+ * Narrow panel adapter backed by real `window.orca` (`OrcaFrameApi`):
+ * - `request` -> `window.orca.plugin.request(name, input)`
+ * - `onStateChanged` / `onActionResult` -> `window.orca.plugin.on(...)`
+ * - `openExternal` -> `window.orca.shell.openExternal(url)` (with user click gesture)
+ * - `onThemeChanged` -> `window.orca.on('theme', ...)`
+ */
+export interface SidebarPanelClient {
+  getState(): Promise<SidebarState>
+  refreshBoard(): Promise<SidebarState>
+  launchTask(input: {
+    taskId: string
+    agent: string | null
+    inPlace: boolean
+  }): Promise<ActionResult>
+  toggleRunner(input: { enabled: boolean }): Promise<ActionResult>
+  resumeRole(input: { role: string }): Promise<ActionResult>
+  openWorkspace(input: { workspaceId: string }): Promise<ActionResult>
+  dismissAlert(input: { alertId: string }): Promise<SidebarState>
+  openExternal(url: string): Promise<{ opened: boolean; reason?: string }>
+  onStateChanged(listener: (state: SidebarState) => void): () => void
+  onActionResult(listener: (result: ActionResult) => void): () => void
+  onThemeChanged?(listener: (colorScheme: 'light' | 'dark') => void): () => void
 }
 
 export interface SidebarActionElement {
@@ -83,9 +104,11 @@ export function createLoadingSidebarState(): SidebarState {
     serverUrl: 'https://gosupersonic.sh',
     projectId: '',
     boardId: '',
+    focusedWorkspaceId: null,
+    focusedWorkspaceHostId: null,
     snapshot: null,
     humanGated: [],
-    worktreeBindings: [],
+    workspaceBindings: [],
     runner: {
       enabled: false,
       activeCount: 0,
@@ -142,14 +165,14 @@ function connectionLabel(mode: SidebarState['connectionMode']): { label: string;
   }
 }
 
-function agentStatusLabel(status: WorktreeBinding['agentStatus']): { label: string; tone: string } {
+function agentStateLabel(status: WorkspaceBinding['agentState']): { label: string; tone: string } {
   switch (status) {
     case 'working':
       return { label: 'Working', tone: 'success' }
     case 'blocked':
       return { label: 'Blocked', tone: 'warning' }
-    case 'crashed':
-      return { label: 'Crashed', tone: 'danger' }
+    case 'waiting':
+      return { label: 'Waiting', tone: 'warning' }
     case 'done':
       return { label: 'Done', tone: 'info' }
     case 'idle':
@@ -165,8 +188,8 @@ function renderAlerts(alerts: readonly OrcaAlert[]): string {
   const items = alerts
     .map((alert) => {
       const tone = alert.severity === 'error' ? 'danger' : 'warning'
-      const focusBtn = alert.worktreePath
-        ? `<button type="button" class="btn btn-subtle btn-xs" data-action="focus-worktree" data-worktree-path="${escapeHtml(alert.worktreePath)}">Focus worktree</button>`
+      const focusBtn = alert.workspaceId
+        ? `<button type="button" class="btn btn-subtle btn-xs" data-action="open-workspace" data-workspace-id="${escapeHtml(alert.workspaceId)}">Open workspace</button>`
         : ''
       return `
         <div class="alert-box alert-${tone}" role="alert">
@@ -259,15 +282,18 @@ function renderHumanGatedSection(state: SidebarState): string {
     </section>`
 }
 
-function renderWorktreeBindings(bindings: readonly WorktreeBinding[]): string {
+function renderWorkspaceBindings(bindings: readonly WorkspaceBinding[]): string {
   if (bindings.length === 0) {
     return ''
   }
 
   const rows = bindings
     .map((binding) => {
-      const status = agentStatusLabel(binding.agentStatus)
-      const dirtyTag = binding.dirty ? '<span class="pill pill-neutral">Dirty</span>' : ''
+      const status = agentStateLabel(binding.agentState)
+      const remoteTag =
+        binding.hostId && binding.hostId !== 'local'
+          ? `<span class="pill pill-neutral">${escapeHtml(binding.hostId)}</span>`
+          : ''
       return `
         <li class="worktree-row">
           <div class="worktree-row-top">
@@ -276,15 +302,14 @@ function renderWorktreeBindings(bindings: readonly WorktreeBinding[]): string {
               <span class="status-pill status-${status.tone}">
                 <span class="status-dot"></span>${escapeHtml(status.label)}
               </span>
-              ${dirtyTag}
+              ${remoteTag}
             </div>
             <button
               type="button"
               class="btn btn-subtle btn-xs"
-              data-action="focus-worktree"
-              data-worktree-path="${escapeHtml(binding.worktreePath)}"
-              ${binding.worktreeId ? `data-worktree-id="${escapeHtml(binding.worktreeId)}"` : ''}
-            >Focus</button>
+              data-action="open-workspace"
+              data-workspace-id="${escapeHtml(binding.workspaceId)}"
+            >Open</button>
           </div>
           <div class="worktree-branch mono">${ICONS.branch}<span>${escapeHtml(binding.branch)}</span></div>
         </li>`
@@ -292,9 +317,9 @@ function renderWorktreeBindings(bindings: readonly WorktreeBinding[]): string {
     .join('')
 
   return `
-    <section class="panel-section" aria-label="Active worktrees">
+    <section class="panel-section" aria-label="Active workspaces">
       <div class="section-header">
-        <h2 class="section-title">Active worktrees</h2>
+        <h2 class="section-title">Active workspaces</h2>
         <span class="count-badge">${String(bindings.length)}</span>
       </div>
       <ul class="item-list">${rows}</ul>
@@ -305,7 +330,7 @@ function renderTaskRow(
   task: SidebarTaskSummary,
   state: SidebarState,
   ui: SidebarUiState,
-  binding: WorktreeBinding | undefined,
+  binding: WorkspaceBinding | undefined,
 ): string {
   const snapshot = state.snapshot!
   const humanGated = isHumanGated(task, snapshot)
@@ -323,7 +348,7 @@ function renderTaskRow(
     badges.push('<span class="pill pill-info">Leased</span>')
   }
   if (binding) {
-    const status = agentStatusLabel(binding.agentStatus)
+    const status = agentStateLabel(binding.agentState)
     badges.push(
       `<span class="status-pill status-${status.tone}"><span class="status-dot"></span>${escapeHtml(status.label)}</span>`,
     )
@@ -389,7 +414,7 @@ function renderBoardSection(state: SidebarState, ui: SidebarUiState): string {
     return `
       <section class="empty-state" role="status">
         <h2 class="empty-title">No Supersonic board connected</h2>
-        <p class="empty-copy">${escapeHtml(state.errorMessage ?? 'Add .supersonic.json to this workspace and run supersonic login to load your live board.')}</p>
+        <p class="empty-copy">${escapeHtml(state.errorMessage ?? 'Add .supersonic.json to this workspace (or set Project ID in Orca plugin Settings) and run supersonic login.')}</p>
         <button type="button" class="btn btn-subtle btn-sm" data-action="refresh-board">${ICONS.refresh}<span>Retry connection</span></button>
       </section>`
   }
@@ -400,8 +425,8 @@ function renderBoardSection(state: SidebarState, ui: SidebarUiState): string {
   const filteredTasks =
     activeStage === 'ALL' ? allTasks : allTasks.filter((task) => task.status === activeStage)
 
-  const bindingByKey = new Map<string, WorktreeBinding>()
-  for (const binding of state.worktreeBindings) {
+  const bindingByKey = new Map<string, WorkspaceBinding>()
+  for (const binding of state.workspaceBindings) {
     bindingByKey.set(binding.taskKey.toLowerCase(), binding)
   }
 
@@ -470,7 +495,7 @@ export function renderSidebarMarkup(
       ${renderRunnerBar(state)}
       ${renderAlerts(state.alerts)}
       ${renderHumanGatedSection(state)}
-      ${renderWorktreeBindings(state.worktreeBindings)}
+      ${renderWorkspaceBindings(state.workspaceBindings)}
       ${renderBoardSection(state, ui)}
       ${toastMarkup}
     </div>`
@@ -484,7 +509,7 @@ export interface MountedSidebar {
 
 export function mountSidebarPanel(
   root: SidebarRootElement,
-  bridge: SidebarBridge,
+  client: SidebarPanelClient,
   initialState: SidebarState = createLoadingSidebarState(),
 ): MountedSidebar {
   let state: SidebarState = initialState
@@ -492,6 +517,34 @@ export function mountSidebarPanel(
 
   const render = () => {
     root.innerHTML = renderSidebarMarkup(state, ui)
+  }
+
+  const applyState = (raw: unknown) => {
+    const parsed = parseSidebarState(raw)
+    if (!parsed) {
+      return
+    }
+    state = parsed
+    ui.launchingTaskIds.clear()
+    render()
+  }
+
+  const applyResult = (raw: unknown) => {
+    const parsed = parseActionResult(raw)
+    if (!parsed) {
+      return
+    }
+    ui.toastMessage = parsed.message
+    ui.toastOk = parsed.ok
+    ui.launchingTaskIds.clear()
+    render()
+  }
+
+  const reportError = (err: unknown) => {
+    ui.toastMessage = err instanceof Error ? err.message : String(err)
+    ui.toastOk = false
+    ui.launchingTaskIds.clear()
+    render()
   }
 
   const onClick = (event: SidebarClickEvent) => {
@@ -504,7 +557,7 @@ export function mountSidebarPanel(
     }
     const action = button.dataset['action']
     if (action === 'refresh-board') {
-      bridge.send({ type: 'board:refresh' })
+      void client.refreshBoard().then(applyState, reportError)
       return
     }
     if (action === 'select-stage') {
@@ -523,66 +576,53 @@ export function mountSidebarPanel(
       if (!taskId) return
       ui.launchingTaskIds.add(taskId)
       render()
-      bridge.send({ type: 'task:launch', payload: { taskId } })
+      void client.launchTask({ taskId, agent: null, inPlace: false }).then(applyResult, reportError)
       return
     }
     if (action === 'open-link') {
-      const taskId = button.dataset['taskId']
       const url = button.dataset['url']
-      if (!taskId || !url) return
-      bridge.send({ type: 'task:open_link', payload: { taskId, url } })
+      if (!url) return
+      void client.openExternal(url).then((res) => {
+        applyResult({
+          ok: res.opened,
+          message: res.opened
+            ? `Opened ${url}`
+            : `Browser link was not opened (${res.reason ?? 'cancelled'}).`,
+        })
+      }, reportError)
       return
     }
     if (action === 'toggle-runner') {
       const enabled = button.dataset['enabled'] === 'true'
-      bridge.send({ type: 'runner:toggle', payload: { enabled } })
+      void client.toggleRunner({ enabled }).then(applyResult, reportError)
       return
     }
     if (action === 'resume-role') {
       const role = button.dataset['role']
       if (!role) return
-      bridge.send({ type: 'runner:resume_role', payload: { role } })
+      void client.resumeRole({ role }).then(applyResult, reportError)
       return
     }
-    if (action === 'focus-worktree') {
-      const worktreePath = button.dataset['worktreePath']
-      const worktreeId = button.dataset['worktreeId']
-      if (!worktreePath) return
-      bridge.send({
-        type: 'worktree:focus',
-        payload: { worktreePath, ...(worktreeId ? { worktreeId } : {}) },
-      })
+    if (action === 'open-workspace') {
+      const workspaceId = button.dataset['workspaceId']
+      if (!workspaceId) return
+      void client.openWorkspace({ workspaceId }).then(applyResult, reportError)
       return
     }
     if (action === 'dismiss-alert') {
       const alertId = button.dataset['alertId']
       if (!alertId) return
-      bridge.send({ type: 'alert:dismiss', payload: { alertId } })
+      void client.dismissAlert({ alertId }).then(applyState, reportError)
     }
   }
 
   root.addEventListener('click', onClick)
-  const unsubscribe = bridge.onMessage((raw) => {
-    const parsed = parseWorkerMessage(raw)
-    if (!parsed) {
-      return
-    }
-    if (parsed.type === 'state:snapshot') {
-      state = parsed.payload
-      ui.launchingTaskIds.clear()
-      render()
-      return
-    }
-    if (parsed.type === 'action:result') {
-      ui.toastMessage = parsed.payload.message
-      ui.toastOk = parsed.payload.ok
-      ui.launchingTaskIds.clear()
-      render()
-    }
-  })
+  const unsubState = client.onStateChanged(applyState)
+  const unsubResult = client.onActionResult(applyResult)
+  const unsubTheme = client.onThemeChanged?.(() => render())
 
   render()
-  bridge.send({ type: 'sidebar:ready' })
+  void client.getState().then(applyState, reportError)
 
   return {
     getState: () => state,
@@ -592,7 +632,9 @@ export function mountSidebarPanel(
     },
     destroy: () => {
       root.removeEventListener('click', onClick)
-      unsubscribe()
+      unsubState()
+      unsubResult()
+      unsubTheme?.()
     },
   }
 }

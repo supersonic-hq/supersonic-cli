@@ -141,6 +141,12 @@ jobs:
               echo "Missing valid Orca format 2 manifest (manifestVersion: 2) in mirrored directory" >&2
               exit 1
             fi
+            for required in orca-plugin.json worker/main.mjs dist/worker.mjs sidebar.html sidebar.css dist/sidebar.js README.md; do
+              if [ ! -f "$WORK_DIR/$required" ]; then
+                echo "Missing root $required in mirrored Orca directory" >&2
+                exit 1
+              fi
+            done
           fi
           if [ "$SOURCE_DIR" = "plugins/rex" ]; then
             for required in init.lua lua/supersonic.lua README.md; do

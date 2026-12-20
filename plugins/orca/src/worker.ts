@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
@@ -7,14 +6,11 @@ import {
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
   isHumanGatedTask,
-  isPosixAbsolutePath,
-  joinRemotePosixPath,
   launchTaskFromCockpit,
   loadCredential,
   loadUserConfig,
   mcpEndpointForServer,
   normalizeServerUrl,
-  parseSupersonicProjectConfig,
   resolveProjectContext,
   subscribeSep3415Events,
   taskDeepLinkUrl,
@@ -28,29 +24,34 @@ import {
   type SupersonicProjectConfig,
   type WorkspaceEvent,
 } from '@supersonic/core'
+import type { Disposable, OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
-  OrcaWorktreeProvider,
+  OrcaWorkspaceProvider,
+  branchNameForTask,
   extractTaskKeyFromBranch,
-  isRemoteOrcaHost,
-  isRemoteWorktree,
-  type OrcaAgentStatusEvent,
-  type OrcaEventUnsubscribe,
-  type OrcaHostApi,
-  type OrcaLaunchAgentInput,
-  type OrcaRemoteMcpMode,
-  type OrcaWorktreeEvent,
-  type OrcaWorktreeInfo,
+  isLocalOrcaWorkspace,
+  mapCoreAgentToOrcaAgent,
+  mapOrcaAgentToCoreAgent,
+  type OrcaListedWorkspace,
 } from './orca-host'
 import {
-  parseSidebarMessage,
+  DismissAlertInputSchema,
+  LaunchTaskInputSchema,
+  OpenWorkspaceInputSchema,
+  ResumeRoleInputSchema,
+  ToggleRunnerInputSchema,
+  type ActionResult,
   type HumanGatedSummary,
+  type OrcaAgentState,
   type OrcaAlert,
   type PausedRoleSummary,
+  type SidebarBoardSnapshot,
   type SidebarState,
-  type SidebarToWorkerMessage,
-  type WorktreeBinding,
-  type WorkerToSidebarMessage,
+  type SidebarTaskSummary,
+  type WorkspaceBinding,
 } from './protocol'
+
+const STORAGE_RUNNER_ENABLED_KEY = 'runnerEnabled'
 
 export interface OrcaWorkerOptions {
   readonly serverUrl?: string
@@ -66,187 +67,76 @@ export interface OrcaWorkerOptions {
   readonly configDir?: string
   readonly homeDir?: string
   readonly supersonicBin?: string
-  readonly remoteMcpMode?: OrcaRemoteMcpMode
-  readonly remoteSupersonicBin?: string
-  readonly platform?: NodeJS.Platform
   readonly fallbackPollMs?: number
   readonly maxFallbackPolls?: number
   readonly now?: () => Date
   readonly startEventLoop?: boolean
 }
 
-function stripLocalMcpArgs(args: readonly string[]): string[] {
-  const cleaned: string[] = []
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!
-    const next = args[i + 1]
-    if (arg === '--mcp-config' && next !== undefined) {
-      i += 1
-      continue
-    }
-    if (arg === '-c' && next !== undefined && next.startsWith('mcp_servers.supersonic.')) {
-      i += 1
-      continue
-    }
-    cleaned.push(arg)
-  }
-  return cleaned
-}
-
-function adaptLaunchSpecForRemoteHttp(
-  spec: AgentLaunchSpec,
-  endpoint: string,
-  headers?: Record<string, string>,
-): { args: string[]; env: Record<string, string> } {
-  const cleanedArgs = stripLocalMcpArgs(spec.args)
-  const env: Record<string, string> = { ...spec.env }
-  delete env['SUPERSONIC_MCP_BRIDGE_COMMAND']
-  delete env['OPENCODE_CONFIG_CONTENT']
-  env['SUPERSONIC_MCP_ENDPOINT'] = endpoint
-  env['SUPERSONIC_MCP_TRANSPORT'] = 'streamable-http'
-
-  const httpConfigJson = JSON.stringify({
-    mcpServers: {
-      supersonic: {
-        type: 'http',
-        url: endpoint,
-        ...(headers ? { headers } : {}),
-      },
-    },
-  })
-
-  switch (spec.agent) {
-    case 'claude-code':
-    case 'antigravity':
-    case 'pi':
-      return {
-        args: ['--mcp-config', httpConfigJson, ...cleanedArgs],
-        env,
-      }
-    case 'codex': {
-      const codexFlag = ['-c', `mcp_servers.supersonic.url="${endpoint}"`]
-      if (cleanedArgs[0] === 'exec') {
-        return {
-          args: ['exec', ...codexFlag, ...cleanedArgs.slice(1)],
-          env,
-        }
-      }
-      return {
-        args: [...codexFlag, ...cleanedArgs],
-        env,
-      }
-    }
-    case 'opencode':
-      return {
-        args: cleanedArgs,
-        env: {
-          ...env,
-          OPENCODE_CONFIG_CONTENT: JSON.stringify({
-            mcp: {
-              servers: {
-                supersonic: {
-                  type: 'remote',
-                  url: endpoint,
-                  ...(headers ? { headers } : {}),
-                },
-              },
-            },
-          }),
-        },
-      }
-    default:
-      return {
-        args: cleanedArgs,
-        env,
-      }
+function toSidebarTaskSummary(task: BoardTaskSummary): SidebarTaskSummary {
+  return {
+    id: task.id,
+    key: task.key,
+    title: task.title,
+    status: task.status,
+    role: task.role ?? null,
+    assignee_kind: task.assignee_kind ?? null,
+    assignee_handle: task.assignee_handle ?? null,
+    assignee_account_id: task.assignee_account_id ?? null,
+    leased: task.leased ?? false,
+    lease_run: task.lease_run ?? null,
+    checkpoint: task.checkpoint ?? null,
+    description: task.description ?? null,
   }
 }
 
-function adaptLaunchSpecForRemoteCli(
-  spec: AgentLaunchSpec,
-  remoteBin: string,
-  runId: string,
-): { args: string[]; env: Record<string, string> } {
-  const cleanedArgs = stripLocalMcpArgs(spec.args)
-  const bridgeCmd = `${remoteBin} mcp --run-id ${runId}`
-  const env: Record<string, string> = { ...spec.env }
-  delete env['OPENCODE_CONFIG_CONTENT']
-  env['SUPERSONIC_MCP_BRIDGE_COMMAND'] = bridgeCmd
-  env['SUPERSONIC_MCP_TRANSPORT'] = 'stdio'
-
-  const stdioConfigJson = JSON.stringify({
-    mcpServers: {
-      supersonic: {
-        command: remoteBin,
-        args: ['mcp', '--run-id', runId],
-      },
-    },
-  })
-
-  switch (spec.agent) {
-    case 'claude-code':
-    case 'antigravity':
-    case 'pi':
-      return {
-        args: ['--mcp-config', stdioConfigJson, ...cleanedArgs],
-        env,
-      }
-    case 'codex': {
-      const codexFlags = [
-        '-c',
-        `mcp_servers.supersonic.command="${remoteBin}"`,
-        '-c',
-        `mcp_servers.supersonic.args=["mcp","--run-id","${runId}"]`,
-      ]
-      if (cleanedArgs[0] === 'exec') {
-        return {
-          args: ['exec', ...codexFlags, ...cleanedArgs.slice(1)],
-          env,
-        }
-      }
-      return {
-        args: [...codexFlags, ...cleanedArgs],
-        env,
-      }
+function toSidebarSnapshot(snapshot: BoardSnapshot): SidebarBoardSnapshot {
+  const statuses: SidebarBoardSnapshot['board']['statuses'] = {}
+  for (const [stage, meta] of Object.entries(snapshot.board.statuses)) {
+    statuses[stage] = {
+      kind: meta.kind,
+      role: meta.role ?? null,
     }
-    case 'opencode':
-      return {
-        args: cleanedArgs,
-        env: {
-          ...env,
-          OPENCODE_CONFIG_CONTENT: JSON.stringify({
-            mcp: {
-              servers: {
-                supersonic: {
-                  type: 'local',
-                  command: [remoteBin, 'mcp', '--run-id', runId],
-                },
-              },
-            },
-          }),
-        },
-      }
-    default:
-      return {
-        args: cleanedArgs,
-        env,
-      }
   }
+  return {
+    board: {
+      id: snapshot.board.id,
+      name: snapshot.board.name,
+      key: snapshot.board.key,
+      roles: [...snapshot.board.roles],
+      stage_order: [...snapshot.board.stage_order],
+      statuses,
+    },
+    tasks: snapshot.tasks.map(toSidebarTaskSummary),
+  }
+}
+
+function readStringSetting(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+interface PendingAgentExit {
+  readonly workspaceId: string
+  readonly terminalId: string
+  readonly resolve: (result: { exitCode: number | null; signal?: string | null }) => void
 }
 
 export class OrcaSupersonicWorker {
-  private readonly host: OrcaHostApi
+  private readonly orca: OrcaWorkerApi
   private readonly options: OrcaWorkerOptions
-  private readonly platform: NodeJS.Platform
-  private readonly remoteWorkspace: boolean
-  private readonly worktreeProvider: OrcaWorktreeProvider
+  private readonly workspaceProvider: OrcaWorkspaceProvider
   private readonly now: () => Date
 
   private client: McpClient | null = null
   private runner: AutonomousQueueRunner | null = null
   private abortController: AbortController | null = null
   private eventLoopPromise: Promise<void> | null = null
-  private readonly unsubscribes: OrcaEventUnsubscribe[] = []
+  private readonly disposables: Disposable[] = []
+  private readonly pendingExitsByTerminal = new Map<string, PendingAgentExit>()
 
   private serverUrl: string = DEFAULT_SERVER_URL
   private endpoint: string = mcpEndpointForServer(DEFAULT_SERVER_URL)
@@ -259,45 +149,57 @@ export class OrcaSupersonicWorker {
   private runnerCooldownMs = 30_000
   private customTemplates: Record<string, CustomAgentTemplate> = {}
 
+  private focusedWorkspaceId: string | null = null
+  private focusedWorkspacePath: string | null = null
+  private focusedWorkspaceHostId: string | null = null
+  private focusedOrcaProjectId: string | null = null
+
   private loading = true
   private connectionMode: SidebarState['connectionMode'] = 'connecting'
   private snapshot: BoardSnapshot | null = null
-  private readonly bindingsByPath = new Map<string, WorktreeBinding>()
+  private readonly bindingsByWorkspaceId = new Map<string, WorkspaceBinding>()
   private readonly pausedRoles = new Map<string, PausedRoleSummary>()
   private alerts: OrcaAlert[] = []
   private runnerEnabled = false
   private errorMessage: string | null = null
   private lastUpdatedAt: string | null = null
 
-  constructor(host: OrcaHostApi, options: OrcaWorkerOptions = {}) {
-    this.host = host
+  constructor(orca: OrcaWorkerApi, options: OrcaWorkerOptions = {}) {
+    this.orca = orca
     this.options = options
-    this.platform = options.platform ?? process.platform
-    this.remoteWorkspace = isRemoteOrcaHost(host, this.platform)
-    this.worktreeProvider = new OrcaWorktreeProvider(host.worktrees, {
-      remote: this.remoteWorkspace,
-      platform: this.platform,
-    })
     this.now = options.now ?? (() => new Date())
+    this.workspaceProvider = new OrcaWorkspaceProvider(orca, {
+      getDefaultProjectId: () => this.focusedOrcaProjectId,
+      getDefaultHostId: () => this.focusedWorkspaceHostId,
+      getDefaultWorkspaceId: () => this.focusedWorkspaceId,
+    })
   }
 
   getState(): SidebarState {
+    const sidebarSnapshot = this.snapshot ? toSidebarSnapshot(this.snapshot) : null
     const humanGated: HumanGatedSummary[] = this.snapshot
       ? this.snapshot.tasks
           .filter((task) => isHumanGatedTask(task, this.snapshot!))
           .map((task) => ({
-            task,
+            task: toSidebarTaskSummary(task),
             deepLink: taskDeepLinkUrl(this.serverUrl, this.projectId, this.boardId, task.id),
           }))
       : []
 
-    const runnerPaused = this.runner?.getPausedRoles() ?? []
     const mergedPaused = new Map<string, PausedRoleSummary>()
     for (const paused of this.pausedRoles.values()) {
       mergedPaused.set(paused.role, paused)
     }
-    for (const paused of runnerPaused) {
-      mergedPaused.set(paused.role, paused)
+    for (const paused of this.runner?.getPausedRoles() ?? []) {
+      mergedPaused.set(paused.role, {
+        role: paused.role,
+        taskId: paused.taskId,
+        taskKey: paused.taskKey,
+        runId: paused.runId,
+        workspacePath: paused.worktreePath,
+        workspaceId: this.workspaceProvider.getWorkspaceIdForPath(paused.worktreePath) ?? null,
+        reason: paused.reason,
+      })
     }
 
     return {
@@ -306,9 +208,11 @@ export class OrcaSupersonicWorker {
       serverUrl: this.serverUrl,
       projectId: this.projectId,
       boardId: this.boardId,
-      snapshot: this.snapshot,
+      focusedWorkspaceId: this.focusedWorkspaceId,
+      focusedWorkspaceHostId: this.focusedWorkspaceHostId,
+      snapshot: sidebarSnapshot,
       humanGated,
-      worktreeBindings: [...this.bindingsByPath.values()],
+      workspaceBindings: [...this.bindingsByWorkspaceId.values()],
       runner: {
         enabled: this.runnerEnabled,
         activeCount: this.runner?.getActiveSlots().length ?? 0,
@@ -321,39 +225,41 @@ export class OrcaSupersonicWorker {
   }
 
   async start(): Promise<void> {
-    this.registerHostListeners()
-    this.pushState()
+    this.registerHandlers()
+    this.postState()
 
     try {
+      await this.syncOrcaWorkspaces()
+      await this.restorePersistedRunnerPreference()
       await this.resolveRuntimeConfig()
-      await this.syncExistingWorktrees()
       await this.refreshBoard()
     } catch (err) {
       this.loading = false
       this.connectionMode = 'error'
       this.errorMessage = err instanceof Error ? err.message : String(err)
-      this.pushState()
+      this.orca.log(`Supersonic startup failed: ${this.errorMessage}`)
+      this.postState()
       return
     }
 
-    if (this.options.startEventLoop !== false) {
-      this.abortController = new AbortController()
-      this.eventLoopPromise = this.runEventStream(this.abortController.signal)
-    }
+    this.startEventStream()
   }
 
   async stop(): Promise<void> {
     this.abortController?.abort()
     this.abortController = null
-    for (const unsub of this.unsubscribes) {
-      unsub()
-    }
-    this.unsubscribes.length = 0
 
-    if (this.eventLoopPromise) {
-      await this.eventLoopPromise.catch(() => undefined)
-      this.eventLoopPromise = null
+    for (const pending of this.pendingExitsByTerminal.values()) {
+      pending.resolve({ exitCode: 0, signal: 'SIGTERM' })
     }
+    this.pendingExitsByTerminal.clear()
+
+    for (const disposable of this.disposables) {
+      disposable.dispose()
+    }
+    this.disposables.length = 0
+
+    await this.stopEventStream()
     if (this.runner) {
       await this.runner.waitForIdle()
     }
@@ -370,66 +276,180 @@ export class OrcaSupersonicWorker {
       this.errorMessage = null
       this.lastUpdatedAt = this.now().toISOString()
       this.reconcileBindingsWithSnapshot(next)
-      this.pushState()
+      this.postState()
       return next
     } catch (err) {
       this.loading = false
       this.errorMessage = err instanceof Error ? err.message : String(err)
-      this.pushState()
+      this.postState()
       return null
     }
   }
 
-  async handleSidebarMessage(raw: unknown): Promise<void> {
-    const message = parseSidebarMessage(raw)
-    if (!message) {
-      return
-    }
-    await this.dispatchSidebarMessage(message)
+  private registerHandlers(): void {
+    this.disposables.push(
+      this.orca.panels.handle('supersonic.getState', () => this.getState()),
+      this.orca.panels.handle('supersonic.refreshBoard', async () => {
+        await this.refreshBoard()
+        return this.getState()
+      }),
+      this.orca.panels.handle('supersonic.launchTask', async (rawInput) => {
+        const input = LaunchTaskInputSchema.parse(rawInput)
+        return this.handleTaskLaunch(input.taskId, input.agent ?? undefined, input.inPlace)
+      }),
+      this.orca.panels.handle('supersonic.toggleRunner', async (rawInput) => {
+        const input = ToggleRunnerInputSchema.parse(rawInput)
+        return this.setRunnerEnabled(input.enabled)
+      }),
+      this.orca.panels.handle('supersonic.resumeRole', (rawInput) => {
+        const input = ResumeRoleInputSchema.parse(rawInput)
+        return this.resumeRole(input.role)
+      }),
+      this.orca.panels.handle('supersonic.openWorkspace', async (rawInput) => {
+        const input = OpenWorkspaceInputSchema.parse(rawInput)
+        return this.openWorkspace(input.workspaceId)
+      }),
+      this.orca.panels.handle('supersonic.dismissAlert', (rawInput) => {
+        const input = DismissAlertInputSchema.parse(rawInput)
+        this.alerts = this.alerts.filter((alert) => alert.id !== input.alertId)
+        this.postState()
+        return this.getState()
+      }),
+      this.orca.commands.register('supersonic.refreshBoard', async () => {
+        const board = await this.refreshBoard()
+        return board
+          ? `Refreshed ${board.board.name} (${String(board.tasks.length)} tasks).`
+          : (this.errorMessage ?? 'No Supersonic board connected.')
+      }),
+      this.orca.commands.register('supersonic.toggleRunner', async () => {
+        const result = await this.setRunnerEnabled(!this.runnerEnabled)
+        return result.message
+      }),
+      this.orca.events.on('workspace.created', (payload) => {
+        this.handleWorkspaceCreated(payload)
+      }),
+      this.orca.events.on('workspace.removed', (payload) => {
+        this.handleWorkspaceRemoved(payload)
+      }),
+      this.orca.events.on('workspace.changed', (payload) => {
+        void this.handleWorkspaceChanged(payload)
+      }),
+      this.orca.events.on('agent.status.changed', (payload) => {
+        this.handleAgentStatusChanged(payload)
+      }),
+      this.orca.settings.onDidChange(() => {
+        void this.reloadAfterSettingsChange()
+      }),
+    )
   }
 
-  private async dispatchSidebarMessage(message: SidebarToWorkerMessage): Promise<void> {
-    switch (message.type) {
-      case 'sidebar:ready': {
-        this.pushState()
-        return
+  private startEventStream(): void {
+    if (this.options.startEventLoop === false) {
+      return
+    }
+    this.abortController = new AbortController()
+    this.eventLoopPromise = this.runEventStream(this.abortController.signal)
+  }
+
+  private async stopEventStream(): Promise<void> {
+    this.abortController?.abort()
+    this.abortController = null
+    if (this.eventLoopPromise) {
+      await this.eventLoopPromise.catch(() => undefined)
+      this.eventLoopPromise = null
+    }
+  }
+
+  private async reloadAfterSettingsChange(): Promise<void> {
+    const prevEndpoint = this.endpoint
+    const prevProjectId = this.projectId
+    const prevBoardId = this.boardId
+    const prevToken = this.token
+
+    try {
+      await this.resolveRuntimeConfig()
+
+      const targetChanged =
+        prevEndpoint !== this.endpoint ||
+        prevProjectId !== this.projectId ||
+        prevBoardId !== this.boardId ||
+        prevToken !== this.token
+
+      if (targetChanged) {
+        this.runner = null
+        if (this.runnerEnabled) {
+          this.ensureRunnerInitialized()
+        }
+        await this.stopEventStream()
       }
-      case 'board:refresh': {
-        await this.refreshBoard()
-        return
+
+      if (this.connectionMode === 'error' || targetChanged) {
+        this.connectionMode = 'connecting'
       }
-      case 'task:open_link': {
-        await this.host.openExternal(message.payload.url)
-        this.pushActionResult(true, `Opened ${message.payload.url}`)
-        return
+
+      await this.refreshBoard()
+
+      if (!this.eventLoopPromise) {
+        this.startEventStream()
       }
-      case 'task:launch': {
-        await this.handleTaskLaunch(
-          message.payload.taskId,
-          message.payload.agent,
-          message.payload.inPlace,
-        )
-        return
+    } catch (err) {
+      await this.stopEventStream()
+      this.connectionMode = 'error'
+      this.errorMessage = err instanceof Error ? err.message : String(err)
+      this.postState()
+    }
+  }
+
+  private async restorePersistedRunnerPreference(): Promise<void> {
+    try {
+      const stored = await this.orca.storage.get(STORAGE_RUNNER_ENABLED_KEY)
+      if (typeof stored === 'boolean') {
+        this.runnerEnabled = stored
       }
-      case 'runner:toggle': {
-        this.setRunnerEnabled(message.payload.enabled)
-        return
-      }
-      case 'runner:resume_role': {
-        this.pausedRoles.delete(message.payload.role)
-        this.runner?.resumeRole(message.payload.role)
-        this.pushState()
-        this.pushActionResult(true, `Resumed queue runner for role "${message.payload.role}".`)
-        return
-      }
-      case 'worktree:focus': {
-        await this.host.worktrees.focus?.(message.payload.worktreePath, message.payload.worktreeId)
-        this.pushActionResult(true, `Focused worktree ${message.payload.worktreePath}`)
-        return
-      }
-      case 'alert:dismiss': {
-        this.alerts = this.alerts.filter((alert) => alert.id !== message.payload.alertId)
-        this.pushState()
+    } catch {
+      // Storage capability might not be granted yet; keep default false.
+    }
+  }
+
+  private async syncOrcaWorkspaces(): Promise<void> {
+    const context = this.orca.host.has('workspace.readContext')
+      ? await this.orca.host.call('workspace.readContext')
+      : null
+    const workspaces = await this.workspaceProvider.listWorkspaces(true)
+
+    for (const ws of workspaces) {
+      this.upsertWorkspaceBinding(ws)
+    }
+
+    const focused =
+      (context?.workspaceId ? workspaces.find((ws) => ws.id === context.workspaceId) : undefined) ??
+      (context?.branch ? workspaces.find((ws) => ws.branch === context.branch) : undefined) ??
+      workspaces[0]
+
+    this.focusedWorkspaceId = focused?.id ?? context?.workspaceId ?? null
+    this.focusedWorkspacePath = focused?.path ?? null
+    this.focusedWorkspaceHostId = focused?.hostId ?? null
+    this.focusedOrcaProjectId = focused?.projectId ?? null
+
+    if (this.orca.host.has('agents.list')) {
+      try {
+        const listedAgents = await this.orca.host.call('agents.list')
+        for (const agent of listedAgents.agents) {
+          if (this.focusedWorkspaceId) {
+            const binding = this.bindingsByWorkspaceId.get(this.focusedWorkspaceId)
+            if (binding) {
+              this.bindingsByWorkspaceId.set(this.focusedWorkspaceId, {
+                ...binding,
+                terminalId: agent.terminalId ?? binding.terminalId,
+                sessionId: agent.sessionId ?? binding.sessionId,
+                agentState: agent.state,
+                updatedAt: this.now().toISOString(),
+              })
+            }
+          }
+        }
+      } catch {
+        // Optional sync when no workspace is focused.
       }
     }
   }
@@ -437,10 +457,12 @@ export class OrcaSupersonicWorker {
   private async resolveRuntimeConfig(): Promise<void> {
     const userConfig = loadUserConfig(this.options.configDir)
     const credential = loadCredential(this.options.configDir)
-    const projectConfig = await this.resolveProjectConfig()
+    const settings = await this.readPluginSettings()
+    const projectConfig = await this.resolveProjectConfig(settings)
 
     const resolvedServerUrl = normalizeServerUrl(
       this.options.serverUrl ??
+        settings.serverUrl ??
         projectConfig.server_url ??
         userConfig.server_url ??
         credential?.server_url ??
@@ -451,7 +473,11 @@ export class OrcaSupersonicWorker {
     this.token = this.options.token ?? credential?.access_token
     this.projectId = projectConfig.project_id
     this.worktreeBootstrap = this.options.worktreeBootstrap ?? projectConfig.worktree_bootstrap
-    this.defaultAgent = this.options.defaultAgent ?? userConfig.default_agent ?? 'claude-code'
+    this.defaultAgent =
+      this.options.defaultAgent ??
+      (settings.defaultAgent ? mapOrcaAgentToCoreAgent(settings.defaultAgent) : undefined) ??
+      userConfig.default_agent ??
+      'claude-code'
     this.runnerRoles = this.options.runnerRoles ?? userConfig.runner.roles
     this.runnerCooldownMs = this.options.runnerCooldownMs ?? userConfig.runner.cooldown_ms
     this.customTemplates = this.options.customTemplates ?? userConfig.custom_templates
@@ -471,247 +497,295 @@ export class OrcaSupersonicWorker {
       }
       this.boardId = firstBoard.id
     }
+
+    if (this.runnerEnabled) {
+      this.ensureRunnerInitialized()
+    }
   }
 
-  private async resolveProjectConfig(): Promise<SupersonicProjectConfig> {
-    if (this.options.projectId) {
+  private async readPluginSettings(): Promise<{
+    serverUrl?: string
+    projectId?: string
+    boardId?: string
+    defaultAgent?: string
+  }> {
+    try {
+      const all = await this.orca.settings.get()
+      const serverUrl = readStringSetting(all['serverUrl'])
+      const projectId = readStringSetting(all['projectId'])
+      const boardId = readStringSetting(all['boardId'])
+      const defaultAgent = readStringSetting(all['defaultAgent'])
+      return {
+        ...(serverUrl ? { serverUrl } : {}),
+        ...(projectId ? { projectId } : {}),
+        ...(boardId ? { boardId } : {}),
+        ...(defaultAgent ? { defaultAgent } : {}),
+      }
+    } catch {
+      return {}
+    }
+  }
+
+  private async resolveProjectConfig(settings: {
+    serverUrl?: string
+    projectId?: string
+    boardId?: string
+  }): Promise<SupersonicProjectConfig> {
+    const explicitProjectId = this.options.projectId ?? settings.projectId
+    const explicitBoardId = this.options.boardId ?? settings.boardId
+    const explicitServerUrl = this.options.serverUrl ?? settings.serverUrl
+
+    if (explicitProjectId) {
       return SupersonicProjectConfigSchema.parse({
-        project_id: this.options.projectId,
-        ...(this.options.boardId ? { board_id: this.options.boardId } : {}),
-        ...(this.options.serverUrl ? { server_url: this.options.serverUrl } : {}),
+        project_id: explicitProjectId,
+        ...(explicitBoardId ? { board_id: explicitBoardId } : {}),
+        ...(explicitServerUrl ? { server_url: explicitServerUrl } : {}),
       })
     }
 
-    const hostConfig = await this.readProjectConfigFromHost()
-    if (hostConfig) {
-      return SupersonicProjectConfigSchema.parse({
-        ...hostConfig,
-        ...(this.options.boardId ? { board_id: this.options.boardId } : {}),
-        ...(this.options.serverUrl ? { server_url: this.options.serverUrl } : {}),
+    if (
+      this.focusedWorkspacePath &&
+      isLocalOrcaWorkspace(this.focusedWorkspaceHostId, this.focusedWorkspacePath)
+    ) {
+      const projectContext = await resolveProjectContext({
+        cwd: this.focusedWorkspacePath,
+        ...(explicitBoardId ? { boardId: explicitBoardId } : {}),
+        ...(explicitServerUrl ? { serverUrl: explicitServerUrl } : {}),
       })
+      return projectContext.config
     }
 
-    if (this.remoteWorkspace) {
+    if (this.focusedWorkspacePath) {
       throw new Error(
-        `No ${PROJECT_CONFIG_FILENAME} could be read from remote SSH workspace ${this.host.workspaceRoot}. ` +
-          `Add ${PROJECT_CONFIG_FILENAME} to the remote repository root or configure projectId in plugin options.`,
+        `Focused workspace "${this.focusedWorkspacePath}" is on remote host "${this.focusedWorkspaceHostId ?? 'remote'}". ` +
+          `Set "Project ID override" in Orca Settings -> Plugins -> Supersonic (the worker cannot read remote ${PROJECT_CONFIG_FILENAME} over local fs).`,
       )
     }
 
-    const projectContext = await resolveProjectContext({
-      cwd: this.host.workspaceRoot,
-      ...(this.options.boardId ? { boardId: this.options.boardId } : {}),
-      ...(this.options.serverUrl ? { serverUrl: this.options.serverUrl } : {}),
-    })
-    return projectContext.config
-  }
-
-  private async readProjectConfigFromHost(): Promise<SupersonicProjectConfig | null> {
-    const readFile =
-      this.host.workspace?.readFile?.bind(this.host.workspace) ??
-      this.host.readFile?.bind(this.host)
-    if (!readFile) {
-      return null
-    }
-
-    const workspaceRoot = this.host.workspace?.root ?? this.host.workspaceRoot
-    const fullConfigPath =
-      this.remoteWorkspace || isPosixAbsolutePath(workspaceRoot)
-        ? joinRemotePosixPath(workspaceRoot, PROJECT_CONFIG_FILENAME)
-        : resolve(workspaceRoot, PROJECT_CONFIG_FILENAME)
-    const candidates =
-      fullConfigPath === PROJECT_CONFIG_FILENAME
-        ? [PROJECT_CONFIG_FILENAME]
-        : [fullConfigPath, PROJECT_CONFIG_FILENAME]
-
-    for (const candidate of candidates) {
-      let raw: string | null | undefined
-      try {
-        raw = await readFile(candidate)
-      } catch {
-        continue
-      }
-      if (typeof raw === 'string' && raw.trim().length > 0) {
-        return parseSupersonicProjectConfig(raw)
-      }
-    }
-    return null
-  }
-
-  private async syncExistingWorktrees(): Promise<void> {
-    const existing = await this.host.worktrees.list(this.host.workspaceRoot)
-    for (const wt of existing) {
-      this.upsertWorktreeBinding(wt)
-    }
-  }
-
-  private registerHostListeners(): void {
-    this.unsubscribes.push(
-      this.host.api.onMessage((raw) => {
-        void this.handleSidebarMessage(raw)
-      }),
-      this.host.events.on('worktree.created', (event) => {
-        this.handleWorktreeCreated(event)
-      }),
-      this.host.events.on('worktree.removed', (event) => {
-        this.handleWorktreeRemoved(event)
-      }),
-      this.host.events.on('agent.status.changed', (event) => {
-        this.handleAgentStatusChanged(event)
-      }),
+    throw new Error(
+      `No active Orca workspace or Supersonic projectId setting found. Open a workspace containing ${PROJECT_CONFIG_FILENAME} or set "Project ID override" in Orca plugin Settings.`,
     )
   }
 
-  private handleWorktreeCreated(event: OrcaWorktreeEvent): void {
-    this.upsertWorktreeBinding(event.worktree)
-    this.pushState()
+  private handleWorkspaceCreated(event: PluginEvents['workspace.created']): void {
+    const workspaceId = event.workspaceListId ?? event.workspaceId
+    this.workspaceProvider.recordWorkspacePath(event.path, workspaceId)
+    const taskKey = extractTaskKeyFromBranch(event.branch)
+    if (!taskKey) {
+      return
+    }
+    const existing = this.bindingsByWorkspaceId.get(workspaceId)
+    const matchedTask = this.snapshot?.tasks.find(
+      (task) => task.key.toLowerCase() === taskKey.toLowerCase(),
+    )
+    this.bindingsByWorkspaceId.set(workspaceId, {
+      taskId: matchedTask?.id ?? existing?.taskId ?? null,
+      taskKey,
+      workspaceId,
+      workspacePath: event.path,
+      branch: event.branch,
+      hostId: existing?.hostId ?? this.focusedWorkspaceHostId,
+      terminalId: existing?.terminalId ?? null,
+      paneKey: existing?.paneKey ?? null,
+      sessionId: existing?.sessionId ?? null,
+      agentState: existing?.agentState ?? 'idle',
+      runId: existing?.runId ?? null,
+      updatedAt: this.now().toISOString(),
+    })
+    this.postState()
   }
 
-  private handleWorktreeRemoved(event: OrcaWorktreeEvent): void {
-    this.bindingsByPath.delete(event.worktree.path)
-    this.pushState()
+  private handleWorkspaceRemoved(event: PluginEvents['workspace.removed']): void {
+    const workspaceId = event.workspaceListId ?? event.workspaceId
+    this.bindingsByWorkspaceId.delete(workspaceId)
+    if (workspaceId !== event.workspaceId) {
+      this.bindingsByWorkspaceId.delete(event.workspaceId)
+    }
+    this.postState()
   }
 
-  private handleAgentStatusChanged(event: OrcaAgentStatusEvent): void {
-    const matched = this.findBindingForAgentEvent(event)
-    const nowIso = this.now().toISOString()
-
-    if (matched) {
-      const updated: WorktreeBinding = {
-        ...matched,
-        agentId: event.agentId,
-        agentStatus: event.status,
-        ...(event.runId ? { runId: event.runId } : {}),
-        updatedAt: nowIso,
-      }
-      this.bindingsByPath.set(updated.worktreePath, updated)
-    } else if (event.worktreePath) {
-      const taskKey = event.taskKey ?? 'TASK'
-      const matchedTask = this.snapshot?.tasks.find(
-        (task) => task.key.toLowerCase() === taskKey.toLowerCase(),
-      )
-      this.bindingsByPath.set(event.worktreePath, {
-        ...(matchedTask ? { taskId: matchedTask.id } : {}),
-        taskKey,
-        ...(event.worktreeId ? { worktreeId: event.worktreeId } : {}),
-        worktreePath: event.worktreePath,
-        branch: `supersonic/${taskKey.toLowerCase()}`,
-        agentId: event.agentId,
-        agentStatus: event.status,
-        ...(event.runId ? { runId: event.runId } : {}),
-        updatedAt: nowIso,
-      })
+  private async handleWorkspaceChanged(event: PluginEvents['workspace.changed']): Promise<void> {
+    if (!event.context) {
+      this.focusedWorkspaceId = null
+      this.focusedWorkspacePath = null
+      this.focusedWorkspaceHostId = null
+      this.focusedOrcaProjectId = null
+      this.postState()
+      return
     }
 
-    if (event.status === 'blocked' || event.status === 'crashed') {
-      const binding = this.findBindingForAgentEvent(event)
-      const taskKey = binding?.taskKey ?? event.taskKey ?? 'Unknown task'
-      const worktreePath = binding?.worktreePath ?? event.worktreePath ?? this.host.workspaceRoot
+    const workspaces = await this.workspaceProvider.listWorkspaces(true)
+    const matched =
+      (event.context.workspaceId
+        ? workspaces.find((ws) => ws.id === event.context?.workspaceId)
+        : undefined) ?? workspaces.find((ws) => ws.branch === event.context?.branch)
+
+    this.focusedWorkspaceId = matched?.id ?? event.context.workspaceId ?? null
+    this.focusedWorkspacePath = matched?.path ?? null
+    this.focusedWorkspaceHostId = matched?.hostId ?? null
+    this.focusedOrcaProjectId = matched?.projectId ?? null
+    this.postState()
+  }
+
+  private handleAgentStatusChanged(event: PluginEvents['agent.status.changed']): void {
+    const nowIso = this.now().toISOString()
+    const workspaceId = event.workspaceListId ?? event.workspaceId
+    const binding = this.findBindingForAgentEvent(workspaceId, event.terminalId, event.paneKey)
+
+    if (binding) {
+      const updated: WorkspaceBinding = {
+        ...binding,
+        terminalId: event.terminalId ?? binding.terminalId,
+        paneKey: event.paneKey,
+        sessionId: event.sessionId ?? binding.sessionId,
+        agentState: event.state,
+        updatedAt: nowIso,
+      }
+      this.bindingsByWorkspaceId.set(updated.workspaceId, updated)
+    }
+
+    const outcome = event.mainAgent?.outcome
+    const failedOutcome = outcome === 'failure' || outcome === 'interruption'
+    const needsAttention = event.state === 'blocked' || event.state === 'waiting' || failedOutcome
+
+    if (needsAttention) {
+      const taskKey = binding?.taskKey ?? event.title ?? 'Agent'
+      const workspacePath = binding?.workspacePath ?? this.focusedWorkspacePath ?? ''
       const matchedTask = this.snapshot?.tasks.find(
         (task) => task.key.toLowerCase() === taskKey.toLowerCase(),
       )
       const role = matchedTask?.role ?? undefined
-      const reasonKind: PausedRoleSummary['reason'] =
-        event.status === 'blocked' ? 'blocked' : 'crash_without_handoff'
+      const pauseReason: PausedRoleSummary['reason'] =
+        event.state === 'blocked'
+          ? 'blocked'
+          : event.state === 'waiting'
+            ? 'waiting'
+            : 'crash_without_handoff'
 
       if (role) {
         this.pausedRoles.set(role, {
           role,
           taskId: matchedTask?.id ?? binding?.taskId ?? taskKey,
           taskKey,
-          runId: event.runId ?? binding?.runId ?? 'unknown',
-          worktreePath,
-          reason: reasonKind,
+          runId: binding?.runId ?? 'unknown',
+          workspacePath,
+          workspaceId: binding?.workspaceId ?? workspaceId ?? null,
+          reason: pauseReason,
         })
       }
 
       const alert: OrcaAlert = {
         id: randomUUID(),
-        severity: event.status === 'crashed' ? 'error' : 'warning',
+        severity: failedOutcome ? 'error' : 'warning',
         taskKey,
-        worktreePath,
-        title:
-          event.status === 'blocked'
-            ? `${taskKey} agent blocked`
-            : `${taskKey} agent exited unexpectedly`,
-        detail:
-          event.reason ??
-          `Preserved worktree at ${worktreePath} without deleting uncommitted changes.`,
+        workspaceId: binding?.workspaceId ?? workspaceId ?? null,
+        workspacePath: workspacePath || null,
+        title: failedOutcome
+          ? `${taskKey} agent exited (${outcome})`
+          : `${taskKey} agent ${event.state}`,
+        detail: workspacePath
+          ? `Preserved Orca workspace at ${workspacePath} without deleting uncommitted work.`
+          : 'Preserved Orca workspace without deleting uncommitted work.',
         timestamp: nowIso,
       }
       this.alerts = [alert, ...this.alerts].slice(0, 10)
-
-      void Promise.resolve(
-        this.host.notify?.({
-          title: alert.title,
-          body: alert.detail,
-          severity: alert.severity,
-        }),
-      )
+      this.showDesktopNotification(alert.title, alert.detail)
+      this.resolvePendingExit(event.terminalId, workspaceId, 1)
+    } else if (event.state === 'done') {
+      this.resolvePendingExit(event.terminalId, workspaceId, 0)
+      void this.refreshBoard()
     }
 
-    this.pushState()
+    this.postState()
+  }
 
-    if (event.status === 'done') {
-      void this.refreshBoard()
+  private resolvePendingExit(
+    terminalId: string | undefined,
+    workspaceId: string | null | undefined,
+    exitCode: number,
+  ): void {
+    if (terminalId) {
+      const direct = this.pendingExitsByTerminal.get(terminalId)
+      if (direct) {
+        this.pendingExitsByTerminal.delete(terminalId)
+        direct.resolve({ exitCode, signal: null })
+        return
+      }
+    }
+    if (workspaceId) {
+      for (const [key, pending] of this.pendingExitsByTerminal.entries()) {
+        if (pending.workspaceId === workspaceId) {
+          this.pendingExitsByTerminal.delete(key)
+          pending.resolve({ exitCode, signal: null })
+          return
+        }
+      }
     }
   }
 
-  private findBindingForAgentEvent(event: OrcaAgentStatusEvent): WorktreeBinding | undefined {
-    if (event.worktreePath) {
-      const direct = this.bindingsByPath.get(event.worktreePath)
+  private findBindingForAgentEvent(
+    workspaceId: string | null | undefined,
+    terminalId: string | undefined,
+    paneKey: string,
+  ): WorkspaceBinding | undefined {
+    if (workspaceId) {
+      const direct = this.bindingsByWorkspaceId.get(workspaceId)
       if (direct) {
         return direct
       }
     }
-    for (const binding of this.bindingsByPath.values()) {
-      if (event.worktreeId && binding.worktreeId === event.worktreeId) {
+    for (const binding of this.bindingsByWorkspaceId.values()) {
+      if (terminalId && binding.terminalId === terminalId) {
         return binding
       }
-      if (event.runId && binding.runId === event.runId) {
-        return binding
-      }
-      if (event.agentId && binding.agentId === event.agentId) {
-        return binding
-      }
-      if (event.taskKey && binding.taskKey.toLowerCase() === event.taskKey.toLowerCase()) {
+      if (binding.paneKey === paneKey) {
         return binding
       }
     }
     return undefined
   }
 
-  private upsertWorktreeBinding(wt: OrcaWorktreeInfo): void {
-    const taskKey = wt.taskKey ?? extractTaskKeyFromBranch(wt.branch)
+  private upsertWorkspaceBinding(ws: OrcaListedWorkspace): void {
+    const taskKey = extractTaskKeyFromBranch(ws.branch) ?? extractTaskKeyFromBranch(ws.name)
     if (!taskKey) {
       return
     }
-    const existing = this.bindingsByPath.get(wt.path)
+    const existing = this.bindingsByWorkspaceId.get(ws.id)
     const matchedTask = this.snapshot?.tasks.find(
       (task) => task.key.toLowerCase() === taskKey.toLowerCase(),
     )
-    this.bindingsByPath.set(wt.path, {
-      ...(matchedTask?.id ? { taskId: matchedTask.id } : {}),
-      ...(existing?.taskId && !matchedTask?.id ? { taskId: existing.taskId } : {}),
+    const derivedState: OrcaAgentState =
+      ws.status?.state === 'working'
+        ? 'working'
+        : ws.status?.state === 'permission'
+          ? 'waiting'
+          : ws.status?.state === 'done'
+            ? 'done'
+            : (existing?.agentState ?? 'idle')
+
+    this.bindingsByWorkspaceId.set(ws.id, {
+      taskId: matchedTask?.id ?? existing?.taskId ?? null,
       taskKey,
-      worktreeId: wt.id,
-      worktreePath: wt.path,
-      branch: wt.branch,
-      ...(existing?.agentId ? { agentId: existing.agentId } : {}),
-      agentStatus: existing?.agentStatus ?? 'idle',
-      ...(existing?.runId ? { runId: existing.runId } : {}),
-      ...(wt.dirty !== undefined ? { dirty: wt.dirty } : {}),
+      workspaceId: ws.id,
+      workspacePath: ws.path,
+      branch: ws.branch ?? branchNameForTask(taskKey),
+      hostId: ws.hostId,
+      terminalId: existing?.terminalId ?? null,
+      paneKey: existing?.paneKey ?? null,
+      sessionId: existing?.sessionId ?? null,
+      agentState: derivedState,
+      runId: existing?.runId ?? null,
       updatedAt: this.now().toISOString(),
     })
   }
 
   private reconcileBindingsWithSnapshot(snapshot: BoardSnapshot): void {
-    for (const [path, binding] of this.bindingsByPath.entries()) {
+    for (const [id, binding] of this.bindingsByWorkspaceId.entries()) {
       const matched = snapshot.tasks.find(
         (task) => task.key.toLowerCase() === binding.taskKey.toLowerCase(),
       )
       if (matched && binding.taskId !== matched.id) {
-        this.bindingsByPath.set(path, {
+        this.bindingsByWorkspaceId.set(id, {
           ...binding,
           taskId: matched.id,
         })
@@ -723,29 +797,36 @@ export class OrcaSupersonicWorker {
     taskId: string,
     requestedAgent?: string,
     inPlace?: boolean,
-  ): Promise<void> {
+  ): Promise<ActionResult> {
     if (!this.client || !this.snapshot) {
-      this.pushActionResult(false, 'Board is not loaded yet.')
-      return
+      const result: ActionResult = { ok: false, message: 'Board is not loaded yet.' }
+      this.postActionResult(result)
+      return result
     }
 
     const task: BoardTaskSummary | undefined = this.snapshot.tasks.find(
       (item) => item.id === taskId,
     )
     if (!task) {
-      this.pushActionResult(false, `Task ${taskId} was not found on the current board.`)
-      return
+      const result: ActionResult = {
+        ok: false,
+        message: `Task ${taskId} was not found on the current board.`,
+      }
+      this.postActionResult(result)
+      return result
     }
 
     if (isHumanGatedTask(task, this.snapshot)) {
       const deepLink = taskDeepLinkUrl(this.serverUrl, this.projectId, this.boardId, task.id)
-      await this.host.openExternal(deepLink)
-      this.pushActionResult(
-        true,
-        `${task.key} is human-gated. Opened web app for approval instead of launching an agent.`,
-      )
-      return
+      const result: ActionResult = {
+        ok: false,
+        message: `${task.key} is human-gated. Open ${deepLink} in your browser to review and approve.`,
+      }
+      this.postActionResult(result)
+      return result
     }
+
+    const coreAgent = requestedAgent ? mapOrcaAgentToCoreAgent(requestedAgent) : this.defaultAgent
 
     try {
       const launched = await launchTaskFromCockpit({
@@ -753,233 +834,155 @@ export class OrcaSupersonicWorker {
         projectId: this.projectId,
         boardId: this.boardId,
         task,
-        agent: requestedAgent ?? this.defaultAgent,
-        repoRoot: this.host.workspaceRoot,
+        agent: coreAgent,
+        repoRoot: this.focusedWorkspacePath ?? process.cwd(),
         ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
         ...(inPlace !== undefined ? { inPlace } : {}),
         ...(this.worktreeBootstrap ? { worktreeBootstrap: this.worktreeBootstrap } : {}),
         customTemplates: this.customTemplates,
         ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
-        worktreeProvider: this.worktreeProvider,
+        worktreeProvider: this.workspaceProvider,
         spawner: this.createOrcaAgentSpawner(task.key),
       })
 
-      const existing = this.bindingsByPath.get(launched.worktreePath)
-      this.bindingsByPath.set(launched.worktreePath, {
-        taskId: task.id,
-        taskKey: task.key,
-        ...(existing?.worktreeId ? { worktreeId: existing.worktreeId } : {}),
-        worktreePath: launched.worktreePath,
-        branch: existing?.branch ?? `supersonic/${task.key.toLowerCase()}`,
-        ...(existing?.agentId ? { agentId: existing.agentId } : {}),
-        agentStatus: 'working',
-        runId: launched.runId,
-        updatedAt: this.now().toISOString(),
-      })
-
       await this.refreshBoard()
-      this.pushActionResult(true, `Launched ${task.key} in ${launched.worktreePath}.`)
+      const result: ActionResult = {
+        ok: true,
+        message: `Launched ${task.key} in ${launched.worktreePath}.`,
+      }
+      this.postActionResult(result)
+      return result
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      this.pushActionResult(false, `Failed to launch ${task.key}: ${msg}`)
+      const result: ActionResult = {
+        ok: false,
+        message: `Failed to launch ${task.key}: ${msg}`,
+      }
+      this.postActionResult(result)
+      return result
     }
   }
 
-  private setRunnerEnabled(enabled: boolean): void {
+  private async setRunnerEnabled(enabled: boolean): Promise<ActionResult> {
     this.runnerEnabled = enabled
-    if (enabled && !this.runner && this.token && this.projectId && this.boardId) {
-      this.runner = new AutonomousQueueRunner({
-        endpoint: this.endpoint,
-        token: this.token,
-        projectId: this.projectId,
-        boardId: this.boardId,
-        repoRoot: this.host.workspaceRoot,
-        ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
-        roles: this.runnerRoles,
-        cooldownMs: this.runnerCooldownMs,
-        ...(this.worktreeBootstrap ? { worktreeBootstrap: this.worktreeBootstrap } : {}),
-        customTemplates: this.customTemplates,
-        ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
-        worktreeProvider: this.worktreeProvider,
-        spawner: this.createOrcaAgentSpawner(),
-      })
+    try {
+      await this.orca.storage.set(STORAGE_RUNNER_ENABLED_KEY, enabled)
+    } catch {
+      // Non-fatal if storage:own was not granted.
     }
-    this.pushState()
-    this.pushActionResult(
-      true,
-      enabled ? 'Autonomous queue runner enabled.' : 'Autonomous queue runner paused.',
-    )
+    if (enabled) {
+      this.ensureRunnerInitialized()
+    }
+    this.postState()
+    const result: ActionResult = {
+      ok: true,
+      message: enabled ? 'Autonomous queue runner enabled.' : 'Autonomous queue runner paused.',
+    }
+    this.postActionResult(result)
+    return result
+  }
+
+  private ensureRunnerInitialized(): void {
+    if (this.runner || !this.token || !this.projectId || !this.boardId) {
+      return
+    }
+    this.runner = new AutonomousQueueRunner({
+      endpoint: this.endpoint,
+      token: this.token,
+      projectId: this.projectId,
+      boardId: this.boardId,
+      repoRoot: this.focusedWorkspacePath ?? process.cwd(),
+      ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
+      roles: this.runnerRoles,
+      cooldownMs: this.runnerCooldownMs,
+      ...(this.worktreeBootstrap ? { worktreeBootstrap: this.worktreeBootstrap } : {}),
+      customTemplates: this.customTemplates,
+      ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
+      worktreeProvider: this.workspaceProvider,
+      spawner: this.createOrcaAgentSpawner(),
+      onLog: (msg) => this.orca.log(msg),
+    })
+  }
+
+  private resumeRole(role: string): ActionResult {
+    this.pausedRoles.delete(role)
+    this.runner?.resumeRole(role)
+    this.postState()
+    const result: ActionResult = {
+      ok: true,
+      message: `Resumed queue runner for role "${role}".`,
+    }
+    this.postActionResult(result)
+    return result
+  }
+
+  private async openWorkspace(workspaceId: string): Promise<ActionResult> {
+    const opened = await this.workspaceProvider.openWorkspace(workspaceId)
+    const result: ActionResult = opened
+      ? { ok: true, message: `Opened workspace ${workspaceId}.` }
+      : {
+          ok: false,
+          message: 'This Orca version does not support opening workspaces from a worker.',
+        }
+    this.postActionResult(result)
+    return result
   }
 
   private createOrcaAgentSpawner(fallbackTaskKey?: string): AgentSpawner {
     return async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
+      if (!this.orca.host.has('agent.launch')) {
+        throw new Error(
+          'This version of Orca does not expose host method "agent.launch" (requires Orca >= 1.4.248).',
+        )
+      }
+
       const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? fallbackTaskKey ?? 'TASK'
       const runId = spec.env['SUPERSONIC_RUN_ID'] ?? randomUUID()
-      const launchInput = await this.prepareLaunchInput(spec, taskKey, runId)
-      const launched = await this.host.agents.launch(launchInput)
+      const workspaceId = await this.workspaceProvider.resolveWorkspaceId(spec.cwd)
+      if (!workspaceId) {
+        throw new Error(`Could not resolve an Orca workspace ID for path "${spec.cwd}".`)
+      }
 
-      const existing = this.bindingsByPath.get(spec.cwd)
-      this.bindingsByPath.set(spec.cwd, {
-        ...(existing?.taskId ? { taskId: existing.taskId } : {}),
+      const orcaAgent = mapCoreAgentToOrcaAgent(spec.agent)
+      const { terminalId } = await this.orca.host.call('agent.launch', {
+        workspaceId,
+        agent: orcaAgent,
+        prompt: spec.prompt,
+      })
+
+      const existing = this.bindingsByWorkspaceId.get(workspaceId)
+      const matchedTask = this.snapshot?.tasks.find(
+        (task) => task.key.toLowerCase() === taskKey.toLowerCase(),
+      )
+      this.bindingsByWorkspaceId.set(workspaceId, {
+        taskId: matchedTask?.id ?? existing?.taskId ?? null,
         taskKey: existing?.taskKey ?? taskKey,
-        ...(existing?.worktreeId ? { worktreeId: existing.worktreeId } : {}),
-        worktreePath: spec.cwd,
-        branch: existing?.branch ?? `supersonic/${taskKey.toLowerCase()}`,
-        agentId: launched.agentId,
-        agentStatus: 'working',
+        workspaceId,
+        workspacePath: spec.cwd,
+        branch: existing?.branch ?? branchNameForTask(taskKey),
+        hostId: existing?.hostId ?? this.focusedWorkspaceHostId,
+        terminalId,
+        paneKey: existing?.paneKey ?? null,
+        sessionId: existing?.sessionId ?? null,
+        agentState: 'working',
         runId,
         updatedAt: this.now().toISOString(),
       })
 
-      return {
-        ...(launched.pid !== undefined ? { pid: launched.pid } : {}),
-        waitForExit: launched.waitForExit ?? (async () => ({ exitCode: 0, signal: null })),
-      }
-    }
-  }
-
-  private async prepareLaunchInput(
-    spec: AgentLaunchSpec,
-    taskKey: string,
-    runId: string,
-  ): Promise<OrcaLaunchAgentInput> {
-    const isRemote = this.remoteWorkspace || isRemoteWorktree({ path: spec.cwd }, this.platform)
-
-    if (!isRemote) {
-      return {
-        command: spec.command,
-        args: spec.args,
-        cwd: spec.cwd,
-        env: spec.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-      }
-    }
-
-    const hostAuth = await this.host.mcp?.resolveRemoteAuth?.({
-      endpoint: this.endpoint,
-      worktreePath: spec.cwd,
-      runId,
-      taskKey,
-    })
-
-    if (hostAuth?.mode === 'streamable-http' && hostAuth.hasHostAuth !== false) {
-      const remoteEndpoint = hostAuth.endpoint ?? this.endpoint
-      const adapted = adaptLaunchSpecForRemoteHttp(spec, remoteEndpoint, hostAuth.headers)
-      return {
-        command: spec.command,
-        args: adapted.args,
-        cwd: spec.cwd,
-        env: adapted.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-        remote: true,
-        mcpServer: {
-          name: 'supersonic',
-          transport: 'streamable-http',
-          url: remoteEndpoint,
-          authSource: 'host-mcp-manager',
-          ...(hostAuth.headers ? { headers: hostAuth.headers } : {}),
+      const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>(
+        (resolveExit) => {
+          this.pendingExitsByTerminal.set(terminalId, {
+            workspaceId,
+            terminalId,
+            resolve: resolveExit,
+          })
         },
-      }
-    }
+      )
 
-    if (hostAuth?.mode === 'remote-cli') {
-      const remoteBin =
-        hostAuth.remoteSupersonicBin ?? this.options.remoteSupersonicBin ?? 'supersonic'
-      const adapted = adaptLaunchSpecForRemoteCli(spec, remoteBin, runId)
       return {
-        command: spec.command,
-        args: adapted.args,
-        cwd: spec.cwd,
-        env: adapted.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-        remote: true,
-        mcpServer: {
-          name: 'supersonic',
-          transport: 'stdio',
-          command: remoteBin,
-          args: ['mcp', '--run-id', runId],
-          authSource: 'remote-cli',
-        },
+        waitForExit: () => exitPromise,
       }
     }
-
-    if (!hostAuth && this.options.remoteMcpMode === 'streamable-http') {
-      const adapted = adaptLaunchSpecForRemoteHttp(spec, this.endpoint)
-      return {
-        command: spec.command,
-        args: adapted.args,
-        cwd: spec.cwd,
-        env: adapted.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-        remote: true,
-        mcpServer: {
-          name: 'supersonic',
-          transport: 'streamable-http',
-          url: this.endpoint,
-          authSource: 'host-mcp-manager',
-        },
-      }
-    }
-
-    if (
-      !hostAuth &&
-      (this.options.remoteMcpMode === 'remote-cli' || Boolean(this.options.remoteSupersonicBin))
-    ) {
-      const remoteBin = this.options.remoteSupersonicBin ?? 'supersonic'
-      const adapted = adaptLaunchSpecForRemoteCli(spec, remoteBin, runId)
-      return {
-        command: spec.command,
-        args: adapted.args,
-        cwd: spec.cwd,
-        env: adapted.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-        remote: true,
-        mcpServer: {
-          name: 'supersonic',
-          transport: 'stdio',
-          command: remoteBin,
-          args: ['mcp', '--run-id', runId],
-          authSource: 'remote-cli',
-        },
-      }
-    }
-
-    const detailSuffix = hostAuth?.detail ? ` (${hostAuth.detail})` : ''
-    const message =
-      `Remote SSH MCP auth is missing for ${spec.cwd}${detailSuffix}. ` +
-      `Configure Supersonic Streamable HTTP (${this.endpoint}) in Orca's MCP manager / encrypted keychain, ` +
-      `or install the supersonic CLI on the remote SSH host and run \`supersonic login\`.`
-
-    const alert: OrcaAlert = {
-      id: randomUUID(),
-      severity: 'warning',
-      taskKey,
-      worktreePath: spec.cwd,
-      title: `${taskKey} remote SSH MCP auth missing`,
-      detail: message,
-      timestamp: this.now().toISOString(),
-    }
-    this.alerts = [alert, ...this.alerts].slice(0, 10)
-    this.pushState()
-    void Promise.resolve(
-      this.host.notify?.({
-        title: alert.title,
-        body: alert.detail,
-        severity: alert.severity,
-      }),
-    )
-
-    throw new Error(message)
   }
 
   private async runEventStream(signal: AbortSignal): Promise<void> {
@@ -1000,7 +1003,7 @@ export class OrcaSupersonicWorker {
       signal,
       onOpen: ({ mode }) => {
         this.connectionMode = mode
-        this.pushState()
+        this.postState()
       },
       onEvent: async (ev) => {
         await this.handleSep3415Event(ev)
@@ -1008,11 +1011,11 @@ export class OrcaSupersonicWorker {
       onRevoked: (reason) => {
         this.connectionMode = 'revoked'
         this.errorMessage = `Access revoked (${reason}). Run supersonic login to re-authenticate.`
-        this.pushState()
+        this.postState()
       },
       onError: (err) => {
         this.errorMessage = err.message
-        this.pushState()
+        this.postState()
       },
     })
   }
@@ -1021,40 +1024,40 @@ export class OrcaSupersonicWorker {
     await this.refreshBoard()
     if (event.event === 'task.claimable' && this.runnerEnabled && this.runner) {
       await this.runner.handleClaimableEvent(event)
-      this.pushState()
+      this.postState()
     }
   }
 
-  private pushState(): void {
-    const message: WorkerToSidebarMessage = {
-      type: 'state:snapshot',
-      payload: this.getState(),
+  private showDesktopNotification(title: string, body: string): void {
+    if (!this.orca.host.has('notifications.show')) {
+      return
     }
-    this.host.api.send(message)
+    void this.orca.host.call('notifications.show', { title, body }).catch(() => undefined)
   }
 
-  private pushActionResult(ok: boolean, message: string): void {
-    const payload: WorkerToSidebarMessage = {
-      type: 'action:result',
-      payload: { ok, message },
-    }
-    this.host.api.send(payload)
+  private postState(): void {
+    this.orca.panels.post('supersonic.stateChanged', this.getState())
+  }
+
+  private postActionResult(result: ActionResult): void {
+    this.orca.panels.post('supersonic.actionResult', result)
   }
 }
 
-export async function startOrcaWorker(
-  host: OrcaHostApi,
-  options: OrcaWorkerOptions = {},
-): Promise<OrcaSupersonicWorker> {
-  const worker = new OrcaSupersonicWorker(host, options)
-  await worker.start()
-  return worker
+let activeWorker: OrcaSupersonicWorker | null = null
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  if (activeWorker) {
+    await activeWorker.stop()
+  }
+  activeWorker = new OrcaSupersonicWorker(orca)
+  await activeWorker.start()
 }
 
-declare global {
-  var orca: OrcaHostApi | undefined
-}
-
-if (typeof globalThis.orca !== 'undefined') {
-  void startOrcaWorker(globalThis.orca)
+export async function deactivate(): Promise<void> {
+  if (activeWorker) {
+    const worker = activeWorker
+    activeWorker = null
+    await worker.stop()
+  }
 }

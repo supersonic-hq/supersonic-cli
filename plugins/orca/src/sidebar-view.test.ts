@@ -1,13 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import type { SidebarState, SidebarToWorkerMessage } from './protocol'
+import { describe, expect, it, vi } from 'vitest'
+import type { ActionResult, SidebarState } from './protocol'
 import {
   createInitialSidebarUiState,
   createLoadingSidebarState,
   escapeHtml,
   mountSidebarPanel,
   renderSidebarMarkup,
-  type SidebarBridge,
   type SidebarClickEvent,
+  type SidebarPanelClient,
   type SidebarRootElement,
 } from './sidebar-view'
 
@@ -25,6 +25,8 @@ const fixtureState: SidebarState = {
   serverUrl: 'https://gosupersonic.sh',
   projectId: '11111111-1111-4111-8111-111111111111',
   boardId: '22222222-2222-4222-8222-222222222222',
+  focusedWorkspaceId: 'ws-main',
+  focusedWorkspaceHostId: 'local',
   snapshot: {
     board: {
       id: '22222222-2222-4222-8222-222222222222',
@@ -41,54 +43,69 @@ const fixtureState: SidebarState = {
     },
     tasks: [
       {
-        id: 'task-135',
-        key: 'ENG-135',
-        title: 'Implement Orca plugin adapter',
+        id: 'task-165',
+        key: 'ENG-165',
+        title: 'Fix Orca plugin integration',
         status: 'Ready',
         role: 'developer',
         assignee_kind: 'role',
+        assignee_handle: null,
+        assignee_account_id: null,
         leased: false,
-        checkpoint: 'Ready to implement sidebar and worker.',
+        lease_run: null,
+        checkpoint: 'Use real orca/worker APIs.',
+        description: null,
       },
       {
-        id: 'task-140',
-        key: 'ENG-140',
-        title: 'Approve v0.1.0 release mirror',
+        id: 'task-170',
+        key: 'ENG-170',
+        title: 'Approve release tag',
         status: 'Human review',
         role: null,
         assignee_kind: 'human',
         assignee_handle: 'victor',
+        assignee_account_id: null,
         leased: false,
+        lease_run: null,
+        checkpoint: null,
+        description: null,
       },
     ],
   },
   humanGated: [
     {
       task: {
-        id: 'task-140',
-        key: 'ENG-140',
-        title: 'Approve v0.1.0 release mirror',
+        id: 'task-170',
+        key: 'ENG-170',
+        title: 'Approve release tag',
         status: 'Human review',
         role: null,
         assignee_kind: 'human',
         assignee_handle: 'victor',
+        assignee_account_id: null,
         leased: false,
+        lease_run: null,
+        checkpoint: null,
+        description: null,
       },
       deepLink:
-        'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222/tasks/task-140',
+        'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222/tasks/task-170',
     },
   ],
-  worktreeBindings: [
+  workspaceBindings: [
     {
-      taskId: 'task-135',
-      taskKey: 'ENG-135',
-      worktreeId: 'wt-135',
-      worktreePath: '/repo/.orca/worktrees/eng-135',
-      branch: 'supersonic/eng-135',
-      agentId: 'agent-1',
-      agentStatus: 'blocked',
-      dirty: true,
-      updatedAt: '2026-12-20T08:05:00.000Z',
+      taskId: 'task-165',
+      taskKey: 'ENG-165',
+      workspaceId: 'ws-165',
+      workspacePath: '/repo/.worktrees/eng-165',
+      branch: 'supersonic/eng-165',
+      hostId: 'ssh:linux-dev',
+      terminalId: 'term-1',
+      paneKey: 'pane-1',
+      sessionId: null,
+      agentState: 'blocked',
+      runId: 'run-1',
+      updatedAt: '2026-12-20T15:00:00.000Z',
     },
   ],
   runner: {
@@ -97,10 +114,11 @@ const fixtureState: SidebarState = {
     pausedRoles: [
       {
         role: 'developer',
-        taskId: 'task-135',
-        taskKey: 'ENG-135',
+        taskId: 'task-165',
+        taskKey: 'ENG-165',
         runId: 'run-1',
-        worktreePath: '/repo/.orca/worktrees/eng-135',
+        workspacePath: '/repo/.worktrees/eng-165',
+        workspaceId: 'ws-165',
         reason: 'blocked',
       },
     ],
@@ -109,15 +127,16 @@ const fixtureState: SidebarState = {
     {
       id: 'alert-1',
       severity: 'warning',
-      taskKey: 'ENG-135',
-      worktreePath: '/repo/.orca/worktrees/eng-135',
-      title: 'ENG-135 agent blocked',
-      detail: 'Preserved worktree at /repo/.orca/worktrees/eng-135.',
-      timestamp: '2026-12-20T08:05:00.000Z',
+      taskKey: 'ENG-165',
+      workspaceId: 'ws-165',
+      workspacePath: '/repo/.worktrees/eng-165',
+      title: 'ENG-165 agent blocked',
+      detail: 'Preserved Orca workspace at /repo/.worktrees/eng-165.',
+      timestamp: '2026-12-20T15:00:00.000Z',
     },
   ],
   errorMessage: null,
-  lastUpdatedAt: '2026-12-20T08:05:00.000Z',
+  lastUpdatedAt: '2026-12-20T15:00:00.000Z',
 }
 
 describe('Orca sidebar view', () => {
@@ -142,9 +161,9 @@ describe('Orca sidebar view', () => {
     expect(emptyHtml).toContain('No .supersonic.json found.')
   })
 
-  it('renders live board, human-gated deep-links, worktree bindings, blocked alerts, and queue runner toggle', () => {
+  it('renders live board, human-gated links, workspace bindings, blocked alerts, and queue runner toggle', () => {
     const ui = createInitialSidebarUiState()
-    ui.expandedTaskId = 'task-135'
+    ui.expandedTaskId = 'task-165'
     const html = renderSidebarMarkup(fixtureState, ui)
 
     expect(html).toContain('Engineering')
@@ -153,15 +172,17 @@ describe('Orca sidebar view', () => {
     expect(html).toContain('@victor')
     expect(html).toContain('data-action="open-link"')
     expect(html).toContain('data-action="launch-task"')
-    expect(html).toContain('supersonic/eng-135')
-    expect(html).toContain('ENG-135 agent blocked')
+    expect(html).toContain('data-action="open-workspace"')
+    expect(html).toContain('supersonic/eng-165')
+    expect(html).toContain('ssh:linux-dev')
+    expect(html).toContain('ENG-165 agent blocked')
     expect(html).toContain('aria-checked="true"')
-    expect(html).toContain('Ready to implement sidebar and worker.')
+    expect(html).toContain('Use real orca/worker APIs.')
   })
 
-  it('mounts panel, handles worker messages, and dispatches click actions through the bridge', () => {
-    const sent: SidebarToWorkerMessage[] = []
-    let messageHandler: ((raw: unknown) => void) | undefined
+  it('mounts panel, calls real panel requests and shell.openExternal, and applies pushed worker events', async () => {
+    let stateListener: ((state: SidebarState) => void) | undefined
+    let resultListener: ((result: ActionResult) => void) | undefined
     let clickHandler: ((event: SidebarClickEvent) => void) | undefined
 
     const fakeRoot: SidebarRootElement = {
@@ -174,63 +195,79 @@ describe('Orca sidebar view', () => {
       },
     }
 
-    const bridge: SidebarBridge = {
-      send: (msg) => {
-        sent.push(msg)
-      },
-      onMessage: (listener) => {
-        messageHandler = listener
+    const getState = vi.fn(async () => fixtureState)
+    const refreshBoard = vi.fn(async () => fixtureState)
+    const launchTask = vi.fn(async () => ({ ok: true, message: 'Launched ENG-165' }))
+    const toggleRunner = vi.fn(async () => ({ ok: true, message: 'Paused runner' }))
+    const resumeRole = vi.fn(async () => ({ ok: true, message: 'Resumed developer' }))
+    const openWorkspace = vi.fn(async () => ({ ok: true, message: 'Opened ws-165' }))
+    const dismissAlert = vi.fn(async () => ({ ...fixtureState, alerts: [] }))
+    const openExternal = vi.fn(async () => ({ opened: true }))
+
+    const client: SidebarPanelClient = {
+      getState,
+      refreshBoard,
+      launchTask,
+      toggleRunner,
+      resumeRole,
+      openWorkspace,
+      dismissAlert,
+      openExternal,
+      onStateChanged: (listener) => {
+        stateListener = listener
         return () => {
-          messageHandler = undefined
+          stateListener = undefined
+        }
+      },
+      onActionResult: (listener) => {
+        resultListener = listener
+        return () => {
+          resultListener = undefined
         }
       },
     }
 
-    const mounted = mountSidebarPanel(fakeRoot, bridge)
-    expect(sent[0]).toEqual({ type: 'sidebar:ready' })
+    const mounted = mountSidebarPanel(fakeRoot, client)
+    await Promise.resolve()
 
-    messageHandler?.({ type: 'state:snapshot', payload: fixtureState })
+    expect(getState).toHaveBeenCalledTimes(1)
     expect(mounted.getState().snapshot?.board.key).toBe('ENG')
-    expect(fakeRoot.innerHTML).toContain('ENG-135')
 
-    clickHandler?.(makeClickEvent({ action: 'launch-task', taskId: 'task-135' }))
+    clickHandler?.(makeClickEvent({ action: 'launch-task', taskId: 'task-165' }))
     clickHandler?.(
       makeClickEvent({
         action: 'open-link',
-        taskId: 'task-140',
-        url: 'https://gosupersonic.sh/projects/p/boards/b/tasks/task-140',
+        taskId: 'task-170',
+        url: 'https://gosupersonic.sh/projects/p/boards/b/tasks/task-170',
       }),
     )
     clickHandler?.(makeClickEvent({ action: 'toggle-runner', enabled: 'false' }))
     clickHandler?.(makeClickEvent({ action: 'resume-role', role: 'developer' }))
-    clickHandler?.(
-      makeClickEvent({
-        action: 'focus-worktree',
-        worktreePath: '/repo/.orca/worktrees/eng-135',
-        worktreeId: 'wt-135',
-      }),
-    )
+    clickHandler?.(makeClickEvent({ action: 'open-workspace', workspaceId: 'ws-165' }))
     clickHandler?.(makeClickEvent({ action: 'dismiss-alert', alertId: 'alert-1' }))
     clickHandler?.(makeClickEvent({ action: 'refresh-board' }))
     clickHandler?.(makeClickEvent({ action: 'select-stage', stage: 'Ready' }))
-    clickHandler?.(makeClickEvent({ action: 'toggle-expand', taskId: 'task-135' }))
+    clickHandler?.(makeClickEvent({ action: 'toggle-expand', taskId: 'task-165' }))
 
-    expect(sent.map((m) => m.type)).toEqual([
-      'sidebar:ready',
-      'task:launch',
-      'task:open_link',
-      'runner:toggle',
-      'runner:resume_role',
-      'worktree:focus',
-      'alert:dismiss',
-      'board:refresh',
-    ])
+    await Promise.resolve()
 
-    messageHandler?.({
-      type: 'action:result',
-      payload: { ok: true, message: 'Launched ENG-135' },
+    expect(launchTask).toHaveBeenCalledWith({
+      taskId: 'task-165',
+      agent: null,
+      inPlace: false,
     })
-    expect(fakeRoot.innerHTML).toContain('Launched ENG-135')
+    expect(openExternal).toHaveBeenCalledWith(
+      'https://gosupersonic.sh/projects/p/boards/b/tasks/task-170',
+    )
+    expect(toggleRunner).toHaveBeenCalledWith({ enabled: false })
+    expect(resumeRole).toHaveBeenCalledWith({ role: 'developer' })
+    expect(openWorkspace).toHaveBeenCalledWith({ workspaceId: 'ws-165' })
+    expect(dismissAlert).toHaveBeenCalledWith({ alertId: 'alert-1' })
+    expect(refreshBoard).toHaveBeenCalledTimes(1)
+
+    stateListener?.(fixtureState)
+    resultListener?.({ ok: true, message: 'Launched ENG-165' })
+    expect(fakeRoot.innerHTML).toContain('Launched ENG-165')
 
     mounted.destroy()
   })

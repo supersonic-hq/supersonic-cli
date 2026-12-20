@@ -182,7 +182,7 @@ export {
   ORCA_EVENT_NAMES,
   ORCA_EXECUTION_PROFILES,
   ORCA_PLUGIN_V2_SCHEMA_SOURCE,
-  OrcaPluginManifestV2Schema,
+  PINNED_ORCA_UPSTREAM_SHA,
   validateHerdrModDirectory,
   validateHerdrModJson,
   validateHerdrTemplate,
@@ -192,4 +192,5 @@ export {
   type HerdrTemplate,
   type HerdrTemplateFrontmatter,
   type OrcaPluginManifestV2,
+  type ValidateOrcaManifestOptions,
 } from './manifests'

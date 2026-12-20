@@ -1,90 +1,55 @@
 import { describe, expect, it } from 'vitest'
 import {
-  SidebarStateSchema,
-  parseSidebarMessage,
-  parseWorkerMessage,
-  type SidebarState,
+  DismissAlertInputSchema,
+  LaunchTaskInputSchema,
+  OpenWorkspaceInputSchema,
+  OrcaAgentStateSchema,
+  ResumeRoleInputSchema,
+  ToggleRunnerInputSchema,
+  parseActionResult,
+  parseSidebarState,
 } from './protocol'
 
-const sampleState: SidebarState = {
-  loading: false,
-  connectionMode: 'stream',
-  serverUrl: 'https://gosupersonic.sh',
-  projectId: '11111111-1111-4111-8111-111111111111',
-  boardId: '22222222-2222-4222-8222-222222222222',
-  snapshot: {
-    board: {
-      id: '22222222-2222-4222-8222-222222222222',
-      name: 'Engineering',
-      key: 'ENG',
-      roles: ['developer', 'reviewer'],
-      stage_order: ['Ready', 'In progress', 'Done'],
-      statuses: {
-        Ready: { kind: 'claimable', role: 'developer' },
-        'In progress': { kind: 'working', role: 'developer' },
-        Done: { kind: 'completed', role: null },
-      },
-    },
-    tasks: [],
-  },
-  humanGated: [],
-  worktreeBindings: [],
-  runner: {
-    enabled: false,
-    activeCount: 0,
-    pausedRoles: [],
-  },
-  alerts: [],
-  errorMessage: null,
-  lastUpdatedAt: '2026-12-20T08:00:00.000Z',
-}
-
-describe('Orca sidebar/worker protocol', () => {
-  it('validates worker-to-sidebar snapshot and action messages', () => {
-    expect(SidebarStateSchema.parse(sampleState).connectionMode).toBe('stream')
-
-    const parsedSnapshot = parseWorkerMessage({
-      type: 'state:snapshot',
-      payload: sampleState,
-    })
-    expect(parsedSnapshot?.type).toBe('state:snapshot')
-
-    const parsedAction = parseWorkerMessage({
-      type: 'action:result',
-      payload: { ok: true, message: 'Launched ENG-135' },
-    })
-    expect(parsedAction?.type).toBe('action:result')
-
-    expect(parseWorkerMessage({ type: 'unknown' })).toBeNull()
+describe('Orca panel <-> worker protocol', () => {
+  it('validates real Orca agent states and rejects invented ones', () => {
+    expect(OrcaAgentStateSchema.parse('idle')).toBe('idle')
+    expect(OrcaAgentStateSchema.parse('working')).toBe('working')
+    expect(OrcaAgentStateSchema.parse('blocked')).toBe('blocked')
+    expect(OrcaAgentStateSchema.parse('waiting')).toBe('waiting')
+    expect(OrcaAgentStateSchema.parse('done')).toBe('done')
+    expect(() => OrcaAgentStateSchema.parse('crashed')).toThrow()
   })
 
-  it('validates sidebar-to-worker command messages and rejects malformed payloads', () => {
-    expect(parseSidebarMessage({ type: 'sidebar:ready' })?.type).toBe('sidebar:ready')
-    expect(
-      parseSidebarMessage({
-        type: 'task:launch',
-        payload: { taskId: 'task-1', agent: 'claude' },
-      })?.type,
-    ).toBe('task:launch')
-    expect(
-      parseSidebarMessage({
-        type: 'task:open_link',
-        payload: { taskId: 'task-1', url: 'https://gosupersonic.sh/projects/p/boards/b/tasks/t' },
-      })?.type,
-    ).toBe('task:open_link')
-    expect(
-      parseSidebarMessage({
-        type: 'runner:toggle',
-        payload: { enabled: true },
-      })?.type,
-    ).toBe('runner:toggle')
+  it('validates panel request inputs and worker payloads', () => {
+    expect(LaunchTaskInputSchema.parse({ taskId: 'task-1', agent: 'claude' }).taskId).toBe('task-1')
+    expect(ToggleRunnerInputSchema.parse({ enabled: true }).enabled).toBe(true)
+    expect(ResumeRoleInputSchema.parse({ role: 'developer' }).role).toBe('developer')
+    expect(OpenWorkspaceInputSchema.parse({ workspaceId: 'ws-1' }).workspaceId).toBe('ws-1')
+    expect(DismissAlertInputSchema.parse({ alertId: 'alert-1' }).alertId).toBe('alert-1')
 
-    expect(
-      parseSidebarMessage({
-        type: 'task:open_link',
-        payload: { taskId: 'task-1', url: 'not-a-url' },
-      }),
-    ).toBeNull()
-    expect(parseSidebarMessage(null)).toBeNull()
+    expect(parseActionResult({ ok: true, message: 'Launched ENG-1' })).toEqual({
+      ok: true,
+      message: 'Launched ENG-1',
+    })
+    expect(parseActionResult({ ok: 'yes' })).toBeNull()
+
+    const state = parseSidebarState({
+      loading: false,
+      connectionMode: 'stream',
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'proj-1',
+      boardId: 'board-1',
+      focusedWorkspaceId: 'ws-1',
+      focusedWorkspaceHostId: 'local',
+      snapshot: null,
+      humanGated: [],
+      workspaceBindings: [],
+      runner: { enabled: false, activeCount: 0, pausedRoles: [] },
+      alerts: [],
+      errorMessage: null,
+      lastUpdatedAt: '2026-12-20T15:00:00.000Z',
+    })
+    expect(state?.connectionMode).toBe('stream')
+    expect(parseSidebarState({ invalid: true })).toBeNull()
   })
 })
