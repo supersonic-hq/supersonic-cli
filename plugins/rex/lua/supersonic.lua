@@ -1,0 +1,1039 @@
+--- Official Supersonic Lua plugin adapter for Rex.
+--- Bridges Rex commands, keybindings, `rex run` worktree spawns, and
+--- OSC 7501 / OSC 7577 status/resume protocols with the shared `supersonic` CLI.
+
+local osc = require("supersonic.osc")
+
+---@class SupersonicStatus
+---@field task_key? string
+---@field role? string
+---@field state? RexOsc7501State
+---@field blocked_count? integer
+---@field human_gated_count? integer
+---@field runner_active? boolean
+---@field paused_roles_count? integer
+
+---@class SupersonicKeybindings
+---@field cockpit? string | false
+---@field cockpit_overlay? string | false
+---@field quick_launch? string | false
+---@field toggle_runner? string | false
+---@field open_human_gates? string | false
+---@field jump_blocked? string | false
+
+---@class SupersonicConfig
+---@field supersonic_bin? string
+---@field cockpit_placement? RexPlacement
+---@field worktree_root? string
+---@field repo_root? string
+---@field in_place? boolean
+---@field server_url? string
+---@field project_id? string
+---@field board_id? string
+---@field default_agent? string
+---@field keybindings? SupersonicKeybindings
+---@field run_id_generator? fun(): string
+---@field on_policy_event? fun(event: SupersonicPolicyEvent)
+
+---@class SupersonicTaskSpec
+---@field task_key string
+---@field task_id? string
+---@field role? string
+---@field agent? string
+---@field command? string[]
+---@field run_id? string
+---@field repo_root? string
+---@field worktree_root? string
+---@field in_place? boolean
+---@field placement? RexPlacement
+---@field pane_id? string
+---@field tab_id? string
+---@field env? table<string, string>
+
+---@class SupersonicPaneBinding
+---@field pane_id string
+---@field tab_id? string
+---@field task_key string
+---@field task_id? string
+---@field role string
+---@field run_id string
+---@field worktree_path string
+---@field in_place boolean
+---@field state RexOsc7501State
+---@field reason? string
+---@field resume_id? string
+---@field resume_command? string
+
+---@class SupersonicPausedRole
+---@field role string
+---@field pane_id string
+---@field task_key string
+---@field task_id? string
+---@field run_id string
+---@field worktree_path string
+---@field reason "blocked" | "error" | "crash_without_handoff" | "exit_without_handoff"
+---@field detail? string
+---@field preserve_pane boolean
+---@field preserve_worktree boolean
+
+---@class SupersonicPolicyEvent
+---@field action "pause_role" | "free_slot" | "resume_role" | "human_gate_alert"
+---@field role? string
+---@field pane_id? string
+---@field task_key? string
+---@field run_id? string
+---@field worktree_path? string
+---@field reason? string
+---@field preserve_pane? boolean
+---@field preserve_worktree? boolean
+---@field cleanup_worktree_if_clean? boolean
+
+---@class SupersonicState
+---@field host? RexApi
+---@field config SupersonicConfig
+---@field panes table<string, SupersonicPaneBinding>
+---@field paused_roles table<string, SupersonicPausedRole>
+---@field runner_active boolean
+---@field runner_pane_id? string
+---@field active_task_key? string
+---@field active_role? string
+---@field human_gated_count integer
+---@field manual_blocked_count integer
+---@field policy_events SupersonicPolicyEvent[]
+---@field next_pane_seq integer
+---@field next_run_seq integer
+
+local M = {}
+
+M.version = "0.1.0"
+M.osc = osc
+
+---@type SupersonicKeybindings
+M.DEFAULT_KEYBINDINGS = {
+  cockpit = "ctrl+alt+s",
+  cockpit_overlay = "ctrl+alt+o",
+  quick_launch = "ctrl+alt+l",
+  toggle_runner = "ctrl+alt+r",
+  open_human_gates = "ctrl+alt+h",
+  jump_blocked = "ctrl+alt+b",
+}
+
+---@type SupersonicConfig
+M.DEFAULT_CONFIG = {
+  supersonic_bin = "supersonic",
+  cockpit_placement = "split",
+  worktree_root = ".supersonic/worktrees",
+  repo_root = ".",
+  in_place = false,
+  server_url = "https://gosupersonic.sh",
+  default_agent = "claude",
+}
+
+---@return SupersonicState
+local function create_initial_state()
+  return {
+    host = nil,
+    config = {},
+    panes = {},
+    paused_roles = {},
+    runner_active = false,
+    runner_pane_id = nil,
+    active_task_key = nil,
+    active_role = nil,
+    human_gated_count = 0,
+    manual_blocked_count = 0,
+    policy_events = {},
+    next_pane_seq = 0,
+    next_run_seq = 0,
+  }
+end
+
+---@type SupersonicState
+local state = create_initial_state()
+
+---@param value string
+---@return string
+local function slugify_task_key(value)
+  local lowered = value:lower()
+  local cleaned = lowered:gsub("[^a-z0-9%-_]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  if cleaned == "" then
+    return "task"
+  end
+  return cleaned
+end
+
+---@param base string
+---@param suffix string
+---@return string
+local function join_path(base, suffix)
+  if base == "" or base == "." then
+    return suffix
+  end
+  local trimmed = base:gsub("/+$", "")
+  return trimmed .. "/" .. suffix
+end
+
+---@return integer
+local function count_blocked_panes()
+  local count = 0
+  for _, binding in pairs(state.panes) do
+    if binding.state == "blocked" or binding.state == "error" then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+---@return integer
+local function count_paused_roles()
+  local count = 0
+  for _ in pairs(state.paused_roles) do
+    count = count + 1
+  end
+  return count
+end
+
+---@param event SupersonicPolicyEvent
+local function emit_policy_event(event)
+  state.policy_events[#state.policy_events + 1] = event
+  if state.config.on_policy_event then
+    state.config.on_policy_event(event)
+  end
+end
+
+---@param level RexNotifyLevel
+---@param message string
+local function notify(level, message)
+  if state.host and state.host.notify then
+    state.host.notify(level, message)
+  end
+end
+
+---@param binding SupersonicPaneBinding
+---@return string
+function M.format_pane_badge(binding)
+  local label = binding.task_key
+  if binding.role and binding.role ~= "" then
+    label = string.format("%s (%s)", label, binding.role)
+  end
+  if binding.state == "blocked" then
+    return label .. " [blocked]"
+  end
+  if binding.state == "error" then
+    return label .. " [error]"
+  end
+  if binding.state == "done" then
+    return label .. " [done]"
+  end
+  return label
+end
+
+---@param status SupersonicStatus
+---@return string
+function M.format_status(status)
+  local parts = {}
+  if status.task_key and status.task_key ~= "" then
+    if status.role and status.role ~= "" then
+      parts[#parts + 1] = string.format("%s (%s)", status.task_key, status.role)
+    else
+      parts[#parts + 1] = status.task_key
+    end
+  end
+  if status.state == "blocked" or status.state == "error" then
+    parts[#parts + 1] = "[" .. status.state .. "]"
+  end
+  if status.blocked_count and status.blocked_count > 0 then
+    parts[#parts + 1] = string.format("blocked:%d", status.blocked_count)
+  end
+  if status.human_gated_count and status.human_gated_count > 0 then
+    parts[#parts + 1] = string.format("human:%d", status.human_gated_count)
+  end
+  if status.paused_roles_count and status.paused_roles_count > 0 then
+    parts[#parts + 1] = string.format("paused:%d", status.paused_roles_count)
+  elseif status.runner_active then
+    parts[#parts + 1] = "runner:on"
+  end
+  return table.concat(parts, " | ")
+end
+
+---@param binding? SupersonicPaneBinding
+local function refresh_statuses(binding)
+  local host = state.host
+  if not host then
+    return
+  end
+
+  if binding then
+    local badge = M.format_pane_badge(binding)
+    if host.set_pane_status then
+      host.set_pane_status(binding.pane_id, badge)
+    end
+    if binding.tab_id and host.set_tab_status then
+      host.set_tab_status(binding.tab_id, badge)
+    end
+  end
+
+  local blocked_count = math.max(count_blocked_panes(), state.manual_blocked_count)
+  local global_badge = M.format_status({
+    task_key = state.active_task_key,
+    role = state.active_role,
+    blocked_count = blocked_count,
+    human_gated_count = state.human_gated_count,
+    runner_active = state.runner_active,
+    paused_roles_count = count_paused_roles(),
+  })
+  host.set_status("supersonic", global_badge)
+end
+
+--- Compute the CLI-managed Git worktree path for a task, or repo root when in_place is true.
+---@param task_key string
+---@param opts? { repo_root?: string, worktree_root?: string, in_place?: boolean }
+---@return string
+function M.build_worktree_path(task_key, opts)
+  local repo_root = (opts and opts.repo_root) or state.config.repo_root or "."
+  local in_place = false
+  if opts and opts.in_place ~= nil then
+    in_place = opts.in_place
+  elseif state.config.in_place ~= nil then
+    in_place = state.config.in_place
+  end
+
+  if in_place then
+    return repo_root
+  end
+
+  local worktree_root = (opts and opts.worktree_root)
+    or state.config.worktree_root
+    or ".supersonic/worktrees"
+  local slug = slugify_task_key(task_key)
+  return join_path(join_path(repo_root, worktree_root), slug)
+end
+
+--- Build a browser deep-link to human-gated tasks (never using shell-stored approval credentials).
+---@param opts? { server_url?: string, project_id?: string, board_id?: string }
+---@return string
+function M.build_human_gates_url(opts)
+  local base = (opts and opts.server_url) or state.config.server_url or "https://gosupersonic.sh"
+  base = base:gsub("/+$", "")
+  local project_id = (opts and opts.project_id) or state.config.project_id
+  local board_id = (opts and opts.board_id) or state.config.board_id
+
+  if project_id and project_id ~= "" and board_id and board_id ~= "" then
+    return string.format("%s/projects/%s/boards/%s?filter=human_gated", base, project_id, board_id)
+  end
+  if project_id and project_id ~= "" then
+    return string.format("%s/projects/%s?filter=human_gated", base, project_id)
+  end
+  return base .. "/?filter=human_gated"
+end
+
+--- Generate a unique per-pane `SUPERSONIC_RUN_ID`.
+---@return string
+function M.generate_run_id()
+  if state.config.run_id_generator then
+    return state.config.run_id_generator()
+  end
+  state.next_run_seq = state.next_run_seq + 1
+  return string.format("rex-run-%d-%06d", os.time(), state.next_run_seq)
+end
+
+--- Spawn a connected agent for a task via `rex run` into a CLI-managed Git worktree
+--- (or in-place when `in_place = true`) with a dedicated per-pane `SUPERSONIC_RUN_ID`.
+---@param task_spec SupersonicTaskSpec
+---@return SupersonicPaneBinding
+function M.spawn_task(task_spec)
+  local host = assert(state.host, "supersonic.setup must be called before spawn_task")
+  local task_key = assert(task_spec.task_key, "task_spec.task_key is required")
+  local role = task_spec.role or "developer"
+  local run_id = task_spec.run_id or M.generate_run_id()
+
+  local in_place = false
+  if task_spec.in_place ~= nil then
+    in_place = task_spec.in_place
+  elseif state.config.in_place ~= nil then
+    in_place = state.config.in_place
+  end
+
+  local worktree_path = M.build_worktree_path(task_key, {
+    repo_root = task_spec.repo_root,
+    worktree_root = task_spec.worktree_root,
+    in_place = in_place == true,
+  })
+
+  local bin = state.config.supersonic_bin or "supersonic"
+  local cmd = task_spec.command
+  if not cmd then
+    cmd = { bin, "tui", "--quick-launch", "--task", task_key, "--role", role }
+    if task_spec.agent and task_spec.agent ~= "" then
+      cmd[#cmd + 1] = "--agent"
+      cmd[#cmd + 1] = task_spec.agent
+    elseif state.config.default_agent and state.config.default_agent ~= "" then
+      cmd[#cmd + 1] = "--agent"
+      cmd[#cmd + 1] = state.config.default_agent
+    end
+    if in_place then
+      cmd[#cmd + 1] = "--in-place"
+    end
+  end
+
+  ---@type table<string, string>
+  local env = {}
+  if task_spec.env then
+    for k, v in pairs(task_spec.env) do
+      env[k] = v
+    end
+  end
+  env["SUPERSONIC_RUN_ID"] = run_id
+  env["SUPERSONIC_TASK_KEY"] = task_key
+  env["SUPERSONIC_ROLE"] = role
+  env["SUPERSONIC_WORKTREE_MODE"] = in_place and "in-place" or "worktree"
+  if task_spec.task_id and task_spec.task_id ~= "" then
+    env["SUPERSONIC_TASK_ID"] = task_spec.task_id
+  end
+
+  local handle = host.run(cmd, {
+    cwd = worktree_path,
+    env = env,
+    placement = task_spec.placement or "split",
+    title = string.format("%s (%s)", task_key, role),
+    pane_id = task_spec.pane_id,
+    tab_id = task_spec.tab_id,
+  })
+
+  local pane_id = task_spec.pane_id or (handle and handle.id)
+  if not pane_id then
+    state.next_pane_seq = state.next_pane_seq + 1
+    pane_id = string.format("pane-%d", state.next_pane_seq)
+  end
+
+  ---@type SupersonicPaneBinding
+  local binding = {
+    pane_id = pane_id,
+    tab_id = task_spec.tab_id or (handle and handle.tab_id),
+    task_key = task_key,
+    task_id = task_spec.task_id,
+    role = role,
+    run_id = run_id,
+    worktree_path = worktree_path,
+    in_place = in_place == true,
+    state = "working",
+  }
+
+  state.panes[pane_id] = binding
+  state.active_task_key = task_key
+  state.active_role = role
+  refresh_statuses(binding)
+  return binding
+end
+
+---@param binding SupersonicPaneBinding
+---@param reason "blocked" | "error" | "crash_without_handoff" | "exit_without_handoff"
+---@param detail? string
+local function pause_role_for_binding(binding, reason, detail)
+  ---@type SupersonicPausedRole
+  local paused = {
+    role = binding.role,
+    pane_id = binding.pane_id,
+    task_key = binding.task_key,
+    task_id = binding.task_id,
+    run_id = binding.run_id,
+    worktree_path = binding.worktree_path,
+    reason = reason,
+    detail = detail,
+    preserve_pane = true,
+    preserve_worktree = true,
+  }
+  state.paused_roles[binding.role] = paused
+
+  emit_policy_event({
+    action = "pause_role",
+    role = binding.role,
+    pane_id = binding.pane_id,
+    task_key = binding.task_key,
+    run_id = binding.run_id,
+    worktree_path = binding.worktree_path,
+    reason = reason,
+    preserve_pane = true,
+    preserve_worktree = true,
+  })
+
+  local suffix = detail and detail ~= "" and (" (" .. detail .. ")") or ""
+  notify(
+    "warn",
+    string.format(
+      "Supersonic paused role %s for %s: %s%s. Pane and worktree preserved at %s.",
+      binding.role,
+      binding.task_key,
+      reason,
+      suffix,
+      binding.worktree_path
+    )
+  )
+end
+
+---@param pane_id string
+---@param new_state RexOsc7501State
+---@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string, tab_id?: string }
+---@return SupersonicPaneBinding?
+function M.apply_pane_state(pane_id, new_state, meta)
+  local binding = state.panes[pane_id]
+  if not binding then
+    if not (meta and meta.task_key and meta.task_key ~= "") then
+      return nil
+    end
+    binding = {
+      pane_id = pane_id,
+      tab_id = meta.tab_id,
+      task_key = meta.task_key,
+      role = meta.role or "developer",
+      run_id = meta.run_id or M.generate_run_id(),
+      worktree_path = M.build_worktree_path(meta.task_key),
+      in_place = state.config.in_place == true,
+      state = new_state,
+    }
+    state.panes[pane_id] = binding
+  else
+    if meta and meta.task_key and meta.task_key ~= "" then
+      binding.task_key = meta.task_key
+    end
+    if meta and meta.role and meta.role ~= "" then
+      binding.role = meta.role
+    end
+    if meta and meta.run_id and meta.run_id ~= "" then
+      binding.run_id = meta.run_id
+    end
+    if meta and meta.tab_id and meta.tab_id ~= "" then
+      binding.tab_id = meta.tab_id
+    end
+  end
+
+  binding.state = new_state
+  binding.reason = meta and meta.reason or nil
+  state.active_task_key = binding.task_key
+  state.active_role = binding.role
+
+  if new_state == "blocked" or new_state == "error" then
+    local pause_reason = new_state == "error" and "error" or "blocked"
+    pause_role_for_binding(binding, pause_reason, binding.reason)
+  end
+
+  refresh_statuses(binding)
+  return binding
+end
+
+--- Handle Rex `pane.osc` events for OSC 7501 (Program Status) and OSC 7577 (Program Resume).
+---@param payload table
+---@return boolean handled
+function M.handle_osc(payload)
+  if type(payload) ~= "table" then
+    return false
+  end
+
+  local pane_id = payload.pane_id
+  if type(pane_id) ~= "string" or pane_id == "" then
+    return false
+  end
+
+  local code = payload.code
+  local data = payload.data or payload.sequence or payload.raw
+  if type(data) ~= "string" then
+    return false
+  end
+
+  if code == nil then
+    local extracted_code = osc.extract_osc(data)
+    code = extracted_code
+  end
+
+  if code == 7501 then
+    local msg = osc.parse_7501(data)
+    if not msg then
+      return false
+    end
+    M.apply_pane_state(pane_id, msg.state, {
+      reason = msg.reason,
+      task_key = msg.task_key,
+      role = msg.role,
+      run_id = msg.run_id,
+      tab_id = payload.tab_id,
+    })
+    return true
+  end
+
+  if code == 7577 then
+    local msg = osc.parse_7577(data)
+    if not msg then
+      return false
+    end
+    local binding = state.panes[pane_id]
+    if not binding and msg.task_key and msg.task_key ~= "" then
+      binding = {
+        pane_id = pane_id,
+        tab_id = payload.tab_id,
+        task_key = msg.task_key,
+        role = msg.role or "developer",
+        run_id = msg.run_id or M.generate_run_id(),
+        worktree_path = msg.cwd or M.build_worktree_path(msg.task_key),
+        in_place = state.config.in_place == true,
+        state = "idle",
+      }
+      state.panes[pane_id] = binding
+    end
+    if binding then
+      binding.resume_id = msg.resume_id or binding.resume_id
+      binding.resume_command = msg.command or binding.resume_command
+      if msg.cwd and msg.cwd ~= "" then
+        binding.worktree_path = msg.cwd
+      end
+      if msg.run_id and msg.run_id ~= "" then
+        binding.run_id = msg.run_id
+      end
+      refresh_statuses(binding)
+    end
+    return true
+  end
+
+  return false
+end
+
+--- Handle structured Rex `pane.status` events.
+---@param payload table
+---@return boolean
+function M.handle_pane_status(payload)
+  if type(payload) ~= "table" or type(payload.pane_id) ~= "string" then
+    return false
+  end
+  local normalized = osc.normalize_state(payload.state or payload.status)
+  if not normalized then
+    return false
+  end
+  M.apply_pane_state(payload.pane_id, normalized, {
+    reason = payload.reason,
+    task_key = payload.task_key,
+    role = payload.role,
+    run_id = payload.run_id,
+    tab_id = payload.tab_id,
+  })
+  return true
+end
+
+--- Handle Rex `pane.exit` / `pane.closed` events with the queue runner's safe-by-default policy.
+---@param payload table
+---@return boolean
+function M.handle_pane_exit(payload)
+  if type(payload) ~= "table" or type(payload.pane_id) ~= "string" then
+    return false
+  end
+
+  local pane_id = payload.pane_id
+  if state.runner_pane_id == pane_id then
+    state.runner_active = false
+    state.runner_pane_id = nil
+    refresh_statuses()
+    return true
+  end
+
+  local binding = state.panes[pane_id]
+  if not binding then
+    return false
+  end
+
+  local exit_code = payload.exit_code
+  local handed_off = payload.handed_off == true
+  local crashed = exit_code ~= nil and exit_code ~= 0
+
+  if handed_off and not crashed then
+    binding.state = "done"
+    state.panes[pane_id] = nil
+    emit_policy_event({
+      action = "free_slot",
+      role = binding.role,
+      pane_id = binding.pane_id,
+      task_key = binding.task_key,
+      run_id = binding.run_id,
+      worktree_path = binding.worktree_path,
+      cleanup_worktree_if_clean = not binding.in_place,
+    })
+    refresh_statuses()
+    return true
+  end
+
+  local reason = crashed and "crash_without_handoff" or "exit_without_handoff"
+  binding.state = crashed and "error" or "blocked"
+  pause_role_for_binding(binding, reason, payload.reason)
+  refresh_statuses(binding)
+  return true
+end
+
+--- Handle Rex `session.restore` events, re-binding persisted / OSC 7577 panes.
+---@param payload table
+---@return integer restored_count
+function M.handle_session_restore(payload)
+  if type(payload) ~= "table" or type(payload.panes) ~= "table" then
+    return 0
+  end
+
+  local restored = 0
+  for _, entry in ipairs(payload.panes) do
+    if type(entry) == "table" and type(entry.pane_id) == "string" then
+      local task_key = entry.task_key
+      if (not task_key or task_key == "") and type(entry.osc_7577) == "string" then
+        local parsed = osc.parse_7577(entry.osc_7577)
+        if parsed then
+          task_key = parsed.task_key
+          entry.role = entry.role or parsed.role
+          entry.run_id = entry.run_id or parsed.run_id
+          entry.worktree_path = entry.worktree_path or parsed.cwd
+          entry.resume_id = entry.resume_id or parsed.resume_id
+          entry.resume_command = entry.resume_command or parsed.command
+        end
+      end
+
+      if task_key and task_key ~= "" then
+        ---@type SupersonicPaneBinding
+        local binding = {
+          pane_id = entry.pane_id,
+          tab_id = entry.tab_id,
+          task_key = task_key,
+          task_id = entry.task_id,
+          role = entry.role or "developer",
+          run_id = entry.run_id or M.generate_run_id(),
+          worktree_path = entry.worktree_path or M.build_worktree_path(task_key),
+          in_place = entry.in_place == true,
+          state = osc.normalize_state(entry.state) or "idle",
+          resume_id = entry.resume_id,
+          resume_command = entry.resume_command,
+        }
+        state.panes[entry.pane_id] = binding
+        state.active_task_key = binding.task_key
+        state.active_role = binding.role
+        refresh_statuses(binding)
+        restored = restored + 1
+      end
+    end
+  end
+
+  return restored
+end
+
+--- Handle `supersonic.status` events updating global task/blocked/human-gated badges.
+---@param payload SupersonicStatus
+function M.handle_supersonic_status(payload)
+  if type(payload) ~= "table" then
+    return
+  end
+  if payload.task_key ~= nil then
+    state.active_task_key = payload.task_key
+  end
+  if payload.role ~= nil then
+    state.active_role = payload.role
+  end
+  if payload.human_gated_count ~= nil then
+    state.human_gated_count = payload.human_gated_count
+  end
+  if payload.blocked_count ~= nil then
+    state.manual_blocked_count = payload.blocked_count
+  end
+  if payload.runner_active ~= nil then
+    state.runner_active = payload.runner_active
+  end
+  refresh_statuses()
+end
+
+--- Handle bridged SEP-3415 `supersonic.event` payloads (e.g. `task.human_gated`).
+---@param payload table
+function M.handle_supersonic_event(payload)
+  if type(payload) ~= "table" then
+    return
+  end
+  local event_name = payload.event
+  if event_name == "task.human_gated" then
+    state.human_gated_count = state.human_gated_count + 1
+    local task_key = payload.task_key or (payload.payload and payload.payload.task_key) or "task"
+    emit_policy_event({
+      action = "human_gate_alert",
+      task_key = task_key,
+    })
+    notify(
+      "info",
+      string.format("Supersonic human-gated task awaiting browser approval: %s", task_key)
+    )
+    refresh_statuses()
+  end
+end
+
+--- Clear a paused role after human inspection so the queue runner may resume claiming work.
+---@param role string
+---@return boolean
+function M.resume_role(role)
+  if not state.paused_roles[role] then
+    return false
+  end
+  state.paused_roles[role] = nil
+  emit_policy_event({
+    action = "resume_role",
+    role = role,
+  })
+  refresh_statuses()
+  return true
+end
+
+--- Return the current plugin state (for inspection and testing).
+---@return SupersonicState
+function M.get_state()
+  return state
+end
+
+---@param raw_opts? SupersonicConfig
+---@return SupersonicConfig
+local function merge_config(raw_opts)
+  ---@type SupersonicConfig
+  local merged = {
+    supersonic_bin = M.DEFAULT_CONFIG.supersonic_bin,
+    cockpit_placement = M.DEFAULT_CONFIG.cockpit_placement,
+    worktree_root = M.DEFAULT_CONFIG.worktree_root,
+    repo_root = M.DEFAULT_CONFIG.repo_root,
+    in_place = M.DEFAULT_CONFIG.in_place,
+    server_url = M.DEFAULT_CONFIG.server_url,
+    default_agent = M.DEFAULT_CONFIG.default_agent,
+    keybindings = {
+      cockpit = M.DEFAULT_KEYBINDINGS.cockpit,
+      cockpit_overlay = M.DEFAULT_KEYBINDINGS.cockpit_overlay,
+      quick_launch = M.DEFAULT_KEYBINDINGS.quick_launch,
+      toggle_runner = M.DEFAULT_KEYBINDINGS.toggle_runner,
+      open_human_gates = M.DEFAULT_KEYBINDINGS.open_human_gates,
+      jump_blocked = M.DEFAULT_KEYBINDINGS.jump_blocked,
+    },
+  }
+
+  if not raw_opts then
+    return merged
+  end
+
+  if raw_opts.supersonic_bin then
+    merged.supersonic_bin = raw_opts.supersonic_bin
+  end
+  if raw_opts.cockpit_placement then
+    merged.cockpit_placement = raw_opts.cockpit_placement
+  end
+  if raw_opts.worktree_root then
+    merged.worktree_root = raw_opts.worktree_root
+  end
+  if raw_opts.repo_root then
+    merged.repo_root = raw_opts.repo_root
+  end
+  if raw_opts.in_place ~= nil then
+    merged.in_place = raw_opts.in_place
+  end
+  if raw_opts.server_url then
+    merged.server_url = raw_opts.server_url
+  end
+  if raw_opts.project_id then
+    merged.project_id = raw_opts.project_id
+  end
+  if raw_opts.board_id then
+    merged.board_id = raw_opts.board_id
+  end
+  if raw_opts.default_agent then
+    merged.default_agent = raw_opts.default_agent
+  end
+  if raw_opts.run_id_generator then
+    merged.run_id_generator = raw_opts.run_id_generator
+  end
+  if raw_opts.on_policy_event then
+    merged.on_policy_event = raw_opts.on_policy_event
+  end
+  if raw_opts.keybindings then
+    for k, v in pairs(raw_opts.keybindings) do
+      merged.keybindings[k] = v
+    end
+  end
+
+  return merged
+end
+
+--- Initialize the Supersonic plugin in Rex.
+--- Accepts either `setup(api)` (legacy/test shorthand) or `setup(opts, api)`.
+---@param opts_or_api? SupersonicConfig | RexApi
+---@param api? RexApi
+---@return SupersonicState
+function M.setup(opts_or_api, api)
+  local opts = nil
+  local host = api
+  if opts_or_api ~= nil and type(opts_or_api.register_command) == "function" then
+    ---@cast opts_or_api RexApi
+    host = opts_or_api
+  else
+    ---@cast opts_or_api SupersonicConfig?
+    opts = opts_or_api
+  end
+
+  host = host or rex
+  state = create_initial_state()
+  state.host = host
+  state.config = merge_config(opts)
+
+  local bin = state.config.supersonic_bin or "supersonic"
+
+  -- 1. Open shared `supersonic tui` cockpit in split / overlay / tab
+  host.register_command({
+    name = "supersonic.cockpit",
+    description = "Open the Supersonic TUI cockpit in a split or overlay",
+    handler = function(args)
+      local placement = (args and args[1]) or state.config.cockpit_placement or "split"
+      ---@cast placement RexPlacement
+      host.run({ bin, "tui" }, {
+        placement = placement,
+        title = "Supersonic Cockpit",
+      })
+    end,
+  })
+
+  -- 2. Quick-launch a task (either direct worktree spawn or interactive TUI picker)
+  host.register_command({
+    name = "supersonic.quick_launch",
+    description = "Quick-launch a Supersonic task into a CLI-managed Git worktree",
+    handler = function(args)
+      if args and args[1] and args[1] ~= "" then
+        local task_key = args[1]
+        local role = args[2] or "developer"
+        local in_place = args[3] == "--in-place"
+        M.spawn_task({
+          task_key = task_key,
+          role = role,
+          in_place = in_place == true,
+        })
+        return
+      end
+      host.run({ bin, "tui", "--quick-launch" }, {
+        placement = "overlay",
+        title = "Supersonic Quick Launch",
+      })
+    end,
+  })
+
+  -- 3. Toggle the opt-in autonomous queue runner
+  host.register_command({
+    name = "supersonic.toggle_runner",
+    description = "Toggle the opt-in Supersonic autonomous queue runner",
+    handler = function()
+      if state.runner_active then
+        state.runner_active = false
+        state.runner_pane_id = nil
+        notify("info", "Supersonic autonomous queue runner stopped.")
+        refresh_statuses()
+        return
+      end
+
+      local handle = host.run({ bin, "runner" }, {
+        placement = "split",
+        title = "Supersonic Queue Runner",
+      })
+      state.runner_active = true
+      state.runner_pane_id = handle and handle.id or "runner"
+      refresh_statuses()
+    end,
+  })
+
+  -- 4. Open human-gated tasks in the browser (human-gate security boundary preserved)
+  host.register_command({
+    name = "supersonic.open_human_gates",
+    description = "Open human-gated Supersonic tasks in the browser for approval",
+    handler = function()
+      local url = M.build_human_gates_url()
+      if host.open_url then
+        host.open_url(url)
+      else
+        host.run({ bin, "tui", "--open-human-gates" }, {
+          placement = "overlay",
+          title = "Supersonic Human Gates",
+        })
+      end
+    end,
+  })
+
+  -- 5. Jump to / focus a blocked agent pane
+  host.register_command({
+    name = "supersonic.jump_blocked",
+    description = "Focus the Rex pane of a blocked Supersonic agent",
+    handler = function()
+      for _, binding in pairs(state.panes) do
+        if binding.state == "blocked" or binding.state == "error" then
+          if host.focus_pane then
+            host.focus_pane(binding.pane_id)
+          end
+          return
+        end
+      end
+      notify("info", "No blocked Supersonic agents.")
+    end,
+  })
+
+  -- 6. Resume a role paused by the queue runner's safe-by-default policy
+  host.register_command({
+    name = "supersonic.resume_role",
+    description = "Resume a Supersonic role paused after a blocked or exited agent",
+    handler = function(args)
+      local role = args and args[1]
+      if role and role ~= "" then
+        M.resume_role(role)
+      end
+    end,
+  })
+
+  -- Register configurable keybindings when host.bind is available
+  local kb = state.config.keybindings
+  if host.bind and kb then
+    if type(kb.cockpit) == "string" then
+      host.bind(kb.cockpit, "supersonic.cockpit")
+    end
+    if type(kb.cockpit_overlay) == "string" then
+      host.bind(kb.cockpit_overlay, "supersonic.cockpit", { args = { "overlay" } })
+    end
+    if type(kb.quick_launch) == "string" then
+      host.bind(kb.quick_launch, "supersonic.quick_launch")
+    end
+    if type(kb.toggle_runner) == "string" then
+      host.bind(kb.toggle_runner, "supersonic.toggle_runner")
+    end
+    if type(kb.open_human_gates) == "string" then
+      host.bind(kb.open_human_gates, "supersonic.open_human_gates")
+    end
+    if type(kb.jump_blocked) == "string" then
+      host.bind(kb.jump_blocked, "supersonic.jump_blocked")
+    end
+  end
+
+  -- Register Rex event hooks & OSC 7501 / 7577 listeners
+  host.on("pane.osc", function(payload)
+    M.handle_osc(payload)
+  end)
+
+  host.on("pane.status", function(payload)
+    M.handle_pane_status(payload)
+  end)
+
+  host.on("pane.exit", function(payload)
+    M.handle_pane_exit(payload)
+  end)
+
+  host.on("pane.closed", function(payload)
+    M.handle_pane_exit(payload)
+  end)
+
+  host.on("session.restore", function(payload)
+    M.handle_session_restore(payload)
+  end)
+
+  host.on("supersonic.status", function(payload)
+    M.handle_supersonic_status(payload)
+  end)
+
+  host.on("supersonic.event", function(payload)
+    M.handle_supersonic_event(payload)
+  end)
+
+  return state
+end
+
+return M
