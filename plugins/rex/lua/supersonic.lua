@@ -1147,18 +1147,18 @@ function M.handle_session_restore(payload)
           or non_empty(entry.host)
           or (parsed_7577 and non_empty(parsed_7577.server))
           or (parsed_7501 and non_empty(parsed_7501.server))
-          or (existing and existing.server)
           or payload_server
+          or (existing and existing.server)
           or state.remote_context.server
 
         ---@type string | boolean | nil
         local remote = nil
         if entry.remote ~= nil then
           remote = entry.remote
-        elseif existing and existing.remote ~= nil then
-          remote = existing.remote
         elseif payload.remote ~= nil then
           remote = payload.remote
+        elseif existing and existing.remote ~= nil then
+          remote = existing.remote
         elseif state.remote_context.remote ~= nil then
           remote = state.remote_context.remote
         elseif server then
@@ -1169,8 +1169,8 @@ function M.handle_session_restore(payload)
           or non_empty(entry.session)
           or (parsed_7577 and non_empty(parsed_7577.session_id))
           or (parsed_7501 and non_empty(parsed_7501.session_id))
-          or (existing and existing.session_id)
           or payload_session_id
+          or (existing and existing.session_id)
           or state.remote_context.session_id
 
         if old_pane_id and old_pane_id ~= entry.pane_id then
