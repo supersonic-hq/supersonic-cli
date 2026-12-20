@@ -1,0 +1,42 @@
+{
+  "name": "supersonic-plugins",
+  "private": true,
+  "workspaces": [
+    "packages/core",
+    "packages/cli",
+    "plugins/herdr",
+    "plugins/orca",
+    "plugins/rex"
+  ],
+  "type": "module",
+  "scripts": {
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --type-aware --deny-warnings . && bun run validate:manifests",
+    "test:lint": "node tools/test-lint.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "validate:manifests": "bun run tools/validate-manifests.ts",
+    "build:cli": "bun build packages/cli/src/index.ts --compile --outfile dist/supersonic",
+    "smoke:cli": "bun run build:cli && ./dist/supersonic --version && ./dist/supersonic --help",
+    "lua:format:check": "stylua --config-path plugins/rex/.stylua.toml --check plugins/rex",
+    "lua:lint": "luacheck --config plugins/rex/.luacheckrc plugins/rex",
+    "lua:typecheck": "lua-language-server --configpath plugins/rex/.luarc.json --check plugins/rex --checklevel=Warning",
+    "lua:test": "lua5.4 plugins/rex/tests/supersonic_test.lua"
+  },
+  "devDependencies": {
+    "@tsconfig/strictest": "^2.0.9",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "msw": "^3.0.10",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "smol-toml": "^1.6.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  },
+  "packageManager": "bun@1.4.5"
+}

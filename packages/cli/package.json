@@ -1,0 +1,12 @@
+{
+  "name": "@supersonic/cli",
+  "version": "0.1.0",
+  "private": true,
+  "bin": {
+    "supersonic": "./src/index.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@supersonic/core": "workspace:*"
+  }
+}

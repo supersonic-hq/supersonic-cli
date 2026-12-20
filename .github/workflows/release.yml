@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build standalone binary (${{ matrix.artifact }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: bun-darwin-arm64
+            artifact: supersonic-darwin-arm64
+          - target: bun-darwin-x64
+            artifact: supersonic-darwin-x64
+          - target: bun-linux-x64
+            artifact: supersonic-linux-x64
+          - target: bun-linux-arm64
+            artifact: supersonic-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: Compile binary
+        run: |
+          mkdir -p dist
+          bun build packages/cli/src/index.ts \
+            --compile \
+            --target=${{ matrix.target }} \
+            --outfile "dist/${{ matrix.artifact }}"
+      - name: Smoke test native Linux x64 binary
+        if: matrix.target == 'bun-linux-x64'
+        run: |
+          "./dist/${{ matrix.artifact }}" --version
+          "./dist/${{ matrix.artifact }}" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum supersonic-* > SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Supersonic Plugins $RELEASE_TAG" \
+              --generate-notes
+          fi
+
+  mirror-plugins:
+    name: Mirror thin plugin repo (${{ matrix.repo }})
+    needs: publish-release
+    runs-on: ubuntu-24.04
+    env:
+      MIRROR_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: plugins/herdr
+            repo: victor36max/herdr-supersonic
+          - source: plugins/orca
+            repo: victor36max/orca-supersonic
+          - source: plugins/rex
+            repo: victor36max/rex-supersonic
+    steps:
+      - uses: actions/checkout@v4
+        if: env.MIRROR_TOKEN != ''
+      - name: Stage thin root-manifest mirror
+        if: env.MIRROR_TOKEN != ''
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          SOURCE_DIR: ${{ matrix.source }}
+          TARGET_REPO: ${{ matrix.repo }}
+        run: |
+          WORK_DIR="$(mktemp -d)"
+          git clone "https://x-access-token:${MIRROR_TOKEN}@github.com/${TARGET_REPO}.git" "$WORK_DIR"
+          find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -R "${SOURCE_DIR}/." "$WORK_DIR/"
+          rm -rf "$WORK_DIR/node_modules"
+          cd "$WORK_DIR"
+          git config user.name "supersonic-release-bot"
+          git config user.email "release-bot@gosupersonic.sh"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: mirror ${SOURCE_DIR} for ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi
+          git tag -f "$RELEASE_TAG"
+          git push -f origin "refs/tags/${RELEASE_TAG}"

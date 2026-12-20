@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "id": "supersonic",
+  "name": "Supersonic",
+  "version": "0.1.0",
+  "description": "Supersonic task cockpit, native worktree launcher, and queue runner for Orca",
+  "permissions": ["worktrees", "agents", "network"],
+  "sidebar": {
+    "id": "supersonic-sidebar",
+    "title": "Supersonic",
+    "entry": "sidebar.html"
+  },
+  "worker": {
+    "entry": "dist/worker.js"
+  }
+}
