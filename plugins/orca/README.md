@@ -1,6 +1,6 @@
 # orca-supersonic
 
-Official Supersonic plugin for **Orca**, mirrored from [`victor36max/supersonic-plugins`](https://github.com/victor36max/supersonic-plugins) (`plugins/orca`) on release.
+Official Supersonic plugin for **Orca**, mirrored from [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) (`plugins/orca`) on release.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ Official Supersonic plugin for **Orca**, mirrored from [`victor36max/supersonic-
 
 1. **Web workspace:** Manage projects, boards, and human-gated approvals at [gosupersonic.sh](https://gosupersonic.sh) and add `.supersonic.json` to your repository root.
 2. **Single-login MCP access:** Run `supersonic login` once with the shared `supersonic` CLI so the Orca worker and auto-wired MCP clients (**Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, or custom **Standard MCP** templates) authenticate automatically.
-3. **Official agent skills:** Install the [official Supersonic agent skills](https://github.com/victor36max/supersonic-agent-skills) in your project so launched agents follow your board workflow and handoff conventions.
+3. **Official agent skills:** Install the [official Supersonic agent skills](https://github.com/supersonic-hq/supersonic-agent-skills) in your project so launched agents follow your board workflow and handoff conventions.
 
 ## Local Build
 

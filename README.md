@@ -6,9 +6,9 @@ Supersonic CLI, TUI cockpit, autonomous queue runner, and official plugins for *
 
 - `packages/core` (`@supersonic/core`) — Shared configuration schemas, MCP HTTP/SEP-3415 client primitives, manifest validators, and shared MSW test harness.
 - `packages/cli` (`@supersonic/cli`) — Standalone `supersonic` CLI entrypoint compiled via `bun build --compile`.
-- `plugins/herdr` (`@supersonic/plugin-herdr`) — Herdr plugin manifest (`herdr-plugin.toml`) and host adapter (mirrored to `victor36max/herdr-supersonic` on release).
-- `plugins/orca` (`@supersonic/plugin-orca`) — Orca v2 plugin manifest (`orca-plugin.json`), sidebar UI, and worker adapter (mirrored to `victor36max/orca-supersonic` on release).
-- `plugins/rex` (`@supersonic/plugin-rex`) — Rex Lua plugin (`supersonic.lua`), `rex-types` annotations, and Lua unit tests (mirrored to `victor36max/rex-supersonic` on release).
+- `plugins/herdr` (`@supersonic/plugin-herdr`) — Herdr plugin manifest (`herdr-plugin.toml`) and host adapter (mirrored to `supersonic-hq/herdr-supersonic` on release).
+- `plugins/orca` (`@supersonic/plugin-orca`) — Orca v2 plugin manifest (`orca-plugin.json`), sidebar UI, and worker adapter (mirrored to `supersonic-hq/orca-supersonic` on release).
+- `plugins/rex` (`@supersonic/plugin-rex`) — Rex Lua plugin (`supersonic.lua`), `rex-types` annotations, and Lua unit tests (mirrored to `supersonic-hq/rex-supersonic` on release).
 
 ## Development & Verification
 

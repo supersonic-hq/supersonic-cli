@@ -1,20 +1,20 @@
 # herdr-supersonic
 
-Official Supersonic plugin for [Herdr](https://github.com/herdr-dev/herdr), mirrored from `victor36max/supersonic-plugins` (`plugins/herdr`) on release with the `herdr-plugin` repository topic.
+Official Supersonic plugin for [Herdr](https://github.com/herdr-dev/herdr), mirrored from `supersonic-hq/supersonic-plugins` (`plugins/herdr`) on release with the `herdr-plugin` repository topic.
 
 ## Supersonic's Three Pillars
 
 1. **Web workspace (`https://gosupersonic.sh`)** — Manage projects, boards, and human-gated task approvals in the browser.
 2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the TUI cockpit, queue runner, and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
-3. **Official agent skills ([`victor36max/supersonic-agent-skills`](https://github.com/victor36max/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
+3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
 
 ## Install in Herdr
 
 ```bash
-herdr plugin install victor36max/herdr-supersonic
+herdr plugin install supersonic-hq/herdr-supersonic
 ```
 
-For local plugin development from a checkout of `victor36max/supersonic-plugins`:
+For local plugin development from a checkout of `supersonic-hq/supersonic-plugins`:
 
 ```bash
 cd plugins/herdr

@@ -8,7 +8,7 @@ Supersonic has three product pillars:
 
 1. The web app (`https://gosupersonic.sh`) where people manage projects and approve human-gated tasks.
 2. The backend and MCP interface (`/mcp`, including SEP-3415 MCP Events) through which agents and plugins access projects.
-3. The [official agent skills](https://github.com/victor36max/supersonic-agent-skills) that teach agents how to work in them.
+3. The [official agent skills](https://github.com/supersonic-hq/supersonic-agent-skills) that teach agents how to work in them.
 
 Follow Supersonic domain terminology consistently:
 

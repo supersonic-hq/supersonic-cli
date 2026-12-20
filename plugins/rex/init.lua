@@ -1,4 +1,4 @@
---- Entry point for `victor36max/rex-supersonic` (rex-plugin-registry / awesome-rex).
+--- Entry point for `supersonic-hq/rex-supersonic` (rex-plugin-registry / awesome-rex).
 --- Ensures the plugin's `lua/` directory is on `package.path` before loading `supersonic`.
 
 local source = debug.getinfo(1, "S").source
