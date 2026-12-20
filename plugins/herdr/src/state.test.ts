@@ -398,4 +398,103 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     expect(paused[0]?.taskKey).toBe('ENG-500')
     expect(wt.removedPaths).toHaveLength(0)
   })
+
+  it('opens human gates in local browser when controlling a remote machine from local Herdr UI, and falls back to OSC 8 links on headless SSH', async () => {
+    const configDir = makeTempConfigDir()
+    const snapshot = makeSnapshot()
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+          return { content: [{ type: 'text', text: JSON.stringify(snapshot) }] }
+        }
+        return {}
+      }),
+    )
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    // 1. Local Herdr UI targeting a remote SSH machine -> still opens local desktop browser
+    const localUrls: string[] = []
+    const localRemoteDriver = new HerdrHostDriver({
+      env: {
+        HERDR_BIN_PATH: '/usr/local/bin/herdr',
+        HERDR_MACHINE: 'dev-server',
+        HERDR_VIA: 'ssh://bastion',
+      },
+      platform: 'darwin',
+    })
+    const localBridge = new HerdrCockpitBridge({ driver: localRemoteDriver, configDir })
+    const localRes = await executeHerdrAction('supersonic-open-human-gates', {
+      driver: localRemoteDriver,
+      bridge: localBridge,
+      client,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      openBrowser: (url) => {
+        localUrls.push(url)
+      },
+    })
+    expect(localRes).toEqual({
+      action: 'supersonic-open-human-gates',
+      openedUrls: ['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'],
+    })
+    expect(localUrls).toEqual(['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'])
+
+    // 2. Headless plain-SSH host -> skips openBrowser, prints OSC 8 hyperlink + plain URL
+    const headlessUrls: string[] = []
+    const printedLines: string[] = []
+    const oscChunks: string[] = []
+    const sshDriver = new HerdrHostDriver({
+      env: { SSH_TTY: '/dev/pts/1' },
+      platform: 'linux',
+      oscOutput: { write: (chunk) => oscChunks.push(chunk) },
+    })
+    const sshBridge = new HerdrCockpitBridge({ driver: sshDriver, configDir })
+    const sshRes = await executeHerdrAction('supersonic-open-human-gates', {
+      driver: sshDriver,
+      bridge: sshBridge,
+      client,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      openBrowser: (url) => {
+        headlessUrls.push(url)
+      },
+      output: { write: (chunk) => printedLines.push(chunk) },
+    })
+    expect(headlessUrls).toEqual([])
+    expect(sshRes.action).toBe('supersonic-open-human-gates')
+    if (sshRes.action === 'supersonic-open-human-gates') {
+      expect(sshRes.openedUrls).toEqual([
+        'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
+      ])
+      expect(sshRes.printedLinks).toHaveLength(1)
+      expect(sshRes.printedLinks?.[0]).toContain('\u001b]8;;https://gosupersonic.sh/')
+      expect(sshRes.printedLinks?.[0]).toContain('ENG-140: Approve production release')
+    }
+    expect(printedLines.join('')).toContain(
+      'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
+    )
+
+    // 3. Plain-SSH restoreHerdrSession & ingestAgentState do not throw and emit OSC 7501
+    const restored = await restoreHerdrSession({ driver: sshDriver, configDir })
+    expect(restored.restoredBindings).toEqual([])
+    sshBridge.recordBinding({
+      paneId: 'ssh-pane-1',
+      taskId: 't-134',
+      taskKey: 'ENG-134',
+      role: 'developer',
+      runId: 'run-ssh-1',
+      worktreePath: '/srv/repo/.supersonic/worktrees/ENG-134',
+      agent: 'claude-code',
+      state: 'working',
+    })
+    sshBridge.ingestAgentState({
+      type: 'agent.state',
+      paneId: 'ssh-pane-1',
+      state: 'blocked',
+      runId: 'run-ssh-1',
+      reason: 'Need human review',
+      occurredAt: '2026-12-20T13:20:00.000Z',
+    })
+    expect(oscChunks.some((c) => c.includes('7501;state=blocked;task=ENG-134'))).toBe(true)
+  })
 })
