@@ -8,6 +8,8 @@
 ---@field task_key? string
 ---@field role? string
 ---@field run_id? string
+---@field server? string
+---@field session_id? string
 ---@field raw string
 
 ---@class Osc7577Message
@@ -18,7 +20,27 @@
 ---@field task_key? string
 ---@field role? string
 ---@field run_id? string
+---@field server? string
+---@field session_id? string
 ---@field raw string
+
+---@class Osc7501Meta
+---@field reason? string
+---@field task_key? string
+---@field role? string
+---@field run_id? string
+---@field server? string
+---@field session_id? string
+
+---@class Osc7577Meta
+---@field resume_id? string
+---@field command? string
+---@field cwd? string
+---@field task_key? string
+---@field role? string
+---@field run_id? string
+---@field server? string
+---@field session_id? string
 
 local M = {}
 
@@ -139,13 +161,15 @@ function M.parse_7501(input)
     task_key = fields.task or fields.task_key,
     role = fields.role,
     run_id = fields.run_id,
+    server = fields.server or fields.host or fields.remote,
+    session_id = fields.session_id or fields.session,
     raw = input,
   }
 end
 
 --- Encode an OSC 7501 Program Status sequence.
 ---@param state RexOsc7501State
----@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string }
+---@param meta? Osc7501Meta
 ---@return string
 function M.encode_7501(state, meta)
   local normalized = M.normalize_state(state) or "idle"
@@ -162,6 +186,12 @@ function M.encode_7501(state, meta)
     end
     if meta.reason and meta.reason ~= "" then
       parts[#parts + 1] = "reason=" .. meta.reason
+    end
+    if meta.server and meta.server ~= "" then
+      parts[#parts + 1] = "server=" .. meta.server
+    end
+    if meta.session_id and meta.session_id ~= "" then
+      parts[#parts + 1] = "session_id=" .. meta.session_id
     end
   end
   return ESC .. "]7501;" .. table.concat(parts, ";") .. BEL
@@ -206,12 +236,14 @@ function M.parse_7577(input)
     task_key = fields.task or fields.task_key,
     role = fields.role,
     run_id = fields.run_id,
+    server = fields.server or fields.host or fields.remote,
+    session_id = fields.session_id or fields.session,
     raw = input,
   }
 end
 
 --- Encode an OSC 7577 Program Resume sequence using ST terminator.
----@param meta { resume_id?: string, command?: string, cwd?: string, task_key?: string, role?: string, run_id?: string }
+---@param meta Osc7577Meta
 ---@return string
 function M.encode_7577(meta)
   local parts = {}
@@ -233,7 +265,22 @@ function M.encode_7577(meta)
   if meta.command and meta.command ~= "" then
     parts[#parts + 1] = "cmd=" .. meta.command
   end
+  if meta.server and meta.server ~= "" then
+    parts[#parts + 1] = "server=" .. meta.server
+  end
+  if meta.session_id and meta.session_id ~= "" then
+    parts[#parts + 1] = "session_id=" .. meta.session_id
+  end
   return ESC .. "]7577;" .. table.concat(parts, ";") .. ST
+end
+
+--- Format an OSC 8 terminal hyperlink using ST terminator.
+---@param url string
+---@param label? string
+---@return string
+function M.encode_osc8(url, label)
+  local text = (label and label ~= "") and label or url
+  return ESC .. "]8;;" .. url .. ST .. text .. ESC .. "]8;;" .. ST
 end
 
 return M

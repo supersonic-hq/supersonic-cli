@@ -19,7 +19,7 @@ local function assert_true(cond, label)
   passed = passed + 1
 end
 
-local function create_mock_rex()
+local function create_mock_rex(opts)
   local ctx = {
     commands = {},
     bindings = {},
@@ -31,6 +31,8 @@ local function create_mock_rex()
     notifications = {},
     focused_panes = {},
     opened_urls = {},
+    written_outputs = {},
+    active_context = opts and opts.active_context or nil,
     pane_counter = 0,
   }
 
@@ -39,23 +41,30 @@ local function create_mock_rex()
     register_command = function(spec)
       ctx.commands[spec.name] = spec
     end,
-    bind = function(key, action, opts)
-      ctx.bindings[key] = { key = key, action = action, opts = opts }
+    bind = function(key, action, bind_opts)
+      ctx.bindings[key] = { key = key, action = action, opts = bind_opts }
     end,
     on = function(event, cb)
       ctx.events[event] = cb
     end,
-    run = function(cmd, opts)
+    run = function(cmd, run_opts)
       ctx.pane_counter = ctx.pane_counter + 1
-      local pane_id = (opts and opts.pane_id) or string.format("rex-pane-%d", ctx.pane_counter)
-      local tab_id = (opts and opts.tab_id) or "tab-1"
+      local pane_id = (run_opts and run_opts.pane_id)
+        or string.format("rex-pane-%d", ctx.pane_counter)
+      local tab_id = (run_opts and run_opts.tab_id) or "tab-1"
       ctx.runs[#ctx.runs + 1] = {
         cmd = table.concat(cmd, " "),
         argv = cmd,
-        opts = opts,
+        opts = run_opts,
         pane_id = pane_id,
       }
-      return { id = pane_id, tab_id = tab_id }
+      return {
+        id = pane_id,
+        tab_id = tab_id,
+        server = run_opts and run_opts.server or nil,
+        remote = run_opts and run_opts.remote or nil,
+        session_id = run_opts and run_opts.session_id or nil,
+      }
     end,
     set_status = function(key, value)
       ctx.statuses[key] = value
@@ -73,9 +82,23 @@ local function create_mock_rex()
       ctx.focused_panes[#ctx.focused_panes + 1] = pane_id
     end,
     open_url = function(url)
+      if opts and opts.open_url_fails then
+        return false
+      end
       ctx.opened_urls[#ctx.opened_urls + 1] = url
+      return true
+    end,
+    write_output = function(text)
+      ctx.written_outputs[#ctx.written_outputs + 1] = text
+    end,
+    get_active_context = function()
+      return ctx.active_context
     end,
   }
+
+  if opts and opts.disable_open_url then
+    mock.open_url = nil
+  end
 
   return mock, ctx
 end
@@ -365,7 +388,266 @@ do
   )
 end
 
--- 10. Entrypoint compatibility (`init.lua` and root `supersonic.lua`)
+-- 10. Remote rex-server over SSH & Tailscale: binary resolution, remote execution,
+--     client-side open_url + OSC 8 headless fallback, and reconnect / handoff resilience
+do
+  local mock, ctx = create_mock_rex({
+    active_context = {
+      server = "devbox.tailnet.ts.net",
+      remote = true,
+      session_id = "rex-sess-tailscale-1",
+      cwd = "/srv/repos/supersonic",
+    },
+  })
+
+  supersonic.setup({
+    supersonic_bin = "/opt/homebrew/bin/supersonic",
+    remote_supersonic_bin = "/usr/local/bin/supersonic-remote",
+    host_bins = {
+      ["linux-build.tailnet.ts.net"] = "/home/ci/.local/bin/supersonic",
+    },
+    hosts = {
+      ["devbox.tailnet.ts.net"] = {
+        supersonic_bin = "/home/dev/.local/bin/supersonic",
+        repo_root = "/srv/repos/supersonic",
+      },
+    },
+    project_id = "proj-remote",
+    board_id = "board-remote",
+  }, mock)
+
+  assert_eq(
+    supersonic.resolve_supersonic_bin(),
+    "/home/dev/.local/bin/supersonic",
+    "resolves per-host supersonic binary from hosts table"
+  )
+  assert_eq(
+    supersonic.resolve_supersonic_bin({ server = "linux-build.tailnet.ts.net" }),
+    "/home/ci/.local/bin/supersonic",
+    "resolves per-host supersonic binary from host_bins map"
+  )
+  assert_eq(
+    supersonic.resolve_supersonic_bin({ server = "other-box.tailnet.ts.net" }),
+    "/usr/local/bin/supersonic-remote",
+    "falls back to remote_supersonic_bin for unmapped remote servers"
+  )
+
+  -- Remote cockpit, quick_launch, toggle_runner, and spawn_task target remote rex-server
+  ctx.commands["supersonic.cockpit"].handler()
+  local cockpit_run = ctx.runs[#ctx.runs]
+  assert_eq(
+    cockpit_run.cmd,
+    "/home/dev/.local/bin/supersonic tui",
+    "remote cockpit runs per-host supersonic binary"
+  )
+  assert_eq(cockpit_run.opts.server, "devbox.tailnet.ts.net", "remote cockpit passes server")
+  assert_eq(cockpit_run.opts.remote, true, "remote cockpit passes remote=true")
+  assert_eq(cockpit_run.opts.session_id, "rex-sess-tailscale-1", "remote cockpit passes session_id")
+  assert_eq(cockpit_run.opts.cwd, "/srv/repos/supersonic", "remote cockpit passes remote cwd")
+
+  ctx.commands["supersonic.quick_launch"].handler()
+  local ql_run = ctx.runs[#ctx.runs]
+  assert_eq(
+    ql_run.cmd,
+    "/home/dev/.local/bin/supersonic tui --quick-launch",
+    "remote quick_launch runs per-host supersonic binary"
+  )
+  assert_eq(ql_run.opts.server, "devbox.tailnet.ts.net", "remote quick_launch passes server")
+  assert_eq(ql_run.opts.cwd, "/srv/repos/supersonic", "remote quick_launch passes remote cwd")
+
+  ctx.commands["supersonic.toggle_runner"].handler()
+  local runner_run = ctx.runs[#ctx.runs]
+  assert_eq(
+    runner_run.cmd,
+    "/home/dev/.local/bin/supersonic runner",
+    "remote toggle_runner runs per-host supersonic binary"
+  )
+  assert_eq(runner_run.opts.server, "devbox.tailnet.ts.net", "remote runner passes server")
+  assert_eq(runner_run.opts.remote, true, "remote runner passes remote=true")
+  assert_eq(runner_run.opts.cwd, "/srv/repos/supersonic", "remote runner passes remote cwd")
+
+  local remote_binding = supersonic.spawn_task({
+    task_key = "ENG-161",
+    role = "developer",
+    pane_id = "remote-pane-1",
+    run_id = "run-remote-161",
+  })
+  local spawn_run = ctx.runs[#ctx.runs]
+  assert_eq(
+    spawn_run.argv[1],
+    "/home/dev/.local/bin/supersonic",
+    "remote spawn_task uses per-host supersonic binary"
+  )
+  assert_eq(spawn_run.opts.server, "devbox.tailnet.ts.net", "remote spawn_task passes server")
+  assert_eq(spawn_run.opts.remote, true, "remote spawn_task passes remote=true")
+  assert_eq(
+    spawn_run.opts.session_id,
+    "rex-sess-tailscale-1",
+    "remote spawn_task passes session_id"
+  )
+  assert_eq(
+    spawn_run.opts.cwd,
+    "/srv/repos/supersonic/.supersonic/worktrees/eng-161",
+    "remote spawn_task targets remote Git worktree path"
+  )
+  assert_eq(
+    spawn_run.opts.env["SUPERSONIC_API_KEY"],
+    nil,
+    "does not inject ephemeral shell credential env vars"
+  )
+  assert_eq(remote_binding.server, "devbox.tailnet.ts.net", "records remote server on pane binding")
+  assert_eq(
+    remote_binding.session_id,
+    "rex-sess-tailscale-1",
+    "records remote session_id on pane binding"
+  )
+
+  -- Client-side open_url is preferred even on remote headless Linux rex-server
+  local runs_before_open = #ctx.runs
+  ctx.commands["supersonic.open_human_gates"].handler()
+  assert_eq(
+    ctx.opened_urls[1],
+    "https://gosupersonic.sh/projects/proj-remote/boards/board-remote?filter=human_gated",
+    "remote session still opens human gates via local client host.open_url"
+  )
+  assert_eq(#ctx.runs, runs_before_open, "does not spawn remote command when open_url works")
+
+  -- Headless fallback when host.open_url is unavailable emits OSC 8 + plain printable URL
+  local headless_mock, headless_ctx = create_mock_rex({ disable_open_url = true })
+  supersonic.setup({
+    server = "devbox.tailnet.ts.net",
+    project_id = "proj-remote",
+    board_id = "board-remote",
+  }, headless_mock)
+  local open_res = supersonic.open_human_gates()
+  assert_eq(open_res.opened, false, "headless fallback reports opened=false")
+  assert_eq(open_res.method, "osc8_fallback", "headless fallback uses osc8_fallback")
+  assert_eq(#headless_ctx.runs, 0, "headless fallback does not invoke remote host.run")
+  assert_eq(#headless_ctx.written_outputs, 1, "headless fallback writes OSC 8 link to output")
+  assert_true(
+    headless_ctx.written_outputs[1]:find("\27]8;;https://gosupersonic.sh/", 1, true) ~= nil,
+    "headless fallback output contains OSC 8 hyperlink sequence"
+  )
+  assert_true(
+    headless_ctx.written_outputs[1]:find(
+      "https://gosupersonic.sh/projects/proj-remote/boards/board-remote?filter=human_gated",
+      1,
+      true
+    ) ~= nil,
+    "headless fallback output contains plain printable URL"
+  )
+  assert_true(
+    #headless_ctx.notifications >= 1
+      and headless_ctx.notifications[1].message:find("filter=human_gated", 1, true) ~= nil,
+    "headless fallback notifies with printable URL"
+  )
+
+  -- Headless fallback also triggers if host.open_url returns false
+  local failing_mock, failing_ctx = create_mock_rex({ open_url_fails = true })
+  supersonic.setup({ project_id = "proj-remote" }, failing_mock)
+  local fail_res = supersonic.open_human_gates()
+  assert_eq(fail_res.method, "osc8_fallback", "falls back to OSC 8 when open_url returns false")
+  assert_eq(#failing_ctx.written_outputs, 1, "writes OSC 8 link when open_url returns false")
+
+  -- OSC 7501 & OSC 7577 preserve remote server/session_id across SSH drops & macOS <-> iOS handoff
+  local osc_7501_remote = osc.encode_7501("blocked", {
+    task_key = "ENG-161",
+    role = "developer",
+    run_id = "run-remote-161",
+    reason = "ssh_approval",
+    server = "devbox.tailnet.ts.net",
+    session_id = "rex-sess-tailscale-1",
+  })
+  local parsed_7501_remote = assert(osc.parse_7501(osc_7501_remote), "parses remote OSC 7501")
+  assert_eq(parsed_7501_remote.server, "devbox.tailnet.ts.net", "OSC 7501 preserves server")
+  assert_eq(parsed_7501_remote.session_id, "rex-sess-tailscale-1", "OSC 7501 preserves session_id")
+
+  local osc_7577_remote = osc.encode_7577({
+    resume_id = "res-remote-161",
+    task_key = "ENG-161",
+    role = "developer",
+    run_id = "run-remote-161",
+    cwd = "/srv/repos/supersonic/.supersonic/worktrees/eng-161",
+    command = "claude --resume",
+    server = "devbox.tailnet.ts.net",
+    session_id = "rex-sess-tailscale-1",
+  })
+  local parsed_7577_remote = assert(osc.parse_7577(osc_7577_remote), "parses remote OSC 7577")
+  assert_eq(parsed_7577_remote.server, "devbox.tailnet.ts.net", "OSC 7577 preserves server")
+  assert_eq(parsed_7577_remote.session_id, "rex-sess-tailscale-1", "OSC 7577 preserves session_id")
+
+  -- Simulate iOS client attaching to the remote Tailscale rex-server after macOS disconnect
+  local ios_mock, ios_ctx = create_mock_rex()
+  supersonic.setup({}, ios_mock)
+  ios_ctx.events["session.restore"]({
+    server = "devbox.tailnet.ts.net",
+    remote = true,
+    session_id = "rex-sess-tailscale-1",
+    panes = {
+      {
+        pane_id = "ios-pane-1",
+        tab_id = "ios-tab-1",
+        osc_7577 = osc_7577_remote,
+        osc_7501 = osc_7501_remote,
+      },
+    },
+  })
+  local restored_binding = supersonic.get_state().panes["ios-pane-1"]
+  assert_true(restored_binding ~= nil, "restores pane binding on iOS handoff")
+  assert_eq(restored_binding.server, "devbox.tailnet.ts.net", "preserves server on restore")
+  assert_eq(restored_binding.remote, true, "preserves remote flag on restore")
+  assert_eq(restored_binding.session_id, "rex-sess-tailscale-1", "preserves session_id on restore")
+  assert_eq(restored_binding.state, "blocked", "restores blocked state from OSC 7501")
+  assert_eq(
+    restored_binding.worktree_path,
+    "/srv/repos/supersonic/.supersonic/worktrees/eng-161",
+    "preserves remote worktree path on restore"
+  )
+  assert_eq(
+    ios_ctx.pane_statuses["ios-pane-1"],
+    "ENG-161 (developer) [blocked]",
+    "restores blocked pane badge on iOS handoff"
+  )
+
+  -- Simulate Tailscale reconnect where Rex assigns a new pane_id for the same resume_id
+  ios_ctx.events["pane.osc"]({
+    pane_id = "ios-pane-1",
+    data = osc_7501_remote,
+  })
+  assert_eq(
+    supersonic.get_state().paused_roles["developer"].pane_id,
+    "ios-pane-1",
+    "paused role tracks initial pane_id"
+  )
+  ios_ctx.events["session.reconnect"]({
+    server = "devbox.tailnet.ts.net",
+    session_id = "rex-sess-tailscale-2",
+    panes = {
+      {
+        pane_id = "ios-pane-reconnected-2",
+        resume_id = "res-remote-161",
+      },
+    },
+  })
+  assert_eq(supersonic.get_state().panes["ios-pane-1"], nil, "clears stale pane_id on remap")
+  local remapped = supersonic.get_state().panes["ios-pane-reconnected-2"]
+  assert_true(remapped ~= nil, "rebinds pane by resume_id across reconnect")
+  assert_eq(remapped.task_key, "ENG-161", "preserves task_key across pane_id remap")
+  assert_eq(remapped.session_id, "rex-sess-tailscale-2", "updates session_id on reconnect")
+  assert_eq(
+    supersonic.get_state().paused_roles["developer"].pane_id,
+    "ios-pane-reconnected-2",
+    "updates paused role pane_id on reconnect remap"
+  )
+  ios_ctx.commands["supersonic.jump_blocked"].handler()
+  assert_eq(
+    ios_ctx.focused_panes[1],
+    "ios-pane-reconnected-2",
+    "jump_blocked focuses remapped pane after reconnect"
+  )
+end
+
+-- 11. Entrypoint compatibility (`init.lua` and root `supersonic.lua`)
 do
   local from_init = dofile("plugins/rex/init.lua")
   assert_eq(from_init.version, "0.1.0", "init.lua exports supersonic module")
