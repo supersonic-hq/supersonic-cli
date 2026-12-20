@@ -82,3 +82,24 @@ jobs:
           key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
       - run: bun install --frozen-lockfile
       - run: bun run smoke:cli
+
+  real-host-docker:
+    name: Real-host plugin verification (Docker)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build real-host verification image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/plugins-verify.Dockerfile
+          load: true
+          tags: supersonic-plugins-verify:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run real-host verification (CLI, Herdr, Orca, Rex)
+        env:
+          SUPERSONIC_VERIFY_IMAGE: supersonic-plugins-verify:ci
+        run: ./scripts/verify-plugins-docker.sh all --skip-build --allow-pending-migration

@@ -68,3 +68,21 @@ bun run lua:lint
 bun run lua:typecheck
 bun run lua:test
 ```
+
+### Real-host Docker verification (CLI, Herdr, Orca, Rex)
+
+Verify the compiled Linux `supersonic` binary and all three plugins against pinned, SHA-256-verified upstream Linux host binaries (`herdr-app` + `hc`, `orca`, `rex`, plus `xvfb` + Mesa Lavapipe Vulkan and a local mock `/mcp` server — no production credentials needed) on `linux/amd64` or `linux/arm64`:
+
+```bash
+# Run all real-host checks (CLI + Herdr + Orca + Rex)
+bun run verify:docker
+
+# Or run a single target quickly (cached Docker layers + Bun cache volume)
+bun run verify:docker:cli
+bun run verify:docker:herdr
+bun run verify:docker:orca
+bun run verify:docker:rex
+
+# Direct script usage (supports --platform, --rebuild, --skip-build)
+./scripts/verify-plugins-docker.sh [all|herdr|orca|rex|cli]
+```
