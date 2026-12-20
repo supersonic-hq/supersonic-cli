@@ -98,7 +98,7 @@ jobs:
             topic: ''
           - source: plugins/rex
             repo: victor36max/rex-supersonic
-            topic: ''
+            topic: rex-plugin
     steps:
       - uses: actions/checkout@v4
         if: env.MIRROR_TOKEN != ''
@@ -119,6 +119,14 @@ jobs:
           if [ "$SOURCE_DIR" = "plugins/herdr" ] && [ ! -f "$WORK_DIR/herdr-plugin.toml" ]; then
             echo "Missing root herdr-plugin.toml in mirrored directory" >&2
             exit 1
+          fi
+          if [ "$SOURCE_DIR" = "plugins/rex" ]; then
+            for required in init.lua lua/supersonic.lua README.md; do
+              if [ ! -f "$WORK_DIR/$required" ]; then
+                echo "Missing root $required in mirrored Rex directory" >&2
+                exit 1
+              fi
+            done
           fi
           cd "$WORK_DIR"
           git config user.name "supersonic-release-bot"

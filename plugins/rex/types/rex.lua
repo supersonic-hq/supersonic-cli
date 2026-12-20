@@ -1,15 +1,74 @@
 ---@meta
 
+---@alias RexPlacement "split" | "overlay" | "tab" | "window"
+---@alias RexNotifyLevel "info" | "warn" | "error"
+---@alias RexOsc7501State "idle" | "working" | "blocked" | "done" | "error"
+
 ---@class RexCommandSpec
 ---@field name string
 ---@field description string
 ---@field handler fun(args?: string[])
 
----@class RexApi
----@field register_command fun(spec: RexCommandSpec)
----@field on fun(event: string, callback: fun(payload: table))
----@field run fun(command: string[])
----@field set_status fun(key: string, value: string)
+---@class RexKeybindOpts
+---@field mode? string
+---@field args? string[]
+---@field direction? string
 
----@type RexApi
+---@class RexRunOpts
+---@field cwd? string
+---@field env? table<string, string>
+---@field placement? RexPlacement
+---@field title? string
+---@field direction? string
+---@field pane_id? string
+---@field tab_id? string
+---@field resume_id? string
+
+---@class RexPaneHandle
+---@field id string
+---@field tab_id? string
+---@field title? string
+---@field cwd? string
+---@field pid? integer
+
+---@class RexApi
 rex = {}
+
+---@param spec RexCommandSpec
+function rex.register_command(spec) end
+
+---@param key string
+---@param action string
+---@param opts? RexKeybindOpts
+function rex.bind(key, action, opts) end
+
+---@param event string
+---@param callback fun(payload: table)
+function rex.on(event, callback) end
+
+---@param command string[]
+---@param opts? RexRunOpts
+---@return RexPaneHandle?
+function rex.run(command, opts) end
+
+---@param key string
+---@param value string
+function rex.set_status(key, value) end
+
+---@param pane_id string
+---@param value string
+function rex.set_pane_status(pane_id, value) end
+
+---@param tab_id string
+---@param value string
+function rex.set_tab_status(tab_id, value) end
+
+---@param level RexNotifyLevel
+---@param message string
+function rex.notify(level, message) end
+
+---@param pane_id string
+function rex.focus_pane(pane_id) end
+
+---@param url string
+function rex.open_url(url) end
