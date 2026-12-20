@@ -56,8 +56,8 @@ describe('vendored Orca v2 JSON schema alignment', () => {
   })
 })
 
-describe('Orca v2 manifest validator', () => {
-  it('validates a real upstream Orca v2 trusted-worker manifest', () => {
+describe('Orca v2 manifest validator (Ajv Draft 2020-12)', () => {
+  it('validates a real upstream Orca v2 trusted-worker manifest with contributes.settings array', () => {
     const manifest = validateOrcaManifest(
       JSON.stringify({
         $schema:
@@ -68,7 +68,7 @@ describe('Orca v2 manifest validator', () => {
         name: 'Supersonic',
         version: '0.1.0',
         description: 'Supersonic cockpit for Orca',
-        engines: { orca: '>=1.4.246' },
+        engines: { orca: '>=1.4.259' },
         main: 'worker/main.mjs',
         pluginApi: 1,
         contributes: {
@@ -81,6 +81,14 @@ describe('Orca v2 manifest validator', () => {
             },
           ],
           events: [{ on: 'workspace.created' }, { on: 'agent.status.changed' }],
+          settings: [
+            {
+              key: 'serverUrl',
+              title: 'Server URL',
+              type: 'string',
+              default: 'https://gosupersonic.sh',
+            },
+          ],
         },
         capabilities: [
           { kind: 'workspace:read' },
@@ -95,6 +103,7 @@ describe('Orca v2 manifest validator', () => {
     expect(manifest.execution).toBe('trusted-worker')
     expect(manifest.id).toBe('supersonic')
     expect(manifest.contributes?.panels).toHaveLength(1)
+    expect(manifest.contributes?.settings).toHaveLength(1)
   })
 
   it('rejects the legacy fictional Orca schema (schemaVersion, sidebar, worker, permissions)', () => {
@@ -111,7 +120,7 @@ describe('Orca v2 manifest validator', () => {
           worker: { entry: 'dist/worker.js' },
         }),
       ),
-    ).toThrow()
+    ).toThrow(/orca-plugin\.v2\.schema\.json/)
   })
 
   it('rejects trusted-worker manifests missing main', () => {
@@ -142,7 +151,7 @@ describe('Orca v2 manifest validator', () => {
           pluginApi: 1,
         }),
       ),
-    ).toThrow(/pluginApi/)
+    ).toThrow(/orca-plugin\.v2\.schema\.json/)
   })
 })
 

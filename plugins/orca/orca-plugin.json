@@ -1,16 +1,110 @@
 {
-  "schemaVersion": 2,
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
   "id": "supersonic",
   "name": "Supersonic",
   "version": "0.1.0",
-  "description": "Supersonic task cockpit, native Git worktree launcher, and opt-in queue runner for Orca",
-  "permissions": ["worktrees", "agents", "network", "events"],
-  "sidebar": {
-    "id": "supersonic-sidebar",
-    "title": "Supersonic",
-    "entry": "sidebar.html"
+  "description": "Supersonic task cockpit, Orca workspace launcher, and opt-in queue runner",
+  "repository": "https://github.com/supersonic-hq/supersonic-plugins",
+  "homepage": "https://gosupersonic.sh/docs/orca",
+  "engines": {
+    "orca": ">=1.4.259"
   },
-  "worker": {
-    "entry": "dist/worker.js"
-  }
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "supersonic-board",
+        "title": "Supersonic",
+        "icon": "rocket",
+        "entry": "sidebar.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "supersonic.refreshBoard",
+        "title": "Supersonic: Refresh Board"
+      },
+      {
+        "id": "supersonic.toggleRunner",
+        "title": "Supersonic: Toggle Queue Runner"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "serverUrl",
+        "title": "Supersonic server URL",
+        "description": "Base URL for your Supersonic instance (defaults to https://gosupersonic.sh).",
+        "type": "string",
+        "default": "https://gosupersonic.sh",
+        "placeholder": "https://gosupersonic.sh"
+      },
+      {
+        "key": "projectId",
+        "title": "Project ID override",
+        "description": "Optional Supersonic project UUID used when .supersonic.json is not available locally (for example, on SSH or remote workspaces).",
+        "type": "string",
+        "placeholder": "00000000-0000-0000-0000-000000000000"
+      },
+      {
+        "key": "boardId",
+        "title": "Board ID override",
+        "description": "Optional Supersonic board UUID override.",
+        "type": "string",
+        "placeholder": "00000000-0000-0000-0000-000000000000"
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default agent",
+        "description": "Orca agent launched when starting a Supersonic task from the sidebar.",
+        "type": "string",
+        "enum": ["claude", "codex", "antigravity", "pi", "opencode"],
+        "enumLabels": ["Claude Code", "Codex", "Antigravity", "Pi", "OpenCode"],
+        "default": "claude"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
 }

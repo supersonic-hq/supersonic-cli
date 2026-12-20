@@ -1,47 +1,74 @@
+import type { OrcaFrameApi } from 'orca/frame'
 import type { SidebarState } from './protocol'
 import {
   createLoadingSidebarState,
   mountSidebarPanel,
   type MountedSidebar,
-  type SidebarBridge,
+  type SidebarPanelClient,
   type SidebarRootElement,
 } from './sidebar-view'
 
-export interface OrcaWebviewWindow {
-  readonly orca?: {
-    readonly api?: SidebarBridge
-  }
-  readonly supersonicOrcaBridge?: SidebarBridge
+export interface OrcaPanelWindow {
+  readonly orca?: OrcaFrameApi
   readonly supersonicInitialState?: SidebarState
 }
 
-declare global {
-  interface Window {
-    readonly orca?: {
-      readonly api?: SidebarBridge
-    }
-    readonly supersonicOrcaBridge?: SidebarBridge
-    readonly supersonicInitialState?: SidebarState
-  }
-}
-
-export function resolveSidebarBridge(win: OrcaWebviewWindow): SidebarBridge {
-  if (win.orca?.api) {
-    return win.orca.api
-  }
-  if (win.supersonicOrcaBridge) {
-    return win.supersonicOrcaBridge
-  }
+export function createOrcaFrameClient(frame: OrcaFrameApi): SidebarPanelClient {
   return {
-    send: () => undefined,
-    onMessage: () => () => undefined,
+    getState: () => frame.plugin.request('supersonic.getState'),
+    refreshBoard: () => frame.plugin.request('supersonic.refreshBoard'),
+    launchTask: (input) => frame.plugin.request('supersonic.launchTask', input),
+    toggleRunner: (input) => frame.plugin.request('supersonic.toggleRunner', input),
+    resumeRole: (input) => frame.plugin.request('supersonic.resumeRole', input),
+    openWorkspace: (input) => frame.plugin.request('supersonic.openWorkspace', input),
+    dismissAlert: (input) => frame.plugin.request('supersonic.dismissAlert', input),
+    openExternal: async (url) => {
+      if (frame.shell) {
+        return frame.shell.openExternal(url)
+      }
+      if (frame.host.has('shell.openExternal')) {
+        return frame.host.call('shell.openExternal', { url })
+      }
+      return { opened: false, reason: 'consent-unavailable' }
+    },
+    onStateChanged: (listener) => {
+      const sub = frame.plugin.on('supersonic.stateChanged', listener)
+      return () => sub.dispose()
+    },
+    onActionResult: (listener) => {
+      const sub = frame.plugin.on('supersonic.actionResult', listener)
+      return () => sub.dispose()
+    },
+    onThemeChanged: (listener) => {
+      const sub = frame.on('theme', ({ colorScheme }) => listener(colorScheme))
+      return () => sub.dispose()
+    },
   }
 }
 
-export function bootstrapSidebar(root: SidebarRootElement, win: OrcaWebviewWindow): MountedSidebar {
-  const bridge = resolveSidebarBridge(win)
+export function resolveSidebarClient(win: OrcaPanelWindow): SidebarPanelClient {
+  if (win.orca) {
+    return createOrcaFrameClient(win.orca)
+  }
+  const fallbackState = win.supersonicInitialState ?? createLoadingSidebarState()
+  return {
+    getState: () => Promise.resolve(fallbackState),
+    refreshBoard: () => Promise.resolve(fallbackState),
+    launchTask: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
+    toggleRunner: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
+    resumeRole: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
+    openWorkspace: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
+    dismissAlert: () => Promise.resolve(fallbackState),
+    openExternal: () => Promise.resolve({ opened: false, reason: 'consent-unavailable' }),
+    onStateChanged: () => () => undefined,
+    onActionResult: () => () => undefined,
+  }
+}
+
+export function bootstrapSidebar(root: SidebarRootElement, win: OrcaPanelWindow): MountedSidebar {
+  const client = resolveSidebarClient(win)
   const initialState = win.supersonicInitialState ?? createLoadingSidebarState()
-  return mountSidebarPanel(root, bridge, initialState)
+  return mountSidebarPanel(root, client, initialState)
 }
 
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {

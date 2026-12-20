@@ -15,6 +15,7 @@
     "packages/*/src/**/*.tsx",
     "plugins/*/src/**/*.ts",
     "plugins/*/src/**/*.tsx",
+    "plugins/orca/types/**/*.d.ts",
     "tools/**/*.ts",
     "vitest.config.ts"
   ]

@@ -5,14 +5,14 @@ export const SidebarTaskSummarySchema = z.object({
   key: z.string(),
   title: z.string(),
   status: z.string(),
-  role: z.string().nullable().optional(),
-  assignee_kind: z.string().nullable().optional(),
-  assignee_handle: z.string().nullable().optional(),
-  assignee_account_id: z.string().nullable().optional(),
-  leased: z.boolean().optional(),
-  lease_run: z.string().nullable().optional(),
-  checkpoint: z.string().nullable().optional(),
-  description: z.string().nullable().optional(),
+  role: z.string().nullable(),
+  assignee_kind: z.string().nullable(),
+  assignee_handle: z.string().nullable(),
+  assignee_account_id: z.string().nullable(),
+  leased: z.boolean(),
+  lease_run: z.string().nullable(),
+  checkpoint: z.string().nullable(),
+  description: z.string().nullable(),
 })
 
 export type SidebarTaskSummary = z.infer<typeof SidebarTaskSummarySchema>
@@ -22,41 +22,44 @@ export const SidebarBoardSnapshotSchema = z.object({
     id: z.string(),
     name: z.string(),
     key: z.string(),
-    roles: z.array(z.string()).default([]),
-    stage_order: z.array(z.string()).default([]),
-    statuses: z
-      .record(
-        z.string(),
-        z.object({
-          kind: z.string(),
-          role: z.string().nullable().optional(),
-        }),
-      )
-      .default({}),
+    roles: z.array(z.string()),
+    stage_order: z.array(z.string()),
+    statuses: z.record(
+      z.string(),
+      z.object({
+        kind: z.string(),
+        role: z.string().nullable(),
+      }),
+    ),
   }),
-  tasks: z.array(SidebarTaskSummarySchema).default([]),
+  tasks: z.array(SidebarTaskSummarySchema),
 })
 
 export type SidebarBoardSnapshot = z.infer<typeof SidebarBoardSnapshotSchema>
 
-export const AgentStatusSchema = z.enum(['idle', 'working', 'blocked', 'crashed', 'done'])
+/** Real Orca agent states from `agent.status.changed`, plus `idle` before launch. */
+export const OrcaAgentStateSchema = z.enum(['idle', 'working', 'blocked', 'waiting', 'done'])
+
+export type OrcaAgentState = z.infer<typeof OrcaAgentStateSchema>
 
 export const ConnectionModeSchema = z.enum(['connecting', 'stream', 'poll', 'revoked', 'error'])
 
-export const WorktreeBindingSchema = z.object({
-  taskId: z.string().optional(),
+export const WorkspaceBindingSchema = z.object({
+  taskId: z.string().nullable(),
   taskKey: z.string(),
-  worktreeId: z.string().optional(),
-  worktreePath: z.string(),
+  workspaceId: z.string(),
+  workspacePath: z.string(),
   branch: z.string(),
-  agentId: z.string().optional(),
-  agentStatus: AgentStatusSchema,
-  runId: z.string().optional(),
-  dirty: z.boolean().optional(),
+  hostId: z.string().nullable(),
+  terminalId: z.string().nullable(),
+  paneKey: z.string().nullable(),
+  sessionId: z.string().nullable(),
+  agentState: OrcaAgentStateSchema,
+  runId: z.string().nullable(),
   updatedAt: z.string(),
 })
 
-export type WorktreeBinding = z.infer<typeof WorktreeBindingSchema>
+export type WorkspaceBinding = z.infer<typeof WorkspaceBindingSchema>
 
 export const HumanGatedSummarySchema = z.object({
   task: SidebarTaskSummarySchema,
@@ -70,8 +73,9 @@ export const PausedRoleSummarySchema = z.object({
   taskId: z.string(),
   taskKey: z.string(),
   runId: z.string(),
-  worktreePath: z.string(),
-  reason: z.enum(['blocked', 'crash_without_handoff', 'exit_without_handoff']),
+  workspacePath: z.string(),
+  workspaceId: z.string().nullable(),
+  reason: z.enum(['blocked', 'waiting', 'crash_without_handoff', 'exit_without_handoff']),
 })
 
 export type PausedRoleSummary = z.infer<typeof PausedRoleSummarySchema>
@@ -79,8 +83,9 @@ export type PausedRoleSummary = z.infer<typeof PausedRoleSummarySchema>
 export const OrcaAlertSchema = z.object({
   id: z.string(),
   severity: z.enum(['info', 'warning', 'error']),
-  taskKey: z.string().optional(),
-  worktreePath: z.string().optional(),
+  taskKey: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  workspacePath: z.string().nullable(),
   title: z.string(),
   detail: z.string(),
   timestamp: z.string(),
@@ -94,9 +99,11 @@ export const SidebarStateSchema = z.object({
   serverUrl: z.string(),
   projectId: z.string(),
   boardId: z.string(),
+  focusedWorkspaceId: z.string().nullable(),
+  focusedWorkspaceHostId: z.string().nullable(),
   snapshot: SidebarBoardSnapshotSchema.nullable(),
   humanGated: z.array(HumanGatedSummarySchema),
-  worktreeBindings: z.array(WorktreeBindingSchema),
+  workspaceBindings: z.array(WorkspaceBindingSchema),
   runner: z.object({
     enabled: z.boolean(),
     activeCount: z.number().int().nonnegative(),
@@ -109,80 +116,89 @@ export const SidebarStateSchema = z.object({
 
 export type SidebarState = z.infer<typeof SidebarStateSchema>
 
-export const WorkerToSidebarMessageSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('state:snapshot'),
-    payload: SidebarStateSchema,
-  }),
-  z.object({
-    type: z.literal('action:result'),
-    payload: z.object({
-      requestId: z.string().optional(),
-      ok: z.boolean(),
-      message: z.string(),
-    }),
-  }),
-])
+export const ActionResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+})
 
-export type WorkerToSidebarMessage = z.infer<typeof WorkerToSidebarMessageSchema>
+export type ActionResult = z.infer<typeof ActionResultSchema>
 
-export const SidebarToWorkerMessageSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('sidebar:ready'),
-  }),
-  z.object({
-    type: z.literal('board:refresh'),
-  }),
-  z.object({
-    type: z.literal('task:launch'),
-    payload: z.object({
-      taskId: z.string().min(1),
-      agent: z.string().min(1).optional(),
-      inPlace: z.boolean().optional(),
-    }),
-  }),
-  z.object({
-    type: z.literal('task:open_link'),
-    payload: z.object({
-      taskId: z.string().min(1),
-      url: z.url(),
-    }),
-  }),
-  z.object({
-    type: z.literal('runner:toggle'),
-    payload: z.object({
-      enabled: z.boolean(),
-    }),
-  }),
-  z.object({
-    type: z.literal('runner:resume_role'),
-    payload: z.object({
-      role: z.string().min(1),
-    }),
-  }),
-  z.object({
-    type: z.literal('worktree:focus'),
-    payload: z.object({
-      worktreePath: z.string().min(1),
-      worktreeId: z.string().optional(),
-    }),
-  }),
-  z.object({
-    type: z.literal('alert:dismiss'),
-    payload: z.object({
-      alertId: z.string().min(1),
-    }),
-  }),
-])
+export const LaunchTaskInputSchema = z.object({
+  taskId: z.string().min(1),
+  agent: z.string().min(1).nullable().optional(),
+  inPlace: z.boolean().optional(),
+})
 
-export type SidebarToWorkerMessage = z.infer<typeof SidebarToWorkerMessageSchema>
+export type LaunchTaskInput = {
+  taskId: string
+  agent?: string | null
+  inPlace?: boolean
+}
 
-export function parseWorkerMessage(raw: unknown): WorkerToSidebarMessage | null {
-  const parsed = WorkerToSidebarMessageSchema.safeParse(raw)
+export const ToggleRunnerInputSchema = z.object({
+  enabled: z.boolean(),
+})
+
+export type ToggleRunnerInput = z.infer<typeof ToggleRunnerInputSchema>
+
+export const ResumeRoleInputSchema = z.object({
+  role: z.string().min(1),
+})
+
+export type ResumeRoleInput = z.infer<typeof ResumeRoleInputSchema>
+
+export const OpenWorkspaceInputSchema = z.object({
+  workspaceId: z.string().min(1),
+})
+
+export type OpenWorkspaceInput = z.infer<typeof OpenWorkspaceInputSchema>
+
+export const DismissAlertInputSchema = z.object({
+  alertId: z.string().min(1),
+})
+
+export type DismissAlertInput = z.infer<typeof DismissAlertInputSchema>
+
+export function parseSidebarState(raw: unknown): SidebarState | null {
+  const parsed = SidebarStateSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
 }
 
-export function parseSidebarMessage(raw: unknown): SidebarToWorkerMessage | null {
-  const parsed = SidebarToWorkerMessageSchema.safeParse(raw)
+export function parseActionResult(raw: unknown): ActionResult | null {
+  const parsed = ActionResultSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
+}
+
+declare module 'orca' {
+  // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging requires interface
+  interface PluginRequests {
+    'supersonic.getState': { output: SidebarState }
+    'supersonic.refreshBoard': { output: SidebarState }
+    'supersonic.launchTask': {
+      input: { taskId: string; agent: string | null; inPlace: boolean }
+      output: ActionResult
+    }
+    'supersonic.toggleRunner': {
+      input: { enabled: boolean }
+      output: ActionResult
+    }
+    'supersonic.resumeRole': {
+      input: { role: string }
+      output: ActionResult
+    }
+    'supersonic.openWorkspace': {
+      input: { workspaceId: string }
+      output: ActionResult
+    }
+    'supersonic.dismissAlert': {
+      input: { alertId: string }
+      output: SidebarState
+    }
+  }
+
+  // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging requires interface
+  interface PluginPanelEvents {
+    'supersonic.stateChanged': SidebarState
+    'supersonic.actionResult': ActionResult
+  }
 }

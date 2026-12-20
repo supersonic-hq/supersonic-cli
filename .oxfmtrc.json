@@ -7,6 +7,7 @@
     "coverage/**",
     "node_modules/**",
     "plugins/herdr/types/**",
-    "plugins/herdr/mods/**/gpui-kit.d.ts"
+    "plugins/herdr/mods/**/gpui-kit.d.ts",
+    "plugins/orca/types/**"
   ]
 }

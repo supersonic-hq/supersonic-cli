@@ -27,6 +27,7 @@ jobs:
           key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
       - run: bun install --frozen-lockfile
       - run: bun run format:check
+      - run: bun run --cwd plugins/orca build
       - run: bun run lint
       - run: bun run test:lint
       - run: bun run typecheck

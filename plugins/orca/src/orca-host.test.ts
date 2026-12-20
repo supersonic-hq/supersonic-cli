@@ -1,247 +1,243 @@
-import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import type { HostCallArgs, HostMethodFor, HostResult, JsonValue } from 'orca/host'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  OrcaWorktreeProvider,
+  OrcaWorkspaceProvider,
   branchNameForTask,
   extractTaskKeyFromBranch,
-  isRemoteOrcaHost,
-  isRemotePathUri,
-  isRemoteWorktree,
-  normalizeOrcaPath,
-  orcaPathsEqual,
-  type OrcaCreateWorktreeInput,
-  type OrcaWorktreeInfo,
-  type OrcaWorktreesApi,
+  isLocalOrcaWorkspace,
+  isWslPath,
+  mapCoreAgentToOrcaAgent,
+  mapOrcaAgentToCoreAgent,
 } from './orca-host'
 
-function createFakeOrcaWorktrees(initial: OrcaWorktreeInfo[] = []): {
-  api: OrcaWorktreesApi
-  createdInputs: OrcaCreateWorktreeInput[]
-  removedPaths: string[]
-  setClean: (path: string, clean: boolean) => void
-} {
-  const items = new Map<string, OrcaWorktreeInfo>()
-  const cleanByPath = new Map<string, boolean>()
-  const createdInputs: OrcaCreateWorktreeInput[] = []
-  const removedPaths: string[] = []
-
-  for (const wt of initial) {
-    items.set(resolve(wt.path), wt)
-    cleanByPath.set(resolve(wt.path), !wt.dirty)
-  }
-
-  const api: OrcaWorktreesApi = {
-    list: async () => [...items.values()],
-    create: async (input) => {
-      createdInputs.push(input)
-      const created: OrcaWorktreeInfo = {
-        id: `wt-${input.taskKey.toLowerCase()}`,
-        path: resolve(input.repoRoot, '.orca/worktrees', input.taskKey.toLowerCase()),
-        branch: input.branch,
-        repoRoot: input.repoRoot,
-        taskKey: input.taskKey,
-        dirty: false,
-      }
-      items.set(resolve(created.path), created)
-      cleanByPath.set(resolve(created.path), true)
-      return created
-    },
-    isClean: async (worktreePath) => cleanByPath.get(resolve(worktreePath)) ?? true,
-    remove: async (worktreePath) => {
-      const key = resolve(worktreePath)
-      if (!items.has(key)) {
-        return false
-      }
-      items.delete(key)
-      removedPaths.push(key)
-      return true
-    },
-  }
-
-  return {
-    api,
-    createdInputs,
-    removedPaths,
-    setClean: (path, clean) => {
-      cleanByPath.set(resolve(path), clean)
-    },
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
 }
 
-describe('OrcaWorktreeProvider', () => {
-  it('formats and extracts Supersonic task branch names', () => {
-    expect(branchNameForTask('ENG-135')).toBe('supersonic/eng-135')
-    expect(extractTaskKeyFromBranch('supersonic/eng-135')).toBe('ENG-135')
+function emptySettingsGet(): Promise<Record<string, JsonValue>>
+function emptySettingsGet(key: string): Promise<JsonValue | undefined>
+function emptySettingsGet(
+  key?: string,
+): Promise<Record<string, JsonValue> | JsonValue | undefined> {
+  return Promise.resolve(key === undefined ? {} : undefined)
+}
+
+function createStubOrcaWorker(options: {
+  workspaces?: HostResult<'workspace.list'>['workspaces']
+  projects?: HostResult<'project.list'>['projects']
+  supportedMethods?: readonly string[]
+  onCreate?: (params: unknown) => HostResult<'workspace.create'>
+  onOpen?: (params: unknown) => HostResult<'workspace.open'>
+}): {
+  orca: OrcaWorkerApi
+  calls: Array<{ method: string; params: unknown }>
+} {
+  const calls: Array<{ method: string; params: unknown }> = []
+  const workspaces = [...(options.workspaces ?? [])]
+  const projects = [...(options.projects ?? [])]
+  const supported = new Set(
+    options.supportedMethods ?? [
+      'workspace.list',
+      'project.list',
+      'workspace.create',
+      'workspace.open',
+    ],
+  )
+
+  function hostCall<M extends HostMethodFor<'worker'>>(
+    method: M,
+    ...args: HostCallArgs<M>
+  ): Promise<HostResult<M>> {
+    const params: unknown = args[0]
+    calls.push({ method, params })
+    if (method === 'workspace.list') {
+      const res: HostResult<'workspace.list'> = { workspaces, truncated: false }
+      return Promise.resolve(res)
+    }
+    if (method === 'project.list') {
+      const res: HostResult<'project.list'> = { projects, truncated: false }
+      return Promise.resolve(res)
+    }
+    if (method === 'workspace.create') {
+      const created = options.onCreate ? options.onCreate(params) : { workspaceId: 'ws-new-1' }
+      const projectId =
+        isRecord(params) && typeof params['projectId'] === 'string' ? params['projectId'] : 'proj-1'
+      const hostId =
+        isRecord(params) && typeof params['hostId'] === 'string' ? params['hostId'] : 'local'
+      const name =
+        isRecord(params) && typeof params['name'] === 'string' ? params['name'] : 'supersonic/eng-1'
+      workspaces.push({
+        id: created.workspaceId,
+        kind: 'worktree',
+        name,
+        projectId,
+        path: `/srv/worktrees/${name}`,
+        branch: name,
+        hostId,
+      })
+      return Promise.resolve(created)
+    }
+    if (method === 'workspace.open') {
+      const res: HostResult<'workspace.open'> = options.onOpen
+        ? options.onOpen(params)
+        : { opened: true }
+      return Promise.resolve(res)
+    }
+    return Promise.reject(new Error(`Unexpected host method: ${method}`))
+  }
+
+  const orca: OrcaWorkerApi = {
+    api: { major: 1, minor: 10 },
+    commands: { register: vi.fn(() => ({ dispose: vi.fn() })) },
+    events: { on: vi.fn(() => ({ dispose: vi.fn() })) },
+    hooks: { on: vi.fn(() => ({ dispose: vi.fn() })) },
+    host: {
+      call: hostCall,
+      has: (method: string) => supported.has(method),
+    },
+    panels: {
+      handle: vi.fn(() => ({ dispose: vi.fn() })),
+      post: vi.fn(),
+    },
+    storage: {
+      get: vi.fn(async () => null),
+      set: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+      keys: vi.fn(async () => []),
+      onDidChange: vi.fn(() => ({ dispose: vi.fn() })),
+    },
+    settings: {
+      get: emptySettingsGet,
+      set: vi.fn(async () => undefined),
+      onDidChange: vi.fn(() => ({ dispose: vi.fn() })),
+    },
+    secrets: {
+      get: vi.fn(async () => null),
+      set: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+    },
+    grantedCapabilities: ['workspace:read', 'workspace:write', 'workspace:create'],
+    log: vi.fn(),
+  }
+
+  return { orca, calls }
+}
+
+describe('Orca host helpers and OrcaWorkspaceProvider', () => {
+  it('identifies local vs SSH, runtime, and WSL workspaces per plugin-authoring.md', () => {
+    expect(isLocalOrcaWorkspace('local', '/Users/dev/repo')).toBe(true)
+    expect(isLocalOrcaWorkspace(null, '/Users/dev/repo')).toBe(true)
+    expect(isLocalOrcaWorkspace('ssh:prod-box', '/srv/repo')).toBe(false)
+    expect(isLocalOrcaWorkspace('runtime:ubuntu', '/home/dev/repo')).toBe(false)
+    expect(isLocalOrcaWorkspace('local', '\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo')).toBe(false)
+    expect(isWslPath('//wsl.localhost/Ubuntu/repo')).toBe(true)
+    expect(isWslPath('\\\\wsl$\\Ubuntu\\repo')).toBe(true)
+  })
+
+  it('maps Supersonic core agent slugs to real Orca agent slugs and back', () => {
+    expect(mapCoreAgentToOrcaAgent('claude-code')).toBe('claude')
+    expect(mapCoreAgentToOrcaAgent('codex')).toBe('codex')
+    expect(mapCoreAgentToOrcaAgent('antigravity')).toBe('antigravity')
+    expect(mapCoreAgentToOrcaAgent('pi')).toBe('pi')
+    expect(mapCoreAgentToOrcaAgent('opencode')).toBe('opencode')
+    expect(mapOrcaAgentToCoreAgent('claude')).toBe('claude-code')
+    expect(mapOrcaAgentToCoreAgent('codex')).toBe('codex')
+
+    expect(branchNameForTask('ENG-165')).toBe('supersonic/eng-165')
+    expect(extractTaskKeyFromBranch('supersonic/eng-165')).toBe('ENG-165')
     expect(extractTaskKeyFromBranch('main')).toBeUndefined()
   })
 
-  it('delegates worktree creation to Orca native worktree API and reuses existing worktrees', async () => {
-    const fake = createFakeOrcaWorktrees()
-    const provider = new OrcaWorktreeProvider(fake.api)
-
-    const first = await provider.ensureWorktree({
-      repoRoot: '/tmp/demo-repo',
-      taskKey: 'ENG-135',
-      baseRef: 'main',
-      bootstrapCommand: 'bun install',
+  it('reuses an existing Orca workspace matching the task branch', async () => {
+    const { orca, calls } = createStubOrcaWorker({
+      workspaces: [
+        {
+          id: 'ws-existing',
+          kind: 'worktree',
+          name: 'supersonic/eng-165',
+          projectId: 'proj-git-1',
+          path: '/repo/.worktrees/eng-165',
+          branch: 'supersonic/eng-165',
+          hostId: 'local',
+        },
+      ],
     })
-
-    expect(first.created).toBe(true)
-    expect(first.inPlace).toBe(false)
-    expect(first.bootstrapped).toBe(true)
-    expect(first.branch).toBe('supersonic/eng-135')
-    expect(fake.createdInputs).toHaveLength(1)
-
-    const second = await provider.ensureWorktree({
-      repoRoot: '/tmp/demo-repo',
-      taskKey: 'ENG-135',
-    })
-
-    expect(second.created).toBe(false)
-    expect(second.path).toBe(first.path)
-    expect(fake.createdInputs).toHaveLength(1)
-  })
-
-  it('supports in-place opt-out without calling Orca worktree creation', async () => {
-    const fake = createFakeOrcaWorktrees()
-    const provider = new OrcaWorktreeProvider(fake.api)
+    const provider = new OrcaWorkspaceProvider(orca)
 
     const handle = await provider.ensureWorktree({
-      repoRoot: '/tmp/demo-repo',
-      taskKey: 'ENG-135',
-      inPlace: true,
+      repoRoot: '/repo',
+      taskKey: 'ENG-165',
     })
 
     expect(handle).toEqual({
-      path: resolve('/tmp/demo-repo'),
-      inPlace: true,
+      path: '/repo/.worktrees/eng-165',
+      branch: 'supersonic/eng-165',
+      inPlace: false,
       created: false,
       bootstrapped: false,
     })
-    expect(fake.createdInputs).toHaveLength(0)
-
-    const removeInPlace = await provider.removeWorktree(handle.path, { inPlace: true })
-    expect(removeInPlace).toEqual({ removed: false, reason: 'in_place' })
+    expect(provider.getWorkspaceIdForPath('/repo/.worktrees/eng-165')).toBe('ws-existing')
+    expect(calls.some((c) => c.method === 'workspace.create')).toBe(false)
   })
 
-  it('preserves dirty worktrees and removes clean worktrees safely', async () => {
-    const existingPath = '/tmp/demo-repo/.orca/worktrees/eng-135'
-    const fake = createFakeOrcaWorktrees([
-      {
-        id: 'wt-1',
-        path: existingPath,
-        branch: 'supersonic/eng-135',
-        taskKey: 'ENG-135',
-        dirty: true,
-      },
-    ])
-    const provider = new OrcaWorktreeProvider(fake.api)
+  it('creates an Orca workspace (including SSH hosts) via real workspace.create and opens it via workspace.open', async () => {
+    const { orca, calls } = createStubOrcaWorker({
+      projects: [
+        {
+          id: 'proj-ssh-1',
+          name: 'supersonic',
+          kind: 'git',
+          hostId: 'ssh:linux-dev',
+          path: '/srv/repos/supersonic',
+        },
+      ],
+    })
+    const provider = new OrcaWorkspaceProvider(orca)
 
-    expect(await provider.isClean(existingPath)).toBe(false)
-    expect(await provider.removeWorktree(existingPath)).toEqual({
+    const handle = await provider.ensureWorktree({
+      repoRoot: '/srv/repos/supersonic',
+      taskKey: 'ENG-42',
+      baseRef: 'main',
+    })
+
+    expect(handle.created).toBe(true)
+    expect(handle.branch).toBe('supersonic/eng-42')
+    expect(calls.find((c) => c.method === 'workspace.create')?.params).toEqual({
+      projectId: 'proj-ssh-1',
+      hostId: 'ssh:linux-dev',
+      name: 'supersonic/eng-42',
+      baseBranch: 'main',
+    })
+
+    const opened = await provider.openWorkspace('ws-new-1')
+    expect(opened).toBe(true)
+    expect(calls.find((c) => c.method === 'workspace.open')?.params).toEqual({
+      workspaceId: 'ws-new-1',
+    })
+  })
+
+  it('supports in-place execution and preserves Orca workspaces conservatively on removeWorktree', async () => {
+    const { orca } = createStubOrcaWorker({ supportedMethods: [] })
+    const provider = new OrcaWorkspaceProvider(orca, {
+      getDefaultWorkspaceId: () => 'ws-active',
+    })
+
+    const inPlace = await provider.ensureWorktree({
+      repoRoot: '/repo',
+      taskKey: 'ENG-9',
+      inPlace: true,
+    })
+    expect(inPlace.inPlace).toBe(true)
+    expect(await provider.resolveWorkspaceId('/repo')).toBe('ws-active')
+    expect(await provider.isClean('/repo')).toBe(false)
+    expect(await provider.removeWorktree('/repo', { inPlace: true })).toEqual({
+      removed: false,
+      reason: 'in_place',
+    })
+    expect(await provider.removeWorktree('/repo')).toEqual({
       removed: false,
       reason: 'dirty',
     })
-
-    fake.setClean(existingPath, true)
-    expect(await provider.removeWorktree(existingPath)).toEqual({ removed: true })
-    expect(await provider.removeWorktree(existingPath)).toEqual({
-      removed: false,
-      reason: 'missing',
-    })
-  })
-
-  it('detects remote SSH hosts and preserves remote POSIX paths verbatim across OSes', async () => {
-    expect(isRemotePathUri('ssh://dev@linux-box/srv/repo')).toBe(true)
-    expect(isRemotePathUri('/srv/repo')).toBe(false)
-
-    expect(
-      isRemoteOrcaHost({ workspaceRoot: '/srv/repo', remote: { kind: 'ssh', host: 'devbox' } }),
-    ).toBe(true)
-    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', sshHost: 'devbox' })).toBe(true)
-    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', host: 'devbox' })).toBe(true)
-    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', host: 'local' }, 'darwin')).toBe(false)
-    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo' }, 'win32')).toBe(true)
-    expect(isRemoteWorktree({ path: '/srv/repo/.orca/worktrees/eng-160', sshHost: 'devbox' })).toBe(
-      true,
-    )
-
-    expect(normalizeOrcaPath('/srv/repos/app/', { remote: true, platform: 'win32' })).toBe(
-      '/srv/repos/app',
-    )
-    expect(normalizeOrcaPath('ssh://dev@box/srv/repos/app/', { platform: 'win32' })).toBe(
-      'ssh://dev@box/srv/repos/app',
-    )
-    expect(
-      orcaPathsEqual(
-        '/srv/repos/app/.orca/worktrees/eng-160/',
-        '/srv/repos/app/.orca/worktrees/eng-160',
-        { remote: true, platform: 'win32' },
-      ),
-    ).toBe(true)
-
-    const listedRoots: Array<string | undefined> = []
-    const createdInputs: OrcaCreateWorktreeInput[] = []
-    const checkedCleanPaths: string[] = []
-    const removedPaths: string[] = []
-    const remoteItems = new Map<string, OrcaWorktreeInfo>()
-
-    const remoteApi: OrcaWorktreesApi = {
-      list: async (repoRoot) => {
-        listedRoots.push(repoRoot)
-        return [...remoteItems.values()]
-      },
-      create: async (input) => {
-        createdInputs.push(input)
-        const wt: OrcaWorktreeInfo = {
-          id: `remote-${input.taskKey.toLowerCase()}`,
-          path: `${input.repoRoot}/.orca/worktrees/${input.taskKey.toLowerCase()}`,
-          branch: input.branch,
-          repoRoot: input.repoRoot,
-          taskKey: input.taskKey,
-          remote: { kind: 'ssh', host: 'linux-dev' },
-        }
-        remoteItems.set(wt.path, wt)
-        return wt
-      },
-      isClean: async (worktreePath) => {
-        checkedCleanPaths.push(worktreePath)
-        return true
-      },
-      remove: async (worktreePath) => {
-        removedPaths.push(worktreePath)
-        return remoteItems.delete(worktreePath)
-      },
-    }
-
-    // Simulate Windows Orca desktop connected to a Linux SSH host
-    const provider = new OrcaWorktreeProvider(remoteApi, { remote: true, platform: 'win32' })
-
-    const inPlace = await provider.ensureWorktree({
-      repoRoot: '/srv/repos/supersonic/',
-      taskKey: 'ENG-160',
-      inPlace: true,
-    })
-    expect(inPlace.path).toBe('/srv/repos/supersonic')
-
-    const created = await provider.ensureWorktree({
-      repoRoot: '/srv/repos/supersonic',
-      taskKey: 'ENG-160',
-    })
-    expect(created.path).toBe('/srv/repos/supersonic/.orca/worktrees/eng-160')
-    expect(listedRoots[0]).toBe('/srv/repos/supersonic')
-    expect(createdInputs[0]?.repoRoot).toBe('/srv/repos/supersonic')
-
-    const clean = await provider.isClean('/srv/repos/supersonic/.orca/worktrees/eng-160')
-    expect(clean).toBe(true)
-    expect(checkedCleanPaths[0]).toBe('/srv/repos/supersonic/.orca/worktrees/eng-160')
-
-    const removal = await provider.removeWorktree(
-      '/srv/repos/supersonic/.orca/worktrees/eng-160/',
-      { repoRoot: '/srv/repos/supersonic/' },
-    )
-    expect(removal).toEqual({ removed: true })
-    expect(removedPaths).toEqual(['/srv/repos/supersonic/.orca/worktrees/eng-160'])
-    expect(listedRoots[1]).toBe('/srv/repos/supersonic')
   })
 })

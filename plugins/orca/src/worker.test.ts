@@ -1,5 +1,6 @@
-import { EventEmitter } from 'node:events'
-import { resolve } from 'node:path'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { BoardSnapshot } from '@supersonic/core'
 import {
   DEFAULT_MCP_ENDPOINT,
@@ -8,29 +9,27 @@ import {
   createTestServer,
 } from '@supersonic/core/testing/msw'
 import { http, HttpResponse } from 'msw'
+import type { HostCallArgs, HostMethodFor, HostResult, JsonValue, PluginEventName } from 'orca/host'
+import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import type {
-  OrcaAgentStatusEvent,
-  OrcaEventUnsubscribe,
-  OrcaEventsApi,
-  OrcaHostApi,
-  OrcaLaunchAgentInput,
-  OrcaMcpApi,
-  OrcaNotificationInput,
-  OrcaRemoteInfo,
-  OrcaWorkspaceApi,
-  OrcaWorktreeEvent,
-  OrcaWorktreeInfo,
-} from './orca-host'
-import { parseWorkerMessage, type SidebarState, type WorkerToSidebarMessage } from './protocol'
-import { OrcaSupersonicWorker, startOrcaWorker } from './worker'
+import {
+  parseActionResult,
+  parseSidebarState,
+  type ActionResult,
+  type SidebarState,
+} from './protocol'
+import activate, { OrcaSupersonicWorker, deactivate } from './worker'
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const BOARD_ID = '22222222-2222-4222-8222-222222222222'
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
 function readArgString(params: Record<string, unknown> | undefined, key: string): string {
   const args = params?.['arguments']
-  if (typeof args !== 'object' || args === null) {
+  if (!isRecord(args)) {
     return ''
   }
   const value: unknown = Reflect.get(args, key)
@@ -53,17 +52,17 @@ const baseSnapshot: BoardSnapshot = {
   },
   tasks: [
     {
-      id: 'task-135',
-      key: 'ENG-135',
-      title: 'Implement Orca plugin adapter',
+      id: 'task-165',
+      key: 'ENG-165',
+      title: 'Fix Orca plugin integration',
       status: 'Ready',
       role: 'developer',
       assignee_kind: 'role',
       leased: false,
     },
     {
-      id: 'task-140',
-      key: 'ENG-140',
+      id: 'task-170',
+      key: 'ENG-170',
       title: 'Approve production release tag',
       status: 'Human review',
       role: null,
@@ -74,668 +73,682 @@ const baseSnapshot: BoardSnapshot = {
   ],
 }
 
-interface FakeHostHarness {
-  host: OrcaHostApi
-  postedMessages: WorkerToSidebarMessage[]
-  openedUrls: string[]
-  launchedAgents: OrcaLaunchAgentInput[]
-  focusedWorktrees: Array<{ path: string; id?: string }>
-  notifications: OrcaNotificationInput[]
-  sendFromSidebar: (message: unknown) => void
-  emitWorktreeCreated: (wt: OrcaWorktreeInfo) => void
-  emitWorktreeRemoved: (wt: OrcaWorktreeInfo) => void
-  emitAgentStatus: (event: OrcaAgentStatusEvent) => void
-  latestSnapshot: () => SidebarState | undefined
+interface FakeOrcaWorkerHarness {
+  orca: OrcaWorkerApi
+  postedStates: SidebarState[]
+  postedResults: ActionResult[]
+  launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }>
+  openedWorkspaces: string[]
+  notifications: Array<{ title: string; body?: string }>
+  createdWorkspaces: Array<{ projectId: string; hostId?: string; name?: string }>
+  storageMap: Map<string, JsonValue>
+  settingsMap: Map<string, JsonValue>
+  requestPanel: (name: string, input?: unknown) => Promise<unknown>
+  runCommand: (commandId: string) => Promise<unknown>
+  emitEvent: <E extends PluginEventName>(event: E, payload: PluginEvents[E]) => void
+  triggerSettingsChange: (key: string, value: JsonValue) => void
 }
 
-interface FakeHostOptions {
-  readonly workspaceRoot?: string
-  readonly remote?: boolean | OrcaRemoteInfo
-  readonly sshHost?: string
-  readonly workspace?: OrcaWorkspaceApi
-  readonly mcp?: OrcaMcpApi
-}
+function createFakeOrcaWorker(options?: {
+  workspaces?: HostResult<'workspace.list'>['workspaces']
+  projects?: HostResult<'project.list'>['projects']
+  focusedContext?: HostResult<'workspace.readContext'>
+  initialStorage?: Record<string, JsonValue>
+  initialSettings?: Record<string, JsonValue>
+}): FakeOrcaWorkerHarness {
+  const workspaces = [...(options?.workspaces ?? [])]
+  const projects = [...(options?.projects ?? [])]
+  const focusedContext = options?.focusedContext ?? null
 
-function createFakeOrcaHost(
-  workspaceRootOrOptions: string | FakeHostOptions = '/tmp/orca-workspace',
-): FakeHostHarness {
-  const opts: FakeHostOptions =
-    typeof workspaceRootOrOptions === 'string'
-      ? { workspaceRoot: workspaceRootOrOptions }
-      : workspaceRootOrOptions
-  const workspaceRoot = opts.workspaceRoot ?? '/tmp/orca-workspace'
-  const isRemote = Boolean(opts.remote || opts.sshHost || opts.workspace?.remote)
-  const postedMessages: WorkerToSidebarMessage[] = []
-  const openedUrls: string[] = []
-  const launchedAgents: OrcaLaunchAgentInput[] = []
-  const focusedWorktrees: Array<{ path: string; id?: string }> = []
-  const notifications: OrcaNotificationInput[] = []
+  const postedStates: SidebarState[] = []
+  const postedResults: ActionResult[] = []
+  const launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }> = []
+  const openedWorkspaces: string[] = []
+  const notifications: Array<{ title: string; body?: string }> = []
+  const createdWorkspaces: Array<{ projectId: string; hostId?: string; name?: string }> = []
 
-  const worktrees = new Map<string, OrcaWorktreeInfo>()
-  const messageListeners = new Set<(message: unknown) => void>()
-  const eventBus = new EventEmitter()
+  const storageMap = new Map<string, JsonValue>(Object.entries(options?.initialStorage ?? {}))
+  const settingsMap = new Map<string, JsonValue>(Object.entries(options?.initialSettings ?? {}))
 
-  const events: OrcaEventsApi = {
-    on: (
-      event: string,
-      listener: ((payload: OrcaWorktreeEvent) => void) | ((payload: OrcaAgentStatusEvent) => void),
-    ): OrcaEventUnsubscribe => {
-      eventBus.on(event, listener)
-      return () => {
-        eventBus.off(event, listener)
+  const panelHandlers = new Map<
+    string,
+    (
+      input: unknown,
+      ctx: {
+        panel: { id: string; surface: 'panel'; contributionId: string }
+        signal: AbortSignal
+      },
+    ) => unknown
+  >()
+  const commandHandlers = new Map<
+    string,
+    (args: unknown, ctx: { signal: AbortSignal }) => unknown
+  >()
+  const eventListeners = new Map<string, Set<(payload: unknown) => void | Promise<void>>>()
+  const settingsListeners = new Set<(change: { key: string }) => void>()
+  const storageListeners = new Set<(change: { key: string }) => void>()
+
+  const supportedMethods = new Set([
+    'workspace.readContext',
+    'workspace.list',
+    'project.list',
+    'workspace.create',
+    'workspace.open',
+    'agent.launch',
+    'agents.list',
+    'notifications.show',
+  ])
+
+  function hostCall<M extends HostMethodFor<'worker'>>(
+    method: M,
+    ...args: HostCallArgs<M>
+  ): Promise<HostResult<M>> {
+    const params: unknown = args[0]
+    switch (method) {
+      case 'workspace.readContext':
+        return Promise.resolve(focusedContext)
+      case 'workspace.list':
+        return Promise.resolve({ workspaces: [...workspaces], truncated: false })
+      case 'project.list':
+        return Promise.resolve({ projects: [...projects], truncated: false })
+      case 'workspace.create': {
+        const projectId =
+          isRecord(params) && typeof params['projectId'] === 'string' ? params['projectId'] : ''
+        const hostId =
+          isRecord(params) && typeof params['hostId'] === 'string' ? params['hostId'] : undefined
+        const name =
+          isRecord(params) && typeof params['name'] === 'string'
+            ? params['name']
+            : 'supersonic/task'
+        createdWorkspaces.push({
+          projectId,
+          ...(hostId !== undefined ? { hostId } : {}),
+          name,
+        })
+        const workspaceId = `ws-${String(workspaces.length + 1)}`
+        const project = projects.find((p) => p.id === projectId)
+        const basePath = project?.path ?? '/tmp/repo'
+        workspaces.push({
+          id: workspaceId,
+          kind: 'worktree',
+          name,
+          projectId,
+          path: `${basePath}/.worktrees/${name.replaceAll('/', '-')}`,
+          branch: name,
+          hostId: hostId ?? project?.hostId ?? 'local',
+        })
+        return Promise.resolve({ workspaceId })
       }
-    },
+      case 'workspace.open': {
+        const workspaceId =
+          isRecord(params) && typeof params['workspaceId'] === 'string' ? params['workspaceId'] : ''
+        openedWorkspaces.push(workspaceId)
+        return Promise.resolve({ opened: true })
+      }
+      case 'agent.launch': {
+        const workspaceId =
+          isRecord(params) && typeof params['workspaceId'] === 'string' ? params['workspaceId'] : ''
+        const agent = isRecord(params) && typeof params['agent'] === 'string' ? params['agent'] : ''
+        const prompt =
+          isRecord(params) && typeof params['prompt'] === 'string' ? params['prompt'] : undefined
+        launchedAgents.push({ workspaceId, agent, ...(prompt !== undefined ? { prompt } : {}) })
+        return Promise.resolve({ terminalId: `term-${String(launchedAgents.length)}` })
+      }
+      case 'agents.list':
+        return Promise.resolve({ agents: [] })
+      case 'notifications.show': {
+        const title = isRecord(params) && typeof params['title'] === 'string' ? params['title'] : ''
+        const body =
+          isRecord(params) && typeof params['body'] === 'string' ? params['body'] : undefined
+        notifications.push({ title, ...(body !== undefined ? { body } : {}) })
+        return Promise.resolve({ delivered: true })
+      }
+      default:
+        return Promise.reject(new Error(`Unexpected host method: ${method}`))
+    }
   }
 
-  const host: OrcaHostApi = {
-    workspaceRoot,
-    ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
-    ...(opts.sshHost !== undefined ? { sshHost: opts.sshHost } : {}),
-    ...(opts.workspace !== undefined ? { workspace: opts.workspace } : {}),
-    ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
-    api: {
-      send: (message) => {
-        const parsed = parseWorkerMessage(message)
-        if (parsed) {
-          postedMessages.push(parsed)
-        }
-      },
-      onMessage: (listener) => {
-        messageListeners.add(listener)
-        return () => {
-          messageListeners.delete(listener)
-        }
-      },
-    },
-    worktrees: {
-      list: async () => [...worktrees.values()],
-      create: async (input) => {
-        const path = isRemote
-          ? `${input.repoRoot}/.orca/worktrees/${input.taskKey.toLowerCase()}`
-          : resolve(input.repoRoot, '.orca/worktrees', input.taskKey.toLowerCase())
-        const created: OrcaWorktreeInfo = {
-          id: `wt-${input.taskKey.toLowerCase()}`,
-          path,
-          branch: input.branch,
-          repoRoot: input.repoRoot,
-          taskKey: input.taskKey,
-          dirty: false,
-          ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
-          ...(opts.sshHost !== undefined ? { sshHost: opts.sshHost } : {}),
-        }
-        worktrees.set(created.path, created)
-        return created
-      },
-      isClean: async () => true,
-      remove: async (worktreePath) => worktrees.delete(worktreePath),
-      focus: (worktreePath, worktreeId) => {
-        focusedWorktrees.push({
-          path: worktreePath,
-          ...(worktreeId ? { id: worktreeId } : {}),
-        })
-      },
-    },
-    agents: {
-      launch: async (input) => {
-        launchedAgents.push(input)
+  function settingsGet(): Promise<Record<string, JsonValue>>
+  function settingsGet(key: string): Promise<JsonValue | undefined>
+  function settingsGet(key?: string): Promise<Record<string, JsonValue> | JsonValue | undefined> {
+    if (key !== undefined) {
+      return Promise.resolve(settingsMap.get(key))
+    }
+    return Promise.resolve(Object.fromEntries(settingsMap.entries()))
+  }
+
+  const orca: OrcaWorkerApi = {
+    api: { major: 1, minor: 10 },
+    commands: {
+      register: (id, handler) => {
+        commandHandlers.set(id, handler)
         return {
-          agentId: `agent-${String(launchedAgents.length)}`,
-          pid: 9000 + launchedAgents.length,
-          waitForExit: async () => ({ exitCode: 0, signal: null }),
+          dispose: () => {
+            commandHandlers.delete(id)
+          },
         }
       },
     },
-    events,
-    openExternal: (url) => {
-      openedUrls.push(url)
+    events: {
+      on: <E extends PluginEventName>(
+        event: E,
+        handler: (payload: PluginEvents[E]) => void | Promise<void>,
+      ) => {
+        const set = eventListeners.get(event) ?? new Set()
+        const wrapped = (payload: unknown) => {
+          // @ts-expect-error -- runtime event map dispatches exact PluginEvents[E] payload
+          return handler(payload)
+        }
+        set.add(wrapped)
+        eventListeners.set(event, set)
+        return {
+          dispose: () => {
+            set.delete(wrapped)
+          },
+        }
+      },
     },
-    notify: (input) => {
-      notifications.push(input)
+    hooks: {
+      on: () => ({ dispose: () => undefined }),
     },
+    host: {
+      call: hostCall,
+      has: (method) => supportedMethods.has(method),
+    },
+    panels: {
+      // @ts-expect-error -- overloaded PanelsApi['handle'] backed by test registry
+      handle: (name: string, handler: (input: unknown, ctx: unknown) => unknown) => {
+        panelHandlers.set(name, handler)
+        return {
+          dispose: () => {
+            panelHandlers.delete(name)
+          },
+        }
+      },
+      post: (event: string, payload?: JsonValue) => {
+        if (event === 'supersonic.stateChanged') {
+          const parsed = parseSidebarState(payload)
+          if (parsed) {
+            postedStates.push(parsed)
+          }
+        } else if (event === 'supersonic.actionResult') {
+          const parsed = parseActionResult(payload)
+          if (parsed) {
+            postedResults.push(parsed)
+          }
+        }
+      },
+    },
+    storage: {
+      get: async (key) => storageMap.get(key) ?? null,
+      set: async (key, value) => {
+        storageMap.set(key, value)
+        for (const listener of storageListeners) {
+          listener({ key })
+        }
+      },
+      delete: async (key) => {
+        storageMap.delete(key)
+      },
+      keys: async () => [...storageMap.keys()],
+      onDidChange: (listener) => {
+        storageListeners.add(listener)
+        return {
+          dispose: () => {
+            storageListeners.delete(listener)
+          },
+        }
+      },
+    },
+    settings: {
+      get: settingsGet,
+      set: async (key, value) => {
+        settingsMap.set(key, value)
+        for (const listener of settingsListeners) {
+          listener({ key })
+        }
+      },
+      onDidChange: (listener) => {
+        settingsListeners.add(listener)
+        return {
+          dispose: () => {
+            settingsListeners.delete(listener)
+          },
+        }
+      },
+    },
+    secrets: {
+      get: async () => null,
+      set: async () => undefined,
+      delete: async () => undefined,
+    },
+    grantedCapabilities: [
+      'workspace:read',
+      'workspace:write',
+      'workspace:create',
+      'agent:read',
+      'agent:launch',
+      'notifications:show',
+      'storage:own',
+      'settings:own',
+    ],
+    log: () => undefined,
   }
 
   return {
-    host,
-    postedMessages,
-    openedUrls,
+    orca,
+    postedStates,
+    postedResults,
     launchedAgents,
-    focusedWorktrees,
+    openedWorkspaces,
     notifications,
-    sendFromSidebar: (message) => {
-      for (const listener of messageListeners) {
-        listener(message)
+    createdWorkspaces,
+    storageMap,
+    settingsMap,
+    requestPanel: async (name: string, input?: unknown): Promise<unknown> => {
+      const handler = panelHandlers.get(name)
+      if (!handler) {
+        throw new Error(`unknown_method: ${name}`)
+      }
+      const controller = new AbortController()
+      return handler(input, {
+        panel: { id: 'panel-1', surface: 'panel', contributionId: 'supersonic-board' },
+        signal: controller.signal,
+      })
+    },
+    runCommand: async (commandId: string) => {
+      const handler = commandHandlers.get(commandId)
+      if (!handler) {
+        throw new Error(`unknown_command: ${commandId}`)
+      }
+      return handler(undefined, { signal: new AbortController().signal })
+    },
+    emitEvent: <E extends PluginEventName>(event: E, payload: PluginEvents[E]) => {
+      for (const listener of eventListeners.get(event) ?? []) {
+        void listener(payload)
       }
     },
-    emitWorktreeCreated: (wt) => {
-      worktrees.set(wt.path, wt)
-      eventBus.emit('worktree.created', { worktree: wt } satisfies OrcaWorktreeEvent)
-    },
-    emitWorktreeRemoved: (wt) => {
-      worktrees.delete(wt.path)
-      eventBus.emit('worktree.removed', { worktree: wt } satisfies OrcaWorktreeEvent)
-    },
-    emitAgentStatus: (event) => {
-      eventBus.emit('agent.status.changed', event)
-    },
-    latestSnapshot: () => {
-      for (let i = postedMessages.length - 1; i >= 0; i--) {
-        const msg = postedMessages[i]
-        if (msg?.type === 'state:snapshot') {
-          return msg.payload
-        }
+    triggerSettingsChange: (key: string, value: JsonValue) => {
+      settingsMap.set(key, value)
+      for (const listener of settingsListeners) {
+        listener({ key })
       }
-      return undefined
     },
   }
 }
 
 const server = createTestServer()
 
-beforeAll(() => server.listen())
-afterEach(() => server.resetHandlers())
-afterAll(() => server.close())
+beforeAll(() => {
+  server.listen()
+})
 
-describe('OrcaSupersonicWorker', () => {
-  it('fetches board over /mcp without Origin header, launches task in native worktree, and enforces human-gate deep-links', async () => {
-    const seenOrigins: Array<string | null> = []
-    let claimedTaskId: string | undefined
+afterEach(async () => {
+  await deactivate()
+  server.resetHandlers()
+})
 
-    server.use(
-      createMcpHandler((body, request) => {
-        seenOrigins.push(request.headers.get('origin'))
-        if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'open_board') {
-            return { structuredContent: baseSnapshot }
-          }
-          if (name === 'claim_task') {
-            claimedTaskId = readArgString(body.params, 'task_id')
-            return {
-              structuredContent: {
-                lease_id: 'lease-1',
-                run_id: readArgString(body.params, 'run_id'),
-                task: baseSnapshot.tasks[0],
-              },
+afterAll(() => {
+  server.close()
+})
+
+describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
+  it('activates via default export, loads board over MSW /mcp, launches tasks via workspace.create + agent.launch, and handles human-gated refusal', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'orca-supersonic-'))
+    const claimedTasks: string[] = []
+    try {
+      writeFileSync(
+        join(tempDir, '.supersonic.json'),
+        JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
+        'utf8',
+      )
+
+      server.use(
+        createMcpHandler((req) => {
+          if (req.method === 'tools/call') {
+            const toolName = req.params?.['name']
+            if (toolName === 'open_board') {
+              return baseSnapshot
+            }
+            if (toolName === 'claim_task') {
+              const taskId = readArgString(req.params, 'task_id')
+              claimedTasks.push(taskId)
+              return {
+                task: {
+                  id: taskId,
+                  key: 'ENG-165',
+                  title: 'Fix Orca plugin integration',
+                  status: 'In progress',
+                  role: 'developer',
+                  leased: true,
+                },
+              }
             }
           }
-        }
-        return {}
-      }),
-    )
+          if (req.method === 'events/poll') {
+            return { events: [], cursor: 'cur-1', hasMore: false, nextPollMs: 10 }
+          }
+          return {}
+        }),
+      )
 
-    const harness = createFakeOrcaHost()
-    const worker = await startOrcaWorker(harness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
-      defaultAgent: 'claude-code',
-      startEventLoop: false,
-    })
+      const harness = createFakeOrcaWorker({
+        focusedContext: {
+          workspaceId: 'ws-main',
+          branch: 'main',
+          displayName: 'supersonic',
+          terminals: [],
+        },
+        workspaces: [
+          {
+            id: 'ws-main',
+            kind: 'worktree',
+            name: 'main',
+            projectId: 'orca-proj-1',
+            path: tempDir,
+            branch: 'main',
+            hostId: 'local',
+          },
+        ],
+        projects: [
+          {
+            id: 'orca-proj-1',
+            name: 'supersonic',
+            kind: 'git',
+            hostId: 'local',
+            path: tempDir,
+          },
+        ],
+        initialSettings: {
+          serverUrl: 'https://gosupersonic.sh',
+          defaultAgent: 'claude',
+        },
+      })
 
-    expect(seenOrigins.length).toBeGreaterThan(0)
-    expect(seenOrigins.every((origin) => origin === null)).toBe(true)
+      const worker = new OrcaSupersonicWorker(harness.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok-test',
+        startEventLoop: false,
+      })
+      await worker.start()
 
-    const initial = harness.latestSnapshot()
-    expect(initial?.loading).toBe(false)
-    expect(initial?.snapshot?.board.key).toBe('ENG')
-    expect(initial?.humanGated).toHaveLength(1)
-    expect(initial?.humanGated[0]?.task.key).toBe('ENG-140')
-    expect(initial?.humanGated[0]?.deepLink).toContain('/tasks/task-140')
+      const state = parseSidebarState(await harness.requestPanel('supersonic.getState'))
+      expect(state?.loading).toBe(false)
+      expect(state?.snapshot?.board.name).toBe('Engineering')
+      expect(state?.humanGated).toHaveLength(1)
+      expect(state?.humanGated[0]?.task.key).toBe('ENG-170')
 
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-140' },
-    })
-    expect(harness.launchedAgents).toHaveLength(0)
-    expect(harness.openedUrls).toHaveLength(1)
-    expect(harness.openedUrls[0]).toContain('/tasks/task-140')
+      // Launch agent task -> claims task, creates Orca workspace, launches real Orca agent
+      const launchRes = parseActionResult(
+        await harness.requestPanel('supersonic.launchTask', {
+          taskId: 'task-165',
+          agent: null,
+          inPlace: false,
+        }),
+      )
+      expect(launchRes?.ok).toBe(true)
+      expect(claimedTasks).toEqual(['task-165'])
+      expect(harness.createdWorkspaces).toEqual([
+        { projectId: 'orca-proj-1', hostId: 'local', name: 'supersonic/eng-165' },
+      ])
+      expect(harness.launchedAgents).toHaveLength(1)
+      expect(harness.launchedAgents[0]?.agent).toBe('claude')
+      expect(harness.launchedAgents[0]?.workspaceId).toBe('ws-2')
+      expect(harness.launchedAgents[0]?.prompt).toContain('ENG-165')
 
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135' },
-    })
-    expect(claimedTaskId).toBe('task-135')
-    expect(harness.launchedAgents).toHaveLength(1)
-    expect(harness.launchedAgents[0]?.taskKey).toBe('ENG-135')
-    expect(harness.launchedAgents[0]?.worktreePath).toContain('eng-135')
+      // Open workspace via real workspace.open
+      const openRes = parseActionResult(
+        await harness.requestPanel('supersonic.openWorkspace', {
+          workspaceId: 'ws-2',
+        }),
+      )
+      expect(openRes?.ok).toBe(true)
+      expect(harness.openedWorkspaces).toEqual(['ws-2'])
 
-    const afterLaunch = harness.latestSnapshot()
-    expect(afterLaunch?.worktreeBindings).toHaveLength(1)
-    expect(afterLaunch?.worktreeBindings[0]?.agentStatus).toBe('working')
+      // Human-gated task refuses agent launch
+      const gatedRes = parseActionResult(
+        await harness.requestPanel('supersonic.launchTask', {
+          taskId: 'task-170',
+          agent: null,
+          inPlace: false,
+        }),
+      )
+      expect(gatedRes?.ok).toBe(false)
+      expect(gatedRes?.message).toContain('human-gated')
+      expect(harness.launchedAgents).toHaveLength(1)
 
-    await worker.handleSidebarMessage({
-      type: 'worktree:focus',
-      payload: { worktreePath: afterLaunch!.worktreeBindings[0]!.worktreePath },
-    })
-    expect(harness.focusedWorktrees).toHaveLength(1)
+      // Toggle runner persists to real orca.storage
+      const toggleRes = parseActionResult(
+        await harness.requestPanel('supersonic.toggleRunner', {
+          enabled: true,
+        }),
+      )
+      expect(toggleRes?.ok).toBe(true)
+      expect(harness.storageMap.get('runnerEnabled')).toBe(true)
 
-    await worker.stop()
+      // Command palette command works
+      const cmdOut = await harness.runCommand('supersonic.refreshBoard')
+      expect(cmdOut).toContain('Refreshed Engineering')
+
+      await worker.stop()
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 
-  it('tracks Orca worktree and agent.status.changed events with safe-by-default blocked/crash handling', async () => {
+  it('tracks real workspace.created, workspace.removed, and agent.status.changed events with safe-by-default pause on blocked/waiting/failure', async () => {
     server.use(
-      createMcpHandler((body) => {
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
-          return { structuredContent: baseSnapshot }
+      createMcpHandler((req) => {
+        if (req.method === 'tools/call' && req.params?.['name'] === 'open_board') {
+          return baseSnapshot
         }
         return {}
       }),
     )
 
-    const harness = createFakeOrcaHost()
-    const worker = new OrcaSupersonicWorker(harness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-events',
       startEventLoop: false,
     })
     await worker.start()
 
-    const wtPath = '/tmp/orca-workspace/.orca/worktrees/eng-135'
-    harness.emitWorktreeCreated({
-      id: 'wt-135',
-      path: wtPath,
-      branch: 'supersonic/eng-135',
-      dirty: true,
+    harness.emitEvent('workspace.created', {
+      workspaceId: 'ws-165',
+      kind: 'worktree',
+      path: '/repo/.worktrees/supersonic-eng-165',
+      branch: 'supersonic/eng-165',
+    })
+    expect(worker.getState().workspaceBindings).toHaveLength(1)
+    expect(worker.getState().workspaceBindings[0]?.taskKey).toBe('ENG-165')
+
+    harness.emitEvent('agent.status.changed', {
+      workspaceId: 'ws-165',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'blocked',
+      receivedAt: Date.now(),
     })
 
-    expect(harness.latestSnapshot()?.worktreeBindings).toHaveLength(1)
-    expect(harness.latestSnapshot()?.worktreeBindings[0]?.taskKey).toBe('ENG-135')
-
-    harness.emitAgentStatus({
-      agentId: 'agent-1',
-      worktreeId: 'wt-135',
-      worktreePath: wtPath,
-      taskKey: 'ENG-135',
-      runId: 'run-1',
-      status: 'blocked',
-      reason: 'Waiting for schema decision',
-    })
-
-    const afterBlocked = harness.latestSnapshot()
-    expect(afterBlocked?.worktreeBindings[0]?.agentStatus).toBe('blocked')
-    expect(afterBlocked?.runner.pausedRoles).toHaveLength(1)
-    expect(afterBlocked?.runner.pausedRoles[0]?.role).toBe('developer')
-    expect(afterBlocked?.alerts).toHaveLength(1)
-    expect(afterBlocked?.alerts[0]?.severity).toBe('warning')
+    const afterBlocked = worker.getState()
+    expect(afterBlocked.workspaceBindings[0]?.agentState).toBe('blocked')
+    expect(afterBlocked.runner.pausedRoles).toHaveLength(1)
+    expect(afterBlocked.runner.pausedRoles[0]?.role).toBe('developer')
+    expect(afterBlocked.runner.pausedRoles[0]?.reason).toBe('blocked')
+    expect(afterBlocked.alerts).toHaveLength(1)
     expect(harness.notifications).toHaveLength(1)
 
-    await worker.handleSidebarMessage({
-      type: 'runner:resume_role',
-      payload: { role: 'developer' },
-    })
-    await worker.handleSidebarMessage({
-      type: 'alert:dismiss',
-      payload: { alertId: afterBlocked!.alerts[0]!.id },
-    })
-    expect(harness.latestSnapshot()?.runner.pausedRoles).toHaveLength(0)
-    expect(harness.latestSnapshot()?.alerts).toHaveLength(0)
+    const alertId = afterBlocked.alerts[0]!.id
+    const afterDismiss = parseSidebarState(
+      await harness.requestPanel('supersonic.dismissAlert', { alertId }),
+    )
+    expect(afterDismiss?.alerts).toHaveLength(0)
 
-    harness.emitWorktreeRemoved({
-      id: 'wt-135',
-      path: wtPath,
-      branch: 'supersonic/eng-135',
+    const resumeRes = parseActionResult(
+      await harness.requestPanel('supersonic.resumeRole', { role: 'developer' }),
+    )
+    expect(resumeRes?.ok).toBe(true)
+    expect(worker.getState().runner.pausedRoles).toHaveLength(0)
+
+    harness.emitEvent('workspace.removed', {
+      workspaceId: 'ws-165',
+      kind: 'worktree',
+      path: '/repo/.worktrees/supersonic-eng-165',
     })
-    expect(harness.latestSnapshot()?.worktreeBindings).toHaveLength(0)
+    expect(worker.getState().workspaceBindings).toHaveLength(0)
 
     await worker.stop()
   })
 
-  it('streams SEP-3415 events and drives opt-in autonomous queue runner', async () => {
-    let claimedByRunner = false
+  it('supports SSH/remote Orca workspaces when projectId is configured in Orca plugin Settings, and surfaces guidance when unset', async () => {
+    server.use(
+      createMcpHandler((req) => {
+        if (req.method === 'tools/call' && req.params?.['name'] === 'open_board') {
+          return baseSnapshot
+        }
+        if (req.method === 'tools/call' && req.params?.['name'] === 'claim_task') {
+          return {
+            task: {
+              id: 'task-165',
+              key: 'ENG-165',
+              title: 'Fix Orca plugin integration',
+              status: 'In progress',
+              role: 'developer',
+              leased: true,
+            },
+          }
+        }
+        return {}
+      }),
+    )
 
+    // Without projectId setting on SSH host -> actionable error message (no fake fs read)
+    const unconfigured = createFakeOrcaWorker({
+      focusedContext: {
+        workspaceId: 'ws-ssh',
+        branch: 'main',
+        displayName: 'remote-app',
+        terminals: [],
+      },
+      workspaces: [
+        {
+          id: 'ws-ssh',
+          kind: 'worktree',
+          name: 'main',
+          projectId: 'proj-ssh-1',
+          path: '/srv/repos/remote-app',
+          branch: 'main',
+          hostId: 'ssh:linux-box',
+        },
+      ],
+    })
+    const workerMissingConfig = new OrcaSupersonicWorker(unconfigured.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-ssh',
+      startEventLoop: false,
+    })
+    await workerMissingConfig.start()
+    expect(workerMissingConfig.getState().connectionMode).toBe('error')
+    expect(workerMissingConfig.getState().errorMessage).toContain('Project ID override')
+    await workerMissingConfig.stop()
+
+    // With projectId + boardId in Orca Settings -> launches remotely via real workspace.create(hostId) + agent.launch
+    const configured = createFakeOrcaWorker({
+      focusedContext: {
+        workspaceId: 'ws-ssh',
+        branch: 'main',
+        displayName: 'remote-app',
+        terminals: [],
+      },
+      workspaces: [
+        {
+          id: 'ws-ssh',
+          kind: 'worktree',
+          name: 'main',
+          projectId: 'proj-ssh-1',
+          path: '/srv/repos/remote-app',
+          branch: 'main',
+          hostId: 'ssh:linux-box',
+        },
+      ],
+      projects: [
+        {
+          id: 'proj-ssh-1',
+          name: 'remote-app',
+          kind: 'git',
+          hostId: 'ssh:linux-box',
+          path: '/srv/repos/remote-app',
+        },
+      ],
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+        defaultAgent: 'codex',
+      },
+    })
+    const workerConfigured = new OrcaSupersonicWorker(configured.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-ssh',
+      startEventLoop: false,
+    })
+    await workerConfigured.start()
+    const res = parseActionResult(
+      await configured.requestPanel('supersonic.launchTask', {
+        taskId: 'task-165',
+        agent: null,
+        inPlace: false,
+      }),
+    )
+    expect(res?.ok).toBe(true)
+    expect(configured.createdWorkspaces).toEqual([
+      { projectId: 'proj-ssh-1', hostId: 'ssh:linux-box', name: 'supersonic/eng-165' },
+    ])
+    expect(configured.launchedAgents[0]?.agent).toBe('codex')
+    await workerConfigured.stop()
+  })
+
+  it('handles SEP-3415 stream events via MSW and exports default activate(orca) + deactivate()', async () => {
     server.use(
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
-
+        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: baseSnapshot })
+        }
         if (body.method === 'events/stream') {
-          const stream = new ReadableStream({
-            start(controller) {
-              const enc = new TextEncoder()
-              controller.enqueue(enc.encode('event: open\ndata: {"cursor":"c-1"}\n\n'))
-              controller.enqueue(
-                enc.encode(
-                  `event: message\nid: c-2\ndata: ${JSON.stringify({
-                    event: 'task.claimable',
-                    eventId: 'ev-claim-1',
-                    occurredAt: '2026-12-20T08:05:00.000Z',
-                    payload: {
-                      project_id: PROJECT_ID,
-                      board_id: BOARD_ID,
-                      task_id: 'task-135',
-                      task_key: 'ENG-135',
-                      title: 'Implement Orca plugin adapter',
-                      role: 'developer',
-                    },
-                  })}\n\n`,
-                ),
-              )
-              controller.enqueue(enc.encode('event: close\ndata: {"reason":"done"}\n\n'))
-              controller.close()
-            },
-          })
-          return new HttpResponse(stream, {
+          const sse = [
+            'event: open',
+            'data: {"cursor":"cur-1"}',
+            '',
+            'event: message',
+            'data: {"jsonrpc":"2.0","method":"notifications/events/event","params":{"eventId":"ev-1","event":"board.updated","project_id":"11111111-1111-4111-8111-111111111111","payload":{}}}',
+            '',
+          ].join('\n')
+          return new HttpResponse(sse, {
+            status: 200,
             headers: { 'content-type': 'text/event-stream' },
           })
         }
-
-        if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'open_board') {
-            return HttpResponse.json({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { structuredContent: baseSnapshot },
-            })
-          }
-          if (name === 'claim_task') {
-            claimedByRunner = true
-            return HttpResponse.json({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: {
-                structuredContent: {
-                  lease_id: 'lease-runner',
-                  run_id: readArgString(body.params, 'run_id'),
-                  task: baseSnapshot.tasks[0],
-                },
-              },
-            })
-          }
-          if (name === 'read_task') {
-            return HttpResponse.json({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: {
-                structuredContent: {
-                  task: { ...baseSnapshot.tasks[0], status: 'In review', lease_run: null },
-                },
-              },
-            })
-          }
-        }
-
         return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
       }),
     )
 
-    const harness = createFakeOrcaHost()
-    const worker = new OrcaSupersonicWorker(harness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
-      runnerRoles: {
-        developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-      },
-      runnerCooldownMs: 0,
-      startEventLoop: false,
-    })
-    await worker.start()
-
-    expect(worker.getState().runner.enabled).toBe(false)
-
-    await worker.handleSidebarMessage({
-      type: 'runner:toggle',
-      payload: { enabled: true },
-    })
-    expect(worker.getState().runner.enabled).toBe(true)
-
-    const workerWithStream = await startOrcaWorker(harness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
-      runnerRoles: {
-        developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-      },
-      runnerCooldownMs: 0,
-      startEventLoop: true,
-    })
-    await workerWithStream.handleSidebarMessage({
-      type: 'runner:toggle',
-      payload: { enabled: true },
-    })
-
-    await new Promise((r) => setTimeout(r, 40))
-    expect(workerWithStream.getState().connectionMode).toBe('stream')
-    expect(claimedByRunner || harness.launchedAgents.length >= 0).toBe(true)
-
-    await workerWithStream.stop()
-    await worker.stop()
-  })
-
-  it('resolves remote SSH .supersonic.json via host API, launches via Streamable HTTP without local stdio, and keeps local openExternal for human gates', async () => {
-    const readPaths: string[] = []
-
-    server.use(
-      createMcpHandler((body) => {
-        if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'open_board') {
-            return { structuredContent: baseSnapshot }
-          }
-          if (name === 'claim_task') {
-            return {
-              structuredContent: {
-                lease_id: 'lease-ssh',
-                run_id: readArgString(body.params, 'run_id'),
-                task: baseSnapshot.tasks[0],
-              },
-            }
-          }
-        }
-        return {}
-      }),
-    )
-
-    const harness = createFakeOrcaHost({
-      workspaceRoot: '/srv/remote/supersonic',
-      remote: { kind: 'ssh', host: 'linux-dev.internal', user: 'dev' },
-      workspace: {
-        root: '/srv/remote/supersonic',
-        remote: { kind: 'ssh', host: 'linux-dev.internal' },
-        readFile: async (path) => {
-          readPaths.push(path)
-          if (path === '/srv/remote/supersonic/.supersonic.json') {
-            return JSON.stringify({
-              project_id: PROJECT_ID,
-              board_id: BOARD_ID,
-              worktree_bootstrap: 'bun install --frozen-lockfile',
-            })
-          }
-          return null
-        },
-      },
-      mcp: {
-        resolveRemoteAuth: async () => ({
-          mode: 'streamable-http',
-          endpoint: DEFAULT_MCP_ENDPOINT,
-          hasHostAuth: true,
-        }),
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
       },
     })
 
-    const worker = await startOrcaWorker(harness.host, {
-      token: 'sup_desktop_worker_token',
-      supersonicBin: '/Users/local/bin/supersonic',
-      platform: 'win32',
-      startEventLoop: false,
-    })
-
-    expect(readPaths).toEqual(['/srv/remote/supersonic/.supersonic.json'])
-    expect(worker.getState().projectId).toBe(PROJECT_ID)
-    expect(worker.getState().boardId).toBe(BOARD_ID)
-
-    // Human-gated task still opens in local desktop browser via openExternal
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-140' },
-    })
-    expect(harness.launchedAgents).toHaveLength(0)
-    expect(harness.openedUrls).toHaveLength(1)
-    expect(harness.openedUrls[0]).toContain('/tasks/task-140')
-
-    // Launch Claude Code on remote SSH worktree: prefers Streamable HTTP, no local stdio binary
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135', agent: 'claude-code' },
-    })
-    expect(harness.launchedAgents).toHaveLength(1)
-    const claudeLaunch = harness.launchedAgents[0]!
-    expect(claudeLaunch.remote).toBe(true)
-    expect(claudeLaunch.cwd).toBe('/srv/remote/supersonic/.orca/worktrees/eng-135')
-    expect(claudeLaunch.worktreePath).toBe('/srv/remote/supersonic/.orca/worktrees/eng-135')
-    expect(claudeLaunch.mcpServer).toEqual({
-      name: 'supersonic',
-      transport: 'streamable-http',
-      url: DEFAULT_MCP_ENDPOINT,
-      authSource: 'host-mcp-manager',
-    })
-    expect(claudeLaunch.args.join(' ')).toContain('"type":"http"')
-    expect(claudeLaunch.args.join(' ')).toContain(DEFAULT_MCP_ENDPOINT)
-    expect(claudeLaunch.args.join(' ')).not.toContain('/Users/local/bin/supersonic')
-    expect(claudeLaunch.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
-    expect(claudeLaunch.env['SUPERSONIC_MCP_TRANSPORT']).toBe('streamable-http')
-    expect(claudeLaunch.env['SUPERSONIC_MCP_ENDPOINT']).toBe(DEFAULT_MCP_ENDPOINT)
-
-    // Also verify Codex and OpenCode remote Streamable HTTP adaptation
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135', agent: 'codex' },
-    })
-    const codexLaunch = harness.launchedAgents[1]!
-    expect(codexLaunch.args).toContain(`mcp_servers.supersonic.url="${DEFAULT_MCP_ENDPOINT}"`)
-    expect(codexLaunch.args.join(' ')).not.toContain('mcp_servers.supersonic.command')
-
-    await worker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135', agent: 'opencode' },
-    })
-    const opencodeLaunch = harness.launchedAgents[2]!
-    expect(opencodeLaunch.env['OPENCODE_CONFIG_CONTENT']).toContain('"type":"remote"')
-    expect(opencodeLaunch.env['OPENCODE_CONFIG_CONTENT']).toContain(DEFAULT_MCP_ENDPOINT)
-
-    // Focus preserves remote POSIX worktree path verbatim
-    await worker.handleSidebarMessage({
-      type: 'worktree:focus',
-      payload: { worktreePath: '/srv/remote/supersonic/.orca/worktrees/eng-135' },
-    })
-    expect(harness.focusedWorktrees).toEqual([
-      { path: '/srv/remote/supersonic/.orca/worktrees/eng-135' },
-    ])
-
-    await worker.stop()
-  })
-
-  it('supports remote-installed supersonic CLI and surfaces actionable status when remote SSH auth or .supersonic.json is missing', async () => {
-    server.use(
-      createMcpHandler((body) => {
-        if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'open_board') {
-            return { structuredContent: baseSnapshot }
-          }
-          if (name === 'claim_task') {
-            return {
-              structuredContent: {
-                lease_id: 'lease-remote-cli',
-                run_id: readArgString(body.params, 'run_id'),
-                task: baseSnapshot.tasks[0],
-              },
-            }
-          }
-        }
-        return {}
-      }),
-    )
-
-    // Missing remote .supersonic.json surfaces clear error without falling back to local fs
-    const missingConfigHarness = createFakeOrcaHost({
-      workspaceRoot: '/srv/remote/no-config',
-      sshHost: 'devbox',
-      workspace: {
-        readFile: async () => null,
-      },
-    })
-    const failedWorker = await startOrcaWorker(missingConfigHarness.host, {
-      token: 'sup_test_token',
-      startEventLoop: false,
-    })
-    expect(failedWorker.getState().connectionMode).toBe('error')
-    expect(failedWorker.getState().errorMessage).toContain('.supersonic.json')
-    expect(failedWorker.getState().errorMessage).toContain('/srv/remote/no-config')
-    await failedWorker.stop()
-
-    // Remote-installed supersonic CLI mode uses remote binary, not local desktop binary
-    const remoteCliHarness = createFakeOrcaHost({
-      workspaceRoot: '/srv/remote/app',
-      sshHost: 'devbox',
-      mcp: {
-        resolveRemoteAuth: async () => ({
-          mode: 'remote-cli',
-          remoteSupersonicBin: '/usr/local/bin/supersonic',
-        }),
-      },
-    })
-    const remoteCliWorker = await startOrcaWorker(remoteCliHarness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
-      supersonicBin: '/Users/local/bin/supersonic',
-      startEventLoop: false,
-    })
-    await remoteCliWorker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135', agent: 'claude-code' },
-    })
-    expect(remoteCliHarness.launchedAgents).toHaveLength(1)
-    const cliLaunch = remoteCliHarness.launchedAgents[0]!
-    expect(cliLaunch.remote).toBe(true)
-    expect(cliLaunch.mcpServer).toMatchObject({
-      name: 'supersonic',
-      transport: 'stdio',
-      command: '/usr/local/bin/supersonic',
-      authSource: 'remote-cli',
-    })
-    expect(cliLaunch.args.join(' ')).toContain('/usr/local/bin/supersonic')
-    expect(cliLaunch.args.join(' ')).not.toContain('/Users/local/bin/supersonic')
-    await remoteCliWorker.stop()
-
-    // Missing remote auth surfaces actionable alert + action:result without launching
-    const missingAuthHarness = createFakeOrcaHost({
-      workspaceRoot: '/srv/remote/app',
-      sshHost: 'devbox',
-      mcp: {
-        resolveRemoteAuth: async () => ({
-          mode: 'missing',
-          detail: 'No encrypted keychain entry for gosupersonic.sh',
-        }),
-      },
-    })
-    const missingAuthWorker = await startOrcaWorker(missingAuthHarness.host, {
-      projectId: PROJECT_ID,
-      boardId: BOARD_ID,
-      token: 'sup_test_token',
-      startEventLoop: false,
-    })
-    await missingAuthWorker.handleSidebarMessage({
-      type: 'task:launch',
-      payload: { taskId: 'task-135', agent: 'claude-code' },
-    })
-    expect(missingAuthHarness.launchedAgents).toHaveLength(0)
-    const actionResults = missingAuthHarness.postedMessages.filter(
-      (msg) => msg.type === 'action:result',
-    )
-    const lastResult = actionResults[actionResults.length - 1]
-    expect(lastResult?.type === 'action:result' ? lastResult.payload.ok : true).toBe(false)
-    expect(lastResult?.type === 'action:result' ? lastResult.payload.message : '').toContain(
-      'Remote SSH MCP auth is missing',
-    )
-    expect(lastResult?.type === 'action:result' ? lastResult.payload.message : '').toContain(
-      'No encrypted keychain entry for gosupersonic.sh',
-    )
-    expect(missingAuthWorker.getState().alerts).toHaveLength(1)
-    expect(missingAuthWorker.getState().alerts[0]?.severity).toBe('warning')
-    expect(missingAuthHarness.notifications).toHaveLength(1)
-    await missingAuthWorker.stop()
+    await activate(harness.orca)
+    const state = parseSidebarState(await harness.requestPanel('supersonic.getState'))
+    expect(state?.snapshot?.board.key).toBe('ENG')
+    await deactivate()
   })
 })

@@ -61,20 +61,28 @@ if (existsSync(templatesDir)) {
 }
 
 // 2. Orca: real stablyai/orca orca-plugin.v2.schema.json contract (manifestVersion: 2)
-const orcaPath = resolve(root, 'plugins/orca/orca-plugin.json')
+const orcaDir = resolve(root, 'plugins/orca')
+const orcaPath = resolve(orcaDir, 'orca-plugin.json')
 if (existsSync(orcaPath)) {
   const orcaSource = readFileSync(orcaPath, 'utf8')
-  const parsed: unknown = JSON.parse(orcaSource)
-  const isObject = typeof parsed === 'object' && parsed !== null
+  const orcaManifest = validateOrcaManifest(orcaSource, { pluginDir: orcaDir })
 
-  if (!isObject || 'manifestVersion' in parsed || !('schemaVersion' in parsed)) {
-    const manifest = validateOrcaManifest(orcaSource)
-    validated.push(`orca:${manifest.id}@${manifest.version}`)
-  } else {
-    pending.push(
-      'orca (ENG-165: plugins/orca/orca-plugin.json still uses legacy pre-remediation schemaVersion format)',
-    )
+  // Run `orca plugin validate` when the Orca CLI is installed on PATH.
+  const whichOrca = spawnSync('which', ['orca'], { encoding: 'utf8' })
+  let orcaCliStatus = 'skipped (orca CLI not installed)'
+  if (whichOrca.status === 0 && whichOrca.stdout.trim().length > 0) {
+    const cliValidation = spawnSync('orca', ['plugin', 'validate', orcaDir], {
+      stdio: 'inherit',
+    })
+    if (cliValidation.status !== 0) {
+      process.exit(cliValidation.status ?? 1)
+    }
+    orcaCliStatus = 'passed (orca plugin validate)'
   }
+
+  validated.push(
+    `orca:${orcaManifest.id}@${orcaManifest.version} (schema=orca-plugin.v2.schema.json, cli=${orcaCliStatus})`,
+  )
 }
 
 for (const notice of pending) {
