@@ -11,7 +11,7 @@ import {
 import { http, HttpResponse } from 'msw'
 import type { HostCallArgs, HostMethodFor, HostResult, JsonValue, PluginEventName } from 'orca/host'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   parseActionResult,
   parseSidebarState,
@@ -750,5 +750,78 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     const state = parseSidebarState(await harness.requestPanel('supersonic.getState'))
     expect(state?.snapshot?.board.key).toBe('ENG')
     await deactivate()
+  })
+
+  it('recovers from remote startup error when projectId is set in Orca Settings and connects SEP-3415 stream', async () => {
+    const streamProjectIds: string[] = []
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }] },
+          })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: baseSnapshot })
+        }
+        if (body.method === 'events/stream') {
+          const projectId = readArgString(body.params, 'project_id')
+          streamProjectIds.push(projectId)
+          const sse = ['event: open', 'data: {"cursor":"cur-settings-1"}', '', ''].join('\n')
+          return new HttpResponse(sse, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const harness = createFakeOrcaWorker({
+      focusedContext: {
+        workspaceId: 'ws-ssh',
+        branch: 'main',
+        displayName: 'remote-app',
+        terminals: [],
+      },
+      workspaces: [
+        {
+          id: 'ws-ssh',
+          kind: 'worktree',
+          name: 'main',
+          projectId: 'proj-ssh-1',
+          path: '/srv/repos/remote-app',
+          branch: 'main',
+          hostId: 'ssh:linux-box',
+        },
+      ],
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-ssh-recover',
+      startEventLoop: true,
+    })
+
+    await worker.start()
+    expect(worker.getState().connectionMode).toBe('error')
+    expect(worker.getState().errorMessage).toContain('Project ID override')
+    expect(streamProjectIds).toEqual([])
+
+    // Now the user sets projectId in Orca Settings -> worker reloads board and starts SEP-3415 stream
+    harness.triggerSettingsChange('projectId', PROJECT_ID)
+
+    await vi.waitFor(() => {
+      const state = worker.getState()
+      expect(state.snapshot?.board.key).toBe('ENG')
+      expect(state.connectionMode).toBe('stream')
+      expect(state.errorMessage).toBeNull()
+    })
+    expect(streamProjectIds).toContain(PROJECT_ID)
+
+    await worker.stop()
   })
 })

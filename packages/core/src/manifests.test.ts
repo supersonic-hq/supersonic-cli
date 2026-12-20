@@ -151,7 +151,7 @@ describe('Orca v2 manifest validator (Ajv Draft 2020-12)', () => {
           pluginApi: 1,
         }),
       ),
-    ).toThrow(/orca-plugin\.v2\.schema\.json/)
+    ).toThrow(/pluginApi/)
   })
 })
 

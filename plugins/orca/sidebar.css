@@ -40,21 +40,57 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg-canvas: #f6f7f9;
-    --bg-surface: #ffffff;
-    --bg-subtle: #eef1f6;
-    --bg-hover: #e3e8f0;
-    --border: #dce2ec;
-    --border-strong: #c4cddc;
-    --text-primary: #111827;
-    --text-secondary: #475467;
-    --text-muted: #667085;
+:root.light {
+  color-scheme: light;
+  --bg-canvas: var(--orca-background, #f6f7f9);
+  --bg-surface: var(--orca-card, var(--orca-secondary, #ffffff));
+  --bg-subtle: var(--orca-muted, #eef1f6);
+  --bg-hover: var(--orca-accent, #e3e8f0);
+  --border: var(--orca-border, #dce2ec);
+  --border-strong: var(--orca-input, #c4cddc);
+  --text-primary: var(--orca-foreground, #111827);
+  --text-secondary: var(--orca-muted-foreground, #475467);
+  --text-muted: var(--orca-muted-foreground, #667085);
 
-    --accent: #0284c7;
-    --accent-hover: #0369a1;
-    --accent-fg: #ffffff;
+  --accent: var(--orca-primary, #0284c7);
+  --accent-hover: var(--orca-primary, #0369a1);
+  --accent-fg: var(--orca-primary-foreground, #ffffff);
+
+  --success: #047857;
+  --success-bg: rgba(16, 185, 129, 0.1);
+  --success-border: rgba(4, 120, 87, 0.25);
+
+  --info: #1d4ed8;
+  --info-bg: rgba(59, 130, 246, 0.1);
+  --info-border: rgba(29, 78, 216, 0.25);
+
+  --warning: #b45309;
+  --warning-fg: #78350f;
+  --warning-bg: rgba(245, 158, 11, 0.11);
+  --warning-border: rgba(180, 83, 9, 0.28);
+
+  --danger: #b91c1c;
+  --danger-fg: #7f1d1d;
+  --danger-bg: rgba(239, 68, 68, 0.1);
+  --danger-border: rgba(185, 28, 28, 0.28);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not(.dark) {
+    color-scheme: light;
+    --bg-canvas: var(--orca-background, #f6f7f9);
+    --bg-surface: var(--orca-card, var(--orca-secondary, #ffffff));
+    --bg-subtle: var(--orca-muted, #eef1f6);
+    --bg-hover: var(--orca-accent, #e3e8f0);
+    --border: var(--orca-border, #dce2ec);
+    --border-strong: var(--orca-input, #c4cddc);
+    --text-primary: var(--orca-foreground, #111827);
+    --text-secondary: var(--orca-muted-foreground, #475467);
+    --text-muted: var(--orca-muted-foreground, #667085);
+
+    --accent: var(--orca-primary, #0284c7);
+    --accent-hover: var(--orca-primary, #0369a1);
+    --accent-fg: var(--orca-primary-foreground, #ffffff);
 
     --success: #047857;
     --success-bg: rgba(16, 185, 129, 0.1);

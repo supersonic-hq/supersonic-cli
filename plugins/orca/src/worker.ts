@@ -242,10 +242,7 @@ export class OrcaSupersonicWorker {
       return
     }
 
-    if (this.options.startEventLoop !== false) {
-      this.abortController = new AbortController()
-      this.eventLoopPromise = this.runEventStream(this.abortController.signal)
-    }
+    this.startEventStream()
   }
 
   async stop(): Promise<void> {
@@ -262,10 +259,7 @@ export class OrcaSupersonicWorker {
     }
     this.disposables.length = 0
 
-    if (this.eventLoopPromise) {
-      await this.eventLoopPromise.catch(() => undefined)
-      this.eventLoopPromise = null
-    }
+    await this.stopEventStream()
     if (this.runner) {
       await this.runner.waitForIdle()
     }
@@ -349,11 +343,58 @@ export class OrcaSupersonicWorker {
     )
   }
 
+  private startEventStream(): void {
+    if (this.options.startEventLoop === false) {
+      return
+    }
+    this.abortController = new AbortController()
+    this.eventLoopPromise = this.runEventStream(this.abortController.signal)
+  }
+
+  private async stopEventStream(): Promise<void> {
+    this.abortController?.abort()
+    this.abortController = null
+    if (this.eventLoopPromise) {
+      await this.eventLoopPromise.catch(() => undefined)
+      this.eventLoopPromise = null
+    }
+  }
+
   private async reloadAfterSettingsChange(): Promise<void> {
+    const prevEndpoint = this.endpoint
+    const prevProjectId = this.projectId
+    const prevBoardId = this.boardId
+    const prevToken = this.token
+
     try {
       await this.resolveRuntimeConfig()
+
+      const targetChanged =
+        prevEndpoint !== this.endpoint ||
+        prevProjectId !== this.projectId ||
+        prevBoardId !== this.boardId ||
+        prevToken !== this.token
+
+      if (targetChanged) {
+        this.runner = null
+        if (this.runnerEnabled) {
+          this.ensureRunnerInitialized()
+        }
+        await this.stopEventStream()
+      }
+
+      if (this.connectionMode === 'error' || targetChanged) {
+        this.connectionMode = 'connecting'
+      }
+
       await this.refreshBoard()
+
+      if (!this.eventLoopPromise) {
+        this.startEventStream()
+      }
     } catch (err) {
+      await this.stopEventStream()
+      this.connectionMode = 'error'
       this.errorMessage = err instanceof Error ? err.message : String(err)
       this.postState()
     }

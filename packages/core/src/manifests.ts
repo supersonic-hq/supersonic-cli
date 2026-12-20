@@ -308,9 +308,7 @@ function collectRequiredOrcaVersions(
   }
 }
 
-function isExecutionProfile(
-  value: unknown,
-): value is (typeof ORCA_EXECUTION_PROFILES)[number] {
+function isExecutionProfile(value: unknown): value is (typeof ORCA_EXECUTION_PROFILES)[number] {
   return (
     value === 'data' ||
     value === 'declarative' ||
@@ -475,6 +473,22 @@ export function validateOrcaManifest(
 
   if (manifest.execution === 'trusted-worker' && !manifest.main) {
     throw new Error('Orca manifest with execution "trusted-worker" must declare "main".')
+  }
+  if (manifest.execution !== 'trusted-worker' && manifest.main) {
+    throw new Error(
+      `Orca manifest field "main" requires execution "trusted-worker" (got "${manifest.execution}").`,
+    )
+  }
+  if (
+    (manifest.execution === 'data' || manifest.execution === 'declarative') &&
+    manifest.pluginApi !== undefined
+  ) {
+    throw new Error(
+      `Orca manifest field "pluginApi" is not allowed for execution "${manifest.execution}".`,
+    )
+  }
+  if ((manifest.contributes?.events?.length ?? 0) > 0 && manifest.execution !== 'trusted-worker') {
+    throw new Error('Orca manifest "contributes.events" requires execution "trusted-worker".')
   }
 
   const capabilities = new Set((manifest.capabilities ?? []).map((cap) => cap.kind))
