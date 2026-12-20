@@ -249,4 +249,65 @@ describe('SEP-3415 events/stream with deduplication, revocation, and poll fallba
     expect(res.deliveredCount).toBe(2)
     expect(received.map((e) => e.eventId)).toEqual(['ev-1', 'ev-2'])
   })
+
+  it('stops immediately on JSON-RPC -32003 forbidden from events/stream without polling', async () => {
+    let pollCalled = false
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/poll') {
+          pollCalled = true
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32_003, message: 'Forbidden', data: { error: 'forbidden' } },
+        })
+      }),
+    )
+
+    let revokedReason = ''
+    const res = await subscribeSep3415Events({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      onEvent: () => {},
+      onRevoked: (reason) => {
+        revokedReason = reason
+      },
+    })
+
+    expect(res.revoked).toBe(true)
+    expect(revokedReason).toBe('forbidden')
+    expect(pollCalled).toBe(false)
+  })
+
+  it('gracefully degrades to onFallbackTick when an older server returns -32601 for events/*', async () => {
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32_601, message: 'Method not found' },
+        })
+      }),
+    )
+
+    let fallbackTicks = 0
+    const res = await subscribeSep3415Events({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      fallbackPollMs: 1,
+      maxFallbackPolls: 2,
+      onEvent: () => {},
+      onFallbackTick: () => {
+        fallbackTicks += 1
+      },
+    })
+
+    expect(res.mode).toBe('poll')
+    expect(res.revoked).toBe(false)
+    expect(res.unsupported).toBe(true)
+    expect(fallbackTicks).toBe(2)
+  })
 })

@@ -76,7 +76,8 @@ jobs:
             gh release upload "$RELEASE_TAG" release-assets/* --clobber
           else
             gh release create "$RELEASE_TAG" release-assets/* \
-              --title "Supersonic Plugins $RELEASE_TAG" \
+              --target "${GITHUB_SHA}" \
+              --title "Supersonic CLI & Plugins $RELEASE_TAG" \
               --generate-notes
           fi
 
@@ -95,7 +96,7 @@ jobs:
             topic: herdr-mod
           - source: plugins/orca
             repo: supersonic-hq/orca-supersonic
-            topic: ''
+            topic: orca-plugin
           - source: plugins/rex
             repo: supersonic-hq/rex-supersonic
             topic: rex-plugin
@@ -126,12 +127,20 @@ jobs:
           cp -R "${SOURCE_DIR}/." "$WORK_DIR/"
           rm -rf "$WORK_DIR/node_modules" "$WORK_DIR/coverage"
           if [ "$SOURCE_DIR" = "plugins/herdr" ]; then
-            for required in mods/supersonic/mod.json mods/supersonic/main.js templates/supersonic-dev.md templates/supersonic-reviewer.md RECIPE.md README.md; do
-              if [ ! -f "$WORK_DIR/$required" ]; then
-                echo "Missing root $required in mirrored Herdr directory" >&2
-                exit 1
-              fi
-            done
+            if [ -f "$WORK_DIR/herdr-plugin.toml" ]; then
+              echo "Refusing to mirror legacy fictional herdr-plugin.toml" >&2
+              exit 1
+            fi
+            if [ ! -d "$WORK_DIR/mods" ] || ! find "$WORK_DIR/mods" -maxdepth 2 -name "main.js" | grep -q .; then
+              echo "Missing real herdr-app mods/<name>/main.js in mirrored directory" >&2
+              exit 1
+            fi
+          fi
+          if [ "$SOURCE_DIR" = "plugins/orca" ]; then
+            if [ ! -f "$WORK_DIR/orca-plugin.json" ] || ! grep -q '"manifestVersion"[[:space:]]*:[[:space:]]*2' "$WORK_DIR/orca-plugin.json"; then
+              echo "Missing valid Orca format 2 manifest (manifestVersion: 2) in mirrored directory" >&2
+              exit 1
+            fi
           fi
           if [ "$SOURCE_DIR" = "plugins/rex" ]; then
             for required in init.lua lua/supersonic.lua README.md; do

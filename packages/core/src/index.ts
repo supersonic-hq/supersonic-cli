@@ -26,6 +26,7 @@ export {
 } from './config'
 
 export {
+  DEFAULT_DEVICE_CLIENT_ID,
   DEVICE_GRANT_TYPE,
   StoredCredentialSchema,
   clearCredential,
@@ -79,6 +80,8 @@ export {
   EventsPollResponseSchema,
   SEP_3415_EVENT_TYPES,
   WorkspaceEventSchema,
+  isSep3415ForbiddenError,
+  isSep3415UnsupportedError,
   listSep3415Events,
   parseSseBuffer,
   pollSep3415Events,
@@ -171,22 +174,22 @@ export {
 } from './terminal'
 
 export {
-  HERDR_MOD_PLACEMENTS,
-  HerdrModLinkHandlerSchema,
-  HerdrModManifestSchema,
-  HerdrModPaletteEntrySchema,
-  HerdrModPlacementSchema,
+  HERDR_MOD_PLACES,
+  HerdrModJsonSchema,
   HerdrTemplateFrontmatterSchema,
   HerdrTemplateSchema,
-  OrcaPluginManifestSchema,
-  validateHerdrModManifest,
+  ORCA_CAPABILITY_KINDS,
+  ORCA_EVENT_NAMES,
+  ORCA_EXECUTION_PROFILES,
+  ORCA_PLUGIN_V2_SCHEMA_SOURCE,
+  OrcaPluginManifestV2Schema,
+  validateHerdrModDirectory,
+  validateHerdrModJson,
   validateHerdrTemplate,
   validateOrcaManifest,
-  type HerdrModLinkHandler,
-  type HerdrModManifest,
-  type HerdrModPaletteEntry,
-  type HerdrModPlacement,
+  type HerdrModJson,
+  type HerdrModValidationResult,
   type HerdrTemplate,
   type HerdrTemplateFrontmatter,
-  type OrcaPluginManifest,
+  type OrcaPluginManifestV2,
 } from './manifests'

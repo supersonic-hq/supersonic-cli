@@ -17,12 +17,22 @@ Follow Supersonic domain terminology consistently:
 - **Officially supported MCP clients** (canonical order): **Claude Code**, **Codex**, **Antigravity**, **Pi**, and **OpenCode** (plus **Standard MCP** custom templates).
 - **Human-gate security boundary:** Never store static human-approval credentials in shell environments. Surface human-gated tasks and open browser deep-links to the web app instead.
 
+## Third-Party & Plugin Integrations
+
+Before designing, implementing, reviewing, or documenting any plugin or third-party host integration, verify against the **upstream official docs and primary contracts** (official JSON schemas, vendored `.d.ts`/`.lua` type definitions, upstream reference examples, or live installed CLI `--help` output) and pin those primary sources in the brief and task. Never build from web-search summaries or memory, never hand-author fake upstream type stubs or mirror manifest validators that produce false-green CI, and never publish install commands, repositories, or release binaries in public docs until those artifacts exist and are verified live.
+
+Pinned host contracts:
+
+- **Herdr (`herdr-app` + `hc` / `herdr-core`, topic `herdr-mod`):** Installed `~/.config/herdr-app/{AGENTS.md,herdr.d.ts,gpui-kit.d.ts}`, `hc --help`, `herdr-app check <mod folder>`. Real mods live under `mods/<name>/` (`main.js`, optional `mod.json`, plus `RECIPE.md` + `preview.png` for `herdr.dev/mods`). There is no `herdr-plugin.toml`.
+- **Orca (`orca-plugin.json` format 2, topic `orca-plugin`):** Vendored upstream `stablyai/orca@792687b82184aa97f2b55ad7f63d5025ff852097` [`packages/core/schemas/orca-plugin.v2.schema.json`](./packages/core/schemas/orca-plugin.v2.schema.json) (`manifestVersion: 2`, `execution: "trusted-worker"`, `engines.orca`, `main`, `contributes`, `capabilities`) and `orca plugin validate`.
+- **Rex (Lua 5.1, topic `rex-plugin`):** Vendored `destinio/rex-types@377a6893cda7fb446d187744c5031860ca734059` (`types/rex.lua`, `types/rex.api.lua`) and the official Rex Lua API reference.
+
 ## Engineering Standards
 
 - **Pinned runtimes & lockfiles:** Use `.tool-versions` (`bun 1.4.5`, `nodejs 26.13.1`), Bun workspaces, and `bun install --frozen-lockfile`.
 - **TypeScript:** Strict mode via `@tsconfig/strictest`, `verbatimModuleSyntax`, `tsc --noEmit`, type-aware `oxlint --type-aware --deny-warnings`, and `oxfmt --check`.
 - **Tests & coverage:** Every source file under `packages/*/src` and `plugins/*/src` must have a sibling `*.test.ts(x)` file (enforced by `foundation/sibling-test`). Maintain `>= 80%` line coverage under Vitest (`@vitest/coverage-v8`).
 - **HTTP & MCP testing:** Simulate HTTP and `/mcp` interactions strictly with **Mock Service Worker (MSW)** (`packages/core/src/testing/msw.ts`). Exercise real client functions and hooks; do not stub client methods.
-- **Contracts & manifests:** Keep `plugins/herdr/mods/supersonic/` (`mod.json`, `main.js` checked against `types/gpui-kit.d.ts` and `herdr-app check`), `plugins/herdr/templates/*.md`, and `plugins/orca/orca-plugin.json` valid against `bun run validate:manifests` and `bun run typecheck`.
-- **Lua (Rex adapter):** Format with `stylua --check plugins/rex`, lint with `luacheck plugins/rex`, typecheck with `lua-language-server` using `plugins/rex/types/rex.lua`, and cover command/status/event hooks with Lua unit tests.
-- **Binaries & release mirrors:** Verify `bun build --compile` via `bun run smoke:cli`. Release tags (`v*`) publish standalone binaries and mirror thin root-manifest repositories (`herdr-supersonic`, `orca-supersonic`, `rex-supersonic`).
+- **Manifests & host contracts:** Validate migrated Herdr mods and Orca v2 manifests against real upstream contracts via `bun run validate:manifests` (`--strict` fails if any plugin is still pending migration). Never add fictional host schemas to `packages/core/src/manifests.ts`.
+- **Lua (Rex adapter):** Format with `stylua --check plugins/rex`, lint with `luacheck plugins/rex`, typecheck with `lua-language-server` using real vendored `destinio/rex-types`, and cover real `rex` API hooks with Lua unit tests.
+- **Binaries & release mirrors:** Verify `bun build --compile` via `bun run smoke:cli`. Release tags (`v*`) publish standalone binaries to GitHub Releases and mirror thin repositories (`herdr-supersonic` with topic `herdr-mod`, `orca-supersonic` with topic `orca-plugin`, `rex-supersonic` with topic `rex-plugin`). Only document release download URLs or mirror repos in public docs after they are published and verified live.

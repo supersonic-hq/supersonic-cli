@@ -1,9 +1,9 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
-  validateHerdrModManifest,
+  validateHerdrModJson,
   validateHerdrTemplate,
-  type HerdrModManifest,
+  type HerdrModJson,
   type HerdrTemplate,
 } from '@supersonic/core'
 
@@ -90,8 +90,8 @@ export const HERDR_MOD_DIR = resolve(import.meta.dirname, '../mods/supersonic')
 export const HERDR_MOD_MANIFEST_PATH = resolve(HERDR_MOD_DIR, 'mod.json')
 export const HERDR_TEMPLATES_DIR = resolve(import.meta.dirname, '../templates')
 
-export function loadBundledHerdrModManifest(): HerdrModManifest {
-  return validateHerdrModManifest(readFileSync(HERDR_MOD_MANIFEST_PATH, 'utf8'))
+export function loadBundledHerdrModManifest(): HerdrModJson {
+  return validateHerdrModJson(readFileSync(HERDR_MOD_MANIFEST_PATH, 'utf8'))
 }
 
 export function loadBundledHerdrTemplates(): HerdrTemplate[] {

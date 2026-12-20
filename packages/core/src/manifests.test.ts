@@ -1,70 +1,203 @@
-import { readdirSync, readFileSync } from 'node:fs'
-import { basename, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
-import { validateHerdrModManifest, validateHerdrTemplate, validateOrcaManifest } from './manifests'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import {
+  ORCA_CAPABILITY_KINDS,
+  ORCA_EVENT_NAMES,
+  ORCA_EXECUTION_PROFILES,
+  validateHerdrModDirectory,
+  validateHerdrModJson,
+  validateHerdrTemplate,
+  validateOrcaManifest,
+} from './manifests'
 
-describe('manifest validators', () => {
-  it('validates a real herdr-app mod.json descriptor', () => {
-    const manifest = validateHerdrModManifest(
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('vendored Orca v2 JSON schema alignment', () => {
+  it('matches enums from the vendored upstream stablyai/orca orca-plugin.v2.schema.json', () => {
+    const schemaPath = resolve(import.meta.dirname, '../schemas/orca-plugin.v2.schema.json')
+    const raw: unknown = JSON.parse(readFileSync(schemaPath, 'utf8'))
+    const schema = z
+      .object({
+        properties: z.object({
+          execution: z.object({ enum: z.array(z.string()) }),
+        }),
+        $defs: z.object({
+          Capability: z.object({
+            properties: z.object({ kind: z.object({ enum: z.array(z.string()) }) }),
+          }),
+          EventContribution: z.object({
+            properties: z.object({ on: z.object({ enum: z.array(z.string()) }) }),
+          }),
+        }),
+      })
+      .parse(raw)
+
+    expect([...ORCA_EXECUTION_PROFILES]).toEqual(schema.properties.execution.enum)
+    expect([...ORCA_CAPABILITY_KINDS]).toEqual(schema.$defs.Capability.properties.kind.enum)
+    expect([...ORCA_EVENT_NAMES]).toEqual(schema.$defs.EventContribution.properties.on.enum)
+  })
+})
+
+describe('Orca v2 manifest validator', () => {
+  it('validates a real upstream Orca v2 trusted-worker manifest', () => {
+    const manifest = validateOrcaManifest(
       JSON.stringify({
-        place: 'right',
-        size: 320,
-        title: 'Supersonic',
-        focusable: true,
-        palette: [
-          {
-            title: 'Supersonic: Open Cockpit',
-            command: 'terminal.open',
-            args: { argv: ['supersonic', 'tui'], place: 'right' },
-            group: 'Supersonic',
-          },
+        $schema:
+          'https://raw.githubusercontent.com/stablyai/orca/792687b82184aa97f2b55ad7f63d5025ff852097/docs/schemas/plugins/orca-plugin.v2.schema.json',
+        manifestVersion: 2,
+        execution: 'trusted-worker',
+        id: 'supersonic',
+        name: 'Supersonic',
+        version: '0.1.0',
+        description: 'Supersonic cockpit for Orca',
+        engines: { orca: '>=1.4.246' },
+        main: 'worker/main.mjs',
+        pluginApi: 1,
+        contributes: {
+          panels: [
+            {
+              id: 'supersonic-cockpit',
+              title: 'Supersonic',
+              entry: 'panel/index.html',
+              ui: 'html',
+            },
+          ],
+          events: [{ on: 'workspace.created' }, { on: 'agent.status.changed' }],
+        },
+        capabilities: [
+          { kind: 'workspace:read' },
+          { kind: 'agent:read' },
+          { kind: 'storage:own' },
+          { kind: 'settings:own' },
         ],
       }),
     )
 
-    expect(manifest.place).toBe('right')
-    expect(manifest.size).toBe(320)
-    expect(manifest.palette).toHaveLength(1)
+    expect(manifest.manifestVersion).toBe(2)
+    expect(manifest.execution).toBe('trusted-worker')
+    expect(manifest.id).toBe('supersonic')
+    expect(manifest.contributes?.panels).toHaveLength(1)
   })
 
-  it('validates the bundled plugins/herdr/mods/supersonic/mod.json descriptor', () => {
-    const raw = readFileSync(
-      resolve(import.meta.dirname, '../../../plugins/herdr/mods/supersonic/mod.json'),
+  it('rejects the legacy fictional Orca schema (schemaVersion, sidebar, worker, permissions)', () => {
+    expect(() =>
+      validateOrcaManifest(
+        JSON.stringify({
+          schemaVersion: 2,
+          id: 'supersonic',
+          name: 'Supersonic',
+          version: '0.1.0',
+          description: 'Fictional schema',
+          permissions: ['worktrees', 'agents'],
+          sidebar: { id: 's', title: 'S', entry: 'sidebar.html' },
+          worker: { entry: 'dist/worker.js' },
+        }),
+      ),
+    ).toThrow()
+  })
+
+  it('rejects trusted-worker manifests missing main', () => {
+    expect(() =>
+      validateOrcaManifest(
+        JSON.stringify({
+          manifestVersion: 2,
+          execution: 'trusted-worker',
+          id: 'supersonic',
+          name: 'Supersonic',
+          version: '0.1.0',
+          engines: { orca: '>=1.4.246' },
+        }),
+      ),
+    ).toThrow(/main/)
+  })
+
+  it('rejects data plugins declaring pluginApi or main', () => {
+    expect(() =>
+      validateOrcaManifest(
+        JSON.stringify({
+          manifestVersion: 2,
+          execution: 'data',
+          id: 'supersonic-theme',
+          name: 'Supersonic Theme',
+          version: '0.1.0',
+          engines: { orca: '>=1.4.246' },
+          pluginApi: 1,
+        }),
+      ),
+    ).toThrow(/pluginApi/)
+  })
+})
+
+describe('Herdr mod contract validator', () => {
+  it('validates a real herdr-app mod.json and mod directory', () => {
+    const modDir = makeTempDir('herdr-mod-')
+    writeFileSync(join(modDir, 'main.js'), 'export default function() {}\n', 'utf8')
+    writeFileSync(
+      join(modDir, 'mod.json'),
+      JSON.stringify({
+        place: 'right',
+        size: 320,
+        focusable: true,
+        palette: [
+          {
+            title: 'Supersonic Cockpit',
+            command: 'mod.open',
+            args: { name: 'supersonic' },
+            words: 'tasks agents',
+          },
+        ],
+      }),
       'utf8',
     )
-    const manifest = validateHerdrModManifest(raw)
 
-    expect(manifest.place).toBe('right')
-    expect(manifest.focusable).toBe(true)
-    expect(manifest.palette?.length).toBeGreaterThanOrEqual(4)
+    const result = validateHerdrModDirectory(modDir)
+    expect(result.hasMainJs).toBe(true)
+    expect(result.modJson?.place).toBe('right')
+    expect(result.modJson?.focusable).toBe(true)
   })
 
-  it('rejects a herdr-app mod.json with unknown fields or invalid placement', () => {
-    expect(() =>
-      validateHerdrModManifest(
-        JSON.stringify({
-          place: 'split',
-        }),
-      ),
-    ).toThrow()
+  it('rejects fictional herdr-plugin.toml inside a Herdr mod directory', () => {
+    const modDir = makeTempDir('herdr-mod-legacy-')
+    mkdirSync(modDir, { recursive: true })
+    writeFileSync(join(modDir, 'herdr-plugin.toml'), 'name = "supersonic"\n', 'utf8')
 
-    expect(() =>
-      validateHerdrModManifest(
-        JSON.stringify({
-          place: 'right',
-          min_herdr_version: '0.7.0',
-        }),
-      ),
-    ).toThrow()
+    expect(() => validateHerdrModDirectory(modDir)).toThrow(/herdr-plugin\.toml/)
   })
 
-  it('validates bundled herdr-core (hc) agent templates', () => {
+  it('rejects unknown keys in mod.json', () => {
+    expect(() => validateHerdrModJson(JSON.stringify({ place: 'right', panes: [] }))).toThrow()
+  })
+
+  it('validates the bundled plugins/herdr/mods/supersonic directory and hc templates', () => {
+    const modDir = resolve(import.meta.dirname, '../../../plugins/herdr/mods/supersonic')
+    const modResult = validateHerdrModDirectory(modDir)
+    expect(modResult.hasMainJs).toBe(true)
+    expect(modResult.modJson?.place).toBe('right')
+    expect(modResult.modJson?.title).toBe('Supersonic')
+
     const templatesDir = resolve(import.meta.dirname, '../../../plugins/herdr/templates')
     const files = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
     expect(files.length).toBeGreaterThanOrEqual(2)
-
     for (const file of files) {
-      const parsed = validateHerdrTemplate(readFileSync(resolve(templatesDir, file), 'utf8'))
+      const parsed = validateHerdrTemplate(readFileSync(join(templatesDir, file), 'utf8'))
       expect(parsed.name).toBe(basename(file, '.md'))
       expect(parsed.command.length).toBeGreaterThan(0)
       expect(parsed.body.length).toBeGreaterThan(0)
@@ -80,49 +213,6 @@ description: Bad
 command: claude
 ---
 body`),
-    ).toThrow()
-    expect(() =>
-      validateHerdrTemplate(`---
-name: ok-template
-description: Missing body
-command: claude
----
-`),
-    ).toThrow()
-  })
-
-  it('validates an Orca v2 JSON plugin manifest', () => {
-    const manifest = validateOrcaManifest(
-      JSON.stringify({
-        schemaVersion: 2,
-        id: 'supersonic',
-        name: 'Supersonic',
-        version: '0.1.0',
-        description: 'Supersonic plugin for Orca',
-        permissions: ['worktrees', 'agents'],
-        sidebar: { id: 'supersonic-sidebar', title: 'Supersonic', entry: 'sidebar.html' },
-        worker: { entry: 'dist/worker.js' },
-      }),
-    )
-
-    expect(manifest.schemaVersion).toBe(2)
-    expect(manifest.id).toBe('supersonic')
-  })
-
-  it('rejects an Orca manifest with unsupported schemaVersion', () => {
-    expect(() =>
-      validateOrcaManifest(
-        JSON.stringify({
-          schemaVersion: 1,
-          id: 'supersonic',
-          name: 'Supersonic',
-          version: '0.1.0',
-          description: 'Old schema',
-          permissions: [],
-          sidebar: { id: 's', title: 'S', entry: 's.html' },
-          worker: { entry: 'w.js' },
-        }),
-      ),
     ).toThrow()
   })
 })
