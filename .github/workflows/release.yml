@@ -84,7 +84,8 @@ jobs:
     name: Mirror thin plugin repo (${{ matrix.repo }})
     needs: publish-release
     runs-on: ubuntu-24.04
-    if: ${{ secrets.PLUGIN_MIRROR_TOKEN != '' }}
+    env:
+      MIRROR_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,9 +98,10 @@ jobs:
             repo: victor36max/rex-supersonic
     steps:
       - uses: actions/checkout@v4
+        if: env.MIRROR_TOKEN != ''
       - name: Stage thin root-manifest mirror
+        if: env.MIRROR_TOKEN != ''
         env:
-          MIRROR_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           SOURCE_DIR: ${{ matrix.source }}
           TARGET_REPO: ${{ matrix.repo }}
