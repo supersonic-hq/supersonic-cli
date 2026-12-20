@@ -1,18 +1,28 @@
 import { describe, expect, it } from 'vitest'
 import {
+  AutonomousQueueRunner,
+  GitWorktreeManager,
+  McpClient,
+  OFFICIAL_MCP_CLIENTS,
+  SEP_3415_EVENT_TYPES,
   SUPERSONIC_VERSION,
-  parseSupersonicProjectConfig,
+  loginWithApiKey,
+  renderCockpit,
+  runMcpStdioBridge,
   sendMcpRequest,
-  validateHerdrManifest,
-  validateOrcaManifest,
 } from './index'
 
-describe('@supersonic/core exports', () => {
-  it('re-exports core helpers and version', () => {
+describe('@supersonic/core entrypoint', () => {
+  it('exports all shared CLI/engine primitives', () => {
     expect(SUPERSONIC_VERSION).toBe('0.1.0')
-    expect(typeof parseSupersonicProjectConfig).toBe('function')
-    expect(typeof validateHerdrManifest).toBe('function')
-    expect(typeof validateOrcaManifest).toBe('function')
+    expect(OFFICIAL_MCP_CLIENTS).toHaveLength(5)
+    expect(SEP_3415_EVENT_TYPES).toHaveLength(5)
     expect(typeof sendMcpRequest).toBe('function')
+    expect(typeof loginWithApiKey).toBe('function')
+    expect(typeof runMcpStdioBridge).toBe('function')
+    expect(typeof renderCockpit).toBe('function')
+    expect(typeof McpClient).toBe('function')
+    expect(typeof GitWorktreeManager).toBe('function')
+    expect(typeof AutonomousQueueRunner).toBe('function')
   })
 })
