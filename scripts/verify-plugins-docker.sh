@@ -104,7 +104,7 @@ if ! command -v "${DOCKER_BIN}" >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! "${DOCKER_BIN}" "${DOCKER_ARGS[@]}" info >/dev/null 2>&1; then
+if ! "${DOCKER_BIN}" ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} info >/dev/null 2>&1; then
   echo "ERROR: Docker daemon is not reachable (check Docker Desktop / Colima or set DOCKER_CONTEXT / DOCKER_HOST)." >&2
   exit 1
 fi
@@ -124,7 +124,7 @@ if [[ "${SKIP_BUILD}" != "true" ]]; then
   BUILD_ARGS+=("${REPO_ROOT}/docker")
 
   echo "[verify-plugins-docker] Ensuring real-host image '${IMAGE_TAG}'..."
-  "${DOCKER_BIN}" "${DOCKER_ARGS[@]}" "${BUILD_ARGS[@]}"
+  "${DOCKER_BIN}" ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "${BUILD_ARGS[@]}"
 fi
 
 RAND_SUFFIX="$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
@@ -148,4 +148,4 @@ if [[ "${ALLOW_PENDING_MIGRATION}" == "true" ]]; then
 fi
 
 echo "[verify-plugins-docker] Running target '${TARGET}' in container '${CONTAINER_NAME}'..."
-"${DOCKER_BIN}" "${DOCKER_ARGS[@]}" "${RUN_ARGS[@]}" "${IMAGE_TAG}" "${CONTAINER_CMD[@]}"
+"${DOCKER_BIN}" ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "${RUN_ARGS[@]}" "${IMAGE_TAG}" "${CONTAINER_CMD[@]}"

@@ -509,6 +509,26 @@ console.log(
 JS
 }
 
+run_orca_json_check() {
+  local subcmd="$1"
+  local jq_expr="$2"
+  local target_dir="$3"
+  local output=""
+  local rc=0
+
+  echo "  Running real orca plugin ${subcmd} --json"
+  output="$(orca plugin "${subcmd}" --json "${target_dir}" 2>&1)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    printf '%s\n' "${output}" >&2
+    fail "orca plugin ${subcmd} exited with status ${rc}"
+  fi
+
+  if ! printf '%s\n' "${output}" | jq -e "${jq_expr}" >/dev/null 2>&1; then
+    printf '%s\n' "${output}" >&2
+    fail "orca plugin ${subcmd} failed assertion (${jq_expr})"
+  fi
+}
+
 verify_orca() {
   log "=== [orca] Verifying upstream JSON Schema + real orca plugin validate/check + worker ==="
   ensure_logged_in
@@ -580,9 +600,9 @@ export default async function activate(orca) {
 export async function deactivate() {}
 EOF
     validate_orca_schema_py "${schema_path}" "${valid_fixture}/orca-plugin.json"
-    orca plugin validate --json "${valid_fixture}" >/dev/null
-    orca plugin check --json "${valid_fixture}" >/dev/null
-    orca plugin inspect --json "${valid_fixture}" >/dev/null
+    run_orca_json_check "validate" '.ok == true and .result.valid == true' "${valid_fixture}"
+    run_orca_json_check "check" '.ok == true and .result.valid == true' "${valid_fixture}"
+    run_orca_json_check "inspect" '.ok == true' "${valid_fixture}"
     smoke_test_orca_worker "${valid_fixture}/worker/main.mjs"
   else
     # Real migrated plugins/orca verification
@@ -596,17 +616,9 @@ EOF
     local orca_bundle="${WORK_ROOT}/orca-bundle"
     stage_orca_bundle_without_symlinks "${orca_src}" "${orca_bundle}"
 
-    echo "  Running real orca plugin validate --json"
-    orca plugin validate --json "${orca_bundle}" | jq -e '.ok == true and .result.valid == true' >/dev/null \
-      || fail "orca plugin validate failed"
-
-    echo "  Running real orca plugin check --json"
-    orca plugin check --json "${orca_bundle}" | jq -e '.ok == true and .result.valid == true' >/dev/null \
-      || fail "orca plugin check failed"
-
-    echo "  Running real orca plugin inspect --json"
-    orca plugin inspect --json "${orca_bundle}" | jq -e '.ok == true' >/dev/null \
-      || fail "orca plugin inspect failed"
+    run_orca_json_check "validate" '.ok == true and .result.valid == true' "${orca_bundle}"
+    run_orca_json_check "check" '.ok == true and .result.valid == true' "${orca_bundle}"
+    run_orca_json_check "inspect" '.ok == true' "${orca_bundle}"
 
     local main_rel
     main_rel="$(jq -r '.main // empty' "${orca_manifest}")"
@@ -669,6 +681,31 @@ EOF
   assert_fails "orca plugin validate rejects hallucinated Orca capability" orca plugin validate --json "${bad_cap_dir}"
 
   log "[orca] PASSED"
+}
+
+run_luals_check() {
+  local workdir="$1"
+  local config_path="$2"
+  local target_dir="$3"
+  local log_dir="$4"
+
+  rm -rf "${log_dir}"
+  mkdir -p "${log_dir}"
+  (
+    cd "${workdir}"
+    lua-language-server \
+      --logpath "${log_dir}" \
+      --configpath "${config_path}" \
+      --check "${target_dir}" \
+      --checklevel=Warning
+  )
+
+  local check_json="${log_dir}/check.json"
+  if [[ -f "${check_json}" ]] && ! jq -e 'length == 0' "${check_json}" >/dev/null 2>&1; then
+    echo "  lua-language-server reported diagnostics in ${check_json}:" >&2
+    cat "${check_json}" >&2
+    return 1
+  fi
 }
 
 verify_rex() {
@@ -777,15 +814,25 @@ EOF
   (
     cd "${WORK_ROOT}/repo"
     luacheck --config plugins/rex/.luacheckrc plugins/rex
-    lua-language-server \
-      --logpath "${WORK_ROOT}/luals-log" \
-      --configpath plugins/rex/.luarc.json \
-      --check plugins/rex \
-      --checklevel=Warning
+  )
+  run_luals_check "${WORK_ROOT}/repo" "plugins/rex/.luarc.json" "plugins/rex" "${WORK_ROOT}/luals-log" \
+    || fail "lua-language-server --check reported diagnostics for plugins/rex"
+  (
+    cd "${WORK_ROOT}/repo"
     lua5.4 plugins/rex/tests/supersonic_test.lua
   )
 
-  # Negative tests: prove hallucinated Rex API calls & Lua syntax errors fail non-zero
+  # Negative tests: prove hallucinated Rex API calls, Lua syntax errors, and LuaLS diagnostics fail non-zero
+  local bad_luals_dir="${WORK_ROOT}/rex-bad-luals"
+  mkdir -p "${bad_luals_dir}"
+  cp "${WORK_ROOT}/repo/plugins/rex/.luarc.json" "${bad_luals_dir}/.luarc.json"
+  cat > "${bad_luals_dir}/bad_diag.lua" <<'EOF'
+-- Intentional undefined global diagnostic for LuaLS negative test
+local _ = undefined_supersonic_global + 1
+EOF
+  assert_fails "lua-language-server check fails non-zero on LuaLS diagnostic" \
+    run_luals_check "${bad_luals_dir}" "${bad_luals_dir}/.luarc.json" "${bad_luals_dir}" "${WORK_ROOT}/luals-log-bad"
+
   local bad_api_lua="${WORK_ROOT}/rex-bad-api.lua"
   cat > "${bad_api_lua}" <<'EOF'
 -- Hallucinated pre-remediation Rex API must fail under real rex do

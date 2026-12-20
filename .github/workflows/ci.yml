@@ -102,4 +102,4 @@ jobs:
       - name: Run real-host verification (CLI, Herdr, Orca, Rex)
         env:
           SUPERSONIC_VERIFY_IMAGE: supersonic-plugins-verify:ci
-        run: ./scripts/verify-plugins-docker.sh all --skip-build --allow-pending-migration
+        run: ./scripts/verify-plugins-docker.sh all --skip-build
