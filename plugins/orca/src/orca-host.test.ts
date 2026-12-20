@@ -4,6 +4,11 @@ import {
   OrcaWorktreeProvider,
   branchNameForTask,
   extractTaskKeyFromBranch,
+  isRemoteOrcaHost,
+  isRemotePathUri,
+  isRemoteWorktree,
+  normalizeOrcaPath,
+  orcaPathsEqual,
   type OrcaCreateWorktreeInput,
   type OrcaWorktreeInfo,
   type OrcaWorktreesApi,
@@ -144,5 +149,99 @@ describe('OrcaWorktreeProvider', () => {
       removed: false,
       reason: 'missing',
     })
+  })
+
+  it('detects remote SSH hosts and preserves remote POSIX paths verbatim across OSes', async () => {
+    expect(isRemotePathUri('ssh://dev@linux-box/srv/repo')).toBe(true)
+    expect(isRemotePathUri('/srv/repo')).toBe(false)
+
+    expect(
+      isRemoteOrcaHost({ workspaceRoot: '/srv/repo', remote: { kind: 'ssh', host: 'devbox' } }),
+    ).toBe(true)
+    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', sshHost: 'devbox' })).toBe(true)
+    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', host: 'devbox' })).toBe(true)
+    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo', host: 'local' }, 'darwin')).toBe(false)
+    expect(isRemoteOrcaHost({ workspaceRoot: '/srv/repo' }, 'win32')).toBe(true)
+    expect(isRemoteWorktree({ path: '/srv/repo/.orca/worktrees/eng-160', sshHost: 'devbox' })).toBe(
+      true,
+    )
+
+    expect(normalizeOrcaPath('/srv/repos/app/', { remote: true, platform: 'win32' })).toBe(
+      '/srv/repos/app',
+    )
+    expect(normalizeOrcaPath('ssh://dev@box/srv/repos/app/', { platform: 'win32' })).toBe(
+      'ssh://dev@box/srv/repos/app',
+    )
+    expect(
+      orcaPathsEqual(
+        '/srv/repos/app/.orca/worktrees/eng-160/',
+        '/srv/repos/app/.orca/worktrees/eng-160',
+        { remote: true, platform: 'win32' },
+      ),
+    ).toBe(true)
+
+    const listedRoots: Array<string | undefined> = []
+    const createdInputs: OrcaCreateWorktreeInput[] = []
+    const checkedCleanPaths: string[] = []
+    const removedPaths: string[] = []
+    const remoteItems = new Map<string, OrcaWorktreeInfo>()
+
+    const remoteApi: OrcaWorktreesApi = {
+      list: async (repoRoot) => {
+        listedRoots.push(repoRoot)
+        return [...remoteItems.values()]
+      },
+      create: async (input) => {
+        createdInputs.push(input)
+        const wt: OrcaWorktreeInfo = {
+          id: `remote-${input.taskKey.toLowerCase()}`,
+          path: `${input.repoRoot}/.orca/worktrees/${input.taskKey.toLowerCase()}`,
+          branch: input.branch,
+          repoRoot: input.repoRoot,
+          taskKey: input.taskKey,
+          remote: { kind: 'ssh', host: 'linux-dev' },
+        }
+        remoteItems.set(wt.path, wt)
+        return wt
+      },
+      isClean: async (worktreePath) => {
+        checkedCleanPaths.push(worktreePath)
+        return true
+      },
+      remove: async (worktreePath) => {
+        removedPaths.push(worktreePath)
+        return remoteItems.delete(worktreePath)
+      },
+    }
+
+    // Simulate Windows Orca desktop connected to a Linux SSH host
+    const provider = new OrcaWorktreeProvider(remoteApi, { remote: true, platform: 'win32' })
+
+    const inPlace = await provider.ensureWorktree({
+      repoRoot: '/srv/repos/supersonic/',
+      taskKey: 'ENG-160',
+      inPlace: true,
+    })
+    expect(inPlace.path).toBe('/srv/repos/supersonic')
+
+    const created = await provider.ensureWorktree({
+      repoRoot: '/srv/repos/supersonic',
+      taskKey: 'ENG-160',
+    })
+    expect(created.path).toBe('/srv/repos/supersonic/.orca/worktrees/eng-160')
+    expect(listedRoots[0]).toBe('/srv/repos/supersonic')
+    expect(createdInputs[0]?.repoRoot).toBe('/srv/repos/supersonic')
+
+    const clean = await provider.isClean('/srv/repos/supersonic/.orca/worktrees/eng-160')
+    expect(clean).toBe(true)
+    expect(checkedCleanPaths[0]).toBe('/srv/repos/supersonic/.orca/worktrees/eng-160')
+
+    const removal = await provider.removeWorktree(
+      '/srv/repos/supersonic/.orca/worktrees/eng-160/',
+      { repoRoot: '/srv/repos/supersonic/' },
+    )
+    expect(removal).toEqual({ removed: true })
+    expect(removedPaths).toEqual(['/srv/repos/supersonic/.orca/worktrees/eng-160'])
+    expect(listedRoots[1]).toBe('/srv/repos/supersonic')
   })
 })

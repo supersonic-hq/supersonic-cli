@@ -15,7 +15,10 @@ import type {
   OrcaEventsApi,
   OrcaHostApi,
   OrcaLaunchAgentInput,
+  OrcaMcpApi,
   OrcaNotificationInput,
+  OrcaRemoteInfo,
+  OrcaWorkspaceApi,
   OrcaWorktreeEvent,
   OrcaWorktreeInfo,
 } from './orca-host'
@@ -85,7 +88,23 @@ interface FakeHostHarness {
   latestSnapshot: () => SidebarState | undefined
 }
 
-function createFakeOrcaHost(workspaceRoot = '/tmp/orca-workspace'): FakeHostHarness {
+interface FakeHostOptions {
+  readonly workspaceRoot?: string
+  readonly remote?: boolean | OrcaRemoteInfo
+  readonly sshHost?: string
+  readonly workspace?: OrcaWorkspaceApi
+  readonly mcp?: OrcaMcpApi
+}
+
+function createFakeOrcaHost(
+  workspaceRootOrOptions: string | FakeHostOptions = '/tmp/orca-workspace',
+): FakeHostHarness {
+  const opts: FakeHostOptions =
+    typeof workspaceRootOrOptions === 'string'
+      ? { workspaceRoot: workspaceRootOrOptions }
+      : workspaceRootOrOptions
+  const workspaceRoot = opts.workspaceRoot ?? '/tmp/orca-workspace'
+  const isRemote = Boolean(opts.remote || opts.sshHost || opts.workspace?.remote)
   const postedMessages: WorkerToSidebarMessage[] = []
   const openedUrls: string[] = []
   const launchedAgents: OrcaLaunchAgentInput[] = []
@@ -110,6 +129,10 @@ function createFakeOrcaHost(workspaceRoot = '/tmp/orca-workspace'): FakeHostHarn
 
   const host: OrcaHostApi = {
     workspaceRoot,
+    ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+    ...(opts.sshHost !== undefined ? { sshHost: opts.sshHost } : {}),
+    ...(opts.workspace !== undefined ? { workspace: opts.workspace } : {}),
+    ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
     api: {
       send: (message) => {
         const parsed = parseWorkerMessage(message)
@@ -127,13 +150,18 @@ function createFakeOrcaHost(workspaceRoot = '/tmp/orca-workspace'): FakeHostHarn
     worktrees: {
       list: async () => [...worktrees.values()],
       create: async (input) => {
+        const path = isRemote
+          ? `${input.repoRoot}/.orca/worktrees/${input.taskKey.toLowerCase()}`
+          : resolve(input.repoRoot, '.orca/worktrees', input.taskKey.toLowerCase())
         const created: OrcaWorktreeInfo = {
           id: `wt-${input.taskKey.toLowerCase()}`,
-          path: resolve(input.repoRoot, '.orca/worktrees', input.taskKey.toLowerCase()),
+          path,
           branch: input.branch,
           repoRoot: input.repoRoot,
           taskKey: input.taskKey,
           dirty: false,
+          ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+          ...(opts.sshHost !== undefined ? { sshHost: opts.sshHost } : {}),
         }
         worktrees.set(created.path, created)
         return created
@@ -473,5 +501,241 @@ describe('OrcaSupersonicWorker', () => {
 
     await workerWithStream.stop()
     await worker.stop()
+  })
+
+  it('resolves remote SSH .supersonic.json via host API, launches via Streamable HTTP without local stdio, and keeps local openExternal for human gates', async () => {
+    const readPaths: string[] = []
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = body.params?.['name']
+          if (name === 'open_board') {
+            return { structuredContent: baseSnapshot }
+          }
+          if (name === 'claim_task') {
+            return {
+              structuredContent: {
+                lease_id: 'lease-ssh',
+                run_id: readArgString(body.params, 'run_id'),
+                task: baseSnapshot.tasks[0],
+              },
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const harness = createFakeOrcaHost({
+      workspaceRoot: '/srv/remote/supersonic',
+      remote: { kind: 'ssh', host: 'linux-dev.internal', user: 'dev' },
+      workspace: {
+        root: '/srv/remote/supersonic',
+        remote: { kind: 'ssh', host: 'linux-dev.internal' },
+        readFile: async (path) => {
+          readPaths.push(path)
+          if (path === '/srv/remote/supersonic/.supersonic.json') {
+            return JSON.stringify({
+              project_id: PROJECT_ID,
+              board_id: BOARD_ID,
+              worktree_bootstrap: 'bun install --frozen-lockfile',
+            })
+          }
+          return null
+        },
+      },
+      mcp: {
+        resolveRemoteAuth: async () => ({
+          mode: 'streamable-http',
+          endpoint: DEFAULT_MCP_ENDPOINT,
+          hasHostAuth: true,
+        }),
+      },
+    })
+
+    const worker = await startOrcaWorker(harness.host, {
+      token: 'sup_desktop_worker_token',
+      supersonicBin: '/Users/local/bin/supersonic',
+      platform: 'win32',
+      startEventLoop: false,
+    })
+
+    expect(readPaths).toEqual(['/srv/remote/supersonic/.supersonic.json'])
+    expect(worker.getState().projectId).toBe(PROJECT_ID)
+    expect(worker.getState().boardId).toBe(BOARD_ID)
+
+    // Human-gated task still opens in local desktop browser via openExternal
+    await worker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-140' },
+    })
+    expect(harness.launchedAgents).toHaveLength(0)
+    expect(harness.openedUrls).toHaveLength(1)
+    expect(harness.openedUrls[0]).toContain('/tasks/task-140')
+
+    // Launch Claude Code on remote SSH worktree: prefers Streamable HTTP, no local stdio binary
+    await worker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-135', agent: 'claude-code' },
+    })
+    expect(harness.launchedAgents).toHaveLength(1)
+    const claudeLaunch = harness.launchedAgents[0]!
+    expect(claudeLaunch.remote).toBe(true)
+    expect(claudeLaunch.cwd).toBe('/srv/remote/supersonic/.orca/worktrees/eng-135')
+    expect(claudeLaunch.worktreePath).toBe('/srv/remote/supersonic/.orca/worktrees/eng-135')
+    expect(claudeLaunch.mcpServer).toEqual({
+      name: 'supersonic',
+      transport: 'streamable-http',
+      url: DEFAULT_MCP_ENDPOINT,
+      authSource: 'host-mcp-manager',
+    })
+    expect(claudeLaunch.args.join(' ')).toContain('"type":"http"')
+    expect(claudeLaunch.args.join(' ')).toContain(DEFAULT_MCP_ENDPOINT)
+    expect(claudeLaunch.args.join(' ')).not.toContain('/Users/local/bin/supersonic')
+    expect(claudeLaunch.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
+    expect(claudeLaunch.env['SUPERSONIC_MCP_TRANSPORT']).toBe('streamable-http')
+    expect(claudeLaunch.env['SUPERSONIC_MCP_ENDPOINT']).toBe(DEFAULT_MCP_ENDPOINT)
+
+    // Also verify Codex and OpenCode remote Streamable HTTP adaptation
+    await worker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-135', agent: 'codex' },
+    })
+    const codexLaunch = harness.launchedAgents[1]!
+    expect(codexLaunch.args).toContain(`mcp_servers.supersonic.url="${DEFAULT_MCP_ENDPOINT}"`)
+    expect(codexLaunch.args.join(' ')).not.toContain('mcp_servers.supersonic.command')
+
+    await worker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-135', agent: 'opencode' },
+    })
+    const opencodeLaunch = harness.launchedAgents[2]!
+    expect(opencodeLaunch.env['OPENCODE_CONFIG_CONTENT']).toContain('"type":"remote"')
+    expect(opencodeLaunch.env['OPENCODE_CONFIG_CONTENT']).toContain(DEFAULT_MCP_ENDPOINT)
+
+    // Focus preserves remote POSIX worktree path verbatim
+    await worker.handleSidebarMessage({
+      type: 'worktree:focus',
+      payload: { worktreePath: '/srv/remote/supersonic/.orca/worktrees/eng-135' },
+    })
+    expect(harness.focusedWorktrees).toEqual([
+      { path: '/srv/remote/supersonic/.orca/worktrees/eng-135' },
+    ])
+
+    await worker.stop()
+  })
+
+  it('supports remote-installed supersonic CLI and surfaces actionable status when remote SSH auth or .supersonic.json is missing', async () => {
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = body.params?.['name']
+          if (name === 'open_board') {
+            return { structuredContent: baseSnapshot }
+          }
+          if (name === 'claim_task') {
+            return {
+              structuredContent: {
+                lease_id: 'lease-remote-cli',
+                run_id: readArgString(body.params, 'run_id'),
+                task: baseSnapshot.tasks[0],
+              },
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    // Missing remote .supersonic.json surfaces clear error without falling back to local fs
+    const missingConfigHarness = createFakeOrcaHost({
+      workspaceRoot: '/srv/remote/no-config',
+      sshHost: 'devbox',
+      workspace: {
+        readFile: async () => null,
+      },
+    })
+    const failedWorker = await startOrcaWorker(missingConfigHarness.host, {
+      token: 'sup_test_token',
+      startEventLoop: false,
+    })
+    expect(failedWorker.getState().connectionMode).toBe('error')
+    expect(failedWorker.getState().errorMessage).toContain('.supersonic.json')
+    expect(failedWorker.getState().errorMessage).toContain('/srv/remote/no-config')
+    await failedWorker.stop()
+
+    // Remote-installed supersonic CLI mode uses remote binary, not local desktop binary
+    const remoteCliHarness = createFakeOrcaHost({
+      workspaceRoot: '/srv/remote/app',
+      sshHost: 'devbox',
+      mcp: {
+        resolveRemoteAuth: async () => ({
+          mode: 'remote-cli',
+          remoteSupersonicBin: '/usr/local/bin/supersonic',
+        }),
+      },
+    })
+    const remoteCliWorker = await startOrcaWorker(remoteCliHarness.host, {
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+      token: 'sup_test_token',
+      supersonicBin: '/Users/local/bin/supersonic',
+      startEventLoop: false,
+    })
+    await remoteCliWorker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-135', agent: 'claude-code' },
+    })
+    expect(remoteCliHarness.launchedAgents).toHaveLength(1)
+    const cliLaunch = remoteCliHarness.launchedAgents[0]!
+    expect(cliLaunch.remote).toBe(true)
+    expect(cliLaunch.mcpServer).toMatchObject({
+      name: 'supersonic',
+      transport: 'stdio',
+      command: '/usr/local/bin/supersonic',
+      authSource: 'remote-cli',
+    })
+    expect(cliLaunch.args.join(' ')).toContain('/usr/local/bin/supersonic')
+    expect(cliLaunch.args.join(' ')).not.toContain('/Users/local/bin/supersonic')
+    await remoteCliWorker.stop()
+
+    // Missing remote auth surfaces actionable alert + action:result without launching
+    const missingAuthHarness = createFakeOrcaHost({
+      workspaceRoot: '/srv/remote/app',
+      sshHost: 'devbox',
+      mcp: {
+        resolveRemoteAuth: async () => ({
+          mode: 'missing',
+          detail: 'No encrypted keychain entry for gosupersonic.sh',
+        }),
+      },
+    })
+    const missingAuthWorker = await startOrcaWorker(missingAuthHarness.host, {
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+      token: 'sup_test_token',
+      startEventLoop: false,
+    })
+    await missingAuthWorker.handleSidebarMessage({
+      type: 'task:launch',
+      payload: { taskId: 'task-135', agent: 'claude-code' },
+    })
+    expect(missingAuthHarness.launchedAgents).toHaveLength(0)
+    const actionResults = missingAuthHarness.postedMessages.filter(
+      (msg) => msg.type === 'action:result',
+    )
+    const lastResult = actionResults[actionResults.length - 1]
+    expect(lastResult?.type === 'action:result' ? lastResult.payload.ok : true).toBe(false)
+    expect(lastResult?.type === 'action:result' ? lastResult.payload.message : '').toContain(
+      'Remote SSH MCP auth is missing',
+    )
+    expect(lastResult?.type === 'action:result' ? lastResult.payload.message : '').toContain(
+      'No encrypted keychain entry for gosupersonic.sh',
+    )
+    expect(missingAuthWorker.getState().alerts).toHaveLength(1)
+    expect(missingAuthWorker.getState().alerts[0]?.severity).toBe('warning')
+    expect(missingAuthHarness.notifications).toHaveLength(1)
+    await missingAuthWorker.stop()
   })
 })

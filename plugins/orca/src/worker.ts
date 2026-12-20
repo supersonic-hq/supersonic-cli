@@ -1,14 +1,20 @@
 import { randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
   McpClient,
+  PROJECT_CONFIG_FILENAME,
+  SupersonicProjectConfigSchema,
   isHumanGatedTask,
+  isPosixAbsolutePath,
+  joinRemotePosixPath,
   launchTaskFromCockpit,
   loadCredential,
   loadUserConfig,
   mcpEndpointForServer,
   normalizeServerUrl,
+  parseSupersonicProjectConfig,
   resolveProjectContext,
   subscribeSep3415Events,
   taskDeepLinkUrl,
@@ -19,14 +25,19 @@ import {
   type CustomAgentTemplate,
   type RoleRunnerConfig,
   type SpawnedAgentHandle,
+  type SupersonicProjectConfig,
   type WorkspaceEvent,
 } from '@supersonic/core'
 import {
   OrcaWorktreeProvider,
   extractTaskKeyFromBranch,
+  isRemoteOrcaHost,
+  isRemoteWorktree,
   type OrcaAgentStatusEvent,
   type OrcaEventUnsubscribe,
   type OrcaHostApi,
+  type OrcaLaunchAgentInput,
+  type OrcaRemoteMcpMode,
   type OrcaWorktreeEvent,
   type OrcaWorktreeInfo,
 } from './orca-host'
@@ -55,15 +66,179 @@ export interface OrcaWorkerOptions {
   readonly configDir?: string
   readonly homeDir?: string
   readonly supersonicBin?: string
+  readonly remoteMcpMode?: OrcaRemoteMcpMode
+  readonly remoteSupersonicBin?: string
+  readonly platform?: NodeJS.Platform
   readonly fallbackPollMs?: number
   readonly maxFallbackPolls?: number
   readonly now?: () => Date
   readonly startEventLoop?: boolean
 }
 
+function stripLocalMcpArgs(args: readonly string[]): string[] {
+  const cleaned: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    const next = args[i + 1]
+    if (arg === '--mcp-config' && next !== undefined) {
+      i += 1
+      continue
+    }
+    if (arg === '-c' && next !== undefined && next.startsWith('mcp_servers.supersonic.')) {
+      i += 1
+      continue
+    }
+    cleaned.push(arg)
+  }
+  return cleaned
+}
+
+function adaptLaunchSpecForRemoteHttp(
+  spec: AgentLaunchSpec,
+  endpoint: string,
+  headers?: Record<string, string>,
+): { args: string[]; env: Record<string, string> } {
+  const cleanedArgs = stripLocalMcpArgs(spec.args)
+  const env: Record<string, string> = { ...spec.env }
+  delete env['SUPERSONIC_MCP_BRIDGE_COMMAND']
+  delete env['OPENCODE_CONFIG_CONTENT']
+  env['SUPERSONIC_MCP_ENDPOINT'] = endpoint
+  env['SUPERSONIC_MCP_TRANSPORT'] = 'streamable-http'
+
+  const httpConfigJson = JSON.stringify({
+    mcpServers: {
+      supersonic: {
+        type: 'http',
+        url: endpoint,
+        ...(headers ? { headers } : {}),
+      },
+    },
+  })
+
+  switch (spec.agent) {
+    case 'claude-code':
+    case 'antigravity':
+    case 'pi':
+      return {
+        args: ['--mcp-config', httpConfigJson, ...cleanedArgs],
+        env,
+      }
+    case 'codex': {
+      const codexFlag = ['-c', `mcp_servers.supersonic.url="${endpoint}"`]
+      if (cleanedArgs[0] === 'exec') {
+        return {
+          args: ['exec', ...codexFlag, ...cleanedArgs.slice(1)],
+          env,
+        }
+      }
+      return {
+        args: [...codexFlag, ...cleanedArgs],
+        env,
+      }
+    }
+    case 'opencode':
+      return {
+        args: cleanedArgs,
+        env: {
+          ...env,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            mcp: {
+              servers: {
+                supersonic: {
+                  type: 'remote',
+                  url: endpoint,
+                  ...(headers ? { headers } : {}),
+                },
+              },
+            },
+          }),
+        },
+      }
+    default:
+      return {
+        args: cleanedArgs,
+        env,
+      }
+  }
+}
+
+function adaptLaunchSpecForRemoteCli(
+  spec: AgentLaunchSpec,
+  remoteBin: string,
+  runId: string,
+): { args: string[]; env: Record<string, string> } {
+  const cleanedArgs = stripLocalMcpArgs(spec.args)
+  const bridgeCmd = `${remoteBin} mcp --run-id ${runId}`
+  const env: Record<string, string> = { ...spec.env }
+  delete env['OPENCODE_CONFIG_CONTENT']
+  env['SUPERSONIC_MCP_BRIDGE_COMMAND'] = bridgeCmd
+  env['SUPERSONIC_MCP_TRANSPORT'] = 'stdio'
+
+  const stdioConfigJson = JSON.stringify({
+    mcpServers: {
+      supersonic: {
+        command: remoteBin,
+        args: ['mcp', '--run-id', runId],
+      },
+    },
+  })
+
+  switch (spec.agent) {
+    case 'claude-code':
+    case 'antigravity':
+    case 'pi':
+      return {
+        args: ['--mcp-config', stdioConfigJson, ...cleanedArgs],
+        env,
+      }
+    case 'codex': {
+      const codexFlags = [
+        '-c',
+        `mcp_servers.supersonic.command="${remoteBin}"`,
+        '-c',
+        `mcp_servers.supersonic.args=["mcp","--run-id","${runId}"]`,
+      ]
+      if (cleanedArgs[0] === 'exec') {
+        return {
+          args: ['exec', ...codexFlags, ...cleanedArgs.slice(1)],
+          env,
+        }
+      }
+      return {
+        args: [...codexFlags, ...cleanedArgs],
+        env,
+      }
+    }
+    case 'opencode':
+      return {
+        args: cleanedArgs,
+        env: {
+          ...env,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            mcp: {
+              servers: {
+                supersonic: {
+                  type: 'local',
+                  command: [remoteBin, 'mcp', '--run-id', runId],
+                },
+              },
+            },
+          }),
+        },
+      }
+    default:
+      return {
+        args: cleanedArgs,
+        env,
+      }
+  }
+}
+
 export class OrcaSupersonicWorker {
   private readonly host: OrcaHostApi
   private readonly options: OrcaWorkerOptions
+  private readonly platform: NodeJS.Platform
+  private readonly remoteWorkspace: boolean
   private readonly worktreeProvider: OrcaWorktreeProvider
   private readonly now: () => Date
 
@@ -97,7 +272,12 @@ export class OrcaSupersonicWorker {
   constructor(host: OrcaHostApi, options: OrcaWorkerOptions = {}) {
     this.host = host
     this.options = options
-    this.worktreeProvider = new OrcaWorktreeProvider(host.worktrees)
+    this.platform = options.platform ?? process.platform
+    this.remoteWorkspace = isRemoteOrcaHost(host, this.platform)
+    this.worktreeProvider = new OrcaWorktreeProvider(host.worktrees, {
+      remote: this.remoteWorkspace,
+      platform: this.platform,
+    })
     this.now = options.now ?? (() => new Date())
   }
 
@@ -257,17 +437,11 @@ export class OrcaSupersonicWorker {
   private async resolveRuntimeConfig(): Promise<void> {
     const userConfig = loadUserConfig(this.options.configDir)
     const credential = loadCredential(this.options.configDir)
-
-    const projectContext = await resolveProjectContext({
-      cwd: this.host.workspaceRoot,
-      ...(this.options.projectId ? { projectId: this.options.projectId } : {}),
-      ...(this.options.boardId ? { boardId: this.options.boardId } : {}),
-      ...(this.options.serverUrl ? { serverUrl: this.options.serverUrl } : {}),
-    })
+    const projectConfig = await this.resolveProjectConfig()
 
     const resolvedServerUrl = normalizeServerUrl(
       this.options.serverUrl ??
-        projectContext.config.server_url ??
+        projectConfig.server_url ??
         userConfig.server_url ??
         credential?.server_url ??
         DEFAULT_SERVER_URL,
@@ -275,9 +449,8 @@ export class OrcaSupersonicWorker {
     this.serverUrl = resolvedServerUrl
     this.endpoint = this.options.endpoint ?? mcpEndpointForServer(resolvedServerUrl)
     this.token = this.options.token ?? credential?.access_token
-    this.projectId = projectContext.config.project_id
-    this.worktreeBootstrap =
-      this.options.worktreeBootstrap ?? projectContext.config.worktree_bootstrap
+    this.projectId = projectConfig.project_id
+    this.worktreeBootstrap = this.options.worktreeBootstrap ?? projectConfig.worktree_bootstrap
     this.defaultAgent = this.options.defaultAgent ?? userConfig.default_agent ?? 'claude-code'
     this.runnerRoles = this.options.runnerRoles ?? userConfig.runner.roles
     this.runnerCooldownMs = this.options.runnerCooldownMs ?? userConfig.runner.cooldown_ms
@@ -288,8 +461,8 @@ export class OrcaSupersonicWorker {
       ...(this.token ? { token: this.token } : {}),
     })
 
-    if (projectContext.config.board_id) {
-      this.boardId = projectContext.config.board_id
+    if (projectConfig.board_id) {
+      this.boardId = projectConfig.board_id
     } else {
       const boards = await this.client.listBoards(this.projectId)
       const firstBoard = boards[0]
@@ -298,6 +471,71 @@ export class OrcaSupersonicWorker {
       }
       this.boardId = firstBoard.id
     }
+  }
+
+  private async resolveProjectConfig(): Promise<SupersonicProjectConfig> {
+    if (this.options.projectId) {
+      return SupersonicProjectConfigSchema.parse({
+        project_id: this.options.projectId,
+        ...(this.options.boardId ? { board_id: this.options.boardId } : {}),
+        ...(this.options.serverUrl ? { server_url: this.options.serverUrl } : {}),
+      })
+    }
+
+    const hostConfig = await this.readProjectConfigFromHost()
+    if (hostConfig) {
+      return SupersonicProjectConfigSchema.parse({
+        ...hostConfig,
+        ...(this.options.boardId ? { board_id: this.options.boardId } : {}),
+        ...(this.options.serverUrl ? { server_url: this.options.serverUrl } : {}),
+      })
+    }
+
+    if (this.remoteWorkspace) {
+      throw new Error(
+        `No ${PROJECT_CONFIG_FILENAME} could be read from remote SSH workspace ${this.host.workspaceRoot}. ` +
+          `Add ${PROJECT_CONFIG_FILENAME} to the remote repository root or configure projectId in plugin options.`,
+      )
+    }
+
+    const projectContext = await resolveProjectContext({
+      cwd: this.host.workspaceRoot,
+      ...(this.options.boardId ? { boardId: this.options.boardId } : {}),
+      ...(this.options.serverUrl ? { serverUrl: this.options.serverUrl } : {}),
+    })
+    return projectContext.config
+  }
+
+  private async readProjectConfigFromHost(): Promise<SupersonicProjectConfig | null> {
+    const readFile =
+      this.host.workspace?.readFile?.bind(this.host.workspace) ??
+      this.host.readFile?.bind(this.host)
+    if (!readFile) {
+      return null
+    }
+
+    const workspaceRoot = this.host.workspace?.root ?? this.host.workspaceRoot
+    const fullConfigPath =
+      this.remoteWorkspace || isPosixAbsolutePath(workspaceRoot)
+        ? joinRemotePosixPath(workspaceRoot, PROJECT_CONFIG_FILENAME)
+        : resolve(workspaceRoot, PROJECT_CONFIG_FILENAME)
+    const candidates =
+      fullConfigPath === PROJECT_CONFIG_FILENAME
+        ? [PROJECT_CONFIG_FILENAME]
+        : [fullConfigPath, PROJECT_CONFIG_FILENAME]
+
+    for (const candidate of candidates) {
+      let raw: string | null | undefined
+      try {
+        raw = await readFile(candidate)
+      } catch {
+        continue
+      }
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        return parseSupersonicProjectConfig(raw)
+      }
+    }
+    return null
   }
 
   private async syncExistingWorktrees(): Promise<void> {
@@ -577,15 +815,8 @@ export class OrcaSupersonicWorker {
     return async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
       const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? fallbackTaskKey ?? 'TASK'
       const runId = spec.env['SUPERSONIC_RUN_ID'] ?? randomUUID()
-      const launched = await this.host.agents.launch({
-        command: spec.command,
-        args: spec.args,
-        cwd: spec.cwd,
-        env: spec.env,
-        worktreePath: spec.cwd,
-        taskKey,
-        runId,
-      })
+      const launchInput = await this.prepareLaunchInput(spec, taskKey, runId)
+      const launched = await this.host.agents.launch(launchInput)
 
       const existing = this.bindingsByPath.get(spec.cwd)
       this.bindingsByPath.set(spec.cwd, {
@@ -605,6 +836,150 @@ export class OrcaSupersonicWorker {
         waitForExit: launched.waitForExit ?? (async () => ({ exitCode: 0, signal: null })),
       }
     }
+  }
+
+  private async prepareLaunchInput(
+    spec: AgentLaunchSpec,
+    taskKey: string,
+    runId: string,
+  ): Promise<OrcaLaunchAgentInput> {
+    const isRemote = this.remoteWorkspace || isRemoteWorktree({ path: spec.cwd }, this.platform)
+
+    if (!isRemote) {
+      return {
+        command: spec.command,
+        args: spec.args,
+        cwd: spec.cwd,
+        env: spec.env,
+        worktreePath: spec.cwd,
+        taskKey,
+        runId,
+      }
+    }
+
+    const hostAuth = await this.host.mcp?.resolveRemoteAuth?.({
+      endpoint: this.endpoint,
+      worktreePath: spec.cwd,
+      runId,
+      taskKey,
+    })
+
+    if (hostAuth?.mode === 'streamable-http' && hostAuth.hasHostAuth !== false) {
+      const remoteEndpoint = hostAuth.endpoint ?? this.endpoint
+      const adapted = adaptLaunchSpecForRemoteHttp(spec, remoteEndpoint, hostAuth.headers)
+      return {
+        command: spec.command,
+        args: adapted.args,
+        cwd: spec.cwd,
+        env: adapted.env,
+        worktreePath: spec.cwd,
+        taskKey,
+        runId,
+        remote: true,
+        mcpServer: {
+          name: 'supersonic',
+          transport: 'streamable-http',
+          url: remoteEndpoint,
+          authSource: 'host-mcp-manager',
+          ...(hostAuth.headers ? { headers: hostAuth.headers } : {}),
+        },
+      }
+    }
+
+    if (hostAuth?.mode === 'remote-cli') {
+      const remoteBin =
+        hostAuth.remoteSupersonicBin ?? this.options.remoteSupersonicBin ?? 'supersonic'
+      const adapted = adaptLaunchSpecForRemoteCli(spec, remoteBin, runId)
+      return {
+        command: spec.command,
+        args: adapted.args,
+        cwd: spec.cwd,
+        env: adapted.env,
+        worktreePath: spec.cwd,
+        taskKey,
+        runId,
+        remote: true,
+        mcpServer: {
+          name: 'supersonic',
+          transport: 'stdio',
+          command: remoteBin,
+          args: ['mcp', '--run-id', runId],
+          authSource: 'remote-cli',
+        },
+      }
+    }
+
+    if (!hostAuth && this.options.remoteMcpMode === 'streamable-http') {
+      const adapted = adaptLaunchSpecForRemoteHttp(spec, this.endpoint)
+      return {
+        command: spec.command,
+        args: adapted.args,
+        cwd: spec.cwd,
+        env: adapted.env,
+        worktreePath: spec.cwd,
+        taskKey,
+        runId,
+        remote: true,
+        mcpServer: {
+          name: 'supersonic',
+          transport: 'streamable-http',
+          url: this.endpoint,
+          authSource: 'host-mcp-manager',
+        },
+      }
+    }
+
+    if (
+      !hostAuth &&
+      (this.options.remoteMcpMode === 'remote-cli' || Boolean(this.options.remoteSupersonicBin))
+    ) {
+      const remoteBin = this.options.remoteSupersonicBin ?? 'supersonic'
+      const adapted = adaptLaunchSpecForRemoteCli(spec, remoteBin, runId)
+      return {
+        command: spec.command,
+        args: adapted.args,
+        cwd: spec.cwd,
+        env: adapted.env,
+        worktreePath: spec.cwd,
+        taskKey,
+        runId,
+        remote: true,
+        mcpServer: {
+          name: 'supersonic',
+          transport: 'stdio',
+          command: remoteBin,
+          args: ['mcp', '--run-id', runId],
+          authSource: 'remote-cli',
+        },
+      }
+    }
+
+    const detailSuffix = hostAuth?.detail ? ` (${hostAuth.detail})` : ''
+    const message =
+      `Remote SSH MCP auth is missing for ${spec.cwd}${detailSuffix}. ` +
+      `Configure Supersonic Streamable HTTP (${this.endpoint}) in Orca's MCP manager / encrypted keychain, ` +
+      `or install the supersonic CLI on the remote SSH host and run \`supersonic login\`.`
+
+    const alert: OrcaAlert = {
+      id: randomUUID(),
+      severity: 'warning',
+      taskKey,
+      worktreePath: spec.cwd,
+      title: `${taskKey} remote SSH MCP auth missing`,
+      detail: message,
+      timestamp: this.now().toISOString(),
+    }
+    this.alerts = [alert, ...this.alerts].slice(0, 10)
+    this.pushState()
+    void Promise.resolve(
+      this.host.notify?.({
+        title: alert.title,
+        body: alert.detail,
+        severity: alert.severity,
+      }),
+    )
+
+    throw new Error(message)
   }
 
   private async runEventStream(signal: AbortSignal): Promise<void> {
