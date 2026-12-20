@@ -68,6 +68,7 @@ export {
   type HerdrCommandResult,
   type HerdrHostDriverOptions,
   type OpenCockpitOptions,
+  type RunTemplateOptions,
   type RunTerminalOptions,
 } from './driver'
 

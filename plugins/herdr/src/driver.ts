@@ -78,6 +78,8 @@ export interface RunTerminalOptions extends HerdrRemoteTarget {
   env?: Readonly<Record<string, string>>
 }
 
+export type RunTemplateOptions = Omit<RunTerminalOptions, 'env'>
+
 export interface CreateAgentTerminalOptions extends HerdrRemoteTarget {
   name?: string
   spaceId?: string
@@ -213,7 +215,7 @@ export class HerdrHostDriver {
       args.push('--session', options.session.trim())
     }
     if (options.temporary) {
-      args.push('--temporary')
+      args.push('--temp')
     }
     if (options.target?.trim()) {
       args.push(options.target.trim())
@@ -393,8 +395,13 @@ export class HerdrHostDriver {
   async runTemplate(
     template: string,
     task?: string,
-    options: RunTerminalOptions = {},
+    options: RunTemplateOptions = {},
   ): Promise<HcTerminalInfo> {
+    if ('env' in options && Reflect.get(options, 'env') !== undefined) {
+      throw new Error(
+        'runTemplate does not support options.env because wrapping argv in `env` prevents hc from resolving the template name.',
+      )
+    }
     const argv = task?.trim() ? [template, task.trim()] : [template]
     return this.runTerminal(argv, {
       keep: true,

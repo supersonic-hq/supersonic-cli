@@ -18,50 +18,46 @@ const herdrDir = resolve(root, 'plugins/herdr')
 const herdrModsDir = join(herdrDir, 'mods')
 const legacyHerdrToml = join(herdrDir, 'herdr-plugin.toml')
 
-if (existsSync(herdrModsDir)) {
-  if (existsSync(legacyHerdrToml)) {
-    throw new Error(
-      'plugins/herdr/herdr-plugin.toml must be removed once plugins/herdr/mods/ exists',
-    )
-  }
-  const modEntries = readdirSync(herdrModsDir, { withFileTypes: true }).filter((d) =>
-    d.isDirectory(),
+if (existsSync(legacyHerdrToml)) {
+  throw new Error(
+    'plugins/herdr/herdr-plugin.toml is not supported; Herdr uses plugins/herdr/mods/<name>/',
   )
-  if (modEntries.length === 0) {
-    throw new Error('plugins/herdr/mods/ contains no mod subdirectories')
-  }
-  const herdrAppProbe = spawnSync('herdr-app', ['--version'], { encoding: 'utf8' })
-  for (const entry of modEntries) {
-    const modPath = join(herdrModsDir, entry.name)
-    validateHerdrModDirectory(modPath)
-    if (herdrAppProbe.status === 0) {
-      const check = spawnSync('herdr-app', ['check', modPath], { encoding: 'utf8' })
-      if (check.status !== 0) {
-        throw new Error(`herdr-app check failed for ${modPath}:\n${check.stdout}\n${check.stderr}`)
-      }
-      validated.push(`herdr-mod:${entry.name} (herdr-app check passed)`)
-    } else {
-      validated.push(`herdr-mod:${entry.name}`)
+}
+if (!existsSync(herdrModsDir)) {
+  throw new Error('plugins/herdr/mods/ is required for the Herdr plugin')
+}
+
+const modEntries = readdirSync(herdrModsDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+if (modEntries.length === 0) {
+  throw new Error('plugins/herdr/mods/ contains no mod subdirectories')
+}
+const herdrAppProbe = spawnSync('herdr-app', ['--version'], { encoding: 'utf8' })
+for (const entry of modEntries) {
+  const modPath = join(herdrModsDir, entry.name)
+  validateHerdrModDirectory(modPath)
+  if (herdrAppProbe.status === 0) {
+    const check = spawnSync('herdr-app', ['check', modPath], { encoding: 'utf8' })
+    if (check.status !== 0) {
+      throw new Error(`herdr-app check failed for ${modPath}:\n${check.stdout}\n${check.stderr}`)
     }
+    validated.push(`herdr-mod:${entry.name} (herdr-app check passed)`)
+  } else {
+    validated.push(`herdr-mod:${entry.name}`)
   }
-  const templatesDir = join(herdrDir, 'templates')
-  if (existsSync(templatesDir)) {
-    const templateFiles = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
-    for (const file of templateFiles) {
-      const parsed = validateHerdrTemplate(readFileSync(join(templatesDir, file), 'utf8'))
-      const expectedName = basename(file, '.md')
-      if (parsed.name !== expectedName) {
-        throw new Error(
-          `Herdr template ${file} has name "${parsed.name}", expected "${expectedName}".`,
-        )
-      }
-      validated.push(`herdr-template:${parsed.name}`)
+}
+const templatesDir = join(herdrDir, 'templates')
+if (existsSync(templatesDir)) {
+  const templateFiles = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
+  for (const file of templateFiles) {
+    const parsed = validateHerdrTemplate(readFileSync(join(templatesDir, file), 'utf8'))
+    const expectedName = basename(file, '.md')
+    if (parsed.name !== expectedName) {
+      throw new Error(
+        `Herdr template ${file} has name "${parsed.name}", expected "${expectedName}".`,
+      )
     }
+    validated.push(`herdr-template:${parsed.name}`)
   }
-} else if (existsSync(legacyHerdrToml)) {
-  pending.push(
-    'herdr (ENG-164: plugins/herdr has not migrated from legacy herdr-plugin.toml to real herdr-app mods/ layout yet)',
-  )
 }
 
 // 2. Orca: real stablyai/orca orca-plugin.v2.schema.json contract (manifestVersion: 2)

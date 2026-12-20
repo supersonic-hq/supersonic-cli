@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, rmSync } from 'node:fs'
 import type { AgentLaunchSpec } from '@supersonic/core'
 import { describe, expect, it } from 'vitest'
-import { HerdrHostDriver, buildEnvArgv } from './driver'
+import { HerdrHostDriver, buildEnvArgv, type RunTemplateOptions } from './driver'
 import type { HerdrAgentStateEvent } from './protocol'
 
 const HC_INSTALLED = spawnSync('hc', ['--version'], { encoding: 'utf8' }).status === 0
@@ -179,6 +179,21 @@ describe('HerdrHostDriver (real hc + herdr-app CLI)', () => {
       temporary: true,
     })
     expect(added.name).toBe('fly')
+    expect(
+      calls.find((c) => c.bin === 'hc' && c.args[0] === 'machine' && c.args[1] === 'add'),
+    ).toEqual({
+      bin: 'hc',
+      args: [
+        'machine',
+        'add',
+        '--json',
+        '--name',
+        'fly',
+        '--via',
+        'fly ssh console -a app --pty=false -C',
+        '--temp',
+      ],
+    })
 
     const templates = await driver.listTemplates()
     expect(templates[0]?.name).toBe('supersonic-dev')
@@ -188,6 +203,25 @@ describe('HerdrHostDriver (real hc + herdr-app CLI)', () => {
       cwd: '/srv/app',
     })
     expect(runTpl.address).toBe('t12')
+    expect(calls.find((c) => c.bin === 'hc' && c.args[0] === 'run')).toEqual({
+      bin: 'hc',
+      args: [
+        'run',
+        '--bg',
+        '--json',
+        '--on',
+        'vps',
+        '--cwd',
+        '/srv/app',
+        '--keep',
+        '--outlive-parent',
+        '--label',
+        'supersonic.managed=true',
+        '--',
+        'supersonic-dev',
+        'Implement ENG-164',
+      ],
+    })
 
     const read = await driver.readTerminal('t12', { lines: 50 })
     expect(read.text).toBe('hello world')
@@ -210,6 +244,32 @@ describe('HerdrHostDriver (real hc + herdr-app CLI)', () => {
     expect(calls.some((c) => c.bin === 'herdr-app' && c.args[1] === 'agent.focus')).toBe(true)
     expect(calls.some((c) => c.bin === 'herdr-app' && c.args[1] === 'pane.focus')).toBe(true)
     expect(buildEnvArgv({}, 'echo', ['hi'])).toEqual(['echo', 'hi'])
+  })
+
+  it('rejects env option in runTemplate so hc template lookup is not broken by env wrapping', async () => {
+    const calls: Array<{ bin: string; args: readonly string[] }> = []
+    const driver = new HerdrHostDriver({
+      env: { HC_SESSION: 'default' },
+      executor: async (bin, args) => {
+        calls.push({ bin, args })
+        return {
+          stdout: JSON.stringify({ address: 't12', cwd: '/repo', state: 'live' }),
+          stderr: '',
+        }
+      },
+    })
+
+    // Compile-time check: RunTemplateOptions must not accept `env`.
+    const invalidOptions: RunTemplateOptions = {
+      machine: 'vps',
+      // @ts-expect-error env is disallowed on runTemplate options
+      env: { SUPERSONIC_ROLE: 'developer' },
+    }
+
+    await expect(
+      driver.runTemplate('supersonic-dev', 'Implement ENG-164', invalidOptions),
+    ).rejects.toThrow(/runTemplate does not support options\.env/)
+    expect(calls).toHaveLength(0)
   })
 
   it('polls hc ls --all --json for agent state changes and supports standalone-ssh fallback', async () => {
@@ -344,13 +404,16 @@ describe('HerdrHostDriver (real hc + herdr-app CLI)', () => {
         await driver.killTerminal(localTerminal.address)
         await driver.removeTerminal(localTerminal.address)
 
-        // 2. Remote hc machine (--via pointing to isolated remote hc core)
+        // 2. Remote hc machine (--via pointing to isolated remote hc core, marked --temp)
         const viaCmd = `env HC_SESSION=r${suffix} XDG_CONFIG_HOME=${remoteDir}/c XDG_STATE_HOME=${remoteDir}/s sh -c`
-        const machine = await driver.addMachine({ name: 'rbox', via: viaCmd })
+        const machine = await driver.addMachine({ name: 'rbox', via: viaCmd, temporary: true })
         expect(machine.name).toBe('rbox')
+        expect(machine.temporary).toBe(true)
 
         const machines = await driver.listMachines()
-        expect(machines.some((m) => m.name === 'rbox')).toBe(true)
+        const listedRbox = machines.find((m) => m.name === 'rbox')
+        expect(listedRbox).toBeDefined()
+        expect(listedRbox?.temporary).toBe(true)
 
         const remoteExec = await driver.execOnMachine(['echo', 'remote-hc-ok'], {
           machine: 'rbox',
