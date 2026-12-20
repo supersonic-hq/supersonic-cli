@@ -14,7 +14,7 @@
     "format:check": "oxfmt --check .",
     "lint": "oxlint --type-aware --deny-warnings . && bun run validate:manifests",
     "test:lint": "node tools/test-lint.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p plugins/herdr/tsconfig.mod.json --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "validate:manifests": "bun run tools/validate-manifests.ts",

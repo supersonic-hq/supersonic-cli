@@ -1,125 +1,118 @@
 import { describe, expect, it } from 'vitest'
 import {
-  HerdrAgentStateEventSchema,
-  HerdrPaneInfoSchema,
-  HerdrSessionStateSchema,
-  hasHerdrHostRuntime,
+  HERDR_AGENT_STATES,
+  HERDR_PLACES,
+  hasHerdrCoreRuntime,
   hasRemoteTarget,
   isPlainSshFallback,
+  normalizeHcTerminal,
   normalizeHerdrAgentState,
   resolveHerdrEnvironment,
   resolveHerdrRemoteTarget,
   resolveHerdrRuntimeMode,
+  splitTerminalAddress,
+  stripMachinePrefix,
 } from './protocol'
 
 describe('Herdr protocol schemas and environment resolution', () => {
-  it('resolves HERDR_* environment variables and omits blank values', () => {
-    const resolved = resolveHerdrEnvironment({
-      HERDR_BIN_PATH: ' /usr/local/bin/herdr ',
-      HERDR_SOCKET_PATH: '/tmp/herdr.sock',
-      HERDR_SESSION_ID: 'sess-1',
-      HERDR_PANE_ID: '   ',
+  it('resolves real hc and herdr-app environment variables and runtime modes', () => {
+    const hcEnv = resolveHerdrEnvironment({
+      HOME: '/Users/alice',
+      HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock',
+      HC_TERMINAL_ID: 't7',
+      HERDR_APP_HOME: '/Users/alice/.config/herdr-app',
     })
+    expect(hcEnv.hcTerminalSocket).toBe('/Users/alice/.local/state/herdr-core/default/default.sock')
+    expect(hcEnv.hcTerminalId).toBe('t7')
+    expect(hcEnv.herdrAppSocket).toBe('/Users/alice/.config/herdr-app/herdr-app.sock')
+    expect(hasHerdrCoreRuntime(hcEnv)).toBe(true)
+    expect(isPlainSshFallback(hcEnv)).toBe(false)
+    expect(resolveHerdrRuntimeMode(hcEnv)).toBe('hc')
 
-    expect(resolved).toEqual({
-      binPath: '/usr/local/bin/herdr',
-      socketPath: '/tmp/herdr.sock',
-      sessionId: 'sess-1',
+    const sshOnly = resolveHerdrEnvironment({
+      HOME: '/home/dev',
+      SSH_CONNECTION: '10.0.0.1 55555 10.0.0.2 22',
     })
-  })
+    expect(hasHerdrCoreRuntime(sshOnly)).toBe(false)
+    expect(isPlainSshFallback(sshOnly)).toBe(true)
+    expect(resolveHerdrRuntimeMode(sshOnly)).toBe('standalone-ssh')
 
-  it('normalizes valid Herdr agent states and rejects unknown ones', () => {
-    expect(normalizeHerdrAgentState('WORKING')).toBe('working')
-    expect(normalizeHerdrAgentState(' blocked ')).toBe('blocked')
-    expect(normalizeHerdrAgentState('idle')).toBe('idle')
-    expect(normalizeHerdrAgentState('Done')).toBe('done')
-    expect(() => normalizeHerdrAgentState('paused')).toThrow(/Unsupported Herdr agent state/)
-  })
-
-  it('validates pane info, state events, and persisted session state', () => {
-    const pane = HerdrPaneInfoSchema.parse({
-      paneId: 'pane-1',
-      title: 'ENG-134',
-      cwd: '/tmp/repo/.supersonic/worktrees/ENG-134',
-      state: 'working',
-      placement: 'split',
-      runId: 'run-123',
-      taskId: 't-134',
-      taskKey: 'ENG-134',
-    })
-    expect(pane.runId).toBe('run-123')
-
-    const event = HerdrAgentStateEventSchema.parse({
-      type: 'agent.state',
-      paneId: 'pane-1',
-      state: 'blocked',
-      runId: 'run-123',
-      reason: 'Awaiting user input',
-      occurredAt: '2026-12-20T08:15:00.000Z',
-    })
-    expect(event.state).toBe('blocked')
-
-    const session = HerdrSessionStateSchema.parse({
-      runnerEnabled: true,
-      bindings: [
-        {
-          paneId: 'pane-1',
-          taskId: 't-134',
-          taskKey: 'ENG-134',
-          role: 'developer',
-          runId: 'run-123',
-          worktreePath: '/tmp/repo/.supersonic/worktrees/ENG-134',
-          agent: 'claude-code',
-          state: 'working',
-          createdAt: '2026-12-20T08:10:00.000Z',
-          updatedAt: '2026-12-20T08:15:00.000Z',
-        },
-      ],
-      updatedAt: '2026-12-20T08:15:00.000Z',
-    })
-    expect(session.bindings).toHaveLength(1)
-  })
-
-  it('resolves remote machine, host, via, and SSH fallback modes', () => {
-    const remoteSocket = resolveHerdrEnvironment({
-      HERDR_SOCKET_PATH: '/tmp/herdr.sock',
-      HERDR_MACHINE: 'dev-box',
-      HERDR_REMOTE_HOST: 'ubuntu@dev-box.internal',
-      HERDR_VIA: 'ssh://bastion',
-    })
-    expect(remoteSocket).toEqual({
-      socketPath: '/tmp/herdr.sock',
-      machine: 'dev-box',
-      remoteHost: 'ubuntu@dev-box.internal',
-      via: 'ssh://bastion',
-    })
-    expect(hasHerdrHostRuntime(remoteSocket)).toBe(true)
-    expect(isPlainSshFallback(remoteSocket)).toBe(false)
-    expect(resolveHerdrRuntimeMode(remoteSocket)).toBe('socket')
-    expect(hasRemoteTarget(resolveHerdrRemoteTarget(remoteSocket))).toBe(true)
-    expect(resolveHerdrRemoteTarget(remoteSocket, { machine: 'override-box' })).toEqual({
-      machine: 'override-box',
-      remoteHost: 'ubuntu@dev-box.internal',
-      via: 'ssh://bastion',
-    })
-
-    const remoteAlias = resolveHerdrEnvironment({
-      HERDR_BIN_PATH: '/usr/local/bin/herdr',
-      HERDR_REMOTE: 'gpu-1',
-    })
-    expect(remoteAlias.remoteHost).toBe('gpu-1')
-    expect(resolveHerdrRuntimeMode(remoteAlias)).toBe('cli')
-
-    const plainSsh = resolveHerdrEnvironment({
-      SSH_CONNECTION: '10.0.0.1 54321 10.0.0.2 22',
-    })
-    expect(plainSsh).toEqual({ ssh: true })
-    expect(hasHerdrHostRuntime(plainSsh)).toBe(false)
-    expect(isPlainSshFallback(plainSsh)).toBe(true)
-    expect(resolveHerdrRuntimeMode(plainSsh)).toBe('standalone-ssh')
-    expect(hasRemoteTarget(resolveHerdrRemoteTarget(plainSsh))).toBe(false)
-
-    const unavailable = resolveHerdrEnvironment({})
+    const unavailable = resolveHerdrEnvironment({ HOME: '/home/dev' })
     expect(resolveHerdrRuntimeMode(unavailable)).toBe('unavailable')
+  })
+
+  it('resolves remote hc machine targeting and address prefixes', () => {
+    const env = resolveHerdrEnvironment({ HOME: '/Users/alice' })
+    expect(hasRemoteTarget(resolveHerdrRemoteTarget(env))).toBe(false)
+    expect(resolveHerdrRemoteTarget(env, { machine: 'vps' })).toEqual({ machine: 'vps' })
+    expect(hasRemoteTarget({ machine: 'vps' })).toBe(true)
+
+    expect(splitTerminalAddress('t7')).toEqual({ localId: 't7' })
+    expect(splitTerminalAddress('vps/t12')).toEqual({ machine: 'vps', localId: 't12' })
+    expect(stripMachinePrefix('vps/sp-1')).toBe('sp-1')
+    expect(stripMachinePrefix('sp-1')).toBe('sp-1')
+  })
+
+  it('normalizes both hc ls compact terminals and hc get full terminals', () => {
+    const fromLs = normalizeHcTerminal({
+      address: 'vps/t4',
+      agent: 'claude',
+      cwd: '/srv/repo',
+      state: 'live',
+      status: 'blocked',
+      turn: 3,
+      where: 'repo / 1',
+    })
+    expect(fromLs.machine).toBe('vps')
+    expect(fromLs.localId).toBe('t4')
+    expect(fromLs.status).toBe('blocked')
+    expect(fromLs.reportedStatus).toBe('blocked')
+
+    const fromGet = normalizeHcTerminal({
+      address: 't9',
+      cwd: '/Users/alice/repo',
+      state: 'live',
+      status: { state: 'working', app: 'claude-code', msg: 'Running tests' },
+      labels: {
+        'supersonic.managed': 'true',
+        'supersonic.run_id': 'run-123',
+        'supersonic.task_id': 'task-1',
+        'supersonic.task_key': 'ENG-164',
+        'supersonic.role': 'developer',
+      },
+      status_ms: 1797779092220,
+    })
+    expect(fromGet.status).toBe('working')
+    expect(fromGet.statusApp).toBe('claude-code')
+    expect(fromGet.statusMessage).toBe('Running tests')
+    expect(fromGet.runId).toBe('run-123')
+    expect(fromGet.taskKey).toBe('ENG-164')
+    expect(fromGet.role).toBe('developer')
+
+    const finishedOk = normalizeHcTerminal({
+      address: 't10',
+      cwd: '/tmp',
+      state: 'finished',
+      exit_code: 0,
+      signal: null,
+    })
+    expect(finishedOk.status).toBe('done')
+
+    const finishedFailed = normalizeHcTerminal({
+      address: 't11',
+      cwd: '/tmp',
+      state: 'finished',
+      exit_code: 1,
+      signal: null,
+    })
+    expect(finishedFailed.status).toBe('blocked')
+  })
+
+  it('validates real OSC 7501 agent states and herdr-app places', () => {
+    expect(HERDR_AGENT_STATES).toEqual(['idle', 'working', 'done', 'blocked', 'error'])
+    expect(HERDR_PLACES).toEqual(['tab', 'right', 'down'])
+    expect(normalizeHerdrAgentState(' WORKING ')).toBe('working')
+    expect(normalizeHerdrAgentState('error')).toBe('error')
+    expect(() => normalizeHerdrAgentState('unknown')).toThrow(/Unsupported Herdr agent state/)
   })
 })

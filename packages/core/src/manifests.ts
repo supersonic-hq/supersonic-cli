@@ -27,7 +27,15 @@ const HerdrModPaletteEntrySchema = z
     title: z.string().min(1),
     command: z.string().min(1),
     args: z.record(z.string(), z.unknown()).optional(),
+    group: z.string().min(1).optional(),
     words: z.string().optional(),
+  })
+  .strict()
+
+const HerdrModLinkHandlerSchema = z
+  .object({
+    kind: z.enum(['file', 'url']),
+    pattern: z.string().min(1),
   })
   .strict()
 
@@ -35,13 +43,70 @@ export const HerdrModJsonSchema = z
   .object({
     place: z.enum(HERDR_MOD_PLACES).optional(),
     size: z.number().positive().optional(),
+    title: z.string().min(1).optional(),
     overlay: HerdrModOverlaySchema.optional(),
     focusable: z.boolean().optional(),
     palette: z.array(HerdrModPaletteEntrySchema).optional(),
+    link_handlers: z.array(HerdrModLinkHandlerSchema).optional(),
   })
   .strict()
 
 export type HerdrModJson = z.infer<typeof HerdrModJsonSchema>
+
+/**
+ * Real `herdr-core` (`hc`) agent template contract (`~/.config/herdr-core/templates/<name>.md`).
+ */
+export const HerdrTemplateFrontmatterSchema = z
+  .object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
+    description: z.string().min(1),
+    command: z.string().min(1),
+  })
+  .strict()
+
+export const HerdrTemplateSchema = HerdrTemplateFrontmatterSchema.extend({
+  body: z.string().min(1),
+})
+
+export type HerdrTemplateFrontmatter = z.infer<typeof HerdrTemplateFrontmatterSchema>
+export type HerdrTemplate = z.infer<typeof HerdrTemplateSchema>
+
+export function validateHerdrTemplate(rawMarkdown: string): HerdrTemplate {
+  const normalized = rawMarkdown.replace(/\r\n/g, '\n')
+  const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(normalized)
+  if (!match) {
+    throw new Error('Herdr template must start with YAML frontmatter delimited by --- lines.')
+  }
+
+  const frontmatterBlock = match[1] ?? ''
+  const body = (match[2] ?? '').trim()
+  const fields: Record<string, string> = {}
+
+  for (const rawLine of frontmatterBlock.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) {
+      continue
+    }
+    const colonIdx = line.indexOf(':')
+    if (colonIdx === -1) {
+      throw new Error(`Invalid frontmatter line in Herdr template: "${line}"`)
+    }
+    const key = line.slice(0, colonIdx).trim()
+    let value = line.slice(colonIdx + 1).trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1)
+    }
+    fields[key] = value
+  }
+
+  return HerdrTemplateSchema.parse({
+    ...fields,
+    body,
+  })
+}
 
 export interface HerdrModValidationResult {
   modDir: string

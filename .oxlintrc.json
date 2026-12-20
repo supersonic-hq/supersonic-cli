@@ -17,5 +17,11 @@
       "rules": { "foundation/sibling-test": "error" }
     }
   ],
-  "ignorePatterns": ["dist/**", "coverage/**", "node_modules/**"]
+  "ignorePatterns": [
+    "dist/**",
+    "coverage/**",
+    "node_modules/**",
+    "plugins/herdr/types/**",
+    "plugins/herdr/mods/**/gpui-kit.d.ts"
+  ]
 }
