@@ -119,7 +119,13 @@ local function create_server_surface(records, server_label)
   }
 end
 
----@param opts? { exec_ok?: boolean, servers?: string[], live_blocks?: table[], live_program_status?: table<string, table[]> }
+---@class MockRexOpts
+---@field exec_ok? boolean
+---@field servers? string[]
+---@field live_blocks? table[]
+---@field live_program_status? table<string, table[]>
+
+---@param opts? MockRexOpts
 local function create_mock_rex(opts)
   local records = {
     actions = {},
