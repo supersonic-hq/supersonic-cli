@@ -3,7 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "build": "bun build src/worker.ts --target=node --format=esm --outfile=dist/worker.js && bun build src/sidebar-entry.ts --target=browser --format=esm --outfile=dist/sidebar.js"
+  },
   "dependencies": {
-    "@supersonic/core": "workspace:*"
+    "@supersonic/core": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

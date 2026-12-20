@@ -3,8 +3,8 @@
   "id": "supersonic",
   "name": "Supersonic",
   "version": "0.1.0",
-  "description": "Supersonic task cockpit, native worktree launcher, and queue runner for Orca",
-  "permissions": ["worktrees", "agents", "network"],
+  "description": "Supersonic task cockpit, native Git worktree launcher, and opt-in queue runner for Orca",
+  "permissions": ["worktrees", "agents", "network", "events"],
   "sidebar": {
     "id": "supersonic-sidebar",
     "title": "Supersonic",

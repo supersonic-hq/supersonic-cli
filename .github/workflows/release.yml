@@ -99,6 +99,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: env.MIRROR_TOKEN != ''
+      - uses: oven-sh/setup-bun@v2
+        if: env.MIRROR_TOKEN != '' && matrix.source == 'plugins/orca'
+        with:
+          bun-version: 1.4.5
+      - name: Build Orca worker and sidebar bundles
+        if: env.MIRROR_TOKEN != '' && matrix.source == 'plugins/orca'
+        run: |
+          bun install --frozen-lockfile
+          bun run --cwd plugins/orca build
       - name: Stage thin root-manifest mirror
         if: env.MIRROR_TOKEN != ''
         env:
