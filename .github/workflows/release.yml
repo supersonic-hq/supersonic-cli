@@ -91,13 +91,13 @@ jobs:
       matrix:
         include:
           - source: plugins/herdr
-            repo: victor36max/herdr-supersonic
+            repo: supersonic-hq/herdr-supersonic
             topic: herdr-plugin
           - source: plugins/orca
-            repo: victor36max/orca-supersonic
+            repo: supersonic-hq/orca-supersonic
             topic: ''
           - source: plugins/rex
-            repo: victor36max/rex-supersonic
+            repo: supersonic-hq/rex-supersonic
             topic: rex-plugin
     steps:
       - uses: actions/checkout@v4

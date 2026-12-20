@@ -1,16 +1,16 @@
 # rex-supersonic
 
-Official Supersonic Lua plugin for [Rex](https://github.com/superlogical/rex), mirrored from `victor36max/supersonic-plugins` (`plugins/rex`) on release for `rex-plugin-registry` and `awesome-rex`.
+Official Supersonic Lua plugin for [Rex](https://github.com/superlogical/rex), mirrored from `supersonic-hq/supersonic-plugins` (`plugins/rex`) on release for `rex-plugin-registry` and `awesome-rex`.
 
 ## Supersonic's Three Pillars
 
 1. **Web workspace (`https://gosupersonic.sh`)** — Manage projects, boards, and human-gated task approvals in the browser.
 2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the shared TUI cockpit (`supersonic tui`), opt-in queue runner (`supersonic runner`), and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
-3. **Official agent skills ([`victor36max/supersonic-agent-skills`](https://github.com/victor36max/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
+3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
 
 ## Install in Rex
 
-Install from `rex-plugin-registry` or clone `victor36max/rex-supersonic` into your Rex plugins directory, then enable it in `~/.config/rex/init.lua`:
+Install from `rex-plugin-registry` or clone `supersonic-hq/rex-supersonic` into your Rex plugins directory, then enable it in `~/.config/rex/init.lua`:
 
 ```lua
 local supersonic = require("supersonic")
