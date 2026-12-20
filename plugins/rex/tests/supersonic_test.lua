@@ -92,7 +92,9 @@ local function create_server_surface(records, server_label)
         args = args,
       }
       if creator == "com.superlogical.terminal" and method == "program_status" then
-        return { records = records.live_program_status }, nil
+        local block_id = args and args.block_id
+        local block_records = block_id and records.live_program_status[block_id] or {}
+        return { records = block_records }, nil
       end
       return {}, nil
     end,
@@ -117,7 +119,7 @@ local function create_server_surface(records, server_label)
   }
 end
 
----@param opts? { exec_ok?: boolean, servers?: string[], live_blocks?: table[], live_program_status?: table[] }
+---@param opts? { exec_ok?: boolean, servers?: string[], live_blocks?: table[], live_program_status?: table<string, table[]> }
 local function create_mock_rex(opts)
   local records = {
     actions = {},
@@ -529,10 +531,16 @@ do
   local mock, rec = create_mock_rex({
     servers = { "devbox" },
     live_blocks = {
+      { block_id = "live-running-1", creator_name = "com.superlogical.terminal" },
       { block_id = "live-blocked-1", creator_name = "com.superlogical.terminal" },
     },
     live_program_status = {
-      { state = "blocked", kind = "question", msg = "Confirm deploy?" },
+      ["live-running-1"] = {
+        { state = "running", kind = "task", msg = "Building" },
+      },
+      ["live-blocked-1"] = {
+        { state = "blocked", kind = "question", msg = "Confirm deploy?" },
+      },
     },
   })
 
@@ -579,6 +587,37 @@ do
   -- Fallback jump_blocked inspects live blocks via session.list_blocks + block.call
   local found = supersonic.jump_blocked()
   assert_eq(found, "live-blocked-1", "finds live blocked block via terminal.program_status")
+  assert_eq(#rec.block_calls, 2, "queries program_status per live terminal block until blocked")
+  assert_eq(
+    rec.block_calls[1].server,
+    "devbox",
+    "routes first program_status call to remote server"
+  )
+  assert_eq(
+    rec.block_calls[1].args.block_id,
+    "live-running-1",
+    "passes first block_id to block.call program_status"
+  )
+  assert_eq(
+    rec.block_calls[1].args.session_id,
+    "remote-sess-1",
+    "passes session_id to first block.call program_status"
+  )
+  assert_eq(
+    rec.block_calls[2].server,
+    "devbox",
+    "routes second program_status call to remote server"
+  )
+  assert_eq(
+    rec.block_calls[2].args.block_id,
+    "live-blocked-1",
+    "passes blocked block_id to block.call program_status"
+  )
+  assert_eq(
+    rec.block_calls[2].args.session_id,
+    "remote-sess-1",
+    "passes session_id to blocked block.call program_status"
+  )
   assert_eq(rec.focused_blocks[1].server, "devbox", "focuses live blocked block on remote server")
 end
 

@@ -1102,7 +1102,10 @@ function M.jump_blocked(action_ctx)
     if listed and type(listed.blocks) == "table" then
       for _, blk in ipairs(listed.blocks) do
         if blk.block_id and blk.creator_name == TERMINAL_CREATOR then
-          local status_res = target.block.call(TERMINAL_CREATOR, "program_status", {})
+          local status_res = target.block.call(TERMINAL_CREATOR, "program_status", {
+            block_id = blk.block_id,
+            session_id = ctx.session_id,
+          })
           if status_res and type(status_res.records) == "table" then
             for _, rec in ipairs(status_res.records) do
               if rec.state == "blocked" or rec.state == "error" then
