@@ -2,18 +2,32 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { promisify } from 'node:util'
-import type { AgentLaunchSpec, AgentSpawner, SpawnedAgentHandle } from '@supersonic/core'
+import {
+  defaultAgentSpawner,
+  detectTerminalEnvironment,
+  emitOsc7501,
+  type AgentLaunchSpec,
+  type AgentSpawner,
+  type Osc7501Metadata,
+  type SpawnedAgentHandle,
+} from '@supersonic/core'
 import { z } from 'zod'
 import {
   HerdrAgentStateEventSchema,
   HerdrPaneInfoSchema,
   HerdrSocketResponseSchema,
+  hasHerdrHostRuntime,
+  isPlainSshFallback,
   resolveHerdrEnvironment,
+  resolveHerdrRemoteTarget,
+  resolveHerdrRuntimeMode,
   type HerdrAgentState,
   type HerdrAgentStateEvent,
   type HerdrPaneInfo,
   type HerdrPanePlacement,
+  type HerdrRemoteTarget,
   type HerdrRuntimeEnv,
+  type HerdrRuntimeMode,
 } from './protocol'
 
 const execFileAsync = promisify(execFile)
@@ -33,17 +47,23 @@ export interface HerdrHostDriverOptions {
   env?: Readonly<Record<string, string | undefined>>
   binPath?: string
   socketPath?: string
+  machine?: string
+  remoteHost?: string
+  via?: string
+  platform?: NodeJS.Platform
   executor?: HerdrCommandExecutor
+  standaloneSpawner?: AgentSpawner
+  oscOutput?: { write: (chunk: string) => unknown }
   socketTimeoutMs?: number
   now?: () => Date
 }
 
-export interface CreateAgentPaneOptions {
+export interface CreateAgentPaneOptions extends HerdrRemoteTarget {
   title?: string
   placement?: HerdrPanePlacement
 }
 
-export interface HerdrAgentSpawnerOptions {
+export interface HerdrAgentSpawnerOptions extends HerdrRemoteTarget {
   placement?: HerdrPanePlacement
   pollIntervalMs?: number
   onPaneCreated?: (pane: HerdrPaneInfo, spec: AgentLaunchSpec) => void | Promise<void>
@@ -147,21 +167,36 @@ export function sendHerdrSocketRequest(
 }
 
 export class HerdrHostDriver {
+  private readonly rawEnv: Readonly<Record<string, string | undefined>>
+  private readonly platform: NodeJS.Platform
   private readonly runtimeEnv: HerdrRuntimeEnv
   private readonly executor: HerdrCommandExecutor
+  private readonly standaloneSpawner: AgentSpawner
+  private readonly oscOutput: { write: (chunk: string) => unknown }
   private readonly socketTimeoutMs: number
   private readonly now: () => Date
+  private readonly standalonePanes = new Map<string, HerdrPaneInfo>()
 
   constructor(options: HerdrHostDriverOptions = {}) {
-    const resolved = resolveHerdrEnvironment(options.env)
-    const binPath = options.binPath ?? resolved.binPath
-    const socketPath = options.socketPath ?? resolved.socketPath
+    this.rawEnv = options.env ?? process.env
+    this.platform = options.platform ?? process.platform
+    const resolved = resolveHerdrEnvironment(this.rawEnv)
+    const binPath = options.binPath?.trim() || resolved.binPath
+    const socketPath = options.socketPath?.trim() || resolved.socketPath
+    const machine = options.machine?.trim() || resolved.machine
+    const remoteHost = options.remoteHost?.trim() || resolved.remoteHost
+    const via = options.via?.trim() || resolved.via
     this.runtimeEnv = {
       ...resolved,
       ...(binPath ? { binPath } : {}),
       ...(socketPath ? { socketPath } : {}),
+      ...(machine ? { machine } : {}),
+      ...(remoteHost ? { remoteHost } : {}),
+      ...(via ? { via } : {}),
     }
     this.executor = options.executor ?? defaultCommandExecutor
+    this.standaloneSpawner = options.standaloneSpawner ?? defaultAgentSpawner
+    this.oscOutput = options.oscOutput ?? process.stdout
     this.socketTimeoutMs = options.socketTimeoutMs ?? 5_000
     this.now = options.now ?? (() => new Date())
   }
@@ -170,10 +205,38 @@ export class HerdrHostDriver {
     return { ...this.runtimeEnv }
   }
 
+  getRuntimeMode(): HerdrRuntimeMode {
+    return resolveHerdrRuntimeMode(this.runtimeEnv)
+  }
+
+  getRemoteTarget(override?: HerdrRemoteTarget): HerdrRemoteTarget {
+    return resolveHerdrRemoteTarget(this.runtimeEnv, override)
+  }
+
+  isHerdrRuntimeAvailable(): boolean {
+    return hasHerdrHostRuntime(this.runtimeEnv)
+  }
+
+  isPlainSshMode(): boolean {
+    return isPlainSshFallback(this.runtimeEnv)
+  }
+
+  canOpenLocalBrowser(): boolean {
+    return detectTerminalEnvironment({
+      env: this.rawEnv,
+      platform: this.platform,
+    }).canOpenLocalBrowser
+  }
+
+  emitOscStatus(state: HerdrAgentState, meta?: Osc7501Metadata): string {
+    return emitOsc7501(this.oscOutput, state, meta)
+  }
+
   async openCockpitPane(
     placement: HerdrPanePlacement = 'split',
     command: readonly string[] = ['supersonic', 'tui'],
     cwd: string = process.cwd(),
+    remoteOverride?: HerdrRemoteTarget,
   ): Promise<HerdrPaneInfo> {
     const title =
       placement === 'popup'
@@ -182,12 +245,28 @@ export class HerdrHostDriver {
           ? 'Supersonic Cockpit'
           : 'Supersonic'
 
+    if (this.isPlainSshMode()) {
+      const pane: HerdrPaneInfo = {
+        paneId: this.runtimeEnv.paneId ?? 'ssh-standalone-cockpit',
+        title,
+        cwd,
+        placement,
+        state: 'idle',
+        updatedAt: this.now().toISOString(),
+      }
+      this.standalonePanes.set(pane.paneId, pane)
+      this.emitOscStatus('idle')
+      return pane
+    }
+
+    const remoteTarget = this.getRemoteTarget(remoteOverride)
     return this.openPane({
       title,
       placement,
       cwd,
       command: [...command],
       env: {},
+      ...remoteTarget,
     })
   }
 
@@ -202,10 +281,35 @@ export class HerdrHostDriver {
 
     const taskKey = spec.env['SUPERSONIC_TASK_KEY']
     const taskId = spec.env['SUPERSONIC_TASK_ID']
+    const role = spec.env['SUPERSONIC_ROLE']
     const title =
       options.title ?? (taskKey ? `Supersonic: ${taskKey}` : `Supersonic: ${spec.agent}`)
     const placement = options.placement ?? 'split'
 
+    if (this.isPlainSshMode()) {
+      const pane: HerdrPaneInfo = {
+        paneId: this.runtimeEnv.paneId ?? `ssh-pane-${randomUUID()}`,
+        title,
+        cwd: spec.cwd,
+        placement,
+        state: 'working',
+        runId,
+        ...(taskId ? { taskId } : {}),
+        ...(taskKey ? { taskKey } : {}),
+        ...(role ? { role } : {}),
+        worktreePath: spec.cwd,
+        updatedAt: this.now().toISOString(),
+      }
+      this.standalonePanes.set(pane.paneId, pane)
+      this.emitOscStatus('working', {
+        ...(taskKey ? { taskKey } : {}),
+        ...(role ? { role } : {}),
+        runId,
+      })
+      return pane
+    }
+
+    const remoteTarget = this.getRemoteTarget(options)
     const pane = await this.openPane({
       title,
       placement,
@@ -215,6 +319,7 @@ export class HerdrHostDriver {
       runId,
       ...(taskId ? { taskId } : {}),
       ...(taskKey ? { taskKey } : {}),
+      ...remoteTarget,
     })
 
     return {
@@ -222,6 +327,11 @@ export class HerdrHostDriver {
       runId: pane.runId ?? runId,
       ...(taskId && !pane.taskId ? { taskId } : {}),
       ...(taskKey && !pane.taskKey ? { taskKey } : {}),
+      ...(remoteTarget.machine && !pane.machine ? { machine: remoteTarget.machine } : {}),
+      ...(remoteTarget.remoteHost && !pane.remoteHost
+        ? { remoteHost: remoteTarget.remoteHost }
+        : {}),
+      ...(remoteTarget.via && !pane.via ? { via: remoteTarget.via } : {}),
     }
   }
 
@@ -233,6 +343,10 @@ export class HerdrHostDriver {
         { paneId },
         this.socketTimeoutMs,
       )
+      return
+    }
+
+    if (this.isPlainSshMode()) {
       return
     }
 
@@ -249,6 +363,10 @@ export class HerdrHostDriver {
         this.socketTimeoutMs,
       )
       return parsePaneList(result)
+    }
+
+    if (this.isPlainSshMode()) {
+      return [...this.standalonePanes.values()]
     }
 
     const binPath = this.requireBinPath()
@@ -272,6 +390,16 @@ export class HerdrHostDriver {
   ): Promise<void> {
     if (this.runtimeEnv.socketPath) {
       await this.streamSocketAgentStates(this.runtimeEnv.socketPath, onEvent, options.signal)
+      return
+    }
+
+    if (this.isPlainSshMode()) {
+      if (!options.signal || options.signal.aborted) {
+        return
+      }
+      await new Promise<void>((resolveWait) => {
+        options.signal?.addEventListener('abort', () => resolveWait(), { once: true })
+      })
       return
     }
 
@@ -306,10 +434,66 @@ export class HerdrHostDriver {
   createAgentSpawner(options: HerdrAgentSpawnerOptions = {}): AgentSpawner {
     const pollIntervalMs = options.pollIntervalMs ?? 50
     return async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
-      const pane = await this.createAgentPane(
-        spec,
-        options.placement ? { placement: options.placement } : undefined,
-      )
+      if (this.isPlainSshMode()) {
+        const pane = await this.createAgentPane(spec, {
+          ...(options.placement ? { placement: options.placement } : {}),
+          ...(options.machine ? { machine: options.machine } : {}),
+          ...(options.remoteHost ? { remoteHost: options.remoteHost } : {}),
+          ...(options.via ? { via: options.via } : {}),
+        })
+        await options.onPaneCreated?.(pane, spec)
+
+        const handle = await this.standaloneSpawner(spec)
+        const role = spec.env['SUPERSONIC_ROLE']
+        return {
+          ...(handle.pid !== undefined ? { pid: handle.pid } : {}),
+          waitForExit: async () => {
+            const exit = await handle.waitForExit()
+            const finalState: HerdrAgentState =
+              exit.exitCode === 0 && !exit.signal ? 'done' : 'blocked'
+            const reason =
+              finalState === 'blocked'
+                ? exit.signal
+                  ? `Agent terminated by signal ${exit.signal}`
+                  : `Agent exited with code ${String(exit.exitCode ?? 1)}`
+                : undefined
+            const occurredAt = this.now().toISOString()
+
+            this.standalonePanes.set(pane.paneId, {
+              ...pane,
+              state: finalState,
+              updatedAt: occurredAt,
+            })
+
+            this.emitOscStatus(finalState, {
+              ...(pane.taskKey ? { taskKey: pane.taskKey } : {}),
+              ...(role ? { role } : {}),
+              ...(pane.runId ? { runId: pane.runId } : {}),
+              ...(reason ? { reason } : {}),
+            })
+
+            await options.onStateChange?.({
+              type: 'agent.state',
+              paneId: pane.paneId,
+              state: finalState,
+              ...(pane.runId ? { runId: pane.runId } : {}),
+              ...(pane.taskId ? { taskId: pane.taskId } : {}),
+              ...(pane.taskKey ? { taskKey: pane.taskKey } : {}),
+              ...(reason ? { reason } : {}),
+              occurredAt,
+            })
+
+            return exit
+          },
+        }
+      }
+
+      const pane = await this.createAgentPane(spec, {
+        ...(options.placement ? { placement: options.placement } : {}),
+        ...(options.machine ? { machine: options.machine } : {}),
+        ...(options.remoteHost ? { remoteHost: options.remoteHost } : {}),
+        ...(options.via ? { via: options.via } : {}),
+      })
       await options.onPaneCreated?.(pane, spec)
 
       return {
@@ -363,15 +547,33 @@ export class HerdrHostDriver {
     runId?: string
     taskId?: string
     taskKey?: string
+    machine?: string
+    remoteHost?: string
+    via?: string
   }): Promise<HerdrPaneInfo> {
+    const remoteTarget = this.getRemoteTarget(params)
+    const socketParams: Record<string, unknown> = {
+      title: params.title,
+      placement: params.placement,
+      cwd: params.cwd,
+      command: params.command,
+      env: params.env,
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(params.taskId ? { taskId: params.taskId } : {}),
+      ...(params.taskKey ? { taskKey: params.taskKey } : {}),
+      ...(remoteTarget.machine ? { machine: remoteTarget.machine } : {}),
+      ...(remoteTarget.remoteHost ? { remoteHost: remoteTarget.remoteHost } : {}),
+      ...(remoteTarget.via ? { via: remoteTarget.via } : {}),
+    }
+
     if (this.runtimeEnv.socketPath) {
       const result = await sendHerdrSocketRequest(
         this.runtimeEnv.socketPath,
         'pane.create',
-        params,
+        socketParams,
         this.socketTimeoutMs,
       )
-      return parseCreatedPane(result, params)
+      return parseCreatedPane(result, { ...params, ...remoteTarget })
     }
 
     const binPath = this.requireBinPath()
@@ -385,8 +587,17 @@ export class HerdrHostDriver {
       params.title,
       '--cwd',
       params.cwd,
-      '--json',
     ]
+
+    const machineArg = remoteTarget.machine ?? remoteTarget.remoteHost
+    if (machineArg) {
+      args.push('--machine', machineArg)
+    }
+    if (remoteTarget.via) {
+      args.push('--via', remoteTarget.via)
+    }
+
+    args.push('--json')
 
     for (const [key, value] of Object.entries(params.env)) {
       args.push('--env', `${key}=${value}`)
@@ -399,7 +610,7 @@ export class HerdrHostDriver {
       throw new Error('Herdr CLI did not return pane metadata.')
     }
     const parsed: unknown = JSON.parse(trimmed)
-    return parseCreatedPane(parsed, params)
+    return parseCreatedPane(parsed, { ...params, ...remoteTarget })
   }
 
   private requireBinPath(): string {
@@ -494,11 +705,25 @@ function parsePaneList(raw: unknown): HerdrPaneInfo[] {
 
 function parseCreatedPane(
   raw: unknown,
-  fallback: { title: string; cwd: string; placement: HerdrPanePlacement; runId?: string },
+  fallback: {
+    title: string
+    cwd: string
+    placement: HerdrPanePlacement
+    runId?: string
+    machine?: string
+    remoteHost?: string
+    via?: string
+  },
 ): HerdrPaneInfo {
   const parsed = PaneCreateResponseSchema.safeParse(raw)
   if (parsed.success) {
-    return 'pane' in parsed.data ? parsed.data.pane : parsed.data
+    const pane = 'pane' in parsed.data ? parsed.data.pane : parsed.data
+    return {
+      ...pane,
+      ...(fallback.machine && !pane.machine ? { machine: fallback.machine } : {}),
+      ...(fallback.remoteHost && !pane.remoteHost ? { remoteHost: fallback.remoteHost } : {}),
+      ...(fallback.via && !pane.via ? { via: fallback.via } : {}),
+    }
   }
   const idOnly = z.object({ paneId: z.string().min(1) }).parse(raw)
   return {
@@ -508,6 +733,9 @@ function parseCreatedPane(
     placement: fallback.placement,
     state: 'working',
     ...(fallback.runId ? { runId: fallback.runId } : {}),
+    ...(fallback.machine ? { machine: fallback.machine } : {}),
+    ...(fallback.remoteHost ? { remoteHost: fallback.remoteHost } : {}),
+    ...(fallback.via ? { via: fallback.via } : {}),
   }
 }
 

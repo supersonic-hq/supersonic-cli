@@ -266,4 +266,131 @@ describe('HerdrHostDriver', () => {
     }, 10)
     expect(await handle.waitForExit()).toEqual({ exitCode: 0, signal: null })
   })
+
+  it('passes remote machine / --via targeting through pane.create socket payloads and CLI args', async () => {
+    const harness = await startMockHerdrSocket((method, params) => {
+      if (method === 'pane.create') {
+        return {
+          pane: {
+            paneId: 'remote-pane-1',
+            title: String(params['title']),
+            cwd: String(params['cwd']),
+            state: 'working',
+            machine: typeof params['machine'] === 'string' ? params['machine'] : undefined,
+            via: typeof params['via'] === 'string' ? params['via'] : undefined,
+          },
+        }
+      }
+      return {}
+    })
+    cleanups.push(harness.close)
+
+    const socketDriver = new HerdrHostDriver({
+      env: {
+        HERDR_SOCKET_PATH: harness.socketPath,
+        HERDR_MACHINE: 'build-box',
+        HERDR_REMOTE_HOST: 'dev@build-box.internal',
+        HERDR_VIA: 'ssh://jump',
+      },
+      platform: 'darwin',
+    })
+    expect(socketDriver.getRuntimeMode()).toBe('socket')
+    expect(socketDriver.canOpenLocalBrowser()).toBe(true)
+
+    const remoteSpec: AgentLaunchSpec = {
+      ...makeLaunchSpec('run-remote-1'),
+      cwd: '/srv/worktrees/ENG-159',
+    }
+    const remotePane = await socketDriver.createAgentPane(remoteSpec, { placement: 'tab' })
+    expect(remotePane.machine).toBe('build-box')
+    expect(remotePane.remoteHost).toBe('dev@build-box.internal')
+    expect(remotePane.via).toBe('ssh://jump')
+    expect(remotePane.cwd).toBe('/srv/worktrees/ENG-159')
+
+    const createCall = harness.received.find((r) => r.method === 'pane.create')
+    expect(createCall?.params['machine']).toBe('build-box')
+    expect(createCall?.params['remoteHost']).toBe('dev@build-box.internal')
+    expect(createCall?.params['via']).toBe('ssh://jump')
+    expect(createCall?.params['cwd']).toBe('/srv/worktrees/ENG-159')
+
+    const cliCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const cliDriver = new HerdrHostDriver({
+      env: { HERDR_BIN_PATH: '/usr/local/bin/herdr' },
+      machine: 'gpu-worker',
+      via: 'ssh://bastion',
+      executor: async (bin, args) => {
+        cliCalls.push({ bin, args })
+        return { stdout: JSON.stringify({ paneId: 'cli-remote-1' }), stderr: '' }
+      },
+    })
+
+    const cliPane = await cliDriver.openCockpitPane('split', ['supersonic', 'tui'], '/srv/repo')
+    expect(cliPane.machine).toBe('gpu-worker')
+    expect(cliPane.via).toBe('ssh://bastion')
+    expect(cliCalls[0]?.args).toContain('--machine')
+    expect(cliCalls[0]?.args).toContain('gpu-worker')
+    expect(cliCalls[0]?.args).toContain('--via')
+    expect(cliCalls[0]?.args).toContain('ssh://bastion')
+    expect(cliCalls[0]?.args).toContain('/srv/repo')
+  })
+
+  it('falls back cleanly to standalone execution in plain SSH panes and emits OSC 7501 sequences', async () => {
+    const oscChunks: string[] = []
+    const spawnedSpecs: AgentLaunchSpec[] = []
+    let nextExit: { exitCode: number | null; signal?: string | null } = {
+      exitCode: 0,
+      signal: null,
+    }
+
+    const sshDriver = new HerdrHostDriver({
+      env: { SSH_CONNECTION: '10.0.0.1 50000 10.0.0.2 22' },
+      platform: 'linux',
+      oscOutput: { write: (chunk) => oscChunks.push(chunk) },
+      standaloneSpawner: (spec) => {
+        spawnedSpecs.push(spec)
+        return {
+          pid: 4242,
+          waitForExit: async () => nextExit,
+        }
+      },
+    })
+
+    expect(sshDriver.isHerdrRuntimeAvailable()).toBe(false)
+    expect(sshDriver.isPlainSshMode()).toBe(true)
+    expect(sshDriver.getRuntimeMode()).toBe('standalone-ssh')
+    expect(sshDriver.canOpenLocalBrowser()).toBe(false)
+
+    // None of these should crash with "Herdr runtime not detected"
+    const cockpitPane = await sshDriver.openCockpitPane('split', ['supersonic', 'tui'], '/srv/repo')
+    expect(cockpitPane.state).toBe('idle')
+    expect(oscChunks.some((c) => c.includes('\u001b]7501;state=idle\u0007'))).toBe(true)
+
+    await expect(sshDriver.focusPane(cockpitPane.paneId)).resolves.toBeUndefined()
+    await expect(sshDriver.subscribeAgentStates(() => undefined)).resolves.toBeUndefined()
+
+    const stateEvents: HerdrAgentStateEvent[] = []
+    const spawner = sshDriver.createAgentSpawner({
+      onStateChange: (ev) => {
+        stateEvents.push(ev)
+      },
+    })
+
+    // 1. Clean exit -> working -> done
+    const okSpec = makeLaunchSpec('run-ssh-ok')
+    okSpec.env['SUPERSONIC_ROLE'] = 'developer'
+    const okHandle = await spawner(okSpec)
+    expect(spawnedSpecs).toHaveLength(1)
+    expect(await okHandle.waitForExit()).toEqual({ exitCode: 0, signal: null })
+    expect(oscChunks.some((c) => c.includes('7501;state=working;task=ENG-134'))).toBe(true)
+    expect(oscChunks.some((c) => c.includes('7501;state=done;task=ENG-134'))).toBe(true)
+    expect(stateEvents.at(-1)?.state).toBe('done')
+
+    // 2. Non-zero exit -> blocked
+    nextExit = { exitCode: 1, signal: null }
+    const failHandle = await spawner(makeLaunchSpec('run-ssh-fail'))
+    expect(await failHandle.waitForExit()).toEqual({ exitCode: 1, signal: null })
+    expect(oscChunks.some((c) => c.includes('7501;state=blocked;task=ENG-134'))).toBe(true)
+    expect(stateEvents.at(-1)?.state).toBe('blocked')
+    expect((await sshDriver.listPanes()).length).toBeGreaterThanOrEqual(2)
+  })
 })

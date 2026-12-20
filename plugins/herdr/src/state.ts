@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   createInitialCockpitState,
+  formatTerminalLinkLine,
   getHumanGatedTasks,
   launchTaskFromCockpit,
   renderCockpit,
@@ -187,6 +188,15 @@ export class HerdrCockpitBridge {
     }
     saveHerdrSessionState(this.state, this.configDir)
 
+    if (this.driver.isPlainSshMode()) {
+      this.driver.emitOscStatus(event.state, {
+        taskKey: updated.taskKey,
+        ...(updated.role ? { role: updated.role } : {}),
+        runId: updated.runId,
+        ...(event.reason ? { reason: event.reason } : {}),
+      })
+    }
+
     if (event.state === 'blocked') {
       this.onBlockedAlert?.({
         paneId: updated.paneId,
@@ -258,6 +268,9 @@ export interface ExecuteHerdrActionContext {
   driver: HerdrHostDriver
   bridge: HerdrCockpitBridge
   placement?: HerdrPanePlacement
+  machine?: string
+  remoteHost?: string
+  via?: string
   client?: McpClient
   serverUrl?: string
   projectId?: string
@@ -270,13 +283,14 @@ export interface ExecuteHerdrActionContext {
   customTemplates?: Record<string, CustomAgentTemplate>
   worktreeProvider?: WorktreeProvider
   openBrowser?: (url: string) => void | Promise<void>
+  output?: { write: (chunk: string) => unknown }
 }
 
 export type HerdrActionResult =
   | { action: 'supersonic-open-cockpit'; paneId: string; placement: HerdrPanePlacement }
   | { action: 'supersonic-quick-launch'; paneId: string; runId: string; worktreePath: string }
   | { action: 'supersonic-toggle-runner'; runnerEnabled: boolean }
-  | { action: 'supersonic-open-human-gates'; openedUrls: string[] }
+  | { action: 'supersonic-open-human-gates'; openedUrls: string[]; printedLinks?: string[] }
   | { action: 'supersonic-jump-blocked'; focusedPaneId: string | null; taskKey: string | null }
 
 export async function executeHerdrAction(
@@ -285,7 +299,17 @@ export async function executeHerdrAction(
 ): Promise<HerdrActionResult> {
   if (actionId === 'supersonic-open-cockpit') {
     const placement = ctx.placement ?? 'split'
-    const pane = await ctx.driver.openCockpitPane(placement)
+    const remoteOverride = {
+      ...(ctx.machine ? { machine: ctx.machine } : {}),
+      ...(ctx.remoteHost ? { remoteHost: ctx.remoteHost } : {}),
+      ...(ctx.via ? { via: ctx.via } : {}),
+    }
+    const pane = await ctx.driver.openCockpitPane(
+      placement,
+      undefined,
+      ctx.repoRoot,
+      remoteOverride,
+    )
     return { action: actionId, paneId: pane.paneId, placement }
   }
 
@@ -316,6 +340,18 @@ export async function executeHerdrAction(
     })
     const gated = getHumanGatedTasks(state)
     const openedUrls: string[] = []
+    const canOpenLocally = ctx.driver.canOpenLocalBrowser()
+    if (!canOpenLocally) {
+      const printedLinks: string[] = []
+      for (const item of gated) {
+        const line = formatTerminalLinkLine(item.deepLink, `${item.task.key}: ${item.task.title}`)
+        ctx.output?.write(`${line}\n`)
+        printedLinks.push(line)
+        openedUrls.push(item.deepLink)
+      }
+      return { action: actionId, openedUrls, printedLinks }
+    }
+
     for (const item of gated) {
       await ctx.openBrowser?.(item.deepLink)
       openedUrls.push(item.deepLink)
@@ -331,6 +367,9 @@ export async function executeHerdrAction(
   let createdPaneId = ''
   const spawner = ctx.driver.createAgentSpawner({
     placement: ctx.placement ?? 'split',
+    ...(ctx.machine ? { machine: ctx.machine } : {}),
+    ...(ctx.remoteHost ? { remoteHost: ctx.remoteHost } : {}),
+    ...(ctx.via ? { via: ctx.via } : {}),
     onPaneCreated: (pane, spec) => {
       createdPaneId = pane.paneId
       ctx.bridge.recordBinding({

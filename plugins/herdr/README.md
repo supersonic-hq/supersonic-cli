@@ -40,3 +40,28 @@ The TypeScript adapter in `src/` communicates with Herdr via the Herdr Unix sock
 - Ingests Herdr agent states (`working`, `blocked`, `idle`, `done`) into the cockpit overlay and `AutonomousQueueRunner` safety policy.
 - Preserves panes and dirty Git worktrees when an agent reports `blocked` or exits without handoff.
 - Opens browser deep-links for human-gated tasks instead of storing static approval credentials in shell environments.
+
+## Remote SSH & Multi-Machine Support
+
+`herdr-supersonic` supports both multi-machine Herdr sessions and plain SSH panes:
+
+### 1. Local Herdr controlling a remote SSH host (`herdr --remote` / `herdr machine` / `--via`)
+
+When Herdr runs locally and targets a remote machine (`HERDR_MACHINE`, `HERDR_REMOTE_HOST`, `HERDR_VIA`, or `HerdrHostDriver` `machine` / `remoteHost` / `via` options):
+
+- `pane.create` socket payloads include `machine`, `remoteHost`, and `via` fields, and `herdr plugin pane open` receives `--machine` and `--via` flags so `.supersonic.json`, Git worktrees, and agent spawns execute on the remote SSH machine rather than your local laptop.
+- `Open Human Gates in Browser` (`supersonic-open-human-gates`) still opens deep links in your local desktop browser when triggered from the local Herdr UI.
+
+### 2. Plain SSH pane fallback (no `HERDR_SOCKET_PATH` or `HERDR_BIN_PATH`)
+
+When `supersonic` runs directly inside a plain SSH session (`SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT`) on a remote server where neither `HERDR_SOCKET_PATH` nor `HERDR_BIN_PATH` is available:
+
+- `HerdrHostDriver` automatically enters `standalone-ssh` mode instead of throwing `Herdr runtime not detected`.
+- Cockpit, runner, and agent spawns fall back cleanly to standalone execution on the remote host while emitting `OSC 7501` status sequences (`working`, `blocked`, `idle`, `done`) so your local Herdr sidebar continues tracking agent status.
+- `Open Human Gates in Browser` falls back to clickable `OSC 8` hyperlinks and plain printed URLs when running on a headless remote host.
+
+### Troubleshooting Remote SSH
+
+- **Authentication over SSH:** Run `supersonic login` on the remote host — it automatically selects the headless OAuth device flow (or pass `--api-key` / `--loopback` with SSH port forwarding).
+- **Remote machine targeting not applied:** Verify `HERDR_MACHINE`, `HERDR_REMOTE_HOST`, or `HERDR_VIA` is exported in the local Herdr session, or pass `machine` / `via` explicitly to `HerdrHostDriver` / `executeHerdrAction`.
+- **Sidebar status not updating in plain SSH:** Ensure your remote multiplexer (such as `tmux` or `screen`) passes `OSC 7501` and `OSC 8` escape sequences through to Herdr.

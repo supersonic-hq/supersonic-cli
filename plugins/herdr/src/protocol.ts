@@ -1,3 +1,4 @@
+import { isSshSession } from '@supersonic/core'
 import { z } from 'zod'
 
 export const HERDR_AGENT_STATES = ['working', 'blocked', 'idle', 'done'] as const
@@ -21,6 +22,9 @@ export const HerdrPaneInfoSchema = z.object({
   taskKey: z.string().min(1).optional(),
   role: z.string().min(1).optional(),
   worktreePath: z.string().min(1).optional(),
+  machine: z.string().min(1).optional(),
+  remoteHost: z.string().min(1).optional(),
+  via: z.string().min(1).optional(),
   updatedAt: z.string().min(1).optional(),
 })
 
@@ -71,11 +75,20 @@ export const HerdrSocketResponseSchema = z.object({
 
 export type HerdrSocketResponse = z.infer<typeof HerdrSocketResponseSchema>
 
-export interface HerdrRuntimeEnv {
+export type HerdrRuntimeMode = 'socket' | 'cli' | 'standalone-ssh' | 'unavailable'
+
+export interface HerdrRemoteTarget {
+  machine?: string
+  remoteHost?: string
+  via?: string
+}
+
+export interface HerdrRuntimeEnv extends HerdrRemoteTarget {
   binPath?: string
   socketPath?: string
   sessionId?: string
   paneId?: string
+  ssh?: boolean
 }
 
 export function resolveHerdrEnvironment(
@@ -85,13 +98,61 @@ export function resolveHerdrEnvironment(
   const socketPath = env['HERDR_SOCKET_PATH']?.trim()
   const sessionId = env['HERDR_SESSION_ID']?.trim()
   const paneId = env['HERDR_PANE_ID']?.trim()
+  const machine = env['HERDR_MACHINE']?.trim()
+  const remoteHost = env['HERDR_REMOTE_HOST']?.trim() || env['HERDR_REMOTE']?.trim()
+  const via = env['HERDR_VIA']?.trim()
+  const ssh = isSshSession(env)
 
   return {
     ...(binPath ? { binPath } : {}),
     ...(socketPath ? { socketPath } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(paneId ? { paneId } : {}),
+    ...(machine ? { machine } : {}),
+    ...(remoteHost ? { remoteHost } : {}),
+    ...(via ? { via } : {}),
+    ...(ssh ? { ssh: true } : {}),
   }
+}
+
+export function resolveHerdrRemoteTarget(
+  runtimeEnv: HerdrRuntimeEnv,
+  override?: HerdrRemoteTarget,
+): HerdrRemoteTarget {
+  const machine = override?.machine?.trim() || runtimeEnv.machine?.trim()
+  const remoteHost = override?.remoteHost?.trim() || runtimeEnv.remoteHost?.trim()
+  const via = override?.via?.trim() || runtimeEnv.via?.trim()
+
+  return {
+    ...(machine ? { machine } : {}),
+    ...(remoteHost ? { remoteHost } : {}),
+    ...(via ? { via } : {}),
+  }
+}
+
+export function hasRemoteTarget(target: HerdrRemoteTarget): boolean {
+  return Boolean(target.machine || target.remoteHost || target.via)
+}
+
+export function hasHerdrHostRuntime(runtimeEnv: HerdrRuntimeEnv): boolean {
+  return Boolean(runtimeEnv.socketPath || runtimeEnv.binPath)
+}
+
+export function isPlainSshFallback(runtimeEnv: HerdrRuntimeEnv): boolean {
+  return !hasHerdrHostRuntime(runtimeEnv) && Boolean(runtimeEnv.ssh)
+}
+
+export function resolveHerdrRuntimeMode(runtimeEnv: HerdrRuntimeEnv): HerdrRuntimeMode {
+  if (runtimeEnv.socketPath) {
+    return 'socket'
+  }
+  if (runtimeEnv.binPath) {
+    return 'cli'
+  }
+  if (runtimeEnv.ssh) {
+    return 'standalone-ssh'
+  }
+  return 'unavailable'
 }
 
 export function normalizeHerdrAgentState(raw: string): HerdrAgentState {

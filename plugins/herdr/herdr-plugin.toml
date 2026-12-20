@@ -44,7 +44,7 @@ command = "supersonic runner"
 [[actions]]
 id = "supersonic-open-human-gates"
 title = "Open Human Gates in Browser"
-description = "Open human-gated tasks in the Supersonic web app for approval"
+description = "Open human-gated tasks in the local browser (or print OSC 8 links on headless remote hosts)"
 command = "supersonic tui --open-human-gates"
 
 [[actions]]

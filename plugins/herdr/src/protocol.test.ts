@@ -3,8 +3,13 @@ import {
   HerdrAgentStateEventSchema,
   HerdrPaneInfoSchema,
   HerdrSessionStateSchema,
+  hasHerdrHostRuntime,
+  hasRemoteTarget,
+  isPlainSshFallback,
   normalizeHerdrAgentState,
   resolveHerdrEnvironment,
+  resolveHerdrRemoteTarget,
+  resolveHerdrRuntimeMode,
 } from './protocol'
 
 describe('Herdr protocol schemas and environment resolution', () => {
@@ -73,5 +78,48 @@ describe('Herdr protocol schemas and environment resolution', () => {
       updatedAt: '2026-12-20T08:15:00.000Z',
     })
     expect(session.bindings).toHaveLength(1)
+  })
+
+  it('resolves remote machine, host, via, and SSH fallback modes', () => {
+    const remoteSocket = resolveHerdrEnvironment({
+      HERDR_SOCKET_PATH: '/tmp/herdr.sock',
+      HERDR_MACHINE: 'dev-box',
+      HERDR_REMOTE_HOST: 'ubuntu@dev-box.internal',
+      HERDR_VIA: 'ssh://bastion',
+    })
+    expect(remoteSocket).toEqual({
+      socketPath: '/tmp/herdr.sock',
+      machine: 'dev-box',
+      remoteHost: 'ubuntu@dev-box.internal',
+      via: 'ssh://bastion',
+    })
+    expect(hasHerdrHostRuntime(remoteSocket)).toBe(true)
+    expect(isPlainSshFallback(remoteSocket)).toBe(false)
+    expect(resolveHerdrRuntimeMode(remoteSocket)).toBe('socket')
+    expect(hasRemoteTarget(resolveHerdrRemoteTarget(remoteSocket))).toBe(true)
+    expect(resolveHerdrRemoteTarget(remoteSocket, { machine: 'override-box' })).toEqual({
+      machine: 'override-box',
+      remoteHost: 'ubuntu@dev-box.internal',
+      via: 'ssh://bastion',
+    })
+
+    const remoteAlias = resolveHerdrEnvironment({
+      HERDR_BIN_PATH: '/usr/local/bin/herdr',
+      HERDR_REMOTE: 'gpu-1',
+    })
+    expect(remoteAlias.remoteHost).toBe('gpu-1')
+    expect(resolveHerdrRuntimeMode(remoteAlias)).toBe('cli')
+
+    const plainSsh = resolveHerdrEnvironment({
+      SSH_CONNECTION: '10.0.0.1 54321 10.0.0.2 22',
+    })
+    expect(plainSsh).toEqual({ ssh: true })
+    expect(hasHerdrHostRuntime(plainSsh)).toBe(false)
+    expect(isPlainSshFallback(plainSsh)).toBe(true)
+    expect(resolveHerdrRuntimeMode(plainSsh)).toBe('standalone-ssh')
+    expect(hasRemoteTarget(resolveHerdrRemoteTarget(plainSsh))).toBe(false)
+
+    const unavailable = resolveHerdrEnvironment({})
+    expect(resolveHerdrRuntimeMode(unavailable)).toBe('unavailable')
   })
 })
