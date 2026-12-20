@@ -11,3 +11,59 @@ export function getOrcaPluginMetadata(): OrcaPluginMetadata {
     version: SUPERSONIC_VERSION,
   }
 }
+
+export {
+  OrcaWorktreeProvider,
+  branchNameForTask,
+  extractTaskKeyFromBranch,
+  type OrcaAgentStatus,
+  type OrcaAgentStatusEvent,
+  type OrcaAgentsApi,
+  type OrcaCreateWorktreeInput,
+  type OrcaEventUnsubscribe,
+  type OrcaEventsApi,
+  type OrcaHostApi,
+  type OrcaLaunchAgentInput,
+  type OrcaLaunchedAgent,
+  type OrcaMessageBridge,
+  type OrcaNotificationInput,
+  type OrcaWorktreeEvent,
+  type OrcaWorktreeInfo,
+  type OrcaWorktreesApi,
+} from './orca-host'
+
+export {
+  AgentStatusSchema,
+  ConnectionModeSchema,
+  HumanGatedSummarySchema,
+  OrcaAlertSchema,
+  PausedRoleSummarySchema,
+  SidebarStateSchema,
+  SidebarToWorkerMessageSchema,
+  WorkerToSidebarMessageSchema,
+  WorktreeBindingSchema,
+  parseSidebarMessage,
+  parseWorkerMessage,
+  type HumanGatedSummary,
+  type OrcaAlert,
+  type PausedRoleSummary,
+  type SidebarState,
+  type SidebarToWorkerMessage,
+  type WorkerToSidebarMessage,
+  type WorktreeBinding,
+} from './protocol'
+
+export { OrcaSupersonicWorker, startOrcaWorker, type OrcaWorkerOptions } from './worker'
+
+export {
+  createInitialSidebarUiState,
+  createLoadingSidebarState,
+  escapeHtml,
+  mountSidebarPanel,
+  renderSidebarMarkup,
+  type MountedSidebar,
+  type SidebarBridge,
+  type SidebarUiState,
+} from './sidebar-view'
+
+export { bootstrapSidebar, resolveSidebarBridge, type OrcaWebviewWindow } from './sidebar-entry'
