@@ -87,10 +87,13 @@ describe('auth credential storage & API key login', () => {
 })
 
 describe('OAuth device and loopback flows', () => {
-  it('completes OAuth device flow with authorization_pending retry via MSW', async () => {
+  it('completes OAuth device flow using supersonic-cloud form-encoded request and authorization_pending retry via MSW', async () => {
     const configDir = makeConfigDir()
     let pollAttempts = 0
     let promptedCode = ''
+    let seenDeviceContentType = ''
+    let seenDeviceClientId = ''
+    let registerCalled = false
 
     server.use(
       http.get(`${TEST_SERVER}/.well-known/oauth-authorization-server`, () =>
@@ -100,22 +103,26 @@ describe('OAuth device and loopback flows', () => {
           authorization_endpoint: `${TEST_SERVER}/authorize`,
           device_authorization_endpoint: `${TEST_SERVER}/api/mcp/device`,
           token_endpoint: `${TEST_SERVER}/oauth/token`,
-          scopes_supported: ['mcp'],
+          scopes_supported: ['project:work'],
         }),
       ),
-      http.post(`${TEST_SERVER}/api/mcp/register`, () =>
-        HttpResponse.json({ client_id: 'cli-device-1' }, { status: 201 }),
-      ),
-      http.post(`${TEST_SERVER}/api/mcp/device`, () =>
-        HttpResponse.json({
+      http.post(`${TEST_SERVER}/api/mcp/register`, () => {
+        registerCalled = true
+        return HttpResponse.json({ error: 'invalid_client_metadata' }, { status: 400 })
+      }),
+      http.post(`${TEST_SERVER}/api/mcp/device`, async ({ request }) => {
+        seenDeviceContentType = request.headers.get('content-type') ?? ''
+        const params = new URLSearchParams(await request.text())
+        seenDeviceClientId = params.get('client_id') ?? ''
+        return HttpResponse.json({
           device_code: 'dev-code-1',
           user_code: 'ABCD-1234',
           verification_uri: `${TEST_SERVER}/device`,
           verification_uri_complete: `${TEST_SERVER}/device?user_code=ABCD-1234`,
           expires_in: 600,
           interval: 1,
-        }),
-      ),
+        })
+      }),
       http.post(`${TEST_SERVER}/oauth/token`, () => {
         pollAttempts += 1
         if (pollAttempts === 1) {
@@ -125,7 +132,7 @@ describe('OAuth device and loopback flows', () => {
           access_token: 'oauth_tok_device_9999',
           token_type: 'Bearer',
           expires_in: 3600,
-          scope: 'mcp',
+          scope: 'project:work',
         })
       }),
     )
@@ -139,6 +146,9 @@ describe('OAuth device and loopback flows', () => {
       },
     })
 
+    expect(registerCalled).toBe(false)
+    expect(seenDeviceContentType).toContain('application/x-www-form-urlencoded')
+    expect(seenDeviceClientId).toBe('supersonic-cloud')
     expect(promptedCode).toBe('ABCD-1234')
     expect(pollAttempts).toBe(2)
     expect(result.kind).toBe('oauth')

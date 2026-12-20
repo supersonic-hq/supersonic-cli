@@ -1,7 +1,3 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { validateHerdrManifest, type HerdrPluginManifest } from '@supersonic/core'
-
 export {
   HERDR_AGENT_STATES,
   HERDR_PANE_PLACEMENTS,
@@ -55,9 +51,3 @@ export {
   type HerdrManifestActionId,
   type RestoreHerdrSessionResult,
 } from './state'
-
-export const HERDR_MANIFEST_PATH = resolve(import.meta.dirname, '../herdr-plugin.toml')
-
-export function loadBundledHerdrManifest(): HerdrPluginManifest {
-  return validateHerdrManifest(readFileSync(HERDR_MANIFEST_PATH, 'utf8'))
-}

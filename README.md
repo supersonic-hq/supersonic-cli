@@ -1,14 +1,50 @@
 # supersonic-plugins
 
-Supersonic CLI, TUI cockpit, autonomous queue runner, and official plugins for **Herdr**, **Orca**, and **Rex**.
+Shared `supersonic` CLI, TUI cockpit, autonomous queue runner, and official host plugins for **Herdr**, **Orca**, and **Rex**.
+
+Supersonic has three product pillars:
+
+1. **Web app:** Manage projects, boards, documents, and human-gated approvals at [gosupersonic.sh](https://gosupersonic.sh).
+2. **Backend & MCP (`/mcp`):** Remote MCP endpoint with SEP-3415 MCP Events (`events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`).
+3. **Official agent skills:** Install the [supersonic-agent-skills](https://github.com/supersonic-hq/supersonic-agent-skills) workflow so connected agents follow Supersonic's claim/checkpoint/handoff lifecycle.
+
+## Install the `supersonic` CLI
+
+Until tagged binary releases are published on GitHub Releases, build and install the standalone compiled `supersonic` binary directly from this repository using the pinned Bun runtime in `.tool-versions` (`bun 1.4.5`):
+
+```bash
+git clone https://github.com/supersonic-hq/supersonic-plugins.git
+cd supersonic-plugins
+bun install --frozen-lockfile
+bun run build:cli
+install -m 755 dist/supersonic ~/.local/bin/supersonic
+supersonic --version
+```
+
+Make sure `~/.local/bin` is on your `PATH`, then sign in and check your setup:
+
+```bash
+# Interactive browser OAuth (or automatically switches to RFC 8628 device flow over SSH/headless)
+supersonic login
+
+# Or authenticate explicitly with device code flow or an API key
+supersonic login --device
+supersonic login --api-key-stdin < ~/.supersonic-api-key
+
+# Inspect auth, .supersonic.json project config, and detected MCP clients
+supersonic status
+
+# Open the live task cockpit
+supersonic tui
+```
 
 ## Workspace Layout
 
-- `packages/core` (`@supersonic/core`) — Shared configuration schemas, MCP HTTP/SEP-3415 client primitives, manifest validators, and shared MSW test harness.
+- `packages/core` (`@supersonic/core`) — Shared configuration schemas, OAuth/API-key auth, MCP HTTP + SEP-3415 client (with graceful polling fallback), worktree manager, TUI state/renderer, queue runner, upstream manifest/mod validators (with vendored `orca-plugin.v2.schema.json`), and MSW test harness.
 - `packages/cli` (`@supersonic/cli`) — Standalone `supersonic` CLI entrypoint compiled via `bun build --compile`.
-- `plugins/herdr` (`@supersonic/plugin-herdr`) — Herdr plugin manifest (`herdr-plugin.toml`) and host adapter (mirrored to `supersonic-hq/herdr-supersonic` on release).
-- `plugins/orca` (`@supersonic/plugin-orca`) — Orca v2 plugin manifest (`orca-plugin.json`), sidebar UI, and worker adapter (mirrored to `supersonic-hq/orca-supersonic` on release).
-- `plugins/rex` (`@supersonic/plugin-rex`) — Rex Lua plugin (`supersonic.lua`), `rex-types` annotations, and Lua unit tests (mirrored to `supersonic-hq/rex-supersonic` on release).
+- `plugins/herdr` (`@supersonic/plugin-herdr`) — Herdr `herdr-app` mod and `hc` (`herdr-core`) adapter (mirrored to `supersonic-hq/herdr-supersonic` with topic `herdr-mod` on release).
+- `plugins/orca` (`@supersonic/plugin-orca`) — Orca format-2 plugin (`orca-plugin.json`) and trusted worker/panel adapter (mirrored to `supersonic-hq/orca-supersonic` with topic `orca-plugin` on release).
+- `plugins/rex` (`@supersonic/plugin-rex`) — Rex Lua 5.1 plugin module, vendored `destinio/rex-types`, and Lua unit tests (mirrored to `supersonic-hq/rex-supersonic` with topic `rex-plugin` on release).
 
 ## Development & Verification
 

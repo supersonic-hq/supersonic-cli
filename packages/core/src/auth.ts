@@ -17,6 +17,7 @@ import {
 } from './terminal'
 
 export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
+export const DEFAULT_DEVICE_CLIENT_ID = 'supersonic-cloud'
 
 export const StoredCredentialSchema = z.object({
   kind: z.enum(['oauth', 'api_key']),
@@ -236,6 +237,7 @@ export interface DeviceVerificationPrompt {
 export interface OAuthDeviceLoginOptions {
   serverUrl?: string
   configDir?: string
+  clientId?: string
   onVerification?: (prompt: DeviceVerificationPrompt) => void | Promise<void>
   pollIntervalMs?: number
   maxAttempts?: number
@@ -249,23 +251,21 @@ export async function loginWithOAuthDevice(
   const mcpEndpoint = mcpEndpointForServer(serverUrl)
   const metadata = await fetchOAuthMetadata(serverUrl, options.signal)
   const deviceEndpoint = metadata.device_authorization_endpoint ?? `${serverUrl}/api/mcp/device`
+  const clientId = options.clientId ?? DEFAULT_DEVICE_CLIENT_ID
+  const scope = metadata.scopes_supported[0] ?? 'project:work'
 
-  const clientId = await registerPublicClient(
-    metadata.registration_endpoint,
-    ['http://127.0.0.1/callback'],
-    [DEVICE_GRANT_TYPE],
-    options.signal,
-  )
-
-  const scope = metadata.scopes_supported[0] ?? 'mcp'
+  const deviceParams = new URLSearchParams({
+    client_id: clientId,
+    resource: mcpEndpoint,
+    scope,
+  })
   const deviceRes = await fetch(deviceEndpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({
-      client_id: clientId,
-      resource: mcpEndpoint,
-      scope,
-    }),
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      accept: 'application/json',
+    },
+    body: deviceParams.toString(),
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (!deviceRes.ok) {
@@ -291,6 +291,8 @@ export async function loginWithOAuthDevice(
     if (options.signal?.aborted) {
       throw new Error('OAuth device login cancelled')
     }
+
+    await delay(intervalMs, options.signal)
 
     const body = new URLSearchParams({
       grant_type: DEVICE_GRANT_TYPE,
@@ -332,12 +334,10 @@ export async function loginWithOAuthDevice(
 
     const errParsed = OAuthErrorResponseSchema.safeParse(raw)
     if (errParsed.success && errParsed.data.error === 'authorization_pending') {
-      await delay(intervalMs, options.signal)
       continue
     }
     if (errParsed.success && errParsed.data.error === 'slow_down') {
-      intervalMs += 1000
-      await delay(intervalMs, options.signal)
+      intervalMs += 5_000
       continue
     }
 
