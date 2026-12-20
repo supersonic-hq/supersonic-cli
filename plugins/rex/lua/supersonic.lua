@@ -745,9 +745,20 @@ local function pause_role_for_binding(binding, reason, detail)
   )
 end
 
+---@class SupersonicPaneStateMeta
+---@field reason? string
+---@field task_key? string
+---@field role? string
+---@field run_id? string
+---@field tab_id? string
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
+---@field worktree_path? string
+
 ---@param pane_id string
 ---@param new_state RexOsc7501State
----@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string, tab_id?: string, server?: string, remote?: string | boolean, session_id?: string, worktree_path?: string }
+---@param meta? SupersonicPaneStateMeta
 ---@return SupersonicPaneBinding?
 function M.apply_pane_state(pane_id, new_state, meta)
   local binding = state.panes[pane_id]

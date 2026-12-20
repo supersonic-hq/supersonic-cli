@@ -24,6 +24,24 @@
 ---@field session_id? string
 ---@field raw string
 
+---@class Osc7501Meta
+---@field reason? string
+---@field task_key? string
+---@field role? string
+---@field run_id? string
+---@field server? string
+---@field session_id? string
+
+---@class Osc7577Meta
+---@field resume_id? string
+---@field command? string
+---@field cwd? string
+---@field task_key? string
+---@field role? string
+---@field run_id? string
+---@field server? string
+---@field session_id? string
+
 local M = {}
 
 local ESC = "\27"
@@ -151,7 +169,7 @@ end
 
 --- Encode an OSC 7501 Program Status sequence.
 ---@param state RexOsc7501State
----@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string, server?: string, session_id?: string }
+---@param meta? Osc7501Meta
 ---@return string
 function M.encode_7501(state, meta)
   local normalized = M.normalize_state(state) or "idle"
@@ -225,7 +243,7 @@ function M.parse_7577(input)
 end
 
 --- Encode an OSC 7577 Program Resume sequence using ST terminator.
----@param meta { resume_id?: string, command?: string, cwd?: string, task_key?: string, role?: string, run_id?: string, server?: string, session_id?: string }
+---@param meta Osc7577Meta
 ---@return string
 function M.encode_7577(meta)
   local parts = {}
