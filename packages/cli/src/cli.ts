@@ -259,8 +259,11 @@ async function runLoginCommand(
 
   const notes: string[] = []
   const emitNote = (line: string) => {
-    notes.push(line)
-    opts.stdout?.write(`${line}\n`)
+    if (opts.stdout) {
+      opts.stdout.write(`${line}\n`)
+    } else {
+      notes.push(line)
+    }
   }
 
   if (resolved.method === 'device') {
@@ -286,9 +289,10 @@ async function runLoginCommand(
         }
       },
     })
+    const prefix = notes.length > 0 ? `${notes.join('\n')}\n` : ''
     return {
       exitCode: 0,
-      stdout: `${notes.join('\n')}\nSigned in to ${cred.server_url} via OAuth device flow (${cred.token_preview}).\n`,
+      stdout: `${prefix}Signed in to ${cred.server_url} via OAuth device flow (${cred.token_preview}).\n`,
       stderr: '',
     }
   }

@@ -350,9 +350,11 @@ describe('runCli', () => {
     )
 
     const liveOut = new PassThrough()
+    const liveChunks: string[] = []
     let callbackTriggered = false
     liveOut.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
+      liveChunks.push(text)
       const start = text.indexOf('https://cli.supersonic.test/authorize?')
       if (start !== -1 && !callbackTriggered) {
         callbackTriggered = true
@@ -379,13 +381,14 @@ describe('runCli', () => {
       },
     )
 
+    const streamed = liveChunks.join('')
     expect(res.exitCode).toBe(0)
     expect(openedUrls).toEqual([])
-    expect(res.stdout).toContain(
-      `ssh -L 127.0.0.1:${String(freePort)}:127.0.0.1:${String(freePort)}`,
-    )
-    expect(res.stdout).toContain('\u001b]8;;https://cli.supersonic.test/authorize?')
+    expect(streamed).toContain(`ssh -L 127.0.0.1:${String(freePort)}:127.0.0.1:${String(freePort)}`)
+    expect(streamed).toContain('\u001b]8;;https://cli.supersonic.test/authorize?')
     expect(res.stdout).toContain('via OAuth browser flow')
+    expect(res.stdout).not.toContain('ssh -L')
+    expect(res.stdout).not.toContain('https://cli.supersonic.test/authorize?')
 
     const badPortRes = await runCli(['login', '--callback-port', 'not-a-port'], {
       configDir,
