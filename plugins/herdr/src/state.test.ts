@@ -159,6 +159,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
 
     const driver = new HerdrHostDriver({
       binPath: '/usr/local/bin/herdr',
+      platform: 'darwin',
       executor: async (_bin, args) => {
         if (args[2] === 'open') {
           const id = `pane-${String(createdPanes.length + 1)}`
@@ -347,6 +348,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
 
     const driver = new HerdrHostDriver({
       binPath: '/usr/local/bin/herdr',
+      platform: 'darwin',
       executor: async (_bin, args) => {
         if (args[2] === 'open') {
           return { stdout: JSON.stringify({ paneId: 'pane-runner-1' }), stderr: '' }
