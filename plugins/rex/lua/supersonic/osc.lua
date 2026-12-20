@@ -1,9 +1,11 @@
 --- OSC 7501 (Program Status Protocol) and OSC 7577 (Program Resume Protocol)
 --- helpers for the Supersonic Rex plugin.
 
+---@alias SupersonicProgramState "idle" | "working" | "blocked" | "done" | "error"
+
 ---@class Osc7501Message
 ---@field code integer
----@field state RexOsc7501State
+---@field state SupersonicProgramState
 ---@field reason? string
 ---@field task_key? string
 ---@field role? string
@@ -98,7 +100,7 @@ local function parse_kv(body)
 end
 
 ---@param state string?
----@return RexOsc7501State?
+---@return SupersonicProgramState?
 function M.normalize_state(state)
   if type(state) ~= "string" then
     return nil
@@ -168,7 +170,7 @@ function M.parse_7501(input)
 end
 
 --- Encode an OSC 7501 Program Status sequence.
----@param state RexOsc7501State
+---@param state SupersonicProgramState
 ---@param meta? Osc7501Meta
 ---@return string
 function M.encode_7501(state, meta)

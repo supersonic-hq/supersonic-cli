@@ -1,6 +1,6 @@
-# rex-supersonic
+# Supersonic Rex Plugin (`plugins/rex`)
 
-Official Supersonic Lua plugin for [Rex](https://github.com/superlogical/rex), mirrored from `supersonic-hq/supersonic-plugins` (`plugins/rex`) on release for `rex-plugin-registry` and `awesome-rex`.
+Official Supersonic Lua 5.1 plugin for Rex (`~/.config/rex/init.lua`), typed against the upstream [`destinio/rex-types`](https://github.com/destinio/rex-types) contract (pinned to commit `377a6893cda7fb446d187744c5031860ca734059`).
 
 ## Supersonic's Three Pillars
 
@@ -8,17 +8,38 @@ Official Supersonic Lua plugin for [Rex](https://github.com/superlogical/rex), m
 2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the shared TUI cockpit (`supersonic tui`), opt-in queue runner (`supersonic runner`), and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
 3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
 
-## Install in Rex
+## Prerequisites
 
-Install from `rex-plugin-registry` or clone `supersonic-hq/rex-supersonic` into your Rex plugins directory, then enable it in `~/.config/rex/init.lua`:
+1. Build the `supersonic` CLI from [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) and place it on your `PATH`:
+
+```bash
+git clone https://github.com/supersonic-hq/supersonic-plugins.git
+cd supersonic-plugins
+bun install --frozen-lockfile
+bun run build:cli
+# Copy or symlink ./dist/supersonic to a directory on your PATH (e.g. ~/.local/bin/supersonic)
+```
+
+2. Authenticate once with `supersonic login`.
+
+## Install in `~/.config/rex/init.lua`
+
+Clone `supersonic-hq/supersonic-plugins` (or copy `plugins/rex`) to a local directory such as `~/.config/rex/plugins/supersonic`, then load and configure it in `~/.config/rex/init.lua`:
 
 ```lua
+package.path = os.getenv("HOME")
+  .. "/.config/rex/plugins/supersonic/lua/?.lua;"
+  .. package.path
+
 local supersonic = require("supersonic")
 
 supersonic.setup({
   supersonic_bin = "supersonic",
-  cockpit_placement = "split", -- "split" | "overlay" | "tab"
+  cockpit_placement = "split", -- "split" | "layer" | "window"
   in_place = false, -- defaults to CLI-managed Git worktrees (.supersonic/worktrees/<task-key>)
+  -- Optional: bind under a Rex key mode (binds keys as "supersonic/<key>")
+  -- mode = "supersonic",
+  -- mode_exclusive = true,
   keybindings = {
     cockpit = "ctrl+alt+s",
     cockpit_overlay = "ctrl+alt+o",
@@ -30,62 +51,63 @@ supersonic.setup({
 })
 ```
 
-## Commands & Keybindings
+## Actions & Keybindings
 
-| Command                          | Default Keybinding | Description                                                                         |
-| -------------------------------- | ------------------ | ----------------------------------------------------------------------------------- |
-| `supersonic.cockpit`             | `ctrl+alt+s`       | Open the shared `supersonic tui` cockpit in a split (or configured placement)       |
-| `supersonic.cockpit` (`overlay`) | `ctrl+alt+o`       | Open `supersonic tui` in a floating overlay                                         |
-| `supersonic.quick_launch`        | `ctrl+alt+l`       | Quick-launch a task into a CLI-managed Git worktree (or `--in-place`) via `rex run` |
-| `supersonic.toggle_runner`       | `ctrl+alt+r`       | Toggle the opt-in autonomous queue runner (`supersonic runner`)                     |
-| `supersonic.open_human_gates`    | `ctrl+alt+h`       | Open human-gated tasks in the Supersonic web app (no shell approval credentials)    |
-| `supersonic.jump_blocked`        | `ctrl+alt+b`       | Focus the Rex pane of a blocked Supersonic agent                                    |
-| `supersonic.resume_role`         | _(command)_        | Resume a role paused by the queue runner's safe-by-default policy                   |
+All actions are registered via `rex.action` (visible in Rex's command palette and runnable via `rex do <name>`) and bound via `rex.bind(key, action, args)`:
 
-## Remote `rex-server` over SSH & Tailscale
+| Action                        | Default Keybinding | Rex API Used                                                              | Description                                                                 |
+| ----------------------------- | ------------------ | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the shared `supersonic tui` cockpit                                    |
+| `supersonic_cockpit` (layer)  | `ctrl+alt+o`       | `rex.session.new_layer` + `rex.layout.block`                              | Open `supersonic tui` in a floating layer (`{ placement = "layer" }`)       |
+| `supersonic_quick_launch`     | `ctrl+alt+l`       | `rex.session.new_split` / `new_layer` + `rex.layout.block`                | Launch a task into a CLI-managed Git worktree (or interactive picker)       |
+| `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the opt-in autonomous queue runner (`supersonic runner`)      |
+| `supersonic_open_human_gates` | `ctrl+alt+h`       | `rex.exec` / `rex.log` (OSC 8 fallback)                                   | Open human-gated tasks in the local browser (no shell approval credentials) |
+| `supersonic_jump_blocked`     | `ctrl+alt+b`       | `rex.session.focus_block` / `rex.session.list_blocks` + `rex.block.call`  | Focus the Rex terminal block of a blocked Supersonic agent                  |
+| `supersonic_resume_role`      | _(palette / CLI)_  | State update + policy callback                                            | Resume a role paused by the queue runner's safe-by-default policy           |
 
-`rex-supersonic` supports macOS and iOS Rex clients attached to remote Linux, macOS, FreeBSD, or Windows `rex-server` hosts over SSH or Tailscale.
+## Remote `rex-server` Hosts
 
-### 1. Authenticate Once on the Remote `rex-server`
+`plugins/rex` uses Rex's native `rex.host`, `rex.servers()`, and `rex.server(label)` APIs to target remote `rex-server` instances over SSH or Tailscale.
 
-Do **not** rely on ephemeral shell `export` variables (which drop across SSH disconnects and `session.restore`). Instead, authenticate once on the remote `rex-server` so credentials persist in `~/.config/supersonic/credentials.json`:
-
-```bash
-# On the remote rex-server over SSH or Tailscale
-supersonic login
-```
-
-`supersonic login` automatically detects SSH and headless sessions, prints an OSC 8 clickable hyperlink + plain URL (with an `ssh -L` port-forward hint when using OAuth), or accepts a revocable API key for headless machines.
-
-### 2. Configure Per-Host Binaries & Remote Paths in `~/.config/rex/init.lua`
+1. Authenticate once on the remote host (`supersonic login`) so credentials persist in `~/.config/supersonic/credentials.json` rather than ephemeral shell exports.
+2. Configure per-host binaries, endpoints, and repository roots in `~/.config/rex/init.lua`:
 
 ```lua
 local supersonic = require("supersonic")
 
 supersonic.setup({
-  supersonic_bin = "supersonic", -- local fallback
-  remote_supersonic_bin = "/usr/local/bin/supersonic", -- default on remote rex-servers
+  supersonic_bin = "supersonic",
+  remote_supersonic_bin = "/usr/local/bin/supersonic",
   hosts = {
-    ["devbox.tailnet.ts.net"] = {
+    devbox = {
+      endpoint = "ssh://dev@devbox.tailnet.ts.net",
       supersonic_bin = "/home/dev/.local/bin/supersonic",
       repo_root = "/srv/repos/my-app",
     },
   },
-  -- Or map host -> binary path directly:
+  -- Or map server label -> binary path directly:
   host_bins = {
-    ["linux-build.tailnet.ts.net"] = "/home/ci/.local/bin/supersonic",
+    ["linux-build"] = "/home/ci/.local/bin/supersonic",
   },
 })
 ```
 
-When Rex is attached to a remote `rex-server`, `supersonic.cockpit`, `supersonic.quick_launch`, `supersonic.toggle_runner`, and `supersonic.spawn_task` automatically resolve the per-host `supersonic` binary and pass `server`, `remote`, `session_id`, and the remote repository / worktree `cwd` through `rex.run(...)` so everything executes alongside the remote repository and Git worktrees.
+When an action targets a remote server label present in `rex.servers()`, terminal block spawns (`new_split`, `new_layer`, `new_window`), label updates (`set_block_label`), focus jumps (`focus_block`), and runner stops (`call("block.close", ...)`) route through `rex.server(label)`.
 
-### 3. Client-Side Browser Links & Headless Fallback
+## Script-Mode Event Watching (`rex do`)
 
-`supersonic.open_human_gates` always prefers client-side `rex.open_url(url)` so human-gated task approvals open in your local macOS or iOS browser even when the session runs on a remote headless Linux `rex-server`. If `rex.open_url` is unavailable on a headless client, the plugin emits an OSC 8 clickable hyperlink alongside the plain copyable URL instead of launching a remote browser.
+In Rex, `rex.on` is _script only_ (`rex do <script>.lua`); calling `rex.on` in `~/.config/rex/init.lua` warns and does nothing. `supersonic.setup()` therefore never calls `rex.on`.
 
-### 4. Reconnect & Device Handoff Resilience
+To react to live OSC 7501 `terminal.program_status_changed`, `terminal.child_exited`, `block_closed`, and `client_connection_changed` events, attach handlers from a `rex do` script:
 
-- **OSC 7501 (Program Status Protocol):** Parses `idle`, `working`, `blocked`, `done`, and `error` transitions (including optional `task`, `role`, `run_id`, `reason`, `server`, and `session_id` metadata) to update live pane/tab/global badges (`ENG-80 (developer) [blocked] | blocked:1 | human:2`).
-- **OSC 7577 (Program Resume Protocol) & `session.restore` / `session.reconnect` / `session.attach`:** Captures per-pane resume tokens, worktree paths, and remote `server` / `session_id` context so pane-to-task bindings and paused-role targets survive SSH drops, Tailscale reconnects, and macOS ↔ iOS device handoffs.
-- **Safe-by-default queue runner policy:** When a tracked agent reports `blocked`/`error` or exits without handing off, the plugin pauses that role, preserves the pane and dirty worktree, and raises an alert rather than looping retries or deleting uncommitted work.
+```lua
+local supersonic = require("supersonic")
+supersonic.setup({ repo_root = "/path/to/repo" })
+supersonic.attach_events()
+```
+
+When a tracked agent reports `blocked` or `error` (or exits without handing off), the plugin updates the block label via `rex.session.set_block_label`, pauses that role, preserves the block and worktree, and logs a warning via `rex.log`.
+
+## Browser Deep-Links & Headless Fallback
+
+`supersonic_open_human_gates` runs the configured local browser command (default `{ "open" }`, override with `browser_command = { "xdg-open" }` on Linux or `browser_command = false` on headless machines) via `rex.exec` (never `os.execute` or `io.popen`). If `rex.exec` fails or `browser_command` is disabled, it logs an OSC 8 clickable hyperlink alongside the plain URL via `rex.log`.
