@@ -1,0 +1,52 @@
+{
+  "place": "right",
+  "size": 320,
+  "title": "Supersonic",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Supersonic: Open Cockpit",
+      "command": "terminal.open",
+      "args": {
+        "argv": ["supersonic", "tui"],
+        "place": "right",
+        "name": "Supersonic"
+      },
+      "group": "Supersonic",
+      "words": "board tasks tui cockpit"
+    },
+    {
+      "title": "Supersonic: Open Cockpit Tab",
+      "command": "tab.new",
+      "args": {
+        "name": "Supersonic",
+        "argv": ["supersonic", "tui"]
+      },
+      "group": "Supersonic",
+      "words": "board tasks tab cockpit"
+    },
+    {
+      "title": "Supersonic: Start Queue Runner",
+      "command": "terminal.open",
+      "args": {
+        "argv": ["supersonic", "runner"],
+        "place": "down",
+        "name": "Supersonic Runner"
+      },
+      "group": "Supersonic",
+      "words": "autonomous queue runner"
+    },
+    {
+      "title": "Supersonic: Refresh Status",
+      "command": "supersonic.refresh",
+      "group": "Supersonic",
+      "words": "status refresh board"
+    },
+    {
+      "title": "Supersonic: Jump to Blocked Agent",
+      "command": "supersonic.jump_blocked",
+      "group": "Supersonic",
+      "words": "blocked focus attention"
+    }
+  ]
+}

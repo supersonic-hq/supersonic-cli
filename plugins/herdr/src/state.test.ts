@@ -17,7 +17,7 @@ import {
   DEFAULT_MCP_ENDPOINT,
 } from '../../../packages/core/src/testing/msw'
 import { HerdrHostDriver } from './driver'
-import type { HerdrAgentState, HerdrPaneInfo } from './protocol'
+import type { HerdrAgentState } from './protocol'
 import {
   HerdrCockpitBridge,
   executeHerdrAction,
@@ -95,9 +95,9 @@ function makeSnapshot(): BoardSnapshot {
     },
     tasks: [
       {
-        id: 't-134',
-        key: 'ENG-134',
-        title: 'Implement Herdr plugin adapter',
+        id: 't-164',
+        key: 'ENG-164',
+        title: 'Fix Herdr plugin integration',
         status: 'Ready',
         role: 'developer',
         leased: false,
@@ -125,10 +125,16 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     const configDir = makeTempConfigDir()
     const wt = makeMemoryWorktreeProvider(false)
     const snapshot = makeSnapshot()
-    const focusedPanes: string[] = []
+    const focusedTerminals: string[] = []
     const openedUrls: string[] = []
     const blockedAlerts: HerdrBlockedAlert[] = []
-    const createdPanes: HerdrPaneInfo[] = []
+    const liveTerminals: Array<{
+      address: string
+      cwd: string
+      state: 'live' | 'finished'
+      status: HerdrAgentState
+      labels: Record<string, string>
+    }> = []
 
     server.use(
       createMcpHandler((body) => {
@@ -144,7 +150,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
                 {
                   type: 'text',
                   text: JSON.stringify({
-                    lease_id: 'lease-134',
+                    lease_id: 'lease-164',
                     run_id: String(args['run_id']),
                     task: snapshot.tasks[0],
                   }),
@@ -158,30 +164,48 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     )
 
     const driver = new HerdrHostDriver({
-      binPath: '/usr/local/bin/herdr',
+      env: {
+        HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock',
+      },
       platform: 'darwin',
-      executor: async (_bin, args) => {
-        if (args[2] === 'open') {
-          const id = `pane-${String(createdPanes.length + 1)}`
-          const runEnv = args.find((a) => a.startsWith('SUPERSONIC_RUN_ID='))
-          const pane: HerdrPaneInfo = {
-            paneId: id,
-            title: 'Supersonic',
-            cwd: '/tmp/repo',
-            state: 'working',
-            ...(runEnv ? { runId: runEnv.slice('SUPERSONIC_RUN_ID='.length) } : {}),
+      executor: async (bin, args) => {
+        if (bin === 'herdr-app' && args[0] === 'do' && args[1] === 'agent.focus') {
+          focusedTerminals.push(args[3] ?? '')
+          return { stdout: '{}', stderr: '' }
+        }
+        if (bin === 'hc' && args[0] === 'run') {
+          const address = `t${String(liveTerminals.length + 1)}`
+          const labels: Record<string, string> = {}
+          for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === '--label' && args[i + 1]) {
+              const pair = args[i + 1]!
+              const eq = pair.indexOf('=')
+              if (eq !== -1) {
+                labels[pair.slice(0, eq)] = pair.slice(eq + 1)
+              }
+            }
           }
-          createdPanes.push(pane)
-          return { stdout: JSON.stringify({ pane }), stderr: '' }
+          const terminal = {
+            address,
+            cwd: '/tmp/repo',
+            state: 'live' as const,
+            status: 'working' as const,
+            labels,
+          }
+          liveTerminals.push(terminal)
+          return { stdout: JSON.stringify(terminal), stderr: '' }
         }
-        if (args[2] === 'focus') {
-          focusedPanes.push(args[3] ?? '')
-          return { stdout: '', stderr: '' }
+        if (bin === 'hc' && args[0] === 'ls') {
+          return {
+            stdout: JSON.stringify({ hidden_finished: 0, terminals: liveTerminals }),
+            stderr: '',
+          }
         }
-        if (args[2] === 'list') {
-          return { stdout: JSON.stringify({ panes: createdPanes }), stderr: '' }
+        if (bin === 'hc' && args[0] === 'get') {
+          const match = liveTerminals.find((t) => t.address === args[1])
+          return { stdout: JSON.stringify(match ?? liveTerminals[0]), stderr: '' }
         }
-        return { stdout: '', stderr: '' }
+        return { stdout: '{}', stderr: '' }
       },
     })
 
@@ -192,20 +216,18 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     })
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
-    // 1. Open cockpit pane
-    const openRes = await executeHerdrAction('supersonic-open-cockpit', {
+    const openRes = await executeHerdrAction('open-cockpit', {
       driver,
       bridge,
-      placement: 'tab',
+      place: 'tab',
     })
     expect(openRes).toEqual({
-      action: 'supersonic-open-cockpit',
-      paneId: 'pane-1',
-      placement: 'tab',
+      action: 'open-cockpit',
+      terminalAddress: 't1',
+      place: 'tab',
     })
 
-    // 2. Quick launch task in isolated worktree with per-pane run_id
-    const launchRes = await executeHerdrAction('supersonic-quick-launch', {
+    const launchRes = await executeHerdrAction('quick-launch', {
       driver,
       bridge,
       client,
@@ -215,23 +237,22 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       repoRoot: '/tmp/repo',
       worktreeProvider: wt,
     })
-    expect(launchRes.action).toBe('supersonic-quick-launch')
-    if (launchRes.action === 'supersonic-quick-launch') {
-      expect(launchRes.paneId).toBe('pane-2')
-      expect(launchRes.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-134')
+    expect(launchRes.action).toBe('quick-launch')
+    if (launchRes.action === 'quick-launch') {
+      expect(launchRes.terminalAddress).toBe('t2')
+      expect(launchRes.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-164')
       expect(launchRes.runId).toMatch(/^[0-9a-f-]{36}$/)
 
-      // 3. Ingest Herdr blocked state -> alert + overlay + jump to blocked agent
       bridge.ingestAgentState({
         type: 'agent.state',
-        paneId: 'pane-2',
+        terminalAddress: 't2',
         state: 'blocked',
         runId: launchRes.runId,
         reason: 'Waiting for schema decision',
         occurredAt: '2026-12-20T08:15:00.000Z',
       })
       expect(blockedAlerts).toHaveLength(1)
-      expect(blockedAlerts[0]?.taskKey).toBe('ENG-134')
+      expect(blockedAlerts[0]?.taskKey).toBe('ENG-164')
 
       const cockpit = createInitialCockpitState({
         projectId: 'p-1',
@@ -240,19 +261,18 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       })
       const rendered = bridge.renderCockpitWithHerdrOverlay(cockpit)
       expect(rendered).toContain('Herdr Blocked Agent Alerts (1):')
-      expect(rendered).toContain('[BLOCKED] ENG-134 (pane pane-2')
+      expect(rendered).toContain('[BLOCKED] ENG-164 (terminal t2')
 
-      const jumpRes = await executeHerdrAction('supersonic-jump-blocked', { driver, bridge })
+      const jumpRes = await executeHerdrAction('jump-blocked', { driver, bridge })
       expect(jumpRes).toEqual({
-        action: 'supersonic-jump-blocked',
-        focusedPaneId: 'pane-2',
-        taskKey: 'ENG-134',
+        action: 'jump-blocked',
+        focusedAddress: 't2',
+        taskKey: 'ENG-164',
       })
-      expect(focusedPanes).toEqual(['pane-2'])
+      expect(focusedTerminals).toEqual(['t2'])
     }
 
-    // 4. Open human gates in browser (deep-link only, no static credentials)
-    const gatesRes = await executeHerdrAction('supersonic-open-human-gates', {
+    const gatesRes = await executeHerdrAction('open-human-gates', {
       driver,
       bridge,
       client,
@@ -263,18 +283,16 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       },
     })
     expect(gatesRes).toEqual({
-      action: 'supersonic-open-human-gates',
+      action: 'open-human-gates',
       openedUrls: ['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'],
     })
     expect(openedUrls).toEqual(['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'])
 
-    // 5. Toggle queue runner and restore session state on Herdr startup
-    const toggleRes = await executeHerdrAction('supersonic-toggle-runner', { driver, bridge })
-    expect(toggleRes).toEqual({ action: 'supersonic-toggle-runner', runnerEnabled: true })
+    const toggleRes = await executeHerdrAction('toggle-runner', { driver, bridge })
+    expect(toggleRes).toEqual({ action: 'toggle-runner', runnerEnabled: true })
 
-    // Simulate pane-2 surviving restart in idle state while a stale pane-99 is pruned
     bridge.recordBinding({
-      paneId: 'pane-99',
+      terminalAddress: 't99',
       taskId: 't-stale',
       taskKey: 'ENG-99',
       role: 'developer',
@@ -283,17 +301,17 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       agent: 'codex',
       state: 'working',
     })
-    createdPanes[1] = { ...createdPanes[1]!, state: 'idle' }
+    liveTerminals[1] = { ...liveTerminals[1]!, status: 'idle' }
 
     const restored = await restoreHerdrSession({ driver, configDir })
     expect(restored.shouldRestoreRunner).toBe(true)
-    expect(restored.prunedPaneIds).toEqual(['pane-99'])
+    expect(restored.prunedAddresses).toEqual(['t99'])
     expect(restored.restoredBindings).toHaveLength(1)
     expect(restored.restoredBindings[0]?.state).toBe('idle')
     expect(loadHerdrSessionState(configDir).bindings).toHaveLength(1)
   })
 
-  it('integrates Herdr blocked agent state into AutonomousQueueRunner safety policy (pauses role, preserves pane and dirty worktree)', async () => {
+  it('integrates hc blocked agent state into AutonomousQueueRunner safety policy (pauses role, preserves terminal and dirty worktree)', async () => {
     const wt = makeMemoryWorktreeProvider(false)
     let currentState: HerdrAgentState = 'working'
     let activeRunId = ''
@@ -347,23 +365,27 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     )
 
     const driver = new HerdrHostDriver({
-      binPath: '/usr/local/bin/herdr',
+      env: { HC_SESSION: 'default' },
       platform: 'darwin',
       executor: async (_bin, args) => {
-        if (args[2] === 'open') {
-          return { stdout: JSON.stringify({ paneId: 'pane-runner-1' }), stderr: '' }
+        if (args[0] === 'run') {
+          return {
+            stdout: JSON.stringify({
+              address: 't50',
+              cwd: '/tmp/repo/.supersonic/worktrees/ENG-500',
+              state: 'live',
+              status: 'working',
+            }),
+            stderr: '',
+          }
         }
         return {
           stdout: JSON.stringify({
-            panes: [
-              {
-                paneId: 'pane-runner-1',
-                title: 'Supersonic: ENG-500',
-                cwd: '/tmp/repo/.supersonic/worktrees/ENG-500',
-                state: currentState,
-                runId: activeRunId,
-              },
-            ],
+            address: 't50',
+            cwd: '/tmp/repo/.supersonic/worktrees/ENG-500',
+            state: 'live',
+            status: { state: currentState, app: 'codex' },
+            labels: { 'supersonic.run_id': activeRunId },
           }),
           stderr: '',
         }
@@ -401,7 +423,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     expect(wt.removedPaths).toHaveLength(0)
   })
 
-  it('opens human gates in local browser when controlling a remote machine from local Herdr UI, and falls back to OSC 8 links on headless SSH', async () => {
+  it('opens human gates in local browser when targeting a remote hc machine from local desktop, and falls back to OSC 8 links on headless SSH', async () => {
     const configDir = makeTempConfigDir()
     const snapshot = makeSnapshot()
     server.use(
@@ -414,18 +436,14 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     )
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
-    // 1. Local Herdr UI targeting a remote SSH machine -> still opens local desktop browser
     const localUrls: string[] = []
     const localRemoteDriver = new HerdrHostDriver({
-      env: {
-        HERDR_BIN_PATH: '/usr/local/bin/herdr',
-        HERDR_MACHINE: 'dev-server',
-        HERDR_VIA: 'ssh://bastion',
-      },
+      env: { HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock' },
+      machine: 'dev-server',
       platform: 'darwin',
     })
     const localBridge = new HerdrCockpitBridge({ driver: localRemoteDriver, configDir })
-    const localRes = await executeHerdrAction('supersonic-open-human-gates', {
+    const localRes = await executeHerdrAction('open-human-gates', {
       driver: localRemoteDriver,
       bridge: localBridge,
       client,
@@ -436,12 +454,11 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       },
     })
     expect(localRes).toEqual({
-      action: 'supersonic-open-human-gates',
+      action: 'open-human-gates',
       openedUrls: ['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'],
     })
     expect(localUrls).toEqual(['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'])
 
-    // 2. Headless plain-SSH host -> skips openBrowser, prints OSC 8 hyperlink + plain URL
     const headlessUrls: string[] = []
     const printedLines: string[] = []
     const oscChunks: string[] = []
@@ -451,7 +468,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       oscOutput: { write: (chunk) => oscChunks.push(chunk) },
     })
     const sshBridge = new HerdrCockpitBridge({ driver: sshDriver, configDir })
-    const sshRes = await executeHerdrAction('supersonic-open-human-gates', {
+    const sshRes = await executeHerdrAction('open-human-gates', {
       driver: sshDriver,
       bridge: sshBridge,
       client,
@@ -463,40 +480,38 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       output: { write: (chunk) => printedLines.push(chunk) },
     })
     expect(headlessUrls).toEqual([])
-    expect(sshRes.action).toBe('supersonic-open-human-gates')
-    if (sshRes.action === 'supersonic-open-human-gates') {
+    expect(sshRes.action).toBe('open-human-gates')
+    if (sshRes.action === 'open-human-gates') {
       expect(sshRes.openedUrls).toEqual([
         'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
       ])
       expect(sshRes.printedLinks).toHaveLength(1)
       expect(sshRes.printedLinks?.[0]).toContain('\u001b]8;;https://gosupersonic.sh/')
-      expect(sshRes.printedLinks?.[0]).toContain('ENG-140: Approve production release')
     }
     expect(printedLines.join('')).toContain(
       'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
     )
 
-    // 3. Plain-SSH restoreHerdrSession & ingestAgentState do not throw and emit OSC 7501
     const restored = await restoreHerdrSession({ driver: sshDriver, configDir })
     expect(restored.restoredBindings).toEqual([])
     sshBridge.recordBinding({
-      paneId: 'ssh-pane-1',
-      taskId: 't-134',
-      taskKey: 'ENG-134',
+      terminalAddress: 'ssh-term-1',
+      taskId: 't-164',
+      taskKey: 'ENG-164',
       role: 'developer',
       runId: 'run-ssh-1',
-      worktreePath: '/srv/repo/.supersonic/worktrees/ENG-134',
+      worktreePath: '/srv/repo/.supersonic/worktrees/ENG-164',
       agent: 'claude-code',
       state: 'working',
     })
     sshBridge.ingestAgentState({
       type: 'agent.state',
-      paneId: 'ssh-pane-1',
+      terminalAddress: 'ssh-term-1',
       state: 'blocked',
       runId: 'run-ssh-1',
       reason: 'Need human review',
       occurredAt: '2026-12-20T13:20:00.000Z',
     })
-    expect(oscChunks.some((c) => c.includes('7501;state=blocked;task=ENG-134'))).toBe(true)
+    expect(oscChunks.some((c) => c.includes('7501;state=blocked;task=ENG-164'))).toBe(true)
   })
 })

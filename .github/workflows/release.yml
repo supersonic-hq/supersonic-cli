@@ -92,7 +92,7 @@ jobs:
         include:
           - source: plugins/herdr
             repo: supersonic-hq/herdr-supersonic
-            topic: herdr-plugin
+            topic: herdr-mod
           - source: plugins/orca
             repo: supersonic-hq/orca-supersonic
             topic: ''
@@ -125,9 +125,13 @@ jobs:
           find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp -R "${SOURCE_DIR}/." "$WORK_DIR/"
           rm -rf "$WORK_DIR/node_modules" "$WORK_DIR/coverage"
-          if [ "$SOURCE_DIR" = "plugins/herdr" ] && [ ! -f "$WORK_DIR/herdr-plugin.toml" ]; then
-            echo "Missing root herdr-plugin.toml in mirrored directory" >&2
-            exit 1
+          if [ "$SOURCE_DIR" = "plugins/herdr" ]; then
+            for required in mods/supersonic/mod.json mods/supersonic/main.js templates/supersonic-dev.md templates/supersonic-reviewer.md RECIPE.md README.md; do
+              if [ ! -f "$WORK_DIR/$required" ]; then
+                echo "Missing root $required in mirrored Herdr directory" >&2
+                exit 1
+              fi
+            done
           fi
           if [ "$SOURCE_DIR" = "plugins/rex" ]; then
             for required in init.lua lua/supersonic.lua README.md; do

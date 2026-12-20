@@ -23,6 +23,6 @@ Follow Supersonic domain terminology consistently:
 - **TypeScript:** Strict mode via `@tsconfig/strictest`, `verbatimModuleSyntax`, `tsc --noEmit`, type-aware `oxlint --type-aware --deny-warnings`, and `oxfmt --check`.
 - **Tests & coverage:** Every source file under `packages/*/src` and `plugins/*/src` must have a sibling `*.test.ts(x)` file (enforced by `foundation/sibling-test`). Maintain `>= 80%` line coverage under Vitest (`@vitest/coverage-v8`).
 - **HTTP & MCP testing:** Simulate HTTP and `/mcp` interactions strictly with **Mock Service Worker (MSW)** (`packages/core/src/testing/msw.ts`). Exercise real client functions and hooks; do not stub client methods.
-- **Manifests:** Keep `plugins/herdr/herdr-plugin.toml` and `plugins/orca/orca-plugin.json` valid against `bun run validate:manifests`.
+- **Contracts & manifests:** Keep `plugins/herdr/mods/supersonic/` (`mod.json`, `main.js` checked against `types/gpui-kit.d.ts` and `herdr-app check`), `plugins/herdr/templates/*.md`, and `plugins/orca/orca-plugin.json` valid against `bun run validate:manifests` and `bun run typecheck`.
 - **Lua (Rex adapter):** Format with `stylua --check plugins/rex`, lint with `luacheck plugins/rex`, typecheck with `lua-language-server` using `plugins/rex/types/rex.lua`, and cover command/status/event hooks with Lua unit tests.
 - **Binaries & release mirrors:** Verify `bun build --compile` via `bun run smoke:cli`. Release tags (`v*`) publish standalone binaries and mirror thin root-manifest repositories (`herdr-supersonic`, `orca-supersonic`, `rex-supersonic`).

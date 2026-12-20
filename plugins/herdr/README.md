@@ -1,67 +1,108 @@
-# herdr-supersonic
+# Supersonic for Herdr (`herdr-app` mod + `hc` templates & driver)
 
-Official Supersonic plugin for [Herdr](https://github.com/herdr-dev/herdr), mirrored from `supersonic-hq/supersonic-plugins` (`plugins/herdr`) on release with the `herdr-plugin` repository topic.
+Official Supersonic integration for [Herdr](https://herdr.dev/) (`herdr-app` desktop UI + `hc` / `herdr-core` persistent terminal daemon), developed in `supersonic-hq/supersonic-plugins` (`plugins/herdr`).
 
 ## Supersonic's Three Pillars
 
 1. **Web workspace (`https://gosupersonic.sh`)** — Manage projects, boards, and human-gated task approvals in the browser.
-2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the TUI cockpit, queue runner, and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
-3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your project so connected agents follow lease, checkpoint, and handoff discipline.
+2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so `supersonic tui`, `supersonic runner`, and the auto-wired `supersonic mcp` stdio bridge connect securely.
+3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your repository so launched workers follow lease, checkpoint, and handoff discipline.
 
-## Install in Herdr
+## Prerequisites & Install
 
-```bash
-herdr plugin install supersonic-hq/herdr-supersonic
-```
+### 1. Build and install the `supersonic` CLI binary
 
-For local plugin development from a checkout of `supersonic-hq/supersonic-plugins`:
+Clone `supersonic-hq/supersonic-plugins` and compile the standalone `supersonic` CLI with Bun (`>= 1.4.5`):
 
 ```bash
-cd plugins/herdr
-herdr plugin link .
+git clone https://github.com/supersonic-hq/supersonic-plugins.git
+cd supersonic-plugins
+bun install --frozen-lockfile
+bun run build:cli
+install -m 755 dist/supersonic ~/.local/bin/supersonic
+supersonic --version
 ```
 
-## Manifest Capabilities (`herdr-plugin.toml`)
+### 2. Install the `herdr-app` mod and `hc` (`herdr-core`) templates
 
-- **Panes (`[[panes]]`):** Declares the shared `supersonic tui` cockpit in `split`, `tab`, and `popup` placements.
-- **Actions (`[[actions]]`):**
-  - `Open Cockpit` (`supersonic-open-cockpit`)
-  - `Quick Launch Task` (`supersonic-quick-launch`)
-  - `Toggle Queue Runner` (`supersonic-toggle-runner`)
-  - `Open Human Gates in Browser` (`supersonic-open-human-gates`)
-  - `Jump to Blocked Agent` (`supersonic-jump-blocked`)
-- **Startup (`[[startup]]`):** Restores active Supersonic pane bindings and opt-in queue runner state on Herdr session restore.
+Copy the GPUI mod into `~/.config/herdr-app/mods/supersonic` and validate it with `herdr-app check`:
 
-## Host Driver & Safety Policy
+```bash
+mkdir -p ~/.config/herdr-app/mods ~/.config/herdr-core/templates
+cp -R plugins/herdr/mods/supersonic ~/.config/herdr-app/mods/supersonic
+cp plugins/herdr/templates/supersonic-dev.md ~/.config/herdr-core/templates/
+cp plugins/herdr/templates/supersonic-reviewer.md ~/.config/herdr-core/templates/
 
-The TypeScript adapter in `src/` communicates with Herdr via the Herdr Unix socket API (`$HERDR_SOCKET_PATH`) or `$HERDR_BIN_PATH` CLI:
+herdr-app check ~/.config/herdr-app/mods/supersonic
+hc templates
+```
 
-- Creates per-task agent panes with isolated `SUPERSONIC_RUN_ID` values.
-- Ingests Herdr agent states (`working`, `blocked`, `idle`, `done`) into the cockpit overlay and `AutonomousQueueRunner` safety policy.
-- Preserves panes and dirty Git worktrees when an agent reports `blocked` or exits without handoff.
-- Opens browser deep-links for human-gated tasks instead of storing static approval credentials in shell environments.
+### 3. Authenticate once and install official agent skills
 
-## Remote SSH & Multi-Machine Support
+```bash
+supersonic login
+supersonic status
+npx skills add supersonic-hq/supersonic-agent-skills
+```
 
-`herdr-supersonic` supports both multi-machine Herdr sessions and plain SSH panes:
+## What's Included
 
-### 1. Local Herdr controlling a remote SSH host (`herdr --remote` / `herdr machine` / `--via`)
+### `herdr-app` GPUI Mod (`mods/supersonic/`)
 
-When Herdr runs locally and targets a remote machine (`HERDR_MACHINE`, `HERDR_REMOTE_HOST`, `HERDR_VIA`, or `HerdrHostDriver` `machine` / `remoteHost` / `via` options):
+- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers five command-palette entries using real `herdr-app` commands (`terminal.open`, `tab.new`, `supersonic.refresh`, `supersonic.jump_blocked`).
+- **`main.js`:** Native GPUI JavaScript panel using `gpui-kit`, `gpui-base`, and `herdr` (type-checked against verbatim `gpui-kit.d.ts` / `herdr` declarations and verified with `herdr-app check`):
+  - Shows the active space's machine (`This computer` or `space.machine`) and Git branch.
+  - Opens `supersonic tui` (`Cockpit`) or `supersonic runner` (`Runner`) directly in Herdr panes/tabs.
+  - Polls `supersonic status` via `exec("supersonic", ["status"], { cwd, on: space?.machine })` and pauses automatically when `window()?.visible === false`.
+  - Lists live Supersonic-labeled `hc` terminals (`supersonic.managed=true`, `supersonic.task_key`, `supersonic.run_id`) and Herdr `agents()` sorted by urgency (`blocked` / `error` > `done` > `working` > `idle`), with one-click focus (`agent.focus` / `pane.focus`).
 
-- `pane.create` socket payloads include `machine`, `remoteHost`, and `via` fields, and `herdr plugin pane open` receives `--machine` and `--via` flags so `.supersonic.json`, Git worktrees, and agent spawns execute on the remote SSH machine rather than your local laptop.
-- `Open Human Gates in Browser` (`supersonic-open-human-gates`) still opens deep links in your local desktop browser when triggered from the local Herdr UI.
+### `herdr-core` (`hc`) Templates (`templates/`)
 
-### 2. Plain SSH pane fallback (no `HERDR_SOCKET_PATH` or `HERDR_BIN_PATH`)
+- **`templates/supersonic-dev.md`** and **`templates/supersonic-reviewer.md`:** Ready-to-run `hc` templates for `~/.config/herdr-core/templates/`. Customize the `command:` frontmatter field for **Claude Code** (`claude`), **Codex** (`codex --no-daemon`), **Antigravity** (`agy`), **Pi** (`pi`), or **OpenCode** (`opencode`).
+- Launch workers locally or on any remote `hc machine`:
 
-When `supersonic` runs directly inside a plain SSH session (`SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT`) on a remote server where neither `HERDR_SOCKET_PATH` nor `HERDR_BIN_PATH` is available:
+```bash
+hc run --bg --cwd /path/to/repo supersonic-dev "Claim and implement the next Ready developer task"
+hc run --bg --on vps --cwd /srv/repo supersonic-reviewer "Review the next Ready reviewer task"
+hc ls
+hc read <terminal>
+hc send <terminal> "Continue with the updated spec"
+```
 
-- `HerdrHostDriver` automatically enters `standalone-ssh` mode instead of throwing `Herdr runtime not detected`.
-- Cockpit, runner, and agent spawns fall back cleanly to standalone execution on the remote host while emitting `OSC 7501` status sequences (`working`, `blocked`, `idle`, `done`) so your local Herdr sidebar continues tracking agent status.
-- `Open Human Gates in Browser` falls back to clickable `OSC 8` hyperlinks and plain printed URLs when running on a headless remote host.
+### TypeScript Host Adapter (`src/`)
 
-### Troubleshooting Remote SSH
+`HerdrHostDriver` targets the real `hc` and `herdr-app` CLIs (detecting `HC_TERMINAL_SOCKET`, `HC_SOCKET`, `HC_SESSION`, `HC_TERMINAL_ID`, and `HERDR_APP_HOME`):
 
-- **Authentication over SSH:** Run `supersonic login` on the remote host — it automatically selects the headless OAuth device flow (or pass `--api-key` / `--loopback` with SSH port forwarding).
-- **Remote machine targeting not applied:** Verify `HERDR_MACHINE`, `HERDR_REMOTE_HOST`, or `HERDR_VIA` is exported in the local Herdr session, or pass `machine` / `via` explicitly to `HerdrHostDriver` / `executeHerdrAction`.
-- **Sidebar status not updating in plain SSH:** Ensure your remote multiplexer (such as `tmux` or `screen`) passes `OSC 7501` and `OSC 8` escape sequences through to Herdr.
+- Launches isolated per-task agent terminals via `hc run --bg --json [--on <machine>] --keep --outlive-parent --label supersonic.managed=true --label supersonic.run_id=<runId> ...` and optional `herdr.space` / `herdr.tab` labels (stripping remote `<machine>/` prefixes automatically).
+- Tracks live terminal and OSC 7501 agent status (`idle`, `working`, `done`, `blocked`, `error`) via `hc ls --json` and `hc get <address> --json`, integrating with `AutonomousQueueRunner` so blocked or crashed agents pause the affected role without deleting dirty Git worktrees.
+- Focuses blocked agents in `herdr-app` via `herdr-app do agent.focus --terminal <address>` (with `pane.focus` fallback).
+
+## Remote SSH & Multi-Machine Workflows
+
+### 1. Local Herdr controlling remote machines (`hc machine`)
+
+Add SSH or custom-transport (`--via`) hosts once in `herdr-core`:
+
+```bash
+hc machine add vps
+# Or with a custom transport (Fly, Tailscale, custom SSH options):
+hc machine add --name fly-dev --via 'fly ssh console -a my-app --pty=false -C'
+hc machine ls
+```
+
+Then run workspaces, `supersonic` commands, and agent templates on that machine:
+
+```bash
+herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
+hc run --bg --on vps --cwd /srv/api supersonic-dev "Implement ENG-164"
+hc exec --on vps --cwd /srv/api supersonic status
+```
+
+When you trigger `open-human-gates` from your local Herdr session, approval deep-links still open in your local desktop browser.
+
+### 2. Plain-SSH fallback (`standalone-ssh` mode)
+
+When `supersonic` runs directly inside a plain SSH session (`SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT`) on a remote host where `hc` is not active (`HC_TERMINAL_SOCKET` / `HC_SOCKET` / `HC_SESSION` unset):
+
+- `HerdrHostDriver` enters `standalone-ssh` mode cleanly, emits `OSC 7501` status sequences (`idle`, `working`, `done`, `blocked`, `error`), and prints clickable `OSC 8` hyperlinks + plain URLs for human-gated tasks.
+- Authenticate on the remote host with `supersonic login` (auto-selects headless OAuth device flow, or pass `--api-key-stdin` / `--loopback --callback-port 8765`).

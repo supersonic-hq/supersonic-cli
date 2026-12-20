@@ -171,10 +171,22 @@ export {
 } from './terminal'
 
 export {
-  HerdrPluginManifestSchema,
+  HERDR_MOD_PLACEMENTS,
+  HerdrModLinkHandlerSchema,
+  HerdrModManifestSchema,
+  HerdrModPaletteEntrySchema,
+  HerdrModPlacementSchema,
+  HerdrTemplateFrontmatterSchema,
+  HerdrTemplateSchema,
   OrcaPluginManifestSchema,
-  validateHerdrManifest,
+  validateHerdrModManifest,
+  validateHerdrTemplate,
   validateOrcaManifest,
-  type HerdrPluginManifest,
+  type HerdrModLinkHandler,
+  type HerdrModManifest,
+  type HerdrModPaletteEntry,
+  type HerdrModPlacement,
+  type HerdrTemplate,
+  type HerdrTemplateFrontmatter,
   type OrcaPluginManifest,
 } from './manifests'

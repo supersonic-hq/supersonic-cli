@@ -1,57 +1,92 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readdirSync, readFileSync } from 'node:fs'
+import { basename, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { validateHerdrManifest, validateOrcaManifest } from './manifests'
+import { validateHerdrModManifest, validateHerdrTemplate, validateOrcaManifest } from './manifests'
 
 describe('manifest validators', () => {
-  it('validates a Herdr TOML plugin manifest', () => {
-    const manifest = validateHerdrManifest(`
-name = "supersonic"
-version = "0.1.0"
-description = "Supersonic plugin for Herdr"
+  it('validates a real herdr-app mod.json descriptor', () => {
+    const manifest = validateHerdrModManifest(
+      JSON.stringify({
+        place: 'right',
+        size: 320,
+        title: 'Supersonic',
+        focusable: true,
+        palette: [
+          {
+            title: 'Supersonic: Open Cockpit',
+            command: 'terminal.open',
+            args: { argv: ['supersonic', 'tui'], place: 'right' },
+            group: 'Supersonic',
+          },
+        ],
+      }),
+    )
 
-[[panes]]
-id = "cockpit"
-title = "Supersonic"
-placement = "split"
-command = "supersonic tui"
-
-[[actions]]
-id = "open-cockpit"
-title = "Open Supersonic Cockpit"
-command = "supersonic tui"
-`)
-
-    expect(manifest.name).toBe('supersonic')
-    expect(manifest.panes).toHaveLength(1)
-    expect(manifest.panes[0]?.placement).toBe('split')
-    expect(manifest.actions).toHaveLength(1)
+    expect(manifest.place).toBe('right')
+    expect(manifest.size).toBe(320)
+    expect(manifest.palette).toHaveLength(1)
   })
 
-  it('validates the bundled plugins/herdr/herdr-plugin.toml manifest with all placements, actions, and startup hook', () => {
+  it('validates the bundled plugins/herdr/mods/supersonic/mod.json descriptor', () => {
     const raw = readFileSync(
-      resolve(import.meta.dirname, '../../../plugins/herdr/herdr-plugin.toml'),
+      resolve(import.meta.dirname, '../../../plugins/herdr/mods/supersonic/mod.json'),
       'utf8',
     )
-    const manifest = validateHerdrManifest(raw)
+    const manifest = validateHerdrModManifest(raw)
 
-    expect(manifest.panes.map((p) => p.placement)).toEqual(['split', 'tab', 'popup'])
-    expect(manifest.actions.map((a) => a.id)).toEqual([
-      'supersonic-open-cockpit',
-      'supersonic-quick-launch',
-      'supersonic-toggle-runner',
-      'supersonic-open-human-gates',
-      'supersonic-jump-blocked',
-    ])
-    expect(manifest.startup?.length).toBeGreaterThanOrEqual(1)
+    expect(manifest.place).toBe('right')
+    expect(manifest.focusable).toBe(true)
+    expect(manifest.palette?.length).toBeGreaterThanOrEqual(4)
   })
 
-  it('rejects a Herdr manifest missing panes', () => {
+  it('rejects a herdr-app mod.json with unknown fields or invalid placement', () => {
     expect(() =>
-      validateHerdrManifest(`
-name = "supersonic"
-version = "0.1.0"
-description = "Missing panes"
+      validateHerdrModManifest(
+        JSON.stringify({
+          place: 'split',
+        }),
+      ),
+    ).toThrow()
+
+    expect(() =>
+      validateHerdrModManifest(
+        JSON.stringify({
+          place: 'right',
+          min_herdr_version: '0.7.0',
+        }),
+      ),
+    ).toThrow()
+  })
+
+  it('validates bundled herdr-core (hc) agent templates', () => {
+    const templatesDir = resolve(import.meta.dirname, '../../../plugins/herdr/templates')
+    const files = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
+    expect(files.length).toBeGreaterThanOrEqual(2)
+
+    for (const file of files) {
+      const parsed = validateHerdrTemplate(readFileSync(resolve(templatesDir, file), 'utf8'))
+      expect(parsed.name).toBe(basename(file, '.md'))
+      expect(parsed.command.length).toBeGreaterThan(0)
+      expect(parsed.body.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('rejects malformed herdr-core templates', () => {
+    expect(() => validateHerdrTemplate('missing frontmatter')).toThrow()
+    expect(() =>
+      validateHerdrTemplate(`---
+name: Invalid Name!
+description: Bad
+command: claude
+---
+body`),
+    ).toThrow()
+    expect(() =>
+      validateHerdrTemplate(`---
+name: ok-template
+description: Missing body
+command: claude
+---
 `),
     ).toThrow()
   })

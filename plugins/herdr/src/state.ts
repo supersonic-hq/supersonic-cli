@@ -19,18 +19,18 @@ import {
   type HerdrAgentState,
   type HerdrAgentStateEvent,
   type HerdrBindingRecord,
-  type HerdrPanePlacement,
+  type HerdrPlace,
   type HerdrSessionState,
 } from './protocol'
 
 export const HERDR_SESSION_FILENAME = 'herdr-session.json'
 
-export type HerdrManifestActionId =
-  | 'supersonic-open-cockpit'
-  | 'supersonic-quick-launch'
-  | 'supersonic-toggle-runner'
-  | 'supersonic-open-human-gates'
-  | 'supersonic-jump-blocked'
+export type HerdrActionId =
+  | 'open-cockpit'
+  | 'quick-launch'
+  | 'toggle-runner'
+  | 'open-human-gates'
+  | 'jump-blocked'
 
 export function herdrSessionFilePath(configDir: string = resolveConfigDir()): string {
   return join(configDir, HERDR_SESSION_FILENAME)
@@ -64,7 +64,7 @@ export function saveHerdrSessionState(
 export interface RestoreHerdrSessionResult {
   state: HerdrSessionState
   restoredBindings: HerdrBindingRecord[]
-  prunedPaneIds: string[]
+  prunedAddresses: string[]
   shouldRestoreRunner: boolean
 }
 
@@ -76,22 +76,22 @@ export async function restoreHerdrSession(options: {
   const configDir = options.configDir ?? resolveConfigDir()
   const now = options.now ?? (() => new Date())
   const persisted = loadHerdrSessionState(configDir)
-  const livePanes = await options.driver.listPanes()
-  const liveById = new Map(livePanes.map((pane) => [pane.paneId, pane]))
+  const liveTerminals = await options.driver.listTerminals()
+  const liveByAddress = new Map(liveTerminals.map((terminal) => [terminal.address, terminal]))
 
   const restoredBindings: HerdrBindingRecord[] = []
-  const prunedPaneIds: string[] = []
+  const prunedAddresses: string[] = []
   const updatedAt = now().toISOString()
 
   for (const binding of persisted.bindings) {
-    const live = liveById.get(binding.paneId)
-    if (!live) {
-      prunedPaneIds.push(binding.paneId)
+    const live = liveByAddress.get(binding.terminalAddress)
+    if (!live || live.lifecycle !== 'live') {
+      prunedAddresses.push(binding.terminalAddress)
       continue
     }
     restoredBindings.push({
       ...binding,
-      state: live.state,
+      state: live.status,
       updatedAt: live.updatedAt ?? updatedAt,
     })
   }
@@ -106,13 +106,13 @@ export async function restoreHerdrSession(options: {
   return {
     state: nextState,
     restoredBindings,
-    prunedPaneIds,
+    prunedAddresses,
     shouldRestoreRunner: nextState.runnerEnabled,
   }
 }
 
 export interface HerdrBlockedAlert {
-  paneId: string
+  terminalAddress: string
   taskKey: string
   runId: string
   reason?: string
@@ -155,7 +155,9 @@ export class HerdrCockpitBridge {
       createdAt: timestamp,
       updatedAt: timestamp,
     }
-    const filtered = this.state.bindings.filter((b) => b.paneId !== full.paneId)
+    const filtered = this.state.bindings.filter(
+      (item) => item.terminalAddress !== full.terminalAddress,
+    )
     this.state = {
       ...this.state,
       bindings: [...filtered, full],
@@ -167,7 +169,9 @@ export class HerdrCockpitBridge {
 
   ingestAgentState(event: HerdrAgentStateEvent): HerdrBindingRecord | undefined {
     const index = this.state.bindings.findIndex(
-      (b) => b.paneId === event.paneId || (event.runId !== undefined && b.runId === event.runId),
+      (item) =>
+        item.terminalAddress === event.terminalAddress ||
+        (event.runId !== undefined && item.runId === event.runId),
     )
     if (index === -1) {
       return undefined
@@ -197,9 +201,9 @@ export class HerdrCockpitBridge {
       })
     }
 
-    if (event.state === 'blocked') {
+    if (event.state === 'blocked' || event.state === 'error') {
       this.onBlockedAlert?.({
-        paneId: updated.paneId,
+        terminalAddress: updated.terminalAddress,
         taskKey: updated.taskKey,
         runId: updated.runId,
         ...(event.reason ? { reason: event.reason } : {}),
@@ -223,7 +227,7 @@ export class HerdrCockpitBridge {
 
   getBlockedBindings(): HerdrBindingRecord[] {
     return this.state.bindings
-      .filter((b) => b.state === 'blocked')
+      .filter((item) => item.state === 'blocked' || item.state === 'error')
       .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
@@ -232,7 +236,7 @@ export class HerdrCockpitBridge {
     if (!blocked) {
       return undefined
     }
-    await this.driver.focusPane(blocked.paneId)
+    await this.driver.focusTerminal(blocked.terminalAddress)
     return blocked
   }
 
@@ -251,13 +255,15 @@ export class HerdrCockpitBridge {
     if (blocked.length > 0) {
       lines.push(`Herdr Blocked Agent Alerts (${String(blocked.length)}):`)
       for (const item of blocked) {
-        lines.push(`  [BLOCKED] ${item.taskKey} (pane ${item.paneId}, run ${item.runId})`)
+        lines.push(
+          `  [${formatStateBadge(item.state)}] ${item.taskKey} (terminal ${item.terminalAddress}, run ${item.runId})`,
+        )
       }
     }
-    lines.push(`Herdr Agent Panes (${String(this.state.bindings.length)}):`)
+    lines.push(`Herdr Terminals (${String(this.state.bindings.length)}):`)
     for (const item of this.state.bindings) {
       lines.push(
-        `  - ${item.paneId} | ${item.taskKey} | ${formatStateBadge(item.state)} | run=${item.runId}`,
+        `  - ${item.terminalAddress} | ${item.taskKey} | ${formatStateBadge(item.state)} | run=${item.runId}`,
       )
     }
     return `${lines.join('\n')}\n`
@@ -267,10 +273,11 @@ export class HerdrCockpitBridge {
 export interface ExecuteHerdrActionContext {
   driver: HerdrHostDriver
   bridge: HerdrCockpitBridge
-  placement?: HerdrPanePlacement
+  place?: HerdrPlace
   machine?: string
-  remoteHost?: string
-  via?: string
+  spaceId?: string
+  tabId?: string
+  useHerdrApp?: boolean
   client?: McpClient
   serverUrl?: string
   projectId?: string
@@ -287,47 +294,42 @@ export interface ExecuteHerdrActionContext {
 }
 
 export type HerdrActionResult =
-  | { action: 'supersonic-open-cockpit'; paneId: string; placement: HerdrPanePlacement }
-  | { action: 'supersonic-quick-launch'; paneId: string; runId: string; worktreePath: string }
-  | { action: 'supersonic-toggle-runner'; runnerEnabled: boolean }
-  | { action: 'supersonic-open-human-gates'; openedUrls: string[]; printedLinks?: string[] }
-  | { action: 'supersonic-jump-blocked'; focusedPaneId: string | null; taskKey: string | null }
+  | { action: 'open-cockpit'; terminalAddress: string; place: HerdrPlace }
+  | { action: 'quick-launch'; terminalAddress: string; runId: string; worktreePath: string }
+  | { action: 'toggle-runner'; runnerEnabled: boolean }
+  | { action: 'open-human-gates'; openedUrls: string[]; printedLinks?: string[] }
+  | { action: 'jump-blocked'; focusedAddress: string | null; taskKey: string | null }
 
 export async function executeHerdrAction(
-  actionId: HerdrManifestActionId,
+  actionId: HerdrActionId,
   ctx: ExecuteHerdrActionContext,
 ): Promise<HerdrActionResult> {
-  if (actionId === 'supersonic-open-cockpit') {
-    const placement = ctx.placement ?? 'split'
-    const remoteOverride = {
+  if (actionId === 'open-cockpit') {
+    const place = ctx.place ?? 'right'
+    const terminal = await ctx.driver.openCockpit(place, undefined, ctx.repoRoot, {
       ...(ctx.machine ? { machine: ctx.machine } : {}),
-      ...(ctx.remoteHost ? { remoteHost: ctx.remoteHost } : {}),
-      ...(ctx.via ? { via: ctx.via } : {}),
-    }
-    const pane = await ctx.driver.openCockpitPane(
-      placement,
-      undefined,
-      ctx.repoRoot,
-      remoteOverride,
-    )
-    return { action: actionId, paneId: pane.paneId, placement }
+      ...(ctx.spaceId ? { spaceId: ctx.spaceId } : {}),
+      ...(ctx.tabId ? { tabId: ctx.tabId } : {}),
+      ...(ctx.useHerdrApp !== undefined ? { useHerdrApp: ctx.useHerdrApp } : {}),
+    })
+    return { action: actionId, terminalAddress: terminal.address, place }
   }
 
-  if (actionId === 'supersonic-toggle-runner') {
+  if (actionId === 'toggle-runner') {
     const runnerEnabled = ctx.bridge.toggleRunner()
     return { action: actionId, runnerEnabled }
   }
 
-  if (actionId === 'supersonic-jump-blocked') {
+  if (actionId === 'jump-blocked') {
     const focused = await ctx.bridge.jumpToBlockedAgent()
     return {
       action: actionId,
-      focusedPaneId: focused?.paneId ?? null,
+      focusedAddress: focused?.terminalAddress ?? null,
       taskKey: focused?.taskKey ?? null,
     }
   }
 
-  if (actionId === 'supersonic-open-human-gates') {
+  if (actionId === 'open-human-gates') {
     if (!ctx.client || !ctx.projectId || !ctx.boardId) {
       throw new Error('Opening human gates requires client, projectId, and boardId.')
     }
@@ -364,23 +366,25 @@ export async function executeHerdrAction(
   }
 
   const agent = ctx.agent ?? 'claude-code'
-  let createdPaneId = ''
+  let createdAddress = ''
   const spawner = ctx.driver.createAgentSpawner({
-    placement: ctx.placement ?? 'split',
     ...(ctx.machine ? { machine: ctx.machine } : {}),
-    ...(ctx.remoteHost ? { remoteHost: ctx.remoteHost } : {}),
-    ...(ctx.via ? { via: ctx.via } : {}),
-    onPaneCreated: (pane, spec) => {
-      createdPaneId = pane.paneId
+    ...(ctx.spaceId ? { spaceId: ctx.spaceId } : {}),
+    ...(ctx.tabId ? { tabId: ctx.tabId } : {}),
+    onTerminalCreated: (terminal, spec) => {
+      createdAddress = terminal.address
       ctx.bridge.recordBinding({
-        paneId: pane.paneId,
+        terminalAddress: terminal.address,
+        ...(terminal.machine ? { machine: terminal.machine } : {}),
+        ...(ctx.spaceId ? { spaceId: ctx.spaceId } : {}),
+        ...(ctx.tabId ? { tabId: ctx.tabId } : {}),
         taskId: ctx.task!.id,
         taskKey: ctx.task!.key,
         role: ctx.task!.role ?? null,
-        runId: pane.runId ?? spec.env['SUPERSONIC_RUN_ID'] ?? '',
+        runId: terminal.runId ?? spec.env['SUPERSONIC_RUN_ID'] ?? '',
         worktreePath: spec.cwd,
         agent,
-        state: pane.state,
+        state: terminal.status,
       })
     },
     onStateChange: (ev) => {
@@ -404,7 +408,7 @@ export async function executeHerdrAction(
 
   return {
     action: actionId,
-    paneId: createdPaneId,
+    terminalAddress: createdAddress,
     runId: launched.runId,
     worktreePath: launched.worktreePath,
   }
