@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { sendMcpRequest } from './mcp-client'
+import { McpRpcError, sendMcpRequest } from './mcp-client'
 
 export const SEP_3415_EVENT_TYPES = [
   'task.claimable',
@@ -186,6 +186,7 @@ export interface SubscribeEventsOptions {
   signal?: AbortSignal
   onOpen?: (info: { mode: 'stream' | 'poll'; cursor?: string | null }) => void | Promise<void>
   onEvent: (event: WorkspaceEvent) => void | Promise<void>
+  onFallbackTick?: () => void | Promise<void>
   onRevoked?: (reason: string) => void | Promise<void>
   onError?: (error: Error) => void | Promise<void>
 }
@@ -195,6 +196,15 @@ export interface SubscribeEventsResult {
   cursor: string | null
   deliveredCount: number
   revoked: boolean
+  unsupported?: boolean
+}
+
+export function isSep3415UnsupportedError(err: unknown): boolean {
+  return err instanceof McpRpcError && err.code === -32_601
+}
+
+export function isSep3415ForbiddenError(err: unknown): boolean {
+  return err instanceof McpRpcError && err.code === -32_003
 }
 
 export async function subscribeSep3415Events(
@@ -261,19 +271,69 @@ export async function subscribeSep3415Events(
   }
 
   const maxPolls = options.maxFallbackPolls ?? Number.POSITIVE_INFINITY
+  let eventsUnsupported = false
+
   for (let pollIndex = 0; pollIndex < maxPolls; pollIndex++) {
     if (options.signal?.aborted) {
       break
     }
 
-    const pollRes = await pollSep3415Events({
-      endpoint: options.endpoint,
-      ...(options.token ? { token: options.token } : {}),
-      ...(options.events ? { events: options.events } : {}),
-      ...(options.arguments ? { arguments: options.arguments } : {}),
-      cursor,
-      ...(options.signal ? { signal: options.signal } : {}),
-    })
+    if (eventsUnsupported) {
+      if (options.onFallbackTick) {
+        await options.onFallbackTick()
+      }
+      if (pollIndex + 1 >= maxPolls) {
+        break
+      }
+      await sleepWithSignal(options.fallbackPollMs ?? 5_000, options.signal)
+      continue
+    }
+
+    let pollRes: EventsPollResponse
+    try {
+      pollRes = await pollSep3415Events({
+        endpoint: options.endpoint,
+        ...(options.token ? { token: options.token } : {}),
+        ...(options.events ? { events: options.events } : {}),
+        ...(options.arguments ? { arguments: options.arguments } : {}),
+        cursor,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+    } catch (err) {
+      if (isSep3415ForbiddenError(err)) {
+        if (options.onRevoked) {
+          await options.onRevoked('forbidden')
+        }
+        return {
+          mode: 'poll',
+          cursor,
+          deliveredCount,
+          revoked: true,
+        }
+      }
+      if (isSep3415UnsupportedError(err)) {
+        eventsUnsupported = true
+        if (options.onError && err instanceof Error) {
+          await options.onError(err)
+        }
+        if (!options.onFallbackTick) {
+          return {
+            mode: 'poll',
+            cursor,
+            deliveredCount,
+            revoked: false,
+            unsupported: true,
+          }
+        }
+        await options.onFallbackTick()
+        if (pollIndex + 1 >= maxPolls) {
+          break
+        }
+        await sleepWithSignal(options.fallbackPollMs ?? 5_000, options.signal)
+        continue
+      }
+      throw err
+    }
 
     if (pollRes.cursor !== undefined && pollRes.cursor !== null) {
       cursor = pollRes.cursor
@@ -298,6 +358,7 @@ export async function subscribeSep3415Events(
     cursor,
     deliveredCount,
     revoked: false,
+    ...(eventsUnsupported ? { unsupported: true } : {}),
   }
 }
 
@@ -342,6 +403,28 @@ async function runSseStream(
 
   const contentType = response.headers.get('content-type') ?? ''
   if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+    if (contentType.includes('application/json')) {
+      const errBody: unknown = await response.json().catch(() => undefined)
+      const rpcErr = z
+        .object({
+          error: z.object({
+            code: z.number(),
+            message: z.string(),
+            data: z.unknown().optional(),
+          }),
+        })
+        .safeParse(errBody)
+      if (rpcErr.success) {
+        if (rpcErr.data.error.code === -32_003) {
+          throw new AccessRevokedError('forbidden')
+        }
+        throw new McpRpcError(
+          rpcErr.data.error.code,
+          rpcErr.data.error.message,
+          rpcErr.data.error.data,
+        )
+      }
+    }
     throw new Error(`events/stream unavailable (HTTP ${String(response.status)})`)
   }
 

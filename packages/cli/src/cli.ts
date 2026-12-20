@@ -563,6 +563,11 @@ async function runTuiCommand(
       state = { ...state, snapshot: updated }
       redraw()
     },
+    onFallbackTick: async () => {
+      const updated = await client.openBoard(projectId, boardId, controller.signal)
+      state = { ...state, snapshot: updated }
+      redraw()
+    },
     onRevoked: () => {
       state = { ...state, connectionMode: 'revoked', statusMessage: 'Access revoked.' }
       redraw()

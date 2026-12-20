@@ -1,67 +1,269 @@
-import { parse as parseToml } from 'smol-toml'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { z } from 'zod'
 
-const HerdrPanePlacementSchema = z.enum(['split', 'tab', 'popup'])
+/**
+ * Pinned upstream primary source for Orca plugin manifest format 2.
+ * Vendored verbatim at `packages/core/schemas/orca-plugin.v2.schema.json`.
+ */
+export const ORCA_PLUGIN_V2_SCHEMA_SOURCE =
+  'https://raw.githubusercontent.com/stablyai/orca/792687b82184aa97f2b55ad7f63d5025ff852097/docs/schemas/plugins/orca-plugin.v2.schema.json'
 
-const HerdrPaneSchema = z.object({
-  id: z.string().min(1),
-  title: z.string().min(1),
-  command: z.string().min(1),
-  placement: HerdrPanePlacementSchema.optional(),
-})
+/**
+ * Real Herdr `mods/<name>/mod.json` contract from installed `~/.config/herdr-app/AGENTS.md`.
+ * There is no `herdr-plugin.toml`; authoritative validation of GPUI mods is `herdr-app check <mod folder>`.
+ */
+export const HERDR_MOD_PLACES = ['right', 'left', 'top', 'bottom', 'none'] as const
 
-const HerdrActionSchema = z.object({
-  id: z.string().min(1),
-  title: z.string().min(1),
-  command: z.string().min(1),
-  description: z.string().min(1).optional(),
-})
+const HerdrModOverlaySchema = z
+  .object({
+    width: z.number().positive().optional(),
+    height: z.number().positive().optional(),
+  })
+  .strict()
 
-const HerdrStartupSchema = z.object({
-  id: z.string().min(1).optional(),
-  description: z.string().min(1).optional(),
-  command: z.string().min(1),
-})
-
-export const HerdrPluginManifestSchema = z.object({
-  id: z.string().min(1).optional(),
-  name: z.string().min(1),
-  version: z.string().regex(/^\d+\.\d+\.\d+/),
-  description: z.string().min(1),
-  min_herdr_version: z.string().min(1).optional(),
-  platforms: z.array(z.string().min(1)).optional(),
-  panes: z.array(HerdrPaneSchema).min(1),
-  actions: z.array(HerdrActionSchema).min(1),
-  startup: z.array(HerdrStartupSchema).optional(),
-})
-
-export type HerdrPluginManifest = z.infer<typeof HerdrPluginManifestSchema>
-
-export const OrcaPluginManifestSchema = z.object({
-  schemaVersion: z.literal(2),
-  id: z.string().min(1),
-  name: z.string().min(1),
-  version: z.string().regex(/^\d+\.\d+\.\d+/),
-  description: z.string().min(1),
-  permissions: z.array(z.string().min(1)),
-  sidebar: z.object({
-    id: z.string().min(1),
+const HerdrModPaletteEntrySchema = z
+  .object({
     title: z.string().min(1),
-    entry: z.string().min(1),
-  }),
-  worker: z.object({
-    entry: z.string().min(1),
-  }),
-})
+    command: z.string().min(1),
+    args: z.record(z.string(), z.unknown()).optional(),
+    words: z.string().optional(),
+  })
+  .strict()
 
-export type OrcaPluginManifest = z.infer<typeof OrcaPluginManifestSchema>
+export const HerdrModJsonSchema = z
+  .object({
+    place: z.enum(HERDR_MOD_PLACES).optional(),
+    size: z.number().positive().optional(),
+    overlay: HerdrModOverlaySchema.optional(),
+    focusable: z.boolean().optional(),
+    palette: z.array(HerdrModPaletteEntrySchema).optional(),
+  })
+  .strict()
 
-export function validateHerdrManifest(rawToml: string): HerdrPluginManifest {
-  const parsed: unknown = parseToml(rawToml)
-  return HerdrPluginManifestSchema.parse(parsed)
+export type HerdrModJson = z.infer<typeof HerdrModJsonSchema>
+
+export interface HerdrModValidationResult {
+  modDir: string
+  hasMainJs: boolean
+  hasLinkJs: boolean
+  modJson?: HerdrModJson
 }
 
-export function validateOrcaManifest(rawJson: string): OrcaPluginManifest {
+export function validateHerdrModJson(rawJson: string): HerdrModJson {
   const parsed: unknown = JSON.parse(rawJson)
-  return OrcaPluginManifestSchema.parse(parsed)
+  return HerdrModJsonSchema.parse(parsed)
+}
+
+export function validateHerdrModDirectory(modDir: string): HerdrModValidationResult {
+  if (existsSync(join(modDir, 'herdr-plugin.toml'))) {
+    throw new Error(
+      `Invalid Herdr mod directory "${modDir}": fictional herdr-plugin.toml is not supported by herdr-app`,
+    )
+  }
+
+  const hasMainJs = existsSync(join(modDir, 'main.js'))
+  const hasLinkJs = existsSync(join(modDir, 'link.js'))
+  if (!hasMainJs && !hasLinkJs) {
+    throw new Error(`Invalid Herdr mod directory "${modDir}": expected main.js or link.js`)
+  }
+
+  const modJsonPath = join(modDir, 'mod.json')
+  const modJson = existsSync(modJsonPath)
+    ? validateHerdrModJson(readFileSync(modJsonPath, 'utf8'))
+    : undefined
+
+  return {
+    modDir,
+    hasMainJs,
+    hasLinkJs,
+    ...(modJson ? { modJson } : {}),
+  }
+}
+
+const KEBAB_ID_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const SEMVER_REGEX =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const RESERVED_ORCA_IDS = new Set(['constructor', 'prototype'])
+
+export const ORCA_EXECUTION_PROFILES = [
+  'data',
+  'declarative',
+  'sandboxed-ui',
+  'trusted-worker',
+] as const
+
+export const ORCA_CAPABILITY_KINDS = [
+  'workspace:read',
+  'workspace:write',
+  'agent:read',
+  'agent:launch',
+  'terminal:send',
+  'terminal:read',
+  'notifications:show',
+  'storage:own',
+  'secrets:own',
+  'settings:own',
+  'appearance:write',
+  'workspace:create',
+  'automation:read',
+  'automation:write',
+  'history:read',
+] as const
+
+export const ORCA_EVENT_NAMES = [
+  'workspace.created',
+  'workspace.removed',
+  'agent.status.changed',
+  'workspace.changed',
+  'editor.typography.changed',
+] as const
+
+const OrcaAuthorSchema = z
+  .object({
+    name: z.string().min(1).max(256),
+    url: z.string().max(2048).optional(),
+  })
+  .strict()
+
+const OrcaEnginesSchema = z
+  .object({
+    orca: z
+      .string()
+      .max(64)
+      .regex(/^>=\d+\.\d+\.\d+$/),
+  })
+  .strict()
+
+const OrcaPanelIconPathSchema = z
+  .object({
+    path: z.string().min(1).max(4096),
+    viewBox: z.string().optional(),
+    mode: z.enum(['stroke', 'fill']).optional(),
+  })
+  .strict()
+
+const OrcaPanelContributionSchema = z
+  .object({
+    id: z
+      .string()
+      .max(64)
+      .regex(KEBAB_ID_REGEX)
+      .refine((v) => !RESERVED_ORCA_IDS.has(v), 'Reserved panel id'),
+    title: z.string().min(1).max(256),
+    icon: z.union([z.string().min(1), OrcaPanelIconPathSchema]).optional(),
+    entry: z.string().min(1).max(1024),
+    ui: z.enum(['html', 'components']).optional(),
+    whenHidden: z.enum(['keep-alive', 'unload']).optional(),
+  })
+  .strict()
+
+const OrcaCommandContributionSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    title: z.string().min(1).max(256),
+    category: z.string().max(128).optional(),
+    action: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict()
+
+const OrcaEventContributionSchema = z
+  .object({
+    on: z.enum(ORCA_EVENT_NAMES),
+  })
+  .strict()
+
+const OrcaCapabilitySchema = z
+  .object({
+    kind: z.enum(ORCA_CAPABILITY_KINDS),
+  })
+  .strict()
+
+const OrcaContributesSchema = z
+  .object({
+    panels: z.array(OrcaPanelContributionSchema).max(64).optional(),
+    commands: z.array(OrcaCommandContributionSchema).max(256).optional(),
+    events: z.array(OrcaEventContributionSchema).max(5).optional(),
+    hooks: z.array(z.record(z.string(), z.unknown())).max(8).optional(),
+    keybindings: z.array(z.record(z.string(), z.unknown())).max(256).optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict()
+
+/**
+ * Strict validator for Orca plugin manifest format 2 derived directly from the
+ * pinned upstream `orca-plugin.v2.schema.json`.
+ */
+export const OrcaPluginManifestV2Schema = z
+  .object({
+    $schema: z.string().max(2048).optional(),
+    manifestVersion: z.literal(2),
+    execution: z.enum(ORCA_EXECUTION_PROFILES),
+    id: z
+      .string()
+      .max(64)
+      .regex(KEBAB_ID_REGEX)
+      .refine((v) => !RESERVED_ORCA_IDS.has(v), 'Reserved plugin id'),
+    publisher: z.string().max(64).regex(KEBAB_ID_REGEX).optional(),
+    name: z.string().min(1).max(256),
+    version: z.string().regex(SEMVER_REGEX),
+    description: z.string().max(4096).optional(),
+    author: OrcaAuthorSchema.optional(),
+    repository: z.string().max(2048).optional(),
+    license: z.string().max(128).optional(),
+    homepage: z
+      .string()
+      .max(2048)
+      .regex(/^https:\/\/\S+$/)
+      .optional(),
+    icon: z.string().min(1).max(1024).optional(),
+    engines: OrcaEnginesSchema,
+    main: z.string().min(1).max(1024).optional(),
+    pluginApi: z.literal(1).optional(),
+    contributes: OrcaContributesSchema.optional(),
+    capabilities: z.array(OrcaCapabilitySchema).max(32).optional(),
+  })
+  .strict()
+  .superRefine((manifest, ctx) => {
+    if (manifest.execution === 'trusted-worker' && !manifest.main) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['main'],
+        message: 'execution "trusted-worker" requires a "main" worker entry',
+      })
+    }
+    if (manifest.execution !== 'trusted-worker' && manifest.main) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['main'],
+        message: '"main" requires execution "trusted-worker"',
+      })
+    }
+    if (
+      (manifest.execution === 'data' || manifest.execution === 'declarative') &&
+      manifest.pluginApi !== undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['pluginApi'],
+        message: `"pluginApi" is not allowed for execution "${manifest.execution}"`,
+      })
+    }
+    if (
+      (manifest.contributes?.events?.length ?? 0) > 0 &&
+      manifest.execution !== 'trusted-worker'
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['contributes', 'events'],
+        message: '"contributes.events" requires execution "trusted-worker"',
+      })
+    }
+  })
+
+export type OrcaPluginManifestV2 = z.infer<typeof OrcaPluginManifestV2Schema>
+
+export function validateOrcaManifest(rawJson: string): OrcaPluginManifestV2 {
+  const parsed: unknown = JSON.parse(rawJson)
+  return OrcaPluginManifestV2Schema.parse(parsed)
 }
