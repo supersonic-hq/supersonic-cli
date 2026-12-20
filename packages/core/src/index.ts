@@ -1,9 +1,146 @@
 export {
+  DEFAULT_MCP_ENDPOINT,
+  DEFAULT_SERVER_URL,
+  PROJECT_CONFIG_FILENAME,
   SUPERSONIC_VERSION,
+  CustomAgentTemplateSchema,
+  RoleRunnerConfigSchema,
+  RunnerUserConfigSchema,
   SupersonicProjectConfigSchema,
+  SupersonicUserConfigSchema,
+  findProjectConfigPath,
+  loadUserConfig,
+  mcpEndpointForServer,
+  normalizeServerUrl,
   parseSupersonicProjectConfig,
+  resolveConfigDir,
+  resolveProjectContext,
+  saveUserConfig,
+  type CustomAgentTemplate,
+  type ResolveProjectOptions,
+  type ResolvedProjectContext,
+  type RoleRunnerConfig,
+  type RunnerUserConfig,
   type SupersonicProjectConfig,
+  type SupersonicUserConfig,
 } from './config'
+
+export {
+  DEVICE_GRANT_TYPE,
+  StoredCredentialSchema,
+  clearCredential,
+  createPkcePair,
+  credentialsFilePath,
+  isCredentialFileSecure,
+  loadCredential,
+  loginWithApiKey,
+  loginWithOAuthDevice,
+  loginWithOAuthLoopback,
+  redactCredential,
+  saveCredential,
+  type ApiKeyLoginOptions,
+  type DeviceVerificationPrompt,
+  type OAuthDeviceLoginOptions,
+  type OAuthLoopbackLoginOptions,
+  type RedactedCredential,
+  type StoredCredential,
+} from './auth'
+
+export {
+  BoardListItemSchema,
+  BoardSnapshotSchema,
+  BoardTaskSummarySchema,
+  ClaimTaskResponseSchema,
+  McpClient,
+  McpRpcError,
+  ProjectSummarySchema,
+  TaskDetailResponseSchema,
+  sendMcpRequest,
+  type BoardListItem,
+  type BoardSnapshot,
+  type BoardTaskSummary,
+  type ClaimTaskResponse,
+  type McpClientOptions,
+  type McpJsonRpcResponse,
+  type McpRequestOptions,
+  type ProjectSummary,
+  type TaskDetailResponse,
+} from './mcp-client'
+
+export {
+  AccessRevokedError,
+  EventsListResponseSchema,
+  EventsPollResponseSchema,
+  SEP_3415_EVENT_TYPES,
+  WorkspaceEventSchema,
+  listSep3415Events,
+  parseSseBuffer,
+  pollSep3415Events,
+  subscribeSep3415Events,
+  type EventFilterArguments,
+  type EventsListResponse,
+  type EventsPollOptions,
+  type EventsPollResponse,
+  type ParsedSseFrame,
+  type Sep3415EventType,
+  type SubscribeEventsOptions,
+  type SubscribeEventsResult,
+  type WorkspaceEvent,
+} from './events'
+
+export {
+  OFFICIAL_MCP_CLIENTS,
+  OFFICIAL_MCP_CLIENT_SPECS,
+  buildAgentLaunchSpec,
+  buildTaskLaunchPrompt,
+  detectAllMcpClients,
+  detectMcpClientConfig,
+  stripJsoncComments,
+  type AgentLaunchSpec,
+  type BuildLaunchSpecOptions,
+  type McpConfigDetectionResult,
+  type OfficialMcpClientId,
+  type OfficialMcpClientSpec,
+  type TaskPromptInput,
+} from './agent-clients'
+
+export { injectRunIdIntoMessage, runMcpStdioBridge, type McpStdioBridgeOptions } from './mcp-bridge'
+
+export {
+  GitWorktreeManager,
+  sanitizeTaskKey,
+  worktreePathForTask,
+  type EnsureWorktreeOptions,
+  type RemoveWorktreeResult,
+  type WorktreeHandle,
+  type WorktreeProvider,
+} from './worktree'
+
+export {
+  AutonomousQueueRunner,
+  defaultAgentSpawner,
+  type AgentSpawner,
+  type QueueRunnerOptions,
+  type RunnerPausedRole,
+  type RunnerSlot,
+  type SpawnedAgentHandle,
+} from './runner'
+
+export {
+  createInitialCockpitState,
+  getColumnTasks,
+  getHumanGatedTasks,
+  getSelectedTask,
+  handleCockpitKey,
+  isHumanGatedTask,
+  launchTaskFromCockpit,
+  renderCockpit,
+  taskDeepLinkUrl,
+  type CockpitAction,
+  type CockpitState,
+  type HumanGatedItem,
+  type LaunchTaskFromCockpitOptions,
+} from './tui'
 
 export {
   HerdrPluginManifestSchema,
@@ -13,5 +150,3 @@ export {
   type HerdrPluginManifest,
   type OrcaPluginManifest,
 } from './manifests'
-
-export { sendMcpRequest, type McpJsonRpcResponse, type McpRequestOptions } from './mcp-client'

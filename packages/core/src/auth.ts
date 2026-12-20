@@ -1,0 +1,539 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { z } from 'zod'
+import {
+  DEFAULT_SERVER_URL,
+  mcpEndpointForServer,
+  normalizeServerUrl,
+  resolveConfigDir,
+} from './config'
+import { sendMcpRequest } from './mcp-client'
+
+export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
+
+export const StoredCredentialSchema = z.object({
+  kind: z.enum(['oauth', 'api_key']),
+  server_url: z.url(),
+  mcp_endpoint: z.url(),
+  access_token: z.string().min(1),
+  token_type: z.string().default('Bearer'),
+  scope: z.string().optional(),
+  expires_at: z.string().optional(),
+  client_id: z.string().optional(),
+  created_at: z.string(),
+})
+
+export type StoredCredential = z.infer<typeof StoredCredentialSchema>
+
+export interface RedactedCredential {
+  kind: StoredCredential['kind']
+  server_url: string
+  mcp_endpoint: string
+  token_preview: string
+  scope?: string
+  expires_at?: string
+  created_at: string
+}
+
+const OAuthMetadataSchema = z.object({
+  issuer: z.url(),
+  registration_endpoint: z.url(),
+  authorization_endpoint: z.url(),
+  device_authorization_endpoint: z.url().optional(),
+  token_endpoint: z.url(),
+  scopes_supported: z.array(z.string()).default([]),
+})
+
+const RegisteredClientSchema = z.object({
+  client_id: z.string().min(1),
+})
+
+const DeviceAuthResponseSchema = z.object({
+  device_code: z.string().min(1),
+  user_code: z.string().min(1),
+  verification_uri: z.url(),
+  verification_uri_complete: z.url().optional(),
+  expires_in: z.number().int().positive().default(600),
+  interval: z.number().int().positive().default(5),
+})
+
+const TokenResponseSchema = z.object({
+  access_token: z.string().min(1),
+  token_type: z.string().default('Bearer'),
+  expires_in: z.number().int().positive().optional(),
+  scope: z.string().optional(),
+})
+
+const OAuthErrorResponseSchema = z.object({
+  error: z.string(),
+  error_description: z.string().optional(),
+})
+
+export function credentialsFilePath(configDir: string = resolveConfigDir()): string {
+  return join(configDir, 'credentials.json')
+}
+
+export function saveCredential(
+  credential: StoredCredential,
+  configDir: string = resolveConfigDir(),
+): string {
+  const validated = StoredCredentialSchema.parse(credential)
+  mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  const filePath = credentialsFilePath(configDir)
+  writeFileSync(filePath, `${JSON.stringify(validated, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  return filePath
+}
+
+export function loadCredential(
+  configDir: string = resolveConfigDir(),
+): StoredCredential | undefined {
+  const filePath = credentialsFilePath(configDir)
+  if (!existsSync(filePath)) {
+    return undefined
+  }
+  const raw = readFileSync(filePath, 'utf8')
+  const parsed: unknown = JSON.parse(raw)
+  return StoredCredentialSchema.parse(parsed)
+}
+
+export function clearCredential(configDir: string = resolveConfigDir()): boolean {
+  const filePath = credentialsFilePath(configDir)
+  if (!existsSync(filePath)) {
+    return false
+  }
+  rmSync(filePath, { force: true })
+  return true
+}
+
+export function isCredentialFileSecure(configDir: string = resolveConfigDir()): boolean {
+  const filePath = credentialsFilePath(configDir)
+  if (!existsSync(filePath)) {
+    return false
+  }
+  const mode = statSync(filePath).mode & 0o777
+  return (mode & 0o077) === 0
+}
+
+export function redactCredential(credential: StoredCredential): RedactedCredential {
+  const token = credential.access_token
+  const preview =
+    token.length <= 8 ? '***' : `${token.slice(0, 4)}…${token.slice(token.length - 4)}`
+  return {
+    kind: credential.kind,
+    server_url: credential.server_url,
+    mcp_endpoint: credential.mcp_endpoint,
+    token_preview: preview,
+    ...(credential.scope ? { scope: credential.scope } : {}),
+    ...(credential.expires_at ? { expires_at: credential.expires_at } : {}),
+    created_at: credential.created_at,
+  }
+}
+
+export function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(32).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  return { verifier, challenge }
+}
+
+async function fetchOAuthMetadata(serverUrl: string, signal?: AbortSignal) {
+  const metadataUrl = `${normalizeServerUrl(serverUrl)}/.well-known/oauth-authorization-server`
+  const response = await fetch(metadataUrl, {
+    headers: { accept: 'application/json' },
+    ...(signal ? { signal } : {}),
+  })
+  if (!response.ok) {
+    throw new Error(`OAuth metadata discovery failed (HTTP ${String(response.status)})`)
+  }
+  const raw: unknown = await response.json()
+  return OAuthMetadataSchema.parse(raw)
+}
+
+async function registerPublicClient(
+  registrationEndpoint: string,
+  redirectUris: string[],
+  grantTypes: string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const response = await fetch(registrationEndpoint, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      client_name: 'Supersonic CLI',
+      redirect_uris: redirectUris,
+      grant_types: grantTypes,
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    }),
+    ...(signal ? { signal } : {}),
+  })
+  if (!response.ok) {
+    throw new Error(`OAuth client registration failed (HTTP ${String(response.status)})`)
+  }
+  const raw: unknown = await response.json()
+  return RegisteredClientSchema.parse(raw).client_id
+}
+
+export interface ApiKeyLoginOptions {
+  apiKey: string
+  serverUrl?: string
+  configDir?: string
+  signal?: AbortSignal
+}
+
+export async function loginWithApiKey(options: ApiKeyLoginOptions): Promise<RedactedCredential> {
+  const apiKey = options.apiKey.trim()
+  if (!apiKey) {
+    throw new Error('API key must not be empty')
+  }
+
+  const serverUrl = normalizeServerUrl(options.serverUrl ?? DEFAULT_SERVER_URL)
+  const mcpEndpoint = mcpEndpointForServer(serverUrl)
+
+  await sendMcpRequest({
+    endpoint: mcpEndpoint,
+    token: apiKey,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'supersonic-cli', version: '0.1.0' },
+    },
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+
+  const credential: StoredCredential = {
+    kind: 'api_key',
+    server_url: serverUrl,
+    mcp_endpoint: mcpEndpoint,
+    access_token: apiKey,
+    token_type: 'Bearer',
+    created_at: new Date().toISOString(),
+  }
+
+  saveCredential(credential, options.configDir)
+  return redactCredential(credential)
+}
+
+export interface DeviceVerificationPrompt {
+  userCode: string
+  verificationUri: string
+  verificationUriComplete?: string
+}
+
+export interface OAuthDeviceLoginOptions {
+  serverUrl?: string
+  configDir?: string
+  onVerification?: (prompt: DeviceVerificationPrompt) => void | Promise<void>
+  pollIntervalMs?: number
+  maxAttempts?: number
+  signal?: AbortSignal
+}
+
+export async function loginWithOAuthDevice(
+  options: OAuthDeviceLoginOptions = {},
+): Promise<RedactedCredential> {
+  const serverUrl = normalizeServerUrl(options.serverUrl ?? DEFAULT_SERVER_URL)
+  const mcpEndpoint = mcpEndpointForServer(serverUrl)
+  const metadata = await fetchOAuthMetadata(serverUrl, options.signal)
+  const deviceEndpoint = metadata.device_authorization_endpoint ?? `${serverUrl}/api/mcp/device`
+
+  const clientId = await registerPublicClient(
+    metadata.registration_endpoint,
+    ['http://127.0.0.1/callback'],
+    [DEVICE_GRANT_TYPE],
+    options.signal,
+  )
+
+  const scope = metadata.scopes_supported[0] ?? 'mcp'
+  const deviceRes = await fetch(deviceEndpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      client_id: clientId,
+      resource: mcpEndpoint,
+      scope,
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+  if (!deviceRes.ok) {
+    throw new Error(`Device authorization failed (HTTP ${String(deviceRes.status)})`)
+  }
+  const deviceRaw: unknown = await deviceRes.json()
+  const device = DeviceAuthResponseSchema.parse(deviceRaw)
+
+  if (options.onVerification) {
+    await options.onVerification({
+      userCode: device.user_code,
+      verificationUri: device.verification_uri,
+      ...(device.verification_uri_complete
+        ? { verificationUriComplete: device.verification_uri_complete }
+        : {}),
+    })
+  }
+
+  let intervalMs = options.pollIntervalMs ?? device.interval * 1000
+  const maxAttempts = options.maxAttempts ?? 120
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (options.signal?.aborted) {
+      throw new Error('OAuth device login cancelled')
+    }
+
+    const body = new URLSearchParams({
+      grant_type: DEVICE_GRANT_TYPE,
+      client_id: clientId,
+      device_code: device.device_code,
+      resource: mcpEndpoint,
+    })
+
+    const tokenRes = await fetch(metadata.token_endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+      },
+      body: body.toString(),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+
+    const raw: unknown = await tokenRes.json()
+    if (tokenRes.ok) {
+      const token = TokenResponseSchema.parse(raw)
+      const expiresAt = token.expires_in
+        ? new Date(Date.now() + token.expires_in * 1000).toISOString()
+        : undefined
+      const credential: StoredCredential = {
+        kind: 'oauth',
+        server_url: serverUrl,
+        mcp_endpoint: mcpEndpoint,
+        access_token: token.access_token,
+        token_type: token.token_type,
+        client_id: clientId,
+        ...(token.scope ? { scope: token.scope } : {}),
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
+        created_at: new Date().toISOString(),
+      }
+      saveCredential(credential, options.configDir)
+      return redactCredential(credential)
+    }
+
+    const errParsed = OAuthErrorResponseSchema.safeParse(raw)
+    if (errParsed.success && errParsed.data.error === 'authorization_pending') {
+      await delay(intervalMs, options.signal)
+      continue
+    }
+    if (errParsed.success && errParsed.data.error === 'slow_down') {
+      intervalMs += 1000
+      await delay(intervalMs, options.signal)
+      continue
+    }
+
+    const reason = errParsed.success ? errParsed.data.error : `HTTP ${String(tokenRes.status)}`
+    throw new Error(`OAuth device login failed: ${reason}`)
+  }
+
+  throw new Error('OAuth device login timed out waiting for approval')
+}
+
+export interface OAuthLoopbackLoginOptions {
+  serverUrl?: string
+  configDir?: string
+  onAuthorizeUrl: (authorizeUrl: string) => void | Promise<void>
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export async function loginWithOAuthLoopback(
+  options: OAuthLoopbackLoginOptions,
+): Promise<RedactedCredential> {
+  const serverUrl = normalizeServerUrl(options.serverUrl ?? DEFAULT_SERVER_URL)
+  const mcpEndpoint = mcpEndpointForServer(serverUrl)
+  const metadata = await fetchOAuthMetadata(serverUrl, options.signal)
+  const { verifier, challenge } = createPkcePair()
+  const state = randomBytes(16).toString('base64url')
+
+  const callbackPromise = startLoopbackCallbackServer(
+    state,
+    options.timeoutMs ?? 120_000,
+    options.signal,
+  )
+  const { port, waitForCode, close } = await callbackPromise
+
+  try {
+    const redirectUri = `http://127.0.0.1:${String(port)}/callback`
+    const clientId = await registerPublicClient(
+      metadata.registration_endpoint,
+      [redirectUri],
+      ['authorization_code'],
+      options.signal,
+    )
+
+    const scope = metadata.scopes_supported[0] ?? 'mcp'
+    const authUrl = new URL(metadata.authorization_endpoint)
+    authUrl.searchParams.set('client_id', clientId)
+    authUrl.searchParams.set('redirect_uri', redirectUri)
+    authUrl.searchParams.set('response_type', 'code')
+    authUrl.searchParams.set('code_challenge', challenge)
+    authUrl.searchParams.set('code_challenge_method', 'S256')
+    authUrl.searchParams.set('state', state)
+    authUrl.searchParams.set('resource', mcpEndpoint)
+    authUrl.searchParams.set('scope', scope)
+
+    await options.onAuthorizeUrl(authUrl.toString())
+    const code = await waitForCode
+
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      resource: mcpEndpoint,
+      code,
+      code_verifier: verifier,
+    })
+
+    const tokenRes = await fetch(metadata.token_endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+      },
+      body: body.toString(),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+
+    if (!tokenRes.ok) {
+      throw new Error(`OAuth token exchange failed (HTTP ${String(tokenRes.status)})`)
+    }
+
+    const tokenRaw: unknown = await tokenRes.json()
+    const token = TokenResponseSchema.parse(tokenRaw)
+    const expiresAt = token.expires_in
+      ? new Date(Date.now() + token.expires_in * 1000).toISOString()
+      : undefined
+    const credential: StoredCredential = {
+      kind: 'oauth',
+      server_url: serverUrl,
+      mcp_endpoint: mcpEndpoint,
+      access_token: token.access_token,
+      token_type: token.token_type,
+      client_id: clientId,
+      ...(token.scope ? { scope: token.scope } : {}),
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      created_at: new Date().toISOString(),
+    }
+    saveCredential(credential, options.configDir)
+    return redactCredential(credential)
+  } finally {
+    await close()
+  }
+}
+
+interface LoopbackHandle {
+  port: number
+  waitForCode: Promise<string>
+  close: () => Promise<void>
+}
+
+function startLoopbackCallbackServer(
+  expectedState: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<LoopbackHandle> {
+  return new Promise((resolveStart, rejectStart) => {
+    let settleCode!: (code: string) => void
+    let rejectCode!: (err: Error) => void
+
+    const waitForCode = new Promise<string>((res, rej) => {
+      settleCode = res
+      rejectCode = rej
+    })
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (reqUrl.pathname !== '/callback') {
+        res.statusCode = 404
+        res.end('Not found')
+        return
+      }
+
+      const errorParam = reqUrl.searchParams.get('error')
+      if (errorParam) {
+        res.statusCode = 400
+        res.end('Supersonic authorization denied. You may close this window.')
+        rejectCode(new Error(`OAuth authorization denied: ${errorParam}`))
+        return
+      }
+
+      const state = reqUrl.searchParams.get('state')
+      const code = reqUrl.searchParams.get('code')
+      if (state !== expectedState || !code) {
+        res.statusCode = 400
+        res.end('Invalid OAuth callback parameters.')
+        rejectCode(new Error('Invalid OAuth callback state or missing code'))
+        return
+      }
+
+      res.statusCode = 200
+      res.setHeader('content-type', 'text/html; charset=utf-8')
+      res.end(
+        '<html><body><h1>Signed in to Supersonic</h1><p>You may close this tab.</p></body></html>',
+      )
+      settleCode(code)
+    })
+
+    const timer = setTimeout(() => {
+      rejectCode(new Error('OAuth loopback login timed out'))
+    }, timeoutMs)
+
+    const onAbort = () => {
+      rejectCode(new Error('OAuth loopback login cancelled'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    server.once('error', rejectStart)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') {
+        clearTimeout(timer)
+        rejectStart(new Error('Failed to bind loopback callback port'))
+        return
+      }
+      resolveStart({
+        port: addr.port,
+        waitForCode,
+        close: () =>
+          new Promise<void>((res) => {
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
+            server.close(() => {
+              res()
+            })
+          }),
+      })
+    })
+  })
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve()
+  }
+  return new Promise((resolveDelay, rejectDelay) => {
+    const timer = setTimeout(resolveDelay, ms)
+    if (signal) {
+      const onAbort = () => {
+        clearTimeout(timer)
+        rejectDelay(new Error('Aborted'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}

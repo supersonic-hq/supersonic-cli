@@ -1,0 +1,455 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { parse as parseToml } from 'smol-toml'
+import { z } from 'zod'
+import type { CustomAgentTemplate } from './config'
+
+export const OFFICIAL_MCP_CLIENTS = [
+  'claude-code',
+  'codex',
+  'antigravity',
+  'pi',
+  'opencode',
+] as const
+
+export type OfficialMcpClientId = (typeof OFFICIAL_MCP_CLIENTS)[number]
+
+export interface OfficialMcpClientSpec {
+  id: OfficialMcpClientId
+  displayName: string
+  binary: string
+  configPaths: (dirs: { homeDir: string; workspaceDir: string }) => string[]
+}
+
+export const OFFICIAL_MCP_CLIENT_SPECS: readonly OfficialMcpClientSpec[] = [
+  {
+    id: 'claude-code',
+    displayName: 'Claude Code',
+    binary: 'claude',
+    configPaths: ({ homeDir, workspaceDir }) => [
+      join(workspaceDir, '.mcp.json'),
+      join(homeDir, '.claude.json'),
+    ],
+  },
+  {
+    id: 'codex',
+    displayName: 'Codex',
+    binary: 'codex',
+    configPaths: ({ homeDir, workspaceDir }) => [
+      join(workspaceDir, '.codex', 'config.toml'),
+      join(homeDir, '.codex', 'config.toml'),
+    ],
+  },
+  {
+    id: 'antigravity',
+    displayName: 'Antigravity',
+    binary: 'agy',
+    configPaths: ({ homeDir, workspaceDir }) => [
+      join(workspaceDir, '.agents', 'mcp_config.json'),
+      join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+    ],
+  },
+  {
+    id: 'pi',
+    displayName: 'Pi',
+    binary: 'pi',
+    configPaths: ({ homeDir, workspaceDir }) => [
+      join(workspaceDir, '.pi', 'mcp.json'),
+      join(homeDir, '.pi', 'agent', 'mcp.json'),
+    ],
+  },
+  {
+    id: 'opencode',
+    displayName: 'OpenCode',
+    binary: 'opencode',
+    configPaths: ({ workspaceDir }) => [
+      join(workspaceDir, 'opencode.jsonc'),
+      join(workspaceDir, 'opencode.json'),
+    ],
+  },
+] as const
+
+export interface McpConfigDetectionResult {
+  clientId: OfficialMcpClientId
+  displayName: string
+  configured: boolean
+  configPath?: string
+  transport?: string
+}
+
+export function stripJsoncComments(raw: string): string {
+  let result = ''
+  let inString = false
+  let escaped = false
+  let i = 0
+
+  while (i < raw.length) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+
+    if (inString) {
+      result += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      i += 1
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      result += ch
+      i += 1
+      continue
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < raw.length && raw[i] !== '\n') {
+        i += 1
+      }
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) {
+        i += 1
+      }
+      i += 2
+      continue
+    }
+
+    result += ch
+    i += 1
+  }
+
+  return result.replaceAll(/,\s*([}\]])/g, '$1')
+}
+
+const RecordSchema = z.record(z.string(), z.unknown())
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  const parsed = RecordSchema.safeParse(value)
+  return parsed.success ? parsed.data : undefined
+}
+
+function detectEntryInFile(
+  clientId: OfficialMcpClientId,
+  filePath: string,
+): { found: boolean; transport?: string } {
+  if (!existsSync(filePath)) {
+    return { found: false }
+  }
+
+  const raw = readFileSync(filePath, 'utf8')
+  try {
+    if (clientId === 'codex') {
+      const parsed = asRecord(parseToml(raw))
+      const servers = asRecord(parsed?.['mcp_servers'])
+      const entry = asRecord(servers?.['supersonic'])
+      if (!entry) {
+        return { found: false }
+      }
+      const transport = typeof entry['url'] === 'string' ? 'http' : 'stdio'
+      return { found: true, transport }
+    }
+
+    const jsonText = clientId === 'opencode' ? stripJsoncComments(raw) : raw
+    const parsed = asRecord(JSON.parse(jsonText) as unknown)
+    if (!parsed) {
+      return { found: false }
+    }
+
+    if (clientId === 'opencode') {
+      const mcp = asRecord(parsed['mcp'])
+      const servers = asRecord(mcp?.['servers'])
+      const entry = asRecord(servers?.['supersonic']) ?? asRecord(mcp?.['supersonic'])
+      if (!entry) {
+        return { found: false }
+      }
+      const typeVal = entry['type']
+      if (typeVal === 'remote' || typeof entry['url'] === 'string') {
+        return { found: true, transport: 'remote' }
+      }
+      return { found: true, transport: typeof typeVal === 'string' ? typeVal : 'stdio' }
+    }
+
+    const mcpServers = asRecord(parsed['mcpServers'])
+    const entry = asRecord(mcpServers?.['supersonic'])
+    if (!entry) {
+      return { found: false }
+    }
+
+    if (clientId === 'antigravity') {
+      if (typeof entry['serverUrl'] === 'string' || typeof entry['url'] === 'string') {
+        return { found: true, transport: 'http' }
+      }
+      return { found: true, transport: 'stdio' }
+    }
+
+    if (clientId === 'claude-code') {
+      const typeVal = entry['type']
+      if (typeVal === 'http' || typeof entry['url'] === 'string') {
+        return { found: true, transport: 'http' }
+      }
+      return { found: true, transport: typeof typeVal === 'string' ? typeVal : 'stdio' }
+    }
+
+    // Pi (.pi/mcp.json, ~/.pi/agent/mcp.json)
+    const transport =
+      typeof entry['url'] === 'string' || entry['type'] === 'http' ? 'http' : 'stdio'
+    return { found: true, transport }
+  } catch {
+    return { found: false }
+  }
+}
+
+export function detectMcpClientConfig(
+  clientId: OfficialMcpClientId,
+  dirs: { homeDir?: string; workspaceDir: string },
+): McpConfigDetectionResult {
+  const spec = OFFICIAL_MCP_CLIENT_SPECS.find((s) => s.id === clientId)!
+  const homeDir = dirs.homeDir ?? homedir()
+
+  for (const configPath of spec.configPaths({ homeDir, workspaceDir: dirs.workspaceDir })) {
+    const detected = detectEntryInFile(clientId, configPath)
+    if (detected.found) {
+      return {
+        clientId,
+        displayName: spec.displayName,
+        configured: true,
+        configPath,
+        ...(detected.transport ? { transport: detected.transport } : {}),
+      }
+    }
+  }
+
+  return {
+    clientId,
+    displayName: spec.displayName,
+    configured: false,
+  }
+}
+
+export function detectAllMcpClients(dirs: {
+  homeDir?: string
+  workspaceDir: string
+}): McpConfigDetectionResult[] {
+  return OFFICIAL_MCP_CLIENTS.map((id) => detectMcpClientConfig(id, dirs))
+}
+
+export interface TaskPromptInput {
+  projectId: string
+  boardId: string
+  taskId: string
+  taskKey: string
+  taskTitle: string
+  role?: string | null
+  runId: string
+  worktreePath: string
+  checkpoint?: string | null
+}
+
+export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
+  const lines = [
+    `Use the official Supersonic agent skill to work on task ${input.taskKey}: ${input.taskTitle}.`,
+    '',
+    'Task context (never log or copy credentials):',
+    `- project_id: ${input.projectId}`,
+    `- board_id: ${input.boardId}`,
+    `- task_id: ${input.taskId}`,
+    `- run_id: ${input.runId}`,
+    ...(input.role ? [`- role: ${input.role}`] : []),
+    `- worktree: ${input.worktreePath}`,
+    ...(input.checkpoint ? [`- latest_checkpoint: ${input.checkpoint}`] : []),
+    '',
+    'Read the task via Supersonic MCP (`read_task`), renew the lease proactively, record verification in `checkpoint`, and call `handoff` when done.',
+  ]
+  return lines.join('\n')
+}
+
+export interface BuildLaunchSpecOptions {
+  agent: string
+  task: TaskPromptInput
+  homeDir?: string
+  workspaceDir: string
+  supersonicBin?: string
+  customTemplates?: Record<string, CustomAgentTemplate>
+}
+
+export interface AgentLaunchSpec {
+  agent: string
+  command: string
+  args: string[]
+  cwd: string
+  env: Record<string, string>
+  prompt: string
+  autoWiredBridge: boolean
+  detectedConfigPath?: string
+}
+
+function isOfficialClient(agent: string): agent is OfficialMcpClientId {
+  return (OFFICIAL_MCP_CLIENTS as readonly string[]).includes(agent)
+}
+
+function expandTemplate(template: string, vars: Record<string, string>): string {
+  return template.replaceAll(/\{\{([a-z_]+)\}\}/g, (_match, key: string) => vars[key] ?? '')
+}
+
+export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaunchSpec {
+  const supersonicBin = options.supersonicBin ?? 'supersonic'
+  const prompt = buildTaskLaunchPrompt(options.task)
+  const bridgeCmd = `${supersonicBin} mcp --run-id ${options.task.runId}`
+  const baseEnv: Record<string, string> = {
+    SUPERSONIC_RUN_ID: options.task.runId,
+    SUPERSONIC_PROJECT_ID: options.task.projectId,
+    SUPERSONIC_BOARD_ID: options.task.boardId,
+    SUPERSONIC_TASK_ID: options.task.taskId,
+    SUPERSONIC_TASK_KEY: options.task.taskKey,
+  }
+
+  if (isOfficialClient(options.agent)) {
+    const detection = detectMcpClientConfig(options.agent, {
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      workspaceDir: options.workspaceDir,
+    })
+    const autoWiredBridge = !detection.configured
+    const bridgeConfigJson = JSON.stringify({
+      mcpServers: {
+        supersonic: {
+          command: supersonicBin,
+          args: ['mcp', '--run-id', options.task.runId],
+        },
+      },
+    })
+
+    const env: Record<string, string> = {
+      ...baseEnv,
+      ...(autoWiredBridge ? { SUPERSONIC_MCP_BRIDGE_COMMAND: bridgeCmd } : {}),
+    }
+
+    switch (options.agent) {
+      case 'claude-code':
+        return {
+          agent: options.agent,
+          command: 'claude',
+          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), '--print', prompt],
+          cwd: options.task.worktreePath,
+          env,
+          prompt,
+          autoWiredBridge,
+          ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
+        }
+      case 'codex':
+        return {
+          agent: options.agent,
+          command: 'codex',
+          args: [
+            'exec',
+            ...(autoWiredBridge
+              ? [
+                  '-c',
+                  `mcp_servers.supersonic.command="${supersonicBin}"`,
+                  '-c',
+                  `mcp_servers.supersonic.args=["mcp","--run-id","${options.task.runId}"]`,
+                ]
+              : []),
+            prompt,
+          ],
+          cwd: options.task.worktreePath,
+          env,
+          prompt,
+          autoWiredBridge,
+          ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
+        }
+      case 'antigravity':
+        return {
+          agent: options.agent,
+          command: 'agy',
+          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), 'run', prompt],
+          cwd: options.task.worktreePath,
+          env,
+          prompt,
+          autoWiredBridge,
+          ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
+        }
+      case 'pi':
+        return {
+          agent: options.agent,
+          command: 'pi',
+          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), '-p', prompt],
+          cwd: options.task.worktreePath,
+          env,
+          prompt,
+          autoWiredBridge,
+          ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
+        }
+      case 'opencode':
+        return {
+          agent: options.agent,
+          command: 'opencode',
+          args: ['run', prompt],
+          cwd: options.task.worktreePath,
+          env: {
+            ...env,
+            ...(autoWiredBridge
+              ? {
+                  OPENCODE_CONFIG_CONTENT: JSON.stringify({
+                    mcp: {
+                      servers: {
+                        supersonic: {
+                          type: 'local',
+                          command: [supersonicBin, 'mcp', '--run-id', options.task.runId],
+                        },
+                      },
+                    },
+                  }),
+                }
+              : {}),
+          },
+          prompt,
+          autoWiredBridge,
+          ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
+        }
+    }
+  }
+
+  const custom = options.customTemplates?.[options.agent]
+  if (!custom) {
+    throw new Error(
+      `Unknown agent preset "${options.agent}". Expected one of ${OFFICIAL_MCP_CLIENTS.join(', ')} or a configured custom template.`,
+    )
+  }
+
+  const templateVars: Record<string, string> = {
+    prompt,
+    cwd: options.task.worktreePath,
+    task_key: options.task.taskKey,
+    task_id: options.task.taskId,
+    project_id: options.task.projectId,
+    board_id: options.task.boardId,
+    run_id: options.task.runId,
+    role: options.task.role ?? '',
+    mcp_bridge_cmd: bridgeCmd,
+  }
+
+  return {
+    agent: options.agent,
+    command: expandTemplate(custom.command, templateVars),
+    args: custom.args.map((arg) => expandTemplate(arg, templateVars)),
+    cwd: options.task.worktreePath,
+    env: {
+      ...baseEnv,
+      SUPERSONIC_MCP_BRIDGE_COMMAND: bridgeCmd,
+      ...custom.env,
+    },
+    prompt,
+    autoWiredBridge: true,
+  }
+}
