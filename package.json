@@ -23,7 +23,12 @@
     "lua:format:check": "stylua --config-path plugins/rex/.stylua.toml --check plugins/rex",
     "lua:lint": "luacheck --config plugins/rex/.luacheckrc plugins/rex",
     "lua:typecheck": "lua-language-server --configpath plugins/rex/.luarc.json --check plugins/rex --checklevel=Warning",
-    "lua:test": "lua5.4 plugins/rex/tests/supersonic_test.lua"
+    "lua:test": "lua5.4 plugins/rex/tests/supersonic_test.lua",
+    "verify:docker": "./scripts/verify-plugins-docker.sh all",
+    "verify:docker:cli": "./scripts/verify-plugins-docker.sh cli",
+    "verify:docker:herdr": "./scripts/verify-plugins-docker.sh herdr",
+    "verify:docker:orca": "./scripts/verify-plugins-docker.sh orca",
+    "verify:docker:rex": "./scripts/verify-plugins-docker.sh rex"
   },
   "devDependencies": {
     "@tsconfig/strictest": "^2.0.9",
