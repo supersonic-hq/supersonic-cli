@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "oxc", "unicorn"],
+  "jsPlugins": ["./tools/oxlint-plugin.mjs"],
+  "categories": { "correctness": "error", "suspicious": "error" },
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/await-thenable": "error"
+  },
+  "overrides": [
+    {
+      "files": [
+        "packages/*/src/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+        "plugins/*/src/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
+      ],
+      "rules": { "foundation/sibling-test": "error" }
+    }
+  ],
+  "ignorePatterns": ["dist/**", "coverage/**", "node_modules/**"]
+}

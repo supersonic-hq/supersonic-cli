@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    name: TypeScript (format, lint, typecheck, coverage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run test:lint
+      - run: bun run typecheck
+      - run: bun run test:coverage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts-coverage
+          path: coverage/
+          if-no-files-found: error
+
+  lua:
+    name: Lua (stylua, luacheck, LuaLS, unit tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.4 and luacheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4 luacheck
+      - name: Setup StyLua
+        uses: JohnnyMorganz/stylua-action@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: latest
+          args: --config-path plugins/rex/.stylua.toml --check plugins/rex
+      - name: Install lua-language-server
+        run: |
+          LUALS_VERSION="3.13.5"
+          curl -fsSL "https://github.com/LuaLS/lua-language-server/releases/download/${LUALS_VERSION}/lua-language-server-${LUALS_VERSION}-linux-x64.tar.gz" -o /tmp/luals.tar.gz
+          mkdir -p /tmp/luals
+          tar -xzf /tmp/luals.tar.gz -C /tmp/luals
+          echo "/tmp/luals/bin" >> "$GITHUB_PATH"
+      - name: Run luacheck
+        run: luacheck --config plugins/rex/.luacheckrc plugins/rex
+      - name: Run lua-language-server check (with rex-types)
+        run: lua-language-server --configpath plugins/rex/.luarc.json --check plugins/rex --checklevel=Warning
+      - name: Run Lua unit tests
+        run: lua5.4 plugins/rex/tests/supersonic_test.lua
+
+  smoke-binary:
+    name: Compiled binary smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: bun run smoke:cli

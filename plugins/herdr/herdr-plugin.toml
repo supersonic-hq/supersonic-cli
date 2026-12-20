@@ -1,0 +1,21 @@
+name = "supersonic"
+version = "0.1.0"
+description = "Supersonic task cockpit, agent launcher, and autonomous queue runner for Herdr"
+
+[[panes]]
+id = "supersonic-cockpit"
+title = "Supersonic"
+command = "supersonic tui"
+
+[[actions]]
+id = "supersonic-open-cockpit"
+title = "Open Supersonic Cockpit"
+command = "supersonic tui"
+
+[[actions]]
+id = "supersonic-toggle-runner"
+title = "Toggle Supersonic Queue Runner"
+command = "supersonic runner"
+
+[[startup]]
+command = "supersonic --version"
