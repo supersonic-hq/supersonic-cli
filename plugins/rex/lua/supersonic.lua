@@ -21,8 +21,21 @@ local osc = require("supersonic.osc")
 ---@field open_human_gates? string | false
 ---@field jump_blocked? string | false
 
+---@class SupersonicHostConfig
+---@field supersonic_bin? string
+---@field repo_root? string
+---@field worktree_root? string
+---@field cwd? string
+---@field remote? string | boolean
+
 ---@class SupersonicConfig
 ---@field supersonic_bin? string
+---@field remote_supersonic_bin? string
+---@field host_bins? table<string, string>
+---@field hosts? table<string, SupersonicHostConfig>
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
 ---@field cockpit_placement? RexPlacement
 ---@field worktree_root? string
 ---@field repo_root? string
@@ -44,10 +57,14 @@ local osc = require("supersonic.osc")
 ---@field run_id? string
 ---@field repo_root? string
 ---@field worktree_root? string
+---@field cwd? string
 ---@field in_place? boolean
 ---@field placement? RexPlacement
 ---@field pane_id? string
 ---@field tab_id? string
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
 ---@field env? table<string, string>
 
 ---@class SupersonicPaneBinding
@@ -63,6 +80,15 @@ local osc = require("supersonic.osc")
 ---@field reason? string
 ---@field resume_id? string
 ---@field resume_command? string
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
+
+---@class SupersonicOpenResult
+---@field opened boolean
+---@field method "host.open_url" | "osc8_fallback"
+---@field url string
+---@field fallback? string
 
 ---@class SupersonicPausedRole
 ---@field role string
@@ -91,6 +117,7 @@ local osc = require("supersonic.osc")
 ---@class SupersonicState
 ---@field host? RexApi
 ---@field config SupersonicConfig
+---@field remote_context RexRemoteContext
 ---@field panes table<string, SupersonicPaneBinding>
 ---@field paused_roles table<string, SupersonicPausedRole>
 ---@field runner_active boolean
@@ -134,6 +161,7 @@ local function create_initial_state()
   return {
     host = nil,
     config = {},
+    remote_context = {},
     panes = {},
     paused_roles = {},
     runner_active = false,
@@ -150,6 +178,179 @@ end
 
 ---@type SupersonicState
 local state = create_initial_state()
+
+---@param value? string
+---@return string?
+local function non_empty(value)
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return nil
+end
+
+---@param server? string
+---@return SupersonicHostConfig?
+local function get_host_config(server)
+  if not server or server == "" or not state.config.hosts then
+    return nil
+  end
+  return state.config.hosts[server]
+end
+
+---@param ctx? table
+---@return RexRemoteContext
+local function update_remote_context(ctx)
+  if type(ctx) ~= "table" then
+    return state.remote_context
+  end
+
+  local server = non_empty(ctx.server) or non_empty(ctx.host)
+  if not server and type(ctx.remote) == "string" then
+    server = non_empty(ctx.remote)
+  end
+  if server then
+    state.remote_context.server = server
+  end
+
+  if ctx.remote ~= nil then
+    state.remote_context.remote = ctx.remote
+  elseif server and state.remote_context.remote == nil then
+    state.remote_context.remote = true
+  end
+
+  local session_id = non_empty(ctx.session_id) or non_empty(ctx.session)
+  if session_id then
+    state.remote_context.session_id = session_id
+  end
+
+  local cwd = non_empty(ctx.cwd)
+  if cwd then
+    state.remote_context.cwd = cwd
+  end
+
+  return state.remote_context
+end
+
+--- Update the active remote `rex-server` / session context (e.g. over SSH or Tailscale).
+---@param ctx RexRemoteContext
+---@return RexRemoteContext
+function M.set_remote_context(ctx)
+  return update_remote_context(ctx)
+end
+
+--- Resolve the active remote `rex-server` context from explicit overrides, live host context,
+--- tracked session state, and static plugin configuration.
+---@param overrides? RexRemoteContext
+---@return RexRemoteContext
+function M.get_remote_context(overrides)
+  local live = nil
+  if state.host and state.host.get_active_context then
+    live = state.host.get_active_context()
+  end
+
+  local server = (overrides and (non_empty(overrides.server) or non_empty(overrides.host)))
+    or (overrides and type(overrides.remote) == "string" and non_empty(overrides.remote))
+    or (live and (non_empty(live.server) or non_empty(live.host)))
+    or (live and type(live.remote) == "string" and non_empty(live.remote))
+    or non_empty(state.remote_context.server)
+    or non_empty(state.config.server)
+    or (type(state.config.remote) == "string" and non_empty(state.config.remote))
+    or nil
+
+  local host_cfg = get_host_config(server)
+
+  ---@type string | boolean | nil
+  local remote = nil
+  if overrides and overrides.remote ~= nil then
+    remote = overrides.remote
+  elseif live and live.remote ~= nil then
+    remote = live.remote
+  elseif state.remote_context.remote ~= nil then
+    remote = state.remote_context.remote
+  elseif host_cfg and host_cfg.remote ~= nil then
+    remote = host_cfg.remote
+  elseif state.config.remote ~= nil then
+    remote = state.config.remote
+  elseif server ~= nil then
+    remote = true
+  end
+
+  local session_id = (overrides and non_empty(overrides.session_id))
+    or (live and non_empty(live.session_id))
+    or non_empty(state.remote_context.session_id)
+    or non_empty(state.config.session_id)
+    or nil
+
+  local cwd = (overrides and non_empty(overrides.cwd))
+    or (live and non_empty(live.cwd))
+    or (host_cfg and (non_empty(host_cfg.cwd) or non_empty(host_cfg.repo_root)))
+    or non_empty(state.remote_context.cwd)
+    or nil
+
+  return {
+    server = server,
+    remote = remote,
+    session_id = session_id,
+    cwd = cwd,
+  }
+end
+
+--- Resolve the `supersonic` binary path for the active or target remote `rex-server`.
+---@param overrides? RexRemoteContext
+---@return string
+function M.resolve_supersonic_bin(overrides)
+  local ctx = M.get_remote_context(overrides)
+  local server = ctx.server
+  local host_cfg = get_host_config(server)
+  if host_cfg and non_empty(host_cfg.supersonic_bin) then
+    return host_cfg.supersonic_bin
+  end
+  if server and state.config.host_bins and non_empty(state.config.host_bins[server]) then
+    return state.config.host_bins[server]
+  end
+  if (server ~= nil or ctx.remote) and non_empty(state.config.remote_supersonic_bin) then
+    return state.config.remote_supersonic_bin
+  end
+  return non_empty(state.config.supersonic_bin) or "supersonic"
+end
+
+---@param base_opts RexRunOpts
+---@param overrides? RexRemoteContext
+---@return RexRunOpts, RexRemoteContext
+local function build_run_opts(base_opts, overrides)
+  local ctx = M.get_remote_context(overrides)
+  ---@type RexRunOpts
+  local opts = {
+    cwd = base_opts.cwd,
+    env = base_opts.env,
+    placement = base_opts.placement,
+    title = base_opts.title,
+    direction = base_opts.direction,
+    pane_id = base_opts.pane_id,
+    tab_id = base_opts.tab_id,
+    resume_id = base_opts.resume_id,
+  }
+
+  if not opts.cwd then
+    local repo_root = state.config.repo_root
+    if ctx.cwd then
+      opts.cwd = ctx.cwd
+    elseif repo_root and repo_root ~= "" and repo_root ~= "." then
+      opts.cwd = repo_root
+    end
+  end
+  if ctx.server then
+    opts.server = ctx.server
+  end
+  if ctx.remote ~= nil then
+    opts.remote = ctx.remote
+  end
+  if ctx.session_id then
+    opts.session_id = ctx.session_id
+  end
+
+  return opts, ctx
+end
 
 ---@param value string
 ---@return string
@@ -327,6 +528,47 @@ function M.build_human_gates_url(opts)
   return base .. "/?filter=human_gated"
 end
 
+--- Format a headless browser fallback line containing both an OSC 8 hyperlink and plain URL.
+---@param url string
+---@param label? string
+---@return string
+function M.format_browser_fallback(url, label)
+  local text = non_empty(label) or "Open Supersonic human gates"
+  return string.format("%s (%s)", osc.encode_osc8(url, text), url)
+end
+
+--- Open human-gated Supersonic tasks in the local client browser via `host.open_url(url)`,
+--- falling back to an OSC 8 hyperlink + printable URL when `host.open_url` is unavailable.
+---@param opts? { server_url?: string, project_id?: string, board_id?: string }
+---@return SupersonicOpenResult
+function M.open_human_gates(opts)
+  local host = assert(state.host, "supersonic.setup must be called before open_human_gates")
+  local url = M.build_human_gates_url(opts)
+
+  if host.open_url then
+    local ok, result = pcall(host.open_url, url)
+    if ok and result ~= false then
+      return {
+        opened = true,
+        method = "host.open_url",
+        url = url,
+      }
+    end
+  end
+
+  local fallback = M.format_browser_fallback(url, "Open Supersonic human gates")
+  if host.write_output then
+    host.write_output(fallback .. "\n")
+  end
+  notify("info", "Open Supersonic human gates in your browser: " .. fallback)
+  return {
+    opened = false,
+    method = "osc8_fallback",
+    url = url,
+    fallback = fallback,
+  }
+end
+
 --- Generate a unique per-pane `SUPERSONIC_RUN_ID`.
 ---@return string
 function M.generate_run_id()
@@ -354,13 +596,30 @@ function M.spawn_task(task_spec)
     in_place = state.config.in_place
   end
 
+  local ctx = M.get_remote_context({
+    server = task_spec.server,
+    remote = task_spec.remote,
+    session_id = task_spec.session_id,
+    cwd = task_spec.cwd,
+  })
+  local host_cfg = get_host_config(ctx.server)
+
+  local repo_root = non_empty(task_spec.repo_root)
+    or (host_cfg and (non_empty(host_cfg.repo_root) or non_empty(host_cfg.cwd)))
+    or ((ctx.server ~= nil or ctx.remote) and non_empty(ctx.cwd))
+    or state.config.repo_root
+    or "."
+  local worktree_root = non_empty(task_spec.worktree_root)
+    or (host_cfg and non_empty(host_cfg.worktree_root))
+    or state.config.worktree_root
+
   local worktree_path = M.build_worktree_path(task_key, {
-    repo_root = task_spec.repo_root,
-    worktree_root = task_spec.worktree_root,
+    repo_root = repo_root,
+    worktree_root = worktree_root,
     in_place = in_place == true,
   })
 
-  local bin = state.config.supersonic_bin or "supersonic"
+  local bin = M.resolve_supersonic_bin(ctx)
   local cmd = task_spec.command
   if not cmd then
     cmd = { bin, "tui", "--quick-launch", "--task", task_key, "--role", role }
@@ -376,6 +635,8 @@ function M.spawn_task(task_spec)
     end
   end
 
+  -- Rely on persistent remote `~/.config/supersonic/credentials.json` rather than ephemeral
+  -- shell credential exports that drop across SSH reconnects or `session.restore`.
   ---@type table<string, string>
   local env = {}
   if task_spec.env then
@@ -391,20 +652,30 @@ function M.spawn_task(task_spec)
     env["SUPERSONIC_TASK_ID"] = task_spec.task_id
   end
 
-  local handle = host.run(cmd, {
-    cwd = worktree_path,
+  local run_opts = build_run_opts({
+    cwd = non_empty(task_spec.cwd) or worktree_path,
     env = env,
     placement = task_spec.placement or "split",
     title = string.format("%s (%s)", task_key, role),
     pane_id = task_spec.pane_id,
     tab_id = task_spec.tab_id,
-  })
+  }, ctx)
+
+  local handle = host.run(cmd, run_opts)
 
   local pane_id = task_spec.pane_id or (handle and handle.id)
   if not pane_id then
     state.next_pane_seq = state.next_pane_seq + 1
     pane_id = string.format("pane-%d", state.next_pane_seq)
   end
+
+  local bound_server = (handle and non_empty(handle.server)) or ctx.server
+  ---@type string | boolean | nil
+  local bound_remote = ctx.remote
+  if handle and handle.remote ~= nil then
+    bound_remote = handle.remote
+  end
+  local bound_session_id = (handle and non_empty(handle.session_id)) or ctx.session_id
 
   ---@type SupersonicPaneBinding
   local binding = {
@@ -417,6 +688,9 @@ function M.spawn_task(task_spec)
     worktree_path = worktree_path,
     in_place = in_place == true,
     state = "working",
+    server = bound_server,
+    remote = bound_remote,
+    session_id = bound_session_id,
   }
 
   state.panes[pane_id] = binding
@@ -473,7 +747,7 @@ end
 
 ---@param pane_id string
 ---@param new_state RexOsc7501State
----@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string, tab_id?: string }
+---@param meta? { reason?: string, task_key?: string, role?: string, run_id?: string, tab_id?: string, server?: string, remote?: string | boolean, session_id?: string, worktree_path?: string }
 ---@return SupersonicPaneBinding?
 function M.apply_pane_state(pane_id, new_state, meta)
   local binding = state.panes[pane_id]
@@ -481,15 +755,23 @@ function M.apply_pane_state(pane_id, new_state, meta)
     if not (meta and meta.task_key and meta.task_key ~= "") then
       return nil
     end
+    local ctx = M.get_remote_context({
+      server = meta.server,
+      remote = meta.remote,
+      session_id = meta.session_id,
+    })
     binding = {
       pane_id = pane_id,
       tab_id = meta.tab_id,
       task_key = meta.task_key,
       role = meta.role or "developer",
       run_id = meta.run_id or M.generate_run_id(),
-      worktree_path = M.build_worktree_path(meta.task_key),
+      worktree_path = non_empty(meta.worktree_path) or M.build_worktree_path(meta.task_key),
       in_place = state.config.in_place == true,
       state = new_state,
+      server = ctx.server,
+      remote = ctx.remote,
+      session_id = ctx.session_id,
     }
     state.panes[pane_id] = binding
   else
@@ -504,6 +786,20 @@ function M.apply_pane_state(pane_id, new_state, meta)
     end
     if meta and meta.tab_id and meta.tab_id ~= "" then
       binding.tab_id = meta.tab_id
+    end
+    if meta and non_empty(meta.worktree_path) then
+      binding.worktree_path = meta.worktree_path
+    end
+    if meta and non_empty(meta.server) then
+      binding.server = meta.server
+    end
+    if meta and meta.remote ~= nil then
+      binding.remote = meta.remote
+    elseif binding.server and binding.remote == nil then
+      binding.remote = true
+    end
+    if meta and non_empty(meta.session_id) then
+      binding.session_id = meta.session_id
     end
   end
 
@@ -545,10 +841,22 @@ function M.handle_osc(payload)
     code = extracted_code
   end
 
+  local payload_server = non_empty(payload.server) or non_empty(payload.host)
+  local payload_session_id = non_empty(payload.session_id) or non_empty(payload.session)
+
   if code == 7501 then
     local msg = osc.parse_7501(data)
     if not msg then
       return false
+    end
+    local server = non_empty(msg.server) or payload_server
+    local session_id = non_empty(msg.session_id) or payload_session_id
+    if server or session_id or payload.remote ~= nil then
+      update_remote_context({
+        server = server,
+        remote = payload.remote,
+        session_id = session_id,
+      })
     end
     M.apply_pane_state(pane_id, msg.state, {
       reason = msg.reason,
@@ -556,6 +864,9 @@ function M.handle_osc(payload)
       role = msg.role,
       run_id = msg.run_id,
       tab_id = payload.tab_id,
+      server = server,
+      remote = payload.remote,
+      session_id = session_id,
     })
     return true
   end
@@ -565,6 +876,20 @@ function M.handle_osc(payload)
     if not msg then
       return false
     end
+    local server = non_empty(msg.server) or payload_server
+    local session_id = non_empty(msg.session_id) or payload_session_id
+    if server or session_id or payload.remote ~= nil then
+      update_remote_context({
+        server = server,
+        remote = payload.remote,
+        session_id = session_id,
+      })
+    end
+    local ctx = M.get_remote_context({
+      server = server,
+      remote = payload.remote,
+      session_id = session_id,
+    })
     local binding = state.panes[pane_id]
     if not binding and msg.task_key and msg.task_key ~= "" then
       binding = {
@@ -576,6 +901,9 @@ function M.handle_osc(payload)
         worktree_path = msg.cwd or M.build_worktree_path(msg.task_key),
         in_place = state.config.in_place == true,
         state = "idle",
+        server = ctx.server,
+        remote = ctx.remote,
+        session_id = ctx.session_id,
       }
       state.panes[pane_id] = binding
     end
@@ -587,6 +915,24 @@ function M.handle_osc(payload)
       end
       if msg.run_id and msg.run_id ~= "" then
         binding.run_id = msg.run_id
+      end
+      if non_empty(payload.tab_id) then
+        binding.tab_id = payload.tab_id
+      end
+      if server then
+        binding.server = server
+      elseif not binding.server and ctx.server then
+        binding.server = ctx.server
+      end
+      if payload.remote ~= nil then
+        binding.remote = payload.remote
+      elseif binding.server and binding.remote == nil then
+        binding.remote = true
+      end
+      if session_id then
+        binding.session_id = session_id
+      elseif not binding.session_id and ctx.session_id then
+        binding.session_id = ctx.session_id
       end
       refresh_statuses(binding)
     end
@@ -607,12 +953,24 @@ function M.handle_pane_status(payload)
   if not normalized then
     return false
   end
+  local server = non_empty(payload.server) or non_empty(payload.host)
+  local session_id = non_empty(payload.session_id) or non_empty(payload.session)
+  if server or session_id or payload.remote ~= nil then
+    update_remote_context({
+      server = server,
+      remote = payload.remote,
+      session_id = session_id,
+    })
+  end
   M.apply_pane_state(payload.pane_id, normalized, {
     reason = payload.reason,
     task_key = payload.task_key,
     role = payload.role,
     run_id = payload.run_id,
     tab_id = payload.tab_id,
+    server = server,
+    remote = payload.remote,
+    session_id = session_id,
   })
   return true
 end
@@ -665,44 +1023,177 @@ function M.handle_pane_exit(payload)
   return true
 end
 
---- Handle Rex `session.restore` events, re-binding persisted / OSC 7577 panes.
+---@param pane_id string
+---@param resume_id? string
+---@param run_id? string
+---@return SupersonicPaneBinding?, string?
+local function find_existing_binding(pane_id, resume_id, run_id)
+  if state.panes[pane_id] then
+    return state.panes[pane_id], pane_id
+  end
+  if resume_id and resume_id ~= "" then
+    for existing_id, existing in pairs(state.panes) do
+      if existing.resume_id == resume_id then
+        return existing, existing_id
+      end
+    end
+  end
+  if run_id and run_id ~= "" then
+    for existing_id, existing in pairs(state.panes) do
+      if existing.run_id == run_id then
+        return existing, existing_id
+      end
+    end
+  end
+  return nil, nil
+end
+
+--- Handle Rex `session.restore` / `session.reconnect` / `session.attach` events,
+--- preserving remote `rex-server` / session IDs and pane-to-task bindings across
+--- SSH drops, Tailscale reconnects, and macOS <-> iOS device handoffs.
 ---@param payload table
 ---@return integer restored_count
 function M.handle_session_restore(payload)
-  if type(payload) ~= "table" or type(payload.panes) ~= "table" then
+  if type(payload) ~= "table" then
     return 0
   end
+
+  update_remote_context(payload)
+
+  if non_empty(payload.runner_pane_id) then
+    state.runner_active = true
+    state.runner_pane_id = payload.runner_pane_id
+  end
+
+  if type(payload.panes) ~= "table" then
+    refresh_statuses()
+    return 0
+  end
+
+  local payload_server = non_empty(payload.server) or non_empty(payload.host)
+  local payload_session_id = non_empty(payload.session_id) or non_empty(payload.session)
 
   local restored = 0
   for _, entry in ipairs(payload.panes) do
     if type(entry) == "table" and type(entry.pane_id) == "string" then
-      local task_key = entry.task_key
-      if (not task_key or task_key == "") and type(entry.osc_7577) == "string" then
-        local parsed = osc.parse_7577(entry.osc_7577)
-        if parsed then
-          task_key = parsed.task_key
-          entry.role = entry.role or parsed.role
-          entry.run_id = entry.run_id or parsed.run_id
-          entry.worktree_path = entry.worktree_path or parsed.cwd
-          entry.resume_id = entry.resume_id or parsed.resume_id
-          entry.resume_command = entry.resume_command or parsed.command
-        end
+      if entry.is_runner == true then
+        state.runner_active = true
+        state.runner_pane_id = entry.pane_id
       end
 
+      local parsed_7577 = nil
+      if type(entry.osc_7577) == "string" then
+        parsed_7577 = osc.parse_7577(entry.osc_7577)
+      end
+
+      local parsed_7501 = nil
+      if type(entry.osc_7501) == "string" then
+        parsed_7501 = osc.parse_7501(entry.osc_7501)
+      end
+
+      local candidate_resume_id = non_empty(entry.resume_id)
+        or (parsed_7577 and non_empty(parsed_7577.resume_id))
+      local candidate_run_id = non_empty(entry.run_id)
+        or (parsed_7577 and non_empty(parsed_7577.run_id))
+        or (parsed_7501 and non_empty(parsed_7501.run_id))
+
+      local existing, old_pane_id =
+        find_existing_binding(entry.pane_id, candidate_resume_id, candidate_run_id)
+
+      local task_key = non_empty(entry.task_key)
+        or (parsed_7577 and non_empty(parsed_7577.task_key))
+        or (parsed_7501 and non_empty(parsed_7501.task_key))
+        or (existing and existing.task_key)
+
       if task_key and task_key ~= "" then
+        local role = non_empty(entry.role)
+          or (parsed_7577 and non_empty(parsed_7577.role))
+          or (parsed_7501 and non_empty(parsed_7501.role))
+          or (existing and existing.role)
+          or "developer"
+
+        local run_id = candidate_run_id
+          or (existing and existing.run_id)
+          or M.generate_run_id()
+
+        local worktree_path = non_empty(entry.worktree_path)
+          or non_empty(entry.cwd)
+          or (parsed_7577 and non_empty(parsed_7577.cwd))
+          or (existing and existing.worktree_path)
+          or M.build_worktree_path(task_key)
+
+        local in_place = false
+        if entry.in_place ~= nil then
+          in_place = entry.in_place == true
+        elseif existing then
+          in_place = existing.in_place
+        end
+
+        local pane_state = osc.normalize_state(entry.state)
+          or (parsed_7501 and parsed_7501.state)
+          or (existing and existing.state)
+          or "idle"
+
+        local server = non_empty(entry.server)
+          or non_empty(entry.host)
+          or (parsed_7577 and non_empty(parsed_7577.server))
+          or (parsed_7501 and non_empty(parsed_7501.server))
+          or (existing and existing.server)
+          or payload_server
+          or state.remote_context.server
+
+        ---@type string | boolean | nil
+        local remote = nil
+        if entry.remote ~= nil then
+          remote = entry.remote
+        elseif existing and existing.remote ~= nil then
+          remote = existing.remote
+        elseif payload.remote ~= nil then
+          remote = payload.remote
+        elseif state.remote_context.remote ~= nil then
+          remote = state.remote_context.remote
+        elseif server then
+          remote = true
+        end
+
+        local session_id = non_empty(entry.session_id)
+          or non_empty(entry.session)
+          or (parsed_7577 and non_empty(parsed_7577.session_id))
+          or (parsed_7501 and non_empty(parsed_7501.session_id))
+          or (existing and existing.session_id)
+          or payload_session_id
+          or state.remote_context.session_id
+
+        if old_pane_id and old_pane_id ~= entry.pane_id then
+          state.panes[old_pane_id] = nil
+          for _, paused in pairs(state.paused_roles) do
+            if paused.pane_id == old_pane_id then
+              paused.pane_id = entry.pane_id
+            end
+          end
+        end
+
         ---@type SupersonicPaneBinding
         local binding = {
           pane_id = entry.pane_id,
-          tab_id = entry.tab_id,
+          tab_id = non_empty(entry.tab_id) or (existing and existing.tab_id),
           task_key = task_key,
-          task_id = entry.task_id,
-          role = entry.role or "developer",
-          run_id = entry.run_id or M.generate_run_id(),
-          worktree_path = entry.worktree_path or M.build_worktree_path(task_key),
-          in_place = entry.in_place == true,
-          state = osc.normalize_state(entry.state) or "idle",
-          resume_id = entry.resume_id,
-          resume_command = entry.resume_command,
+          task_id = non_empty(entry.task_id) or (existing and existing.task_id),
+          role = role,
+          run_id = run_id,
+          worktree_path = worktree_path,
+          in_place = in_place,
+          state = pane_state,
+          reason = non_empty(entry.reason)
+            or (parsed_7501 and parsed_7501.reason)
+            or (existing and existing.reason),
+          resume_id = candidate_resume_id or (existing and existing.resume_id),
+          resume_command = non_empty(entry.resume_command)
+            or (parsed_7577 and non_empty(parsed_7577.command))
+            or (existing and existing.resume_command),
+          server = server,
+          remote = remote,
+          session_id = session_id,
         }
         state.panes[entry.pane_id] = binding
         state.active_task_key = binding.task_key
@@ -711,6 +1202,10 @@ function M.handle_session_restore(payload)
         restored = restored + 1
       end
     end
+  end
+
+  if restored == 0 then
+    refresh_statuses()
   end
 
   return restored
@@ -813,6 +1308,38 @@ local function merge_config(raw_opts)
   if raw_opts.supersonic_bin then
     merged.supersonic_bin = raw_opts.supersonic_bin
   end
+  if raw_opts.remote_supersonic_bin then
+    merged.remote_supersonic_bin = raw_opts.remote_supersonic_bin
+  end
+  if raw_opts.host_bins then
+    local bins = {}
+    for host_name, bin_path in pairs(raw_opts.host_bins) do
+      bins[host_name] = bin_path
+    end
+    merged.host_bins = bins
+  end
+  if raw_opts.hosts then
+    local hosts = {}
+    for host_name, host_cfg in pairs(raw_opts.hosts) do
+      hosts[host_name] = {
+        supersonic_bin = host_cfg.supersonic_bin,
+        repo_root = host_cfg.repo_root,
+        worktree_root = host_cfg.worktree_root,
+        cwd = host_cfg.cwd,
+        remote = host_cfg.remote,
+      }
+    end
+    merged.hosts = hosts
+  end
+  if raw_opts.server then
+    merged.server = raw_opts.server
+  end
+  if raw_opts.remote ~= nil then
+    merged.remote = raw_opts.remote
+  end
+  if raw_opts.session_id then
+    merged.session_id = raw_opts.session_id
+  end
   if raw_opts.cockpit_placement then
     merged.cockpit_placement = raw_opts.cockpit_placement
   end
@@ -872,8 +1399,11 @@ function M.setup(opts_or_api, api)
   state = create_initial_state()
   state.host = host
   state.config = merge_config(opts)
-
-  local bin = state.config.supersonic_bin or "supersonic"
+  update_remote_context({
+    server = state.config.server,
+    remote = state.config.remote,
+    session_id = state.config.session_id,
+  })
 
   -- 1. Open shared `supersonic tui` cockpit in split / overlay / tab
   host.register_command({
@@ -882,10 +1412,12 @@ function M.setup(opts_or_api, api)
     handler = function(args)
       local placement = (args and args[1]) or state.config.cockpit_placement or "split"
       ---@cast placement RexPlacement
-      host.run({ bin, "tui" }, {
+      local run_opts, ctx = build_run_opts({
         placement = placement,
         title = "Supersonic Cockpit",
       })
+      local bin = M.resolve_supersonic_bin(ctx)
+      host.run({ bin, "tui" }, run_opts)
     end,
   })
 
@@ -905,10 +1437,12 @@ function M.setup(opts_or_api, api)
         })
         return
       end
-      host.run({ bin, "tui", "--quick-launch" }, {
+      local run_opts, ctx = build_run_opts({
         placement = "overlay",
         title = "Supersonic Quick Launch",
       })
+      local bin = M.resolve_supersonic_bin(ctx)
+      host.run({ bin, "tui", "--quick-launch" }, run_opts)
     end,
   })
 
@@ -925,30 +1459,24 @@ function M.setup(opts_or_api, api)
         return
       end
 
-      local handle = host.run({ bin, "runner" }, {
+      local run_opts, ctx = build_run_opts({
         placement = "split",
         title = "Supersonic Queue Runner",
       })
+      local bin = M.resolve_supersonic_bin(ctx)
+      local handle = host.run({ bin, "runner" }, run_opts)
       state.runner_active = true
       state.runner_pane_id = handle and handle.id or "runner"
       refresh_statuses()
     end,
   })
 
-  -- 4. Open human-gated tasks in the browser (human-gate security boundary preserved)
+  -- 4. Open human-gated tasks in the local client browser (human-gate security boundary preserved)
   host.register_command({
     name = "supersonic.open_human_gates",
     description = "Open human-gated Supersonic tasks in the browser for approval",
     handler = function()
-      local url = M.build_human_gates_url()
-      if host.open_url then
-        host.open_url(url)
-      else
-        host.run({ bin, "tui", "--open-human-gates" }, {
-          placement = "overlay",
-          title = "Supersonic Human Gates",
-        })
-      end
+      M.open_human_gates()
     end,
   })
 
@@ -1022,6 +1550,14 @@ function M.setup(opts_or_api, api)
   end)
 
   host.on("session.restore", function(payload)
+    M.handle_session_restore(payload)
+  end)
+
+  host.on("session.reconnect", function(payload)
+    M.handle_session_restore(payload)
+  end)
+
+  host.on("session.attach", function(payload)
     M.handle_session_restore(payload)
   end)
 

@@ -14,6 +14,13 @@
 ---@field args? string[]
 ---@field direction? string
 
+---@class RexRemoteContext
+---@field server? string
+---@field host? string
+---@field remote? string | boolean
+---@field session_id? string
+---@field cwd? string
+
 ---@class RexRunOpts
 ---@field cwd? string
 ---@field env? table<string, string>
@@ -23,6 +30,9 @@
 ---@field pane_id? string
 ---@field tab_id? string
 ---@field resume_id? string
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
 
 ---@class RexPaneHandle
 ---@field id string
@@ -30,8 +40,14 @@
 ---@field title? string
 ---@field cwd? string
 ---@field pid? integer
+---@field server? string
+---@field remote? string | boolean
+---@field session_id? string
 
 ---@class RexApi
+---@field open_url? fun(url: string): boolean?
+---@field get_active_context? fun(): RexRemoteContext?
+---@field write_output? fun(text: string)
 rex = {}
 
 ---@param spec RexCommandSpec
@@ -69,6 +85,3 @@ function rex.notify(level, message) end
 
 ---@param pane_id string
 function rex.focus_pane(pane_id) end
-
----@param url string
-function rex.open_url(url) end
