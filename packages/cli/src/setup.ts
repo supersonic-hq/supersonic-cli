@@ -1,0 +1,341 @@
+import { execFile } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export type SetupTarget = 'herdr' | 'orca' | 'rex'
+
+export const SETUP_TARGETS: readonly SetupTarget[] = ['herdr', 'orca', 'rex']
+
+export interface ExternalCommandResult {
+  ok: boolean
+  notFound?: boolean
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+export type SetupCommandRunner = (
+  bin: string,
+  args: readonly string[],
+) => Promise<ExternalCommandResult>
+
+export interface SetupOptions {
+  target: SetupTarget
+  dryRun?: boolean
+  force?: boolean
+  homeDir?: string
+  env?: NodeJS.ProcessEnv
+  assetsDir?: string
+  runCommand?: SetupCommandRunner
+}
+
+export interface SetupResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+interface PlannedCopy {
+  src: string
+  dest: string
+  action: 'create' | 'unchanged' | 'overwrite' | 'conflict'
+}
+
+export const SETUP_HELP_TEXT = `Usage:
+  supersonic setup <herdr|orca|rex> [options]
+
+Targets:
+  herdr    Install the herdr-app GPUI mod and hc (herdr-core) templates
+  orca     Extract the pre-built Orca v2 plugin bundle to ~/.local/share/supersonic/plugins/orca
+  rex      Install the Rex Lua 5.1 modules to ~/.config/rex/plugins/supersonic/lua
+
+Options:
+  --dry-run   Preview file changes and checks without modifying disk or running host CLIs
+  --force     Overwrite existing modified files
+  -h, --help  Show help for setup
+`
+
+export function isSetupTarget(value: string | undefined): value is SetupTarget {
+  return value === 'herdr' || value === 'orca' || value === 'rex'
+}
+
+export function resolveAssetsDir(override?: string): string {
+  if (override) {
+    return resolve(override)
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url))
+  return resolve(moduleDir, '..', 'assets')
+}
+
+function resolveConfigHome(homeDir: string, env: NodeJS.ProcessEnv): string {
+  const xdg = env['XDG_CONFIG_HOME']?.trim()
+  return xdg ? resolve(xdg) : join(homeDir, '.config')
+}
+
+function resolveDataHome(homeDir: string, env: NodeJS.ProcessEnv): string {
+  const xdg = env['XDG_DATA_HOME']?.trim()
+  return xdg ? resolve(xdg) : join(homeDir, '.local', 'share')
+}
+
+function collectFilesRecursive(rootDir: string): string[] {
+  const results: string[] = []
+  const stack: string[] = [rootDir]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current) {
+      continue
+    }
+    const entries = readdirSync(current, { withFileTypes: true }).toSorted((a, b) =>
+      a.name.localeCompare(b.name),
+    )
+    for (const entry of entries) {
+      const fullPath = join(current, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(fullPath)
+      } else if (entry.isFile()) {
+        results.push(fullPath)
+      }
+    }
+  }
+  return results.toSorted()
+}
+
+function planDirectoryCopies(srcDir: string, destDir: string, force: boolean): PlannedCopy[] {
+  if (!existsSync(srcDir) || !statSync(srcDir).isDirectory()) {
+    throw new Error(
+      `Bundled plugin assets not found at ${srcDir}. Reinstall @supersonic-hq/cli or run "bun run build:npm" in a source checkout.`,
+    )
+  }
+
+  const files = collectFilesRecursive(srcDir)
+  if (files.length === 0) {
+    throw new Error(`Bundled plugin assets directory is empty: ${srcDir}`)
+  }
+
+  return files.map((src) => {
+    const rel = relative(srcDir, src)
+    const dest = join(destDir, rel)
+    if (!existsSync(dest)) {
+      return { src, dest, action: 'create' }
+    }
+    const srcBuf = readFileSync(src)
+    const destBuf = readFileSync(dest)
+    if (srcBuf.equals(destBuf)) {
+      return { src, dest, action: 'unchanged' }
+    }
+    return { src, dest, action: force ? 'overwrite' : 'conflict' }
+  })
+}
+
+export function defaultSetupCommandRunner(
+  bin: string,
+  args: readonly string[],
+): Promise<ExternalCommandResult> {
+  return new Promise((resolveCmd) => {
+    execFile(bin, [...args], { encoding: 'utf8' }, (err, stdout, stderr) => {
+      if (!err) {
+        resolveCmd({ ok: true, exitCode: 0, stdout, stderr })
+        return
+      }
+      const code: unknown = 'code' in err ? err.code : undefined
+      if (code === 'ENOENT') {
+        resolveCmd({ ok: false, notFound: true, exitCode: 127, stdout, stderr })
+        return
+      }
+      const exitCode = typeof code === 'number' ? code : 1
+      resolveCmd({
+        ok: false,
+        exitCode,
+        stdout,
+        stderr: stderr || err.message,
+      })
+    })
+  })
+}
+
+function formatPlannedActions(plan: readonly PlannedCopy[], dryRun: boolean): string[] {
+  const lines: string[] = []
+  for (const item of plan) {
+    if (item.action === 'create') {
+      lines.push(`  ${dryRun ? '[dry-run] create' : 'installed'}: ${item.dest}`)
+    } else if (item.action === 'overwrite') {
+      lines.push(`  ${dryRun ? '[dry-run] overwrite' : 'overwritten'}: ${item.dest}`)
+    } else if (item.action === 'unchanged') {
+      lines.push(`  ${dryRun ? '[dry-run] unchanged' : 'unchanged'}: ${item.dest}`)
+    }
+  }
+  return lines
+}
+
+function formatRexInitSnippet(luaDestDir: string): string {
+  return [
+    'Add the following to ~/.config/rex/init.lua (your existing init.lua was not modified):',
+    '',
+    '  package.path =',
+    `    "${luaDestDir}/?.lua;"`,
+    `    .. "${luaDestDir}/?/init.lua;"`,
+    '    .. package.path',
+    '',
+    '  local supersonic = require("supersonic")',
+    '  supersonic.setup({',
+    '    supersonic_bin = "supersonic",',
+    '    cockpit_placement = "split",',
+    '  })',
+  ].join('\n')
+}
+
+export async function runSetup(options: SetupOptions): Promise<SetupResult> {
+  const dryRun = options.dryRun === true
+  const force = options.force === true
+  const env = options.env ?? process.env
+  const homeDir = options.homeDir ?? homedir()
+  const configHome = resolveConfigHome(homeDir, env)
+  const dataHome = resolveDataHome(homeDir, env)
+  const assetsRoot = resolveAssetsDir(options.assetsDir)
+  const runCommand = options.runCommand ?? defaultSetupCommandRunner
+
+  const plan: PlannedCopy[] = []
+  const checks: Array<{ bin: string; args: readonly string[]; label: string }> = []
+  const nextSteps: string[] = []
+
+  if (options.target === 'herdr') {
+    const modSrc = join(assetsRoot, 'herdr', 'mods', 'supersonic')
+    const templatesSrc = join(assetsRoot, 'herdr', 'templates')
+    const modDest = join(configHome, 'herdr-app', 'mods', 'supersonic')
+    const templatesDest = join(configHome, 'herdr-core', 'templates')
+
+    plan.push(...planDirectoryCopies(modSrc, modDest, force))
+    plan.push(...planDirectoryCopies(templatesSrc, templatesDest, force))
+
+    checks.push(
+      { bin: 'herdr-app', args: ['check', modDest], label: `herdr-app check ${modDest}` },
+      { bin: 'hc', args: ['templates'], label: 'hc templates' },
+    )
+
+    nextSteps.push(
+      `Herdr mod directory:       ${modDest}`,
+      `Herdr templates directory: ${templatesDest}`,
+      'Next steps:',
+      '  1. Authenticate once:      supersonic login',
+      '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+    )
+  } else if (options.target === 'orca') {
+    const orcaSrc = join(assetsRoot, 'orca')
+    const orcaDest = join(dataHome, 'supersonic', 'plugins', 'orca')
+
+    plan.push(...planDirectoryCopies(orcaSrc, orcaDest, force))
+
+    checks.push(
+      {
+        bin: 'orca',
+        args: ['plugin', 'validate', orcaDest],
+        label: `orca plugin validate ${orcaDest}`,
+      },
+      {
+        bin: 'orca',
+        args: ['plugin', 'check', orcaDest],
+        label: `orca plugin check ${orcaDest}`,
+      },
+    )
+
+    nextSteps.push(
+      `Orca plugin bundle: ${orcaDest}`,
+      'Load in Orca:',
+      `  - CLI: orca plugin dev load ${orcaDest}`,
+      `  - UI:  Settings → Plugins → Development folders… → select ${orcaDest}`,
+      'Next steps:',
+      '  1. Authenticate once:      supersonic login',
+      '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+    )
+  } else {
+    const rexSrc = join(assetsRoot, 'rex', 'lua')
+    const rexDest = join(configHome, 'rex', 'plugins', 'supersonic', 'lua')
+
+    plan.push(...planDirectoryCopies(rexSrc, rexDest, force))
+
+    nextSteps.push(
+      `Rex Lua modules: ${rexDest}`,
+      '',
+      formatRexInitSnippet(rexDest),
+      '',
+      'Next steps:',
+      '  1. Authenticate once:      supersonic login',
+      '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+    )
+  }
+
+  const conflicts = plan.filter((item) => item.action === 'conflict')
+  if (conflicts.length > 0) {
+    const conflictLines = conflicts.map((item) => `  - ${item.dest}`).join('\n')
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr:
+        [
+          `Refusing to overwrite modified file(s) for "${options.target}" without --force:`,
+          conflictLines,
+          `Re-run with "supersonic setup ${options.target} --force" to overwrite.`,
+        ].join('\n') + '\n',
+    }
+  }
+
+  const outLines: string[] = [
+    dryRun
+      ? `Dry run: supersonic setup ${options.target}`
+      : `Setting up Supersonic plugin for ${options.target}:`,
+    ...formatPlannedActions(plan, dryRun),
+  ]
+
+  if (dryRun) {
+    if (checks.length > 0) {
+      outLines.push('Checks (skipped in --dry-run):')
+      for (const check of checks) {
+        outLines.push(`  - ${check.label}`)
+      }
+    }
+    outLines.push('', ...nextSteps)
+    return { exitCode: 0, stdout: `${outLines.join('\n')}\n`, stderr: '' }
+  }
+
+  for (const item of plan) {
+    if (item.action === 'create' || item.action === 'overwrite') {
+      mkdirSync(dirname(item.dest), { recursive: true })
+      copyFileSync(item.src, item.dest)
+    }
+  }
+
+  const checkFailures: string[] = []
+  if (checks.length > 0) {
+    outLines.push('Host checks:')
+    for (const check of checks) {
+      const res = await runCommand(check.bin, check.args)
+      if (res.ok) {
+        outLines.push(`  - ${check.label}: ok`)
+      } else if (res.notFound) {
+        outLines.push(`  - ${check.label}: skipped (${check.bin} not found on PATH)`)
+      } else {
+        const detail = (res.stderr || res.stdout).trim()
+        outLines.push(`  - ${check.label}: failed (exit ${String(res.exitCode)})`)
+        checkFailures.push(`${check.label} failed: ${detail || `exit ${String(res.exitCode)}`}`)
+      }
+    }
+  }
+
+  outLines.push('', ...nextSteps)
+
+  if (checkFailures.length > 0) {
+    return {
+      exitCode: 1,
+      stdout: `${outLines.join('\n')}\n`,
+      stderr: `${checkFailures.join('\n')}\n`,
+    }
+  }
+
+  return {
+    exitCode: 0,
+    stdout: `${outLines.join('\n')}\n`,
+    stderr: '',
+  }
+}

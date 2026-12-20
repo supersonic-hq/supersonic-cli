@@ -20,12 +20,12 @@
       },
     },
     "packages/cli": {
-      "name": "@supersonic/cli",
+      "name": "@supersonic-hq/cli",
       "version": "0.1.0",
       "bin": {
-        "supersonic": "./src/index.ts",
+        "supersonic": "./dist/index.js",
       },
-      "dependencies": {
+      "devDependencies": {
         "@supersonic/core": "workspace:*",
       },
     },
@@ -216,7 +216,7 @@
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.2", "", {}, "sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA=="],
 
-    "@supersonic/cli": ["@supersonic/cli@workspace:packages/cli"],
+    "@supersonic-hq/cli": ["@supersonic-hq/cli@workspace:packages/cli"],
 
     "@supersonic/core": ["@supersonic/core@workspace:packages/core"],
 

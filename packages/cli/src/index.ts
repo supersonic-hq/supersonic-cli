@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { runCli, type CliRuntimeContext } from './cli'
 
 export async function main(
@@ -18,6 +20,21 @@ export async function main(
   return result.exitCode
 }
 
-if (import.meta.main) {
+function isMainModule(): boolean {
+  if ('main' in import.meta && Boolean((import.meta as { main?: boolean }).main)) {
+    return true
+  }
+  const entry = process.argv[1]
+  if (!entry) {
+    return false
+  }
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isMainModule()) {
   process.exitCode = await main()
 }
