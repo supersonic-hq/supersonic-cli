@@ -45,7 +45,7 @@ jobs:
       - name: Install Lua 5.4 and luacheck
         run: |
           sudo apt-get update
-          sudo apt-get install -y lua5.4 luacheck
+          sudo apt-get install -y lua5.4 lua-check
       - name: Setup StyLua
         uses: JohnnyMorganz/stylua-action@v4
         with:
