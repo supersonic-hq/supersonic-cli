@@ -1112,9 +1112,7 @@ function M.handle_session_restore(payload)
           or (existing and existing.role)
           or "developer"
 
-        local run_id = candidate_run_id
-          or (existing and existing.run_id)
-          or M.generate_run_id()
+        local run_id = candidate_run_id or (existing and existing.run_id) or M.generate_run_id()
 
         local worktree_path = non_empty(entry.worktree_path)
           or non_empty(entry.cwd)
@@ -1188,9 +1186,9 @@ function M.handle_session_restore(payload)
             or (parsed_7501 and parsed_7501.reason)
             or (existing and existing.reason),
           resume_id = candidate_resume_id or (existing and existing.resume_id),
-          resume_command = non_empty(entry.resume_command)
-            or (parsed_7577 and non_empty(parsed_7577.command))
-            or (existing and existing.resume_command),
+          resume_command = non_empty(entry.resume_command) or (parsed_7577 and non_empty(
+            parsed_7577.command
+          )) or (existing and existing.resume_command),
           server = server,
           remote = remote,
           session_id = session_id,

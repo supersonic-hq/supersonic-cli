@@ -442,11 +442,7 @@ do
   )
   assert_eq(cockpit_run.opts.server, "devbox.tailnet.ts.net", "remote cockpit passes server")
   assert_eq(cockpit_run.opts.remote, true, "remote cockpit passes remote=true")
-  assert_eq(
-    cockpit_run.opts.session_id,
-    "rex-sess-tailscale-1",
-    "remote cockpit passes session_id"
-  )
+  assert_eq(cockpit_run.opts.session_id, "rex-sess-tailscale-1", "remote cockpit passes session_id")
   assert_eq(cockpit_run.opts.cwd, "/srv/repos/supersonic", "remote cockpit passes remote cwd")
 
   ctx.commands["supersonic.quick_launch"].handler()
@@ -499,11 +495,7 @@ do
     nil,
     "does not inject ephemeral shell credential env vars"
   )
-  assert_eq(
-    remote_binding.server,
-    "devbox.tailnet.ts.net",
-    "records remote server on pane binding"
-  )
+  assert_eq(remote_binding.server, "devbox.tailnet.ts.net", "records remote server on pane binding")
   assert_eq(
     remote_binding.session_id,
     "rex-sess-tailscale-1",
@@ -568,11 +560,7 @@ do
   })
   local parsed_7501_remote = assert(osc.parse_7501(osc_7501_remote), "parses remote OSC 7501")
   assert_eq(parsed_7501_remote.server, "devbox.tailnet.ts.net", "OSC 7501 preserves server")
-  assert_eq(
-    parsed_7501_remote.session_id,
-    "rex-sess-tailscale-1",
-    "OSC 7501 preserves session_id"
-  )
+  assert_eq(parsed_7501_remote.session_id, "rex-sess-tailscale-1", "OSC 7501 preserves session_id")
 
   local osc_7577_remote = osc.encode_7577({
     resume_id = "res-remote-161",
@@ -586,11 +574,7 @@ do
   })
   local parsed_7577_remote = assert(osc.parse_7577(osc_7577_remote), "parses remote OSC 7577")
   assert_eq(parsed_7577_remote.server, "devbox.tailnet.ts.net", "OSC 7577 preserves server")
-  assert_eq(
-    parsed_7577_remote.session_id,
-    "rex-sess-tailscale-1",
-    "OSC 7577 preserves session_id"
-  )
+  assert_eq(parsed_7577_remote.session_id, "rex-sess-tailscale-1", "OSC 7577 preserves session_id")
 
   -- Simulate iOS client attaching to the remote Tailscale rex-server after macOS disconnect
   local ios_mock, ios_ctx = create_mock_rex()
@@ -612,11 +596,7 @@ do
   assert_true(restored_binding ~= nil, "restores pane binding on iOS handoff")
   assert_eq(restored_binding.server, "devbox.tailnet.ts.net", "preserves server on restore")
   assert_eq(restored_binding.remote, true, "preserves remote flag on restore")
-  assert_eq(
-    restored_binding.session_id,
-    "rex-sess-tailscale-1",
-    "preserves session_id on restore"
-  )
+  assert_eq(restored_binding.session_id, "rex-sess-tailscale-1", "preserves session_id on restore")
   assert_eq(restored_binding.state, "blocked", "restores blocked state from OSC 7501")
   assert_eq(
     restored_binding.worktree_path,
