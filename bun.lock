@@ -39,6 +39,10 @@
     "plugins/herdr": {
       "name": "@supersonic/plugin-herdr",
       "version": "0.1.0",
+      "dependencies": {
+        "@supersonic/core": "workspace:*",
+        "zod": "^4.6.7",
+      },
     },
     "plugins/orca": {
       "name": "@supersonic/plugin-orca",

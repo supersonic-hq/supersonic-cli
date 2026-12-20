@@ -92,25 +92,34 @@ jobs:
         include:
           - source: plugins/herdr
             repo: victor36max/herdr-supersonic
+            topic: herdr-plugin
           - source: plugins/orca
             repo: victor36max/orca-supersonic
+            topic: ''
           - source: plugins/rex
             repo: victor36max/rex-supersonic
+            topic: ''
     steps:
       - uses: actions/checkout@v4
         if: env.MIRROR_TOKEN != ''
       - name: Stage thin root-manifest mirror
         if: env.MIRROR_TOKEN != ''
         env:
+          GH_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           SOURCE_DIR: ${{ matrix.source }}
           TARGET_REPO: ${{ matrix.repo }}
+          TARGET_TOPIC: ${{ matrix.topic }}
         run: |
           WORK_DIR="$(mktemp -d)"
           git clone "https://x-access-token:${MIRROR_TOKEN}@github.com/${TARGET_REPO}.git" "$WORK_DIR"
           find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp -R "${SOURCE_DIR}/." "$WORK_DIR/"
-          rm -rf "$WORK_DIR/node_modules"
+          rm -rf "$WORK_DIR/node_modules" "$WORK_DIR/coverage"
+          if [ "$SOURCE_DIR" = "plugins/herdr" ] && [ ! -f "$WORK_DIR/herdr-plugin.toml" ]; then
+            echo "Missing root herdr-plugin.toml in mirrored directory" >&2
+            exit 1
+          fi
           cd "$WORK_DIR"
           git config user.name "supersonic-release-bot"
           git config user.email "release-bot@gosupersonic.sh"
@@ -121,3 +130,8 @@ jobs:
           fi
           git tag -f "$RELEASE_TAG"
           git push -f origin "refs/tags/${RELEASE_TAG}"
+          if [ -n "${TARGET_TOPIC:-}" ]; then
+            gh api --method PUT "repos/${TARGET_REPO}/topics" \
+              -H "Accept: application/vnd.github+json" \
+              -f "names[]=${TARGET_TOPIC}" || echo "Warning: unable to update topic ${TARGET_TOPIC} on ${TARGET_REPO}"
+          fi

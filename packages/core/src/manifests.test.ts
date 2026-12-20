@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { validateHerdrManifest, validateOrcaManifest } from './manifests'
 
@@ -11,6 +13,7 @@ description = "Supersonic plugin for Herdr"
 [[panes]]
 id = "cockpit"
 title = "Supersonic"
+placement = "split"
 command = "supersonic tui"
 
 [[actions]]
@@ -21,7 +24,26 @@ command = "supersonic tui"
 
     expect(manifest.name).toBe('supersonic')
     expect(manifest.panes).toHaveLength(1)
+    expect(manifest.panes[0]?.placement).toBe('split')
     expect(manifest.actions).toHaveLength(1)
+  })
+
+  it('validates the bundled plugins/herdr/herdr-plugin.toml manifest with all placements, actions, and startup hook', () => {
+    const raw = readFileSync(
+      resolve(import.meta.dirname, '../../../plugins/herdr/herdr-plugin.toml'),
+      'utf8',
+    )
+    const manifest = validateHerdrManifest(raw)
+
+    expect(manifest.panes.map((p) => p.placement)).toEqual(['split', 'tab', 'popup'])
+    expect(manifest.actions.map((a) => a.id)).toEqual([
+      'supersonic-open-cockpit',
+      'supersonic-quick-launch',
+      'supersonic-toggle-runner',
+      'supersonic-open-human-gates',
+      'supersonic-jump-blocked',
+    ])
+    expect(manifest.startup?.length).toBeGreaterThanOrEqual(1)
   })
 
   it('rejects a Herdr manifest missing panes', () => {

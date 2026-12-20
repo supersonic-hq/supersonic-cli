@@ -2,5 +2,9 @@
   "name": "@supersonic/plugin-herdr",
   "version": "0.1.0",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@supersonic/core": "workspace:*",
+    "zod": "^4.6.7"
+  }
 }
