@@ -34,6 +34,7 @@ import {
   type SupersonicProjectConfig,
   type WorktreeProvider,
 } from '@supersonic/core'
+import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
 
 export interface CliResult {
   exitCode: number
@@ -54,6 +55,8 @@ export interface CliRuntimeContext {
   spawner?: AgentSpawner
   worktreeProvider?: WorktreeProvider
   signal?: AbortSignal
+  setupAssetsDir?: string
+  setupRunCommand?: SetupCommandRunner
 }
 
 const HELP_TEXT = `supersonic ${SUPERSONIC_VERSION}
@@ -63,6 +66,7 @@ Usage:
 
 Commands:
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
+  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force])
   mcp      Run the local MCP stdio bridge backed by stored credentials
   tui      Open the live Supersonic task cockpit (--once, --open-human-gates)
   runner   Run the opt-in autonomous queue runner (--once)
@@ -180,6 +184,15 @@ export async function runCli(
         configDir,
         env,
         platform,
+      })
+    }
+
+    if (command === 'setup') {
+      return await runSetupCommand(rest, {
+        env,
+        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        ...(ctx.setupAssetsDir ? { assetsDir: ctx.setupAssetsDir } : {}),
+        ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
       })
     }
 
@@ -726,4 +739,55 @@ async function runRunnerCommand(
     stdout: logs.length > 0 ? `${logs.join('\n')}\n` : 'Runner finished.\n',
     stderr: '',
   }
+}
+
+async function runSetupCommand(
+  args: readonly string[],
+  opts: {
+    env: NodeJS.ProcessEnv
+    homeDir?: string
+    assetsDir?: string
+    runCommand?: SetupCommandRunner
+  },
+): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: SETUP_HELP_TEXT, stderr: '' }
+  }
+
+  const positional: string[] = []
+  for (const arg of args) {
+    if (arg === '--dry-run' || arg === '--force') {
+      continue
+    }
+    if (arg.startsWith('-')) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Unknown option for setup: ${arg}\n${SETUP_HELP_TEXT}`,
+      }
+    }
+    positional.push(arg)
+  }
+
+  const target = positional[0]
+  if (!isSetupTarget(target)) {
+    const reason = target
+      ? `Unsupported setup target "${target}". Expected one of: herdr, orca, rex.`
+      : 'Missing setup target. Expected one of: herdr, orca, rex.'
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${reason}\n${SETUP_HELP_TEXT}`,
+    }
+  }
+
+  return await runSetup({
+    target,
+    dryRun: hasFlag(args, '--dry-run'),
+    force: hasFlag(args, '--force'),
+    env: opts.env,
+    ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+    ...(opts.assetsDir ? { assetsDir: opts.assetsDir } : {}),
+    ...(opts.runCommand ? { runCommand: opts.runCommand } : {}),
+  })
 }

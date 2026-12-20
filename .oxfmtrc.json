@@ -6,6 +6,7 @@
     "dist/**",
     "coverage/**",
     "node_modules/**",
+    "packages/cli/assets/**",
     "plugins/herdr/types/**",
     "plugins/herdr/mods/**/gpui-kit.d.ts",
     "plugins/orca/types/**"

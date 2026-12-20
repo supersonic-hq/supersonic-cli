@@ -1,12 +1,46 @@
 {
-  "name": "@supersonic/cli",
+  "name": "@supersonic-hq/cli",
   "version": "0.1.0",
-  "private": true,
-  "bin": {
-    "supersonic": "./src/index.ts"
+  "description": "Supersonic CLI, TUI task cockpit, MCP stdio bridge, autonomous queue runner, and Herdr/Orca/Rex plugin installer",
+  "keywords": [
+    "agents",
+    "cli",
+    "herdr",
+    "mcp",
+    "orca",
+    "rex",
+    "supersonic"
+  ],
+  "homepage": "https://gosupersonic.sh/docs/cli",
+  "bugs": {
+    "url": "https://github.com/supersonic-hq/supersonic-plugins/issues"
   },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/supersonic-hq/supersonic-plugins.git",
+    "directory": "packages/cli"
+  },
+  "bin": {
+    "supersonic": "./dist/index.js"
+  },
+  "files": [
+    "dist/",
+    "assets/",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
-  "dependencies": {
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bun run ../../tools/build-cli-package.ts"
+  },
+  "devDependencies": {
     "@supersonic/core": "workspace:*"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
