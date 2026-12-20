@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -35,13 +35,60 @@ export interface WorktreeProvider {
   ): Promise<RemoveWorktreeResult>
 }
 
+export interface WorktreePathOptions {
+  remotePosix?: boolean
+  platform?: NodeJS.Platform
+}
+
+export function isPosixAbsolutePath(inputPath: string): boolean {
+  const trimmed = inputPath.trim()
+  return trimmed.startsWith('/') && !trimmed.startsWith('//')
+}
+
+export function normalizeRemotePosixPath(inputPath: string): string {
+  const trimmed = inputPath.trim()
+  if (!trimmed) {
+    return '.'
+  }
+  const normalized = posix.normalize(trimmed)
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    return normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+export function joinRemotePosixPath(basePath: string, ...segments: string[]): string {
+  const normalizedBase = normalizeRemotePosixPath(basePath)
+  const cleanedSegments = segments.map((segment) => segment.replaceAll('\\', '/'))
+  return normalizeRemotePosixPath(posix.join(normalizedBase, ...cleanedSegments))
+}
+
+export function remoteWorktreeParentRepoRoot(worktreePath: string): string {
+  return normalizeRemotePosixPath(
+    posix.dirname(posix.dirname(posix.dirname(normalizeRemotePosixPath(worktreePath)))),
+  )
+}
+
 export function sanitizeTaskKey(taskKey: string): string {
   const cleaned = taskKey.trim().replaceAll(/[^A-Za-z0-9._-]+/g, '-')
   return cleaned || 'task'
 }
 
-export function worktreePathForTask(repoRoot: string, taskKey: string): string {
-  return join(resolve(repoRoot), '.supersonic', 'worktrees', sanitizeTaskKey(taskKey))
+export function worktreePathForTask(
+  repoRoot: string,
+  taskKey: string,
+  options: WorktreePathOptions = {},
+): string {
+  const safeKey = sanitizeTaskKey(taskKey)
+  const platform = options.platform ?? process.platform
+  const useRemotePosix =
+    options.remotePosix === true || (platform === 'win32' && isPosixAbsolutePath(repoRoot))
+
+  if (useRemotePosix) {
+    return joinRemotePosixPath(repoRoot, '.supersonic', 'worktrees', safeKey)
+  }
+
+  return join(resolve(repoRoot), '.supersonic', 'worktrees', safeKey)
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string> {

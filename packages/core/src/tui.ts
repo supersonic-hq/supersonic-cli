@@ -3,6 +3,7 @@ import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
 import type { BoardSnapshot, BoardTaskSummary, McpClient } from './mcp-client'
 import { defaultAgentSpawner, type AgentSpawner } from './runner'
+import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
 export interface HumanGatedItem {
@@ -201,10 +202,54 @@ export function handleCockpitKey(
   return { state, action: { type: 'none' } }
 }
 
-export function renderCockpit(state: CockpitState): string {
+export interface CockpitRenderOptions {
+  hyperlink?: boolean
+}
+
+export interface CockpitOsc7501Status {
+  state: Osc7501State
+  meta?: Osc7501Metadata
+}
+
+export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501Status {
+  if (state.connectionMode === 'revoked') {
+    return { state: 'error', meta: { reason: 'access_revoked' } }
+  }
+
+  const humanGated = getHumanGatedTasks(state)
+  const firstGated = humanGated[0]
+  if (firstGated) {
+    return {
+      state: 'blocked',
+      meta: {
+        taskKey: firstGated.task.key,
+        reason: 'human_gated',
+      },
+    }
+  }
+
+  const workingTask = state.snapshot.tasks.find((task) => {
+    const stageMeta = state.snapshot.board.statuses[task.status]
+    return task.leased === true || stageMeta?.kind === 'working'
+  })
+  if (workingTask) {
+    return {
+      state: 'working',
+      meta: {
+        taskKey: workingTask.key,
+        ...(workingTask.role ? { role: workingTask.role } : {}),
+      },
+    }
+  }
+
+  return { state: 'idle' }
+}
+
+export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {
   const lines: string[] = []
   const board = state.snapshot.board
   const runnerBadge = state.runnerEnabled ? 'ON' : 'OFF'
+  const formatLink = (url: string) => (options.hyperlink ? formatOsc8Hyperlink(url) : url)
   lines.push(
     `Supersonic Cockpit | Board: ${board.name} (${board.key}) | Events: ${state.connectionMode} | Runner: ${runnerBadge}`,
   )
@@ -216,7 +261,9 @@ export function renderCockpit(state: CockpitState): string {
     lines.push(`Human-Gated Attention (${String(humanGated.length)}):`)
     for (const item of humanGated) {
       const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
-      lines.push(`  ! ${item.task.key} [${assignee}] ${item.task.title} -> ${item.deepLink}`)
+      lines.push(
+        `  ! ${item.task.key} [${assignee}] ${item.task.title} -> ${formatLink(item.deepLink)}`,
+      )
     }
     lines.push('-'.repeat(88))
   }
@@ -243,9 +290,13 @@ export function renderCockpit(state: CockpitState): string {
     lines.push('-'.repeat(88))
     lines.push(`Detail: ${selectedTask.key} — ${selectedTask.title}`)
     lines.push(`  Status: ${selectedTask.status} | Role: ${selectedTask.role ?? 'none'}`)
-    lines.push(
-      `  Link: ${taskDeepLinkUrl(state.serverUrl, state.projectId, state.boardId, selectedTask.id)}`,
+    const detailUrl = taskDeepLinkUrl(
+      state.serverUrl,
+      state.projectId,
+      state.boardId,
+      selectedTask.id,
     )
+    lines.push(`  Link: ${formatLink(detailUrl)}`)
     lines.push(`  Checkpoint: ${selectedTask.checkpoint ?? '(none)'}`)
   }
 

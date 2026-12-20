@@ -3,7 +3,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { GitWorktreeManager, sanitizeTaskKey, worktreePathForTask } from './worktree'
+import {
+  GitWorktreeManager,
+  isPosixAbsolutePath,
+  joinRemotePosixPath,
+  normalizeRemotePosixPath,
+  remoteWorktreeParentRepoRoot,
+  sanitizeTaskKey,
+  worktreePathForTask,
+} from './worktree'
 
 const tempDirs: string[] = []
 
@@ -79,5 +87,30 @@ describe('GitWorktreeManager', () => {
     expect(result).toEqual({ removed: false, reason: 'in_place' })
     expect(existsSync(repo)).toBe(true)
     expect(sanitizeTaskKey('ENG/133 special')).toBe('ENG-133-special')
+  })
+
+  it('preserves remote POSIX worktree paths across OS platforms without Windows path corruption', () => {
+    expect(isPosixAbsolutePath('/home/dev/supersonic')).toBe(true)
+    expect(isPosixAbsolutePath('C:\\Users\\dev\\repo')).toBe(false)
+    expect(isPosixAbsolutePath('//server/share')).toBe(false)
+
+    expect(normalizeRemotePosixPath('/home/dev/supersonic///')).toBe('/home/dev/supersonic')
+    expect(normalizeRemotePosixPath('/home/dev/a/../supersonic/')).toBe('/home/dev/supersonic')
+    expect(normalizeRemotePosixPath('~/repos/supersonic/')).toBe('~/repos/supersonic')
+    expect(normalizeRemotePosixPath('   ')).toBe('.')
+
+    expect(joinRemotePosixPath('/home/dev/supersonic/', '.supersonic\\worktrees', 'ENG-158')).toBe(
+      '/home/dev/supersonic/.supersonic/worktrees/ENG-158',
+    )
+
+    expect(worktreePathForTask('/home/dev/supersonic/', 'ENG-158', { remotePosix: true })).toBe(
+      '/home/dev/supersonic/.supersonic/worktrees/ENG-158',
+    )
+    expect(worktreePathForTask('/srv/work/repo', 'ENG/158', { platform: 'win32' })).toBe(
+      '/srv/work/repo/.supersonic/worktrees/ENG-158',
+    )
+    expect(remoteWorktreeParentRepoRoot('/home/dev/supersonic/.supersonic/worktrees/ENG-158')).toBe(
+      '/home/dev/supersonic',
+    )
   })
 })

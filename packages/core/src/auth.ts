@@ -10,6 +10,11 @@ import {
   resolveConfigDir,
 } from './config'
 import { sendMcpRequest } from './mcp-client'
+import {
+  detectTerminalEnvironment,
+  formatSshPortForwardHint,
+  type TerminalEnvironment,
+} from './terminal'
 
 export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 
@@ -343,10 +348,83 @@ export async function loginWithOAuthDevice(
   throw new Error('OAuth device login timed out waiting for approval')
 }
 
+export type LoginMethod = 'api_key' | 'device' | 'loopback'
+
+export interface ResolveLoginMethodOptions {
+  apiKey?: string
+  deviceFlag?: boolean
+  loopbackFlag?: boolean
+  callbackPort?: number
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+}
+
+export interface ResolvedLoginMethod {
+  method: LoginMethod
+  environment: TerminalEnvironment
+  callbackPort?: number
+  sshForwardHint?: string
+}
+
+export function validateCallbackPort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid callback port "${String(port)}": expected an integer from 1 to 65535`)
+  }
+  return port
+}
+
+export function resolveLoginMethod(options: ResolveLoginMethodOptions = {}): ResolvedLoginMethod {
+  const environment = detectTerminalEnvironment({
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.platform ? { platform: options.platform } : {}),
+  })
+
+  if (options.apiKey !== undefined) {
+    return { method: 'api_key', environment }
+  }
+
+  if (options.deviceFlag) {
+    return { method: 'device', environment }
+  }
+
+  const callbackPort =
+    options.callbackPort !== undefined ? validateCallbackPort(options.callbackPort) : undefined
+
+  if (options.loopbackFlag || callbackPort !== undefined) {
+    const sshForwardHint =
+      environment.isSsh && callbackPort !== undefined
+        ? formatSshPortForwardHint(callbackPort)
+        : undefined
+    return {
+      method: 'loopback',
+      environment,
+      ...(callbackPort !== undefined ? { callbackPort } : {}),
+      ...(sshForwardHint ? { sshForwardHint } : {}),
+    }
+  }
+
+  const envApiKey = options.env?.['SUPERSONIC_API_KEY']?.trim()
+  if (envApiKey) {
+    return { method: 'api_key', environment }
+  }
+
+  if (environment.isHeadless) {
+    return { method: 'device', environment }
+  }
+
+  return { method: 'loopback', environment }
+}
+
+export interface OAuthLoopbackCallbackInfo {
+  port: number
+  redirectUri: string
+}
+
 export interface OAuthLoopbackLoginOptions {
   serverUrl?: string
   configDir?: string
-  onAuthorizeUrl: (authorizeUrl: string) => void | Promise<void>
+  callbackPort?: number
+  onAuthorizeUrl: (authorizeUrl: string, info: OAuthLoopbackCallbackInfo) => void | Promise<void>
   timeoutMs?: number
   signal?: AbortSignal
 }
@@ -359,10 +437,13 @@ export async function loginWithOAuthLoopback(
   const metadata = await fetchOAuthMetadata(serverUrl, options.signal)
   const { verifier, challenge } = createPkcePair()
   const state = randomBytes(16).toString('base64url')
+  const listenPort =
+    options.callbackPort !== undefined ? validateCallbackPort(options.callbackPort) : 0
 
   const callbackPromise = startLoopbackCallbackServer(
     state,
     options.timeoutMs ?? 120_000,
+    listenPort,
     options.signal,
   )
   const { port, waitForCode, close } = await callbackPromise
@@ -387,7 +468,7 @@ export async function loginWithOAuthLoopback(
     authUrl.searchParams.set('resource', mcpEndpoint)
     authUrl.searchParams.set('scope', scope)
 
-    await options.onAuthorizeUrl(authUrl.toString())
+    await options.onAuthorizeUrl(authUrl.toString(), { port, redirectUri })
     const code = await waitForCode
 
     const body = new URLSearchParams({
@@ -445,6 +526,7 @@ interface LoopbackHandle {
 function startLoopbackCallbackServer(
   expectedState: string,
   timeoutMs: number,
+  listenPort: number,
   signal?: AbortSignal,
 ): Promise<LoopbackHandle> {
   return new Promise((resolveStart, rejectStart) => {
@@ -499,7 +581,7 @@ function startLoopbackCallbackServer(
     signal?.addEventListener('abort', onAbort, { once: true })
 
     server.once('error', rejectStart)
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(listenPort, '127.0.0.1', () => {
       const addr = server.address()
       if (!addr || typeof addr === 'string') {
         clearTimeout(timer)

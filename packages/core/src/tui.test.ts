@@ -4,6 +4,7 @@ import { McpClient, type BoardSnapshot } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import {
   createInitialCockpitState,
+  deriveCockpitOsc7501State,
   getHumanGatedTasks,
   handleCockpitKey,
   launchTaskFromCockpit,
@@ -83,6 +84,52 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(output).toContain('ENG-2 [@victor] Approve release key')
     expect(output).toContain('https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2')
     expect(output).toContain('Checkpoint: Ready for dev')
+
+    const hyperlinkOutput = renderCockpit(state, { hyperlink: true })
+    expect(hyperlinkOutput).toContain(
+      '\u001b]8;;https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2\u001b\\https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2\u001b]8;;\u001b\\',
+    )
+
+    expect(deriveCockpitOsc7501State(state)).toEqual({
+      state: 'blocked',
+      meta: { taskKey: 'ENG-2', reason: 'human_gated' },
+    })
+
+    const revokedState = { ...state, connectionMode: 'revoked' as const }
+    expect(deriveCockpitOsc7501State(revokedState)).toEqual({
+      state: 'error',
+      meta: { reason: 'access_revoked' },
+    })
+
+    const workingState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        ...sampleSnapshot,
+        tasks: [
+          {
+            id: 't-3',
+            key: 'ENG-3',
+            title: 'Active task',
+            status: 'In progress',
+            role: 'developer',
+            assignee_kind: 'role',
+            leased: true,
+          },
+        ],
+      },
+    })
+    expect(deriveCockpitOsc7501State(workingState)).toEqual({
+      state: 'working',
+      meta: { taskKey: 'ENG-3', role: 'developer' },
+    })
+
+    const idleState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: { ...sampleSnapshot, tasks: [sampleSnapshot.tasks[0]!] },
+    })
+    expect(deriveCockpitOsc7501State(idleState)).toEqual({ state: 'idle' })
   })
 
   it('handles runner toggle, launch, open link, navigation, and quit keys', () => {

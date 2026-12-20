@@ -69,6 +69,7 @@ describe('AutonomousQueueRunner', () => {
   it('claims task, enforces cooldown, and removes worktree after clean handoff when git status is clean', async () => {
     const wt = makeMemoryWorktreeProvider(true)
     const launched: AgentLaunchSpec[] = []
+    const statuses: string[] = []
     let nowMs = 1_000
 
     server.use(
@@ -126,6 +127,9 @@ describe('AutonomousQueueRunner', () => {
         launched.push(spec)
         return { waitForExit: async () => ({ exitCode: 0 }) }
       },
+      onStatusChange: (status) => {
+        statuses.push(status)
+      },
     })
 
     expect(await runner.handleClaimableEvent(claimableEvent('t-1'))).toBe(true)
@@ -134,6 +138,7 @@ describe('AutonomousQueueRunner', () => {
     expect(launched).toHaveLength(1)
     expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-1'])
     expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(statuses).toEqual(['working', 'done'])
 
     // Duplicate event inside cooldown is ignored
     nowMs += 5_000
@@ -264,6 +269,7 @@ describe('AutonomousQueueRunner', () => {
       }),
     )
 
+    const blockedStatuses: string[] = []
     const runner = new AutonomousQueueRunner({
       endpoint: DEFAULT_MCP_ENDPOINT,
       token: 'tok',
@@ -273,11 +279,15 @@ describe('AutonomousQueueRunner', () => {
       roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
       worktreeProvider: wt,
       spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      onStatusChange: (status) => {
+        blockedStatuses.push(status)
+      },
     })
 
     expect(await runner.handleClaimableEvent(claimableEvent('t-4'))).toBe(true)
     await runner.waitForIdle()
     expect(runner.getPausedRoles()[0]?.reason).toBe('blocked')
     expect(wt.removedPaths).toHaveLength(0)
+    expect(blockedStatuses).toEqual(['working', 'blocked'])
   })
 })

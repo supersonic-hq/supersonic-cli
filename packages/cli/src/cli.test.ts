@@ -1,14 +1,15 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { saveUserConfig } from '@supersonic/core'
+import { saveCredential, saveUserConfig } from '@supersonic/core'
 import {
   createMcpHandler,
   createTestServer,
   McpJsonRpcBodySchema,
 } from '@supersonic/core/testing/msw'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { runCli } from './cli'
 
@@ -209,5 +210,414 @@ describe('runCli', () => {
     const runnerRes = await runCli(['runner', '--once'], { configDir, cwd: workspaceDir })
     expect(runnerRes.exitCode).toBe(1)
     expect(runnerRes.stderr).toContain('Not signed in')
+  })
+
+  it('defaults SSH/headless login to RFC 8628 device code flow without invoking local browser', async () => {
+    const configDir = makeTempDir()
+    const openedUrls: string[] = []
+
+    server.use(
+      http.get(`${TEST_SERVER}/.well-known/oauth-authorization-server`, () =>
+        HttpResponse.json({
+          issuer: TEST_SERVER,
+          registration_endpoint: `${TEST_SERVER}/api/mcp/register`,
+          authorization_endpoint: `${TEST_SERVER}/authorize`,
+          device_authorization_endpoint: `${TEST_SERVER}/api/mcp/device`,
+          token_endpoint: `${TEST_SERVER}/oauth/token`,
+          scopes_supported: ['mcp'],
+        }),
+      ),
+      http.post(`${TEST_SERVER}/api/mcp/register`, () =>
+        HttpResponse.json({ client_id: 'cli-ssh-device' }, { status: 201 }),
+      ),
+      http.post(`${TEST_SERVER}/api/mcp/device`, () =>
+        HttpResponse.json({
+          device_code: 'ssh-dev-code',
+          user_code: 'SSH1-9876',
+          verification_uri: `${TEST_SERVER}/device`,
+          verification_uri_complete: `${TEST_SERVER}/device?user_code=SSH1-9876`,
+          expires_in: 600,
+          interval: 1,
+        }),
+      ),
+      http.post(`${TEST_SERVER}/oauth/token`, () =>
+        HttpResponse.json({
+          access_token: 'oauth_tok_ssh_device_1234',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'mcp',
+        }),
+      ),
+    )
+
+    const result = await runCli(['login', '--server', TEST_SERVER], {
+      configDir,
+      env: { SSH_CONNECTION: '192.168.1.10 51234 192.168.1.20 22' },
+      platform: 'linux',
+      openBrowser: (url) => {
+        openedUrls.push(url)
+      },
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(openedUrls).toEqual([])
+    expect(result.stdout).toContain('SSH session detected; using RFC 8628 device code login.')
+    expect(result.stdout).toContain(`${TEST_SERVER}/device`)
+    expect(result.stdout).toContain('Enter code: SSH1-9876')
+    expect(result.stdout).toContain(`\u001b]8;;${TEST_SERVER}/device\u001b\\`)
+    expect(result.stdout).toContain('via OAuth device flow')
+  })
+
+  it('supports login via SUPERSONIC_API_KEY env var and --api-key - from stdin', async () => {
+    const configDirEnv = makeTempDir()
+    const configDirStdin = makeTempDir()
+    const seenTokens: string[] = []
+
+    server.use(
+      createMcpHandler((body, request) => {
+        if (body.method === 'initialize') {
+          seenTokens.push(request.headers.get('authorization') ?? '')
+          return { protocolVersion: '2025-03-26', capabilities: {} }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const envRes = await runCli(['login', '--server', TEST_SERVER], {
+      configDir: configDirEnv,
+      env: { SSH_TTY: '/dev/pts/1', SUPERSONIC_API_KEY: 'sup_env_secret_1111' },
+      platform: 'linux',
+    })
+    expect(envRes.exitCode).toBe(0)
+    expect(envRes.stdout).toContain('using API key')
+    expect(envRes.stdout).not.toContain('sup_env_secret_1111')
+
+    const stdin = new PassThrough()
+    stdin.end('sup_stdin_secret_2222\n')
+    const stdinRes = await runCli(['login', '--api-key', '-', '--server', TEST_SERVER], {
+      configDir: configDirStdin,
+      stdin,
+      env: {},
+      platform: 'linux',
+    })
+    expect(stdinRes.exitCode).toBe(0)
+    expect(stdinRes.stdout).toContain('using API key')
+    expect(stdinRes.stdout).not.toContain('sup_stdin_secret_2222')
+    expect(seenTokens).toEqual(['Bearer sup_env_secret_1111', 'Bearer sup_stdin_secret_2222'])
+  })
+
+  it('supports pinned --callback-port with exact ssh -L forwarding hint in SSH sessions', async () => {
+    const configDir = makeTempDir()
+    const openedUrls: string[] = []
+    const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+      const probe = createServer()
+      probe.once('error', rejectPort)
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address()
+        if (!addr || typeof addr === 'string') {
+          rejectPort(new Error('no port'))
+          return
+        }
+        const port = addr.port
+        probe.close(() => {
+          resolvePort(port)
+        })
+      })
+    })
+
+    server.use(
+      http.get(`http://127.0.0.1:${String(freePort)}/callback`, () => passthrough()),
+      http.get(`${TEST_SERVER}/.well-known/oauth-authorization-server`, () =>
+        HttpResponse.json({
+          issuer: TEST_SERVER,
+          registration_endpoint: `${TEST_SERVER}/api/mcp/register`,
+          authorization_endpoint: `${TEST_SERVER}/authorize`,
+          token_endpoint: `${TEST_SERVER}/oauth/token`,
+          scopes_supported: ['mcp'],
+        }),
+      ),
+      http.post(`${TEST_SERVER}/api/mcp/register`, () =>
+        HttpResponse.json({ client_id: 'cli-ssh-loopback' }, { status: 201 }),
+      ),
+      http.post(`${TEST_SERVER}/oauth/token`, () =>
+        HttpResponse.json({
+          access_token: 'oauth_tok_ssh_loopback_5555',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'mcp',
+        }),
+      ),
+    )
+
+    const liveOut = new PassThrough()
+    const liveChunks: string[] = []
+    let callbackTriggered = false
+    liveOut.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      liveChunks.push(text)
+      const start = text.indexOf('https://cli.supersonic.test/authorize?')
+      if (start !== -1 && !callbackTriggered) {
+        callbackTriggered = true
+        const rest = text.slice(start)
+        const end = rest.indexOf('\u001b')
+        const urlStr = (end === -1 ? rest : rest.slice(0, end)).trim()
+        const parsed = new URL(urlStr)
+        const redirectUri = parsed.searchParams.get('redirect_uri')!
+        const state = parsed.searchParams.get('state')!
+        void fetch(`${redirectUri}?code=ssh-loop-code&state=${encodeURIComponent(state)}`)
+      }
+    })
+
+    const res = await runCli(
+      ['login', '--server', TEST_SERVER, '--callback-port', String(freePort)],
+      {
+        configDir,
+        env: { SSH_CLIENT: '10.0.0.1 40000 22' },
+        platform: 'linux',
+        stdout: liveOut,
+        openBrowser: (url) => {
+          openedUrls.push(url)
+        },
+      },
+    )
+
+    const streamed = liveChunks.join('')
+    expect(res.exitCode).toBe(0)
+    expect(openedUrls).toEqual([])
+    expect(streamed).toContain(`ssh -L 127.0.0.1:${String(freePort)}:127.0.0.1:${String(freePort)}`)
+    expect(streamed).toContain('\u001b]8;;https://cli.supersonic.test/authorize?')
+    expect(res.stdout).toContain('via OAuth browser flow')
+    expect(res.stdout).not.toContain('ssh -L')
+    expect(res.stdout).not.toContain('https://cli.supersonic.test/authorize?')
+
+    const badPortRes = await runCli(['login', '--callback-port', 'not-a-port'], {
+      configDir,
+      env: {},
+    })
+    expect(badPortRes.exitCode).toBe(1)
+    expect(badPortRes.stderr).toContain('Invalid --callback-port')
+  })
+
+  it('handles --open-human-gates with OSC 8 hyperlinks over SSH and browser launch locally', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({
+        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+      }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_gate_tok_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Human review'],
+                    statuses: { 'Human review': { kind: 'human', role: null } },
+                  },
+                  tasks: [
+                    {
+                      id: 't-gate-1',
+                      key: 'ENG-99',
+                      title: 'Approve deploy',
+                      status: 'Human review',
+                      role: null,
+                      assignee_kind: 'human',
+                      assignee_handle: 'victor',
+                    },
+                  ],
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const sshOpened: string[] = []
+    const sshRes = await runCli(['tui', '--open-human-gates'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' },
+      platform: 'linux',
+      openBrowser: (url) => {
+        sshOpened.push(url)
+      },
+    })
+    const expectedUrl = `${TEST_SERVER}/projects/1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7/boards/c4a60829-f2ef-41bc-a26e-80e4ba66c873/tasks/t-gate-1`
+    expect(sshRes.exitCode).toBe(0)
+    expect(sshOpened).toEqual([])
+    expect(sshRes.stdout).toContain(
+      `\u001b]8;;${expectedUrl}\u001b\\Approve deploy\u001b]8;;\u001b\\`,
+    )
+    expect(sshRes.stdout).toContain(expectedUrl)
+
+    const localOpened: string[] = []
+    const localRes = await runCli(['tui', '--open-human-gates'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      platform: 'darwin',
+      openBrowser: (url) => {
+        localOpened.push(url)
+      },
+    })
+    expect(localRes.exitCode).toBe(0)
+    expect(localOpened).toEqual([expectedUrl])
+  })
+
+  it('emits OSC 7501 status updates from interactive tui and runner inside SSH terminals', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({
+        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+      }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_osc_tok_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveUserConfig(
+      {
+        custom_templates: {},
+        runner: {
+          cooldown_ms: 30_000,
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+        },
+      },
+      configDir,
+    )
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'events/poll') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-1', hasMore: false },
+          })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: {
+                      id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+                      name: 'Engineering',
+                      key: 'ENG',
+                      roles: ['developer'],
+                      stage_order: ['Human review'],
+                      statuses: { 'Human review': { kind: 'human', role: null } },
+                    },
+                    tasks: [
+                      {
+                        id: 't-gate-2',
+                        key: 'ENG-100',
+                        title: 'Review release',
+                        status: 'Human review',
+                        role: null,
+                        assignee_kind: 'human',
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const tuiIn = new PassThrough()
+    const tuiOut = new PassThrough()
+    const tuiChunks: string[] = []
+    tuiOut.on('data', (c: Buffer) => {
+      tuiChunks.push(c.toString('utf8'))
+    })
+    const openedInTui: string[] = []
+
+    const tuiPromise = runCli(['tui'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_TTY: '/dev/pts/3' },
+      platform: 'linux',
+      stdin: tuiIn,
+      stdout: tuiOut,
+      openBrowser: (url) => {
+        openedInTui.push(url)
+      },
+    })
+
+    await new Promise((r) => setTimeout(r, 25))
+    tuiIn.write('o')
+    await new Promise((r) => setTimeout(r, 15))
+    tuiIn.write('q')
+    const tuiRes = await tuiPromise
+    const tuiRendered = tuiChunks.join('')
+
+    expect(tuiRes.exitCode).toBe(0)
+    expect(openedInTui).toEqual([])
+    expect(tuiRendered).toContain('\u001b]7501;state=blocked;task=ENG-100;reason=human_gated\u0007')
+    expect(tuiRendered).toContain('\u001b]8;;https://cli.supersonic.test/projects/')
+    expect(tuiRendered).toContain('\u001b]7501;state=done\u0007')
+
+    const runnerOut = new PassThrough()
+    const runnerChunks: string[] = []
+    runnerOut.on('data', (c: Buffer) => {
+      runnerChunks.push(c.toString('utf8'))
+    })
+
+    const runnerRes = await runCli(['runner', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_TTY: '/dev/pts/3' },
+      platform: 'linux',
+      stdout: runnerOut,
+    })
+
+    expect(runnerRes.exitCode).toBe(0)
+    expect(runnerChunks.join('')).toContain('\u001b]7501;state=idle\u0007')
   })
 })
