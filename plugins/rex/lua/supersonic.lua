@@ -24,8 +24,46 @@ local osc = require("supersonic.osc")
 ---@field quick_launch? string | false
 ---@field toggle_runner? string | false
 ---@field open_human_gates? string | false
+---@field open_web? string | false
 ---@field jump_blocked? string | false
 ---@field status? string | false
+
+---@class SupersonicWebOpenerSpec
+---@field command string
+---@field args? string[]
+
+---@alias SupersonicWebOpener string | string[] | SupersonicWebOpenerSpec | false
+---@alias SupersonicPlatform "darwin" | "linux" | "win32" | "headless"
+---@alias SupersonicWebView "default" | "projects" | "documents" | "calendar" | "activity"
+---@alias SupersonicOpenMethod "web_opener" | "rex_open" | "system" | "osc8_fallback"
+---@alias SupersonicOpenSource "supersonic_open" | "config_fallback" | "explicit"
+
+---@class SupersonicOpenUrlOpts
+---@field label? string
+---@field external? boolean
+---@field server? string
+---@field timeout? number
+---@field source? SupersonicOpenSource
+
+---@class SupersonicOpenWebOpts
+---@field server? string
+---@field cwd? string
+---@field task? string
+---@field view? SupersonicWebView
+---@field project_id? string
+---@field board_id? string
+---@field server_url? string
+---@field external? boolean
+---@field timeout? number
+
+---@class SupersonicHumanGatesOpts
+---@field server? string
+---@field cwd? string
+---@field server_url? string
+---@field project_id? string
+---@field board_id? string
+---@field external? boolean
+---@field timeout? number
 
 ---@class SupersonicStatusOpts
 ---@field server? string
@@ -81,7 +119,11 @@ local osc = require("supersonic.osc")
 ---@field project_id? string
 ---@field board_id? string
 ---@field default_agent? string
----@field browser_command? string[] | false
+---@field browser_command? SupersonicWebOpener
+---@field web_opener? SupersonicWebOpener
+---@field rex_bin? string
+---@field rex_open? boolean
+---@field platform? SupersonicPlatform
 ---@field mode? string
 ---@field mode_exclusive? boolean
 ---@field keybindings? SupersonicKeybindings
@@ -127,8 +169,12 @@ local osc = require("supersonic.osc")
 
 ---@class SupersonicOpenResult
 ---@field opened boolean
----@field method "rex.exec" | "osc8_fallback"
+---@field method SupersonicOpenMethod
 ---@field url string
+---@field command? string
+---@field args? string[]
+---@field server? string
+---@field source? SupersonicOpenSource
 ---@field fallback? string
 ---@field error? string
 
@@ -189,6 +235,7 @@ M.DEFAULT_KEYBINDINGS = {
   quick_launch = "ctrl+alt+l",
   toggle_runner = "ctrl+alt+r",
   open_human_gates = "ctrl+alt+h",
+  open_web = "ctrl+alt+w",
   jump_blocked = "ctrl+alt+b",
   status = "ctrl+alt+i",
 }
@@ -546,100 +593,32 @@ function M.build_worktree_path(task_key, opts)
   return join_path(join_path(repo_root, worktree_root), slug)
 end
 
---- Build a browser deep-link to human-gated tasks (never using shell-stored approval credentials).
----@param opts? { server_url?: string, project_id?: string, board_id?: string }
----@return string
-function M.build_human_gates_url(opts)
-  local base = (opts and opts.server_url) or state.config.server_url or "https://gosupersonic.sh"
-  base = base:gsub("/+$", "")
-  local project_id = (opts and opts.project_id) or state.config.project_id
-  local board_id = (opts and opts.board_id) or state.config.board_id
+local FORBIDDEN_CREDENTIAL_PARAMS = {
+  token = true,
+  access_token = true,
+  refresh_token = true,
+  id_token = true,
+  api_key = true,
+  apikey = true,
+  key = true,
+  secret = true,
+  client_secret = true,
+  approval_secret = true,
+  authorization = true,
+  auth = true,
+  password = true,
+  passwd = true,
+  bearer = true,
+}
 
-  if project_id and project_id ~= "" and board_id and board_id ~= "" then
-    return string.format("%s/projects/%s/boards/%s?filter=human_gated", base, project_id, board_id)
-  end
-  if project_id and project_id ~= "" then
-    return string.format("%s/projects/%s?filter=human_gated", base, project_id)
-  end
-  return base .. "/?filter=human_gated"
-end
+local VALID_WEB_VIEWS = {
+  documents = "--documents",
+  calendar = "--calendar",
+  activity = "--activity",
+  projects = "--projects",
+}
 
---- Format a headless browser fallback line containing both an OSC 8 hyperlink and plain URL.
----@param url string
----@param label? string
----@return string
-function M.format_browser_fallback(url, label)
-  local text = non_empty(label) or "Open Supersonic human gates"
-  return string.format("%s (%s)", osc.encode_osc8(url, text), url)
-end
-
----@return string[]?
-local function resolve_browser_command()
-  local configured = state.config.browser_command
-  if configured == false then
-    return nil
-  end
-  if type(configured) == "table" and #configured > 0 then
-    ---@cast configured string[]
-    return configured
-  end
-  return { "open" }
-end
-
---- Open human-gated Supersonic tasks in the local browser via `rex.exec` (never `os.execute`),
---- falling back to logging an OSC 8 hyperlink + plain copyable URL when unavailable/headless.
----@param opts? { server_url?: string, project_id?: string, board_id?: string }
----@return SupersonicOpenResult
-function M.open_human_gates(opts)
-  local host = assert(state.host, "supersonic.setup must be called before open_human_gates")
-  local url = M.build_human_gates_url(opts)
-  local browser_cmd = resolve_browser_command()
-
-  local exec_err = nil
-  if browser_cmd and host.exec then
-    local argv = {}
-    for i, part in ipairs(browser_cmd) do
-      argv[i] = part
-    end
-    argv[#argv + 1] = url
-
-    local result, err = host.exec(argv, { stdout = false, stderr = false, timeout = 5 })
-    if result and result.ok then
-      return {
-        opened = true,
-        method = "rex.exec",
-        url = url,
-      }
-    end
-    exec_err = err or (result and ("exit code " .. tostring(result.code))) or "exec failed"
-  end
-
-  local fallback = M.format_browser_fallback(url, "Open Supersonic human gates")
-  log_msg("info", "Open Supersonic human gates in your browser: " .. fallback)
-  return {
-    opened = false,
-    method = "osc8_fallback",
-    url = url,
-    fallback = fallback,
-    error = exec_err,
-  }
-end
-
---- Run a one-shot `supersonic` CLI command via `rex.exec` (never `io.popen` / `os.execute`).
----@param cli_args string[]
----@param opts? rex.ExecOpts
----@param remote_ctx? SupersonicRemoteContext | rex.Ctx
----@return rex.ExecResult|nil result
----@return string|nil err
-function M.run_cli(cli_args, opts, remote_ctx)
-  local host = assert(state.host, "supersonic.setup must be called before run_cli")
-  local bin = M.resolve_supersonic_bin(remote_ctx)
-  local argv = { bin }
-  for _, arg in ipairs(cli_args) do
-    argv[#argv + 1] = arg
-  end
-  return host.exec(argv, opts)
-end
+local URL_PLACEHOLDER = "{url}"
 
 ---@param text? string
 ---@return string
@@ -689,6 +668,802 @@ local function first_non_empty_line(text)
     end
   end
   return nil
+end
+
+---@param text? string
+---@return string?
+local function first_raw_non_empty_line(text)
+  if type(text) ~= "string" or text == "" then
+    return nil
+  end
+  for line in text:gmatch("[^\r\n]+") do
+    local trimmed = (line:gsub("^[ \t]+", ""):gsub("[ \t]+$", ""))
+    if trimmed ~= "" then
+      return trimmed
+    end
+  end
+  return nil
+end
+
+---@param value? string
+---@return SupersonicWebView?
+local function normalize_web_view(value)
+  if
+    value == "default"
+    or value == "projects"
+    or value == "documents"
+    or value == "calendar"
+    or value == "activity"
+  then
+    return value
+  end
+  return nil
+end
+
+---@param value string
+---@return string
+local function safe_percent_decode(value)
+  return (
+    value:gsub("%%(%x%x)", function(hex)
+      local byte = tonumber(hex, 16)
+      if byte then
+        return string.char(byte)
+      end
+      return "%" .. hex
+    end)
+  )
+end
+
+---@param value string
+---@return string
+local function url_encode_segment(value)
+  return (
+    value:gsub("([^A-Za-z0-9%-_%.~])", function(ch)
+      return string.format("%%%02X", string.byte(ch))
+    end)
+  )
+end
+
+---@param query? string
+---@return string?
+local function find_forbidden_query_param(query)
+  if type(query) ~= "string" or query == "" then
+    return nil
+  end
+  for part in query:gmatch("[^&]+") do
+    local raw_key = part:match("^([^=]+)=") or part
+    local decoded = trim_text(safe_percent_decode(raw_key)):lower()
+    if FORBIDDEN_CREDENTIAL_PARAMS[decoded] then
+      return decoded
+    end
+  end
+  return nil
+end
+
+---@param fragment? string
+---@return string?
+local function find_forbidden_fragment_param(fragment)
+  if type(fragment) ~= "string" or fragment == "" then
+    return nil
+  end
+  for part in fragment:gmatch("[^&]+") do
+    local raw_key = part:match("^([^=]+)=")
+    if raw_key and raw_key ~= "" then
+      local decoded = trim_text(safe_percent_decode(raw_key)):lower()
+      if FORBIDDEN_CREDENTIAL_PARAMS[decoded] then
+        return decoded
+      end
+    end
+  end
+  return nil
+end
+
+--- Validate an `http://` or `https://` web URL, rejecting control characters,
+--- unencoded whitespace/delimiters, embedded credentials, and sensitive
+--- credential query/fragment parameters.
+---@param raw_url any
+---@return string? safe_url
+---@return string? err
+function M.validate_web_url(raw_url)
+  if type(raw_url) ~= "string" then
+    return nil, "Invalid web URL: expected a string."
+  end
+
+  local trimmed = trim_text(raw_url)
+  if trimmed == "" then
+    return nil, "Invalid web URL: empty URL."
+  end
+
+  for i = 1, #trimmed do
+    local b = string.byte(trimmed, i)
+    if b and (b < 0x20 or b == 0x7f) then
+      return nil, "Invalid web URL: contains control characters."
+    end
+    if b and (b == 0x20 or b == 0x22 or b == 0x3c or b == 0x3e) then
+      return nil, "Invalid web URL: contains unencoded whitespace or unsafe delimiters."
+    end
+  end
+
+  -- Reject UTF-8 C1 control characters (U+0080..U+009F => 0xC2 0x80..0x9F)
+  if trimmed:find("\194[\128-\159]") then
+    return nil, "Invalid web URL: contains C1 control characters."
+  end
+
+  local scheme, rest = trimmed:match("^([A-Za-z][A-Za-z0-9%+%-%.]*)://(.+)$")
+  if not scheme or not rest then
+    return nil, "Invalid web URL: missing http:// or https:// scheme."
+  end
+
+  local lower_scheme = scheme:lower()
+  if lower_scheme ~= "http" and lower_scheme ~= "https" then
+    return nil,
+      string.format(
+        'Unsupported web URL scheme "%s:": only http: and https: are allowed.',
+        lower_scheme
+      )
+  end
+
+  local authority, remainder = rest:match("^([^/%?#]+)(.*)$")
+  if not authority or authority == "" then
+    return nil, "Invalid web URL: missing host."
+  end
+
+  if authority:find("@", 1, true) then
+    return nil, "Refusing to open web URL containing embedded credentials."
+  end
+
+  if authority:sub(1, 1) == "[" and not authority:find("]", 2, true) then
+    return nil, "Invalid web URL: malformed IPv6 host."
+  end
+
+  local host_part = authority:match("^([^:]+)")
+  if not host_part or host_part == "" then
+    return nil, "Invalid web URL: missing host."
+  end
+
+  local before_hash, fragment = remainder:match("^([^#]*)#(.*)$")
+  if not before_hash then
+    before_hash = remainder
+    fragment = nil
+  end
+  local _, query = before_hash:match("^([^%?]*)%?(.*)$")
+
+  local bad_query = find_forbidden_query_param(query)
+  if bad_query then
+    return nil,
+      string.format(
+        'Refusing to open web URL containing sensitive credential query parameter "%s".',
+        bad_query
+      )
+  end
+
+  local bad_fragment = find_forbidden_fragment_param(fragment)
+  if bad_fragment then
+    return nil,
+      string.format(
+        'Refusing to open web URL containing sensitive credential fragment parameter "%s".',
+        bad_fragment
+      )
+  end
+
+  return lower_scheme .. "://" .. rest, nil
+end
+
+---@param raw_url? string
+---@return string
+local function normalize_base_server_url(raw_url)
+  local candidate = non_empty(raw_url) or "https://gosupersonic.sh"
+  local safe = M.validate_web_url(candidate)
+  if not safe or safe:find("?", 1, true) or safe:find("#", 1, true) then
+    return "https://gosupersonic.sh"
+  end
+  return (safe:gsub("/+$", ""))
+end
+
+---@param value? string
+---@return boolean
+local function is_safe_cli_arg(value)
+  if type(value) ~= "string" or value == "" then
+    return false
+  end
+  if value:sub(1, 1) == "-" then
+    return false
+  end
+  for i = 1, #value do
+    local b = string.byte(value, i)
+    if b and (b < 0x20 or b == 0x7f) then
+      return false
+    end
+  end
+  return true
+end
+
+--- Tokenize a command template string into argv tokens without invoking a shell.
+---@param template string
+---@return string[]? tokens
+---@return string? err
+local function parse_command_template(template)
+  local tokens = {}
+  local current = {}
+  local in_token = false
+  local quote = nil
+  local i = 1
+  local len = #template
+
+  while i <= len do
+    local ch = template:sub(i, i)
+
+    if quote == "'" then
+      if ch == "'" then
+        quote = nil
+      else
+        current[#current + 1] = ch
+      end
+      in_token = true
+    elseif quote == '"' then
+      if ch == '"' then
+        quote = nil
+      elseif ch == "\\" and i + 1 <= len then
+        local next_ch = template:sub(i + 1, i + 1)
+        if next_ch == '"' or next_ch == "\\" then
+          current[#current + 1] = next_ch
+          i = i + 1
+        else
+          current[#current + 1] = ch
+        end
+      else
+        current[#current + 1] = ch
+      end
+      in_token = true
+    elseif ch == " " or ch == "\t" or ch == "\n" or ch == "\r" then
+      if in_token then
+        tokens[#tokens + 1] = table.concat(current)
+        current = {}
+        in_token = false
+      end
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+      in_token = true
+    elseif ch == "\\" and i + 1 <= len then
+      current[#current + 1] = template:sub(i + 1, i + 1)
+      i = i + 1
+      in_token = true
+    else
+      current[#current + 1] = ch
+      in_token = true
+    end
+
+    i = i + 1
+  end
+
+  if quote ~= nil then
+    return nil, "Unterminated quote in web_opener command template."
+  end
+
+  if in_token then
+    tokens[#tokens + 1] = table.concat(current)
+  end
+
+  return tokens, nil
+end
+
+---@param opener_cfg SupersonicWebOpener
+---@param safe_url string
+---@return string[]? argv
+---@return string? err
+local function resolve_opener_argv(opener_cfg, safe_url)
+  if opener_cfg == false then
+    return nil, "browser opener disabled"
+  end
+
+  local command = nil
+  ---@type string[]
+  local raw_args = {}
+
+  if type(opener_cfg) == "string" then
+    local tokens, parse_err = parse_command_template(opener_cfg)
+    if not tokens then
+      return nil, parse_err
+    end
+    command = tokens[1] and trim_text(tokens[1]) or ""
+    for idx = 2, #tokens do
+      raw_args[#raw_args + 1] = tokens[idx]
+    end
+  elseif type(opener_cfg) == "table" then
+    ---@cast opener_cfg table
+    if type(opener_cfg.command) == "string" then
+      command = trim_text(opener_cfg.command)
+      if type(opener_cfg.args) == "table" then
+        for _, item in ipairs(opener_cfg.args) do
+          raw_args[#raw_args + 1] = tostring(item)
+        end
+      end
+    elseif #opener_cfg > 0 then
+      command = trim_text(tostring(opener_cfg[1]))
+      for idx = 2, #opener_cfg do
+        raw_args[#raw_args + 1] = tostring(opener_cfg[idx])
+      end
+    end
+  end
+
+  if not command or command == "" then
+    return nil, "Configured browser opener command cannot be empty."
+  end
+
+  if command:find(URL_PLACEHOLDER, 1, true) then
+    return nil, "Configured browser opener executable must not contain {url}."
+  end
+
+  local argv = { command }
+  local replaced = false
+  for _, arg in ipairs(raw_args) do
+    if arg:find(URL_PLACEHOLDER, 1, true) then
+      replaced = true
+      local substituted = arg:gsub("{url}", function()
+        return safe_url
+      end)
+      argv[#argv + 1] = substituted
+    else
+      argv[#argv + 1] = arg
+    end
+  end
+
+  if not replaced then
+    argv[#argv + 1] = safe_url
+  end
+
+  return argv, nil
+end
+
+---@return SupersonicPlatform
+local function detect_platform()
+  if type(package.config) == "string" and package.config:sub(1, 1) == "\\" then
+    return "win32"
+  end
+  local ostype = os.getenv("OSTYPE")
+  if type(ostype) == "string" then
+    local lowered = ostype:lower()
+    if lowered:find("darwin", 1, true) then
+      return "darwin"
+    end
+    if lowered:find("linux", 1, true) then
+      return "linux"
+    end
+  end
+  local plist = io.open("/System/Library/CoreServices/SystemVersion.plist", "r")
+  if plist then
+    plist:close()
+    return "darwin"
+  end
+  return "linux"
+end
+
+---@return boolean
+local function is_ssh_environment()
+  return non_empty(os.getenv("SSH_CONNECTION")) ~= nil
+    or non_empty(os.getenv("SSH_CLIENT")) ~= nil
+    or non_empty(os.getenv("SSH_TTY")) ~= nil
+end
+
+---@return boolean
+local function has_linux_display()
+  return non_empty(os.getenv("DISPLAY")) ~= nil or non_empty(os.getenv("WAYLAND_DISPLAY")) ~= nil
+end
+
+---@param safe_url string
+---@param remote_ctx? SupersonicRemoteContext
+---@return string[]?
+local function resolve_system_browser_command(safe_url, remote_ctx)
+  local explicit_platform = non_empty(state.config.platform)
+  if explicit_platform == "headless" then
+    return nil
+  end
+
+  if not explicit_platform then
+    if remote_ctx and remote_ctx.server ~= nil then
+      return nil
+    end
+    if is_ssh_environment() then
+      return nil
+    end
+  end
+
+  local platform = explicit_platform or detect_platform()
+  if platform == "darwin" then
+    return { "open", safe_url }
+  end
+  if platform == "win32" then
+    return { "rundll32.exe", "url.dll,FileProtocolHandler", safe_url }
+  end
+  if platform == "linux" then
+    if not explicit_platform and not has_linux_display() then
+      return nil
+    end
+    return { "xdg-open", safe_url }
+  end
+  return nil
+end
+
+---@param argv string[]
+---@return string[]
+local function slice_tail(argv)
+  local tail = {}
+  for i = 2, #argv do
+    tail[#tail + 1] = argv[i]
+  end
+  return tail
+end
+
+---@param label string
+---@param result? rex.ExecResult
+---@param err? string
+---@return string
+local function describe_exec_failure(label, result, err)
+  if err and err ~= "" then
+    return string.format("%s failed (%s)", label, first_non_empty_line(err) or "exec error")
+  end
+  if result and result.timed_out then
+    return string.format("%s timed out", label)
+  end
+  if result then
+    local detail = first_non_empty_line(result.stderr)
+    if detail then
+      return string.format("%s exited %s (%s)", label, tostring(result.code), detail)
+    end
+    return string.format("%s exited %s", label, tostring(result.code))
+  end
+  return string.format("%s failed", label)
+end
+
+---@param opts? SupersonicOpenWebOpts
+---@return string
+local function build_web_fallback_url(opts)
+  local base = normalize_base_server_url(
+    (opts and non_empty(opts.server_url)) or non_empty(state.config.server_url)
+  )
+  local explicit_project = opts and non_empty(opts.project_id) or nil
+  local project_id = explicit_project or non_empty(state.config.project_id)
+  local board_id = (opts and non_empty(opts.board_id))
+    or (not explicit_project and non_empty(state.config.board_id))
+    or nil
+  local view = opts and non_empty(opts.view) or "default"
+
+  local candidate = base .. "/projects"
+  if view ~= "projects" and project_id then
+    local encoded_project = url_encode_segment(project_id)
+    if view == "documents" or view == "calendar" or view == "activity" then
+      candidate = string.format("%s/projects/%s/%s", base, encoded_project, view)
+    elseif board_id then
+      candidate = string.format(
+        "%s/projects/%s/boards/%s",
+        base,
+        encoded_project,
+        url_encode_segment(board_id)
+      )
+    else
+      candidate = string.format("%s/projects/%s", base, encoded_project)
+    end
+  end
+
+  local safe = M.validate_web_url(candidate)
+  return safe or "https://gosupersonic.sh/projects"
+end
+
+--- Build a browser deep-link to human-gated tasks (never using shell-stored approval credentials).
+---@param opts? { server_url?: string, project_id?: string, board_id?: string }
+---@return string
+function M.build_human_gates_url(opts)
+  local base = normalize_base_server_url(
+    (opts and non_empty(opts.server_url)) or non_empty(state.config.server_url)
+  )
+  local project_id = (opts and non_empty(opts.project_id)) or non_empty(state.config.project_id)
+  local board_id = (opts and non_empty(opts.board_id)) or non_empty(state.config.board_id)
+
+  if project_id and board_id then
+    return string.format(
+      "%s/projects/%s/boards/%s?filter=human_gated",
+      base,
+      url_encode_segment(project_id),
+      url_encode_segment(board_id)
+    )
+  end
+  if project_id then
+    return string.format("%s/projects/%s?filter=human_gated", base, url_encode_segment(project_id))
+  end
+  return base .. "/?filter=human_gated"
+end
+
+--- Format a headless browser fallback line containing both an OSC 8 hyperlink and plain URL.
+---@param url string
+---@param label? string
+---@return string
+function M.format_browser_fallback(url, label)
+  local text = non_empty(label) or "Open Supersonic human gates"
+  return string.format("%s (%s)", osc.encode_osc8(url, text), url)
+end
+
+--- Unified client-side URL opener shared by `supersonic_open_web` and
+--- `supersonic_open_human_gates`.
+--- Priority order:
+--- 1. Configured custom `web_opener` / `browser_command` (unless `external = true`;
+---    setting either to `false` forces headless OSC 8 fallback).
+--- 2. `rex open <url>` (verified against upstream `rex 1.1.0-preview.1`) so remote
+---    `rex-server` sessions open on the connected Rex client machine.
+--- 3. Local desktop OS browser (`open` on macOS, `xdg-open` on Linux, `rundll32.exe`
+---    on Windows) via `rex.exec` (skipped on remote `rex-server` / SSH / headless).
+--- 4. Clickable OSC 8 hyperlink + plain copyable URL logged via `rex.log`.
+---@param url string
+---@param opts? SupersonicOpenUrlOpts
+---@return SupersonicOpenResult
+function M.open_url(url, opts)
+  local host = assert(state.host, "supersonic.setup must be called before open_url")
+  local safe_url, url_err = M.validate_web_url(url)
+  if not safe_url then
+    local reason = url_err or "Invalid web URL."
+    log_msg("error", "Supersonic refused to open unsafe URL: " .. reason)
+    return {
+      opened = false,
+      method = "osc8_fallback",
+      url = "",
+      error = reason,
+    }
+  end
+
+  local label = (opts and non_empty(opts.label)) or "Open Supersonic in browser"
+  local external = opts and opts.external == true or false
+  local timeout = (opts and opts.timeout) or 5
+  local source = (opts and opts.source) or "explicit"
+  local remote_ctx = M.get_remote_context({
+    server = opts and non_empty(opts.server) or nil,
+  })
+
+  local opener_disabled = state.config.web_opener == false or state.config.browser_command == false
+  local failures = {}
+
+  if not opener_disabled and host.exec then
+    -- 1. User-configured web_opener / browser_command (e.g. rexweb)
+    local configured_opener = state.config.web_opener
+    if configured_opener == nil then
+      configured_opener = state.config.browser_command
+    end
+
+    if not external and configured_opener ~= nil then
+      local argv, argv_err = resolve_opener_argv(configured_opener, safe_url)
+      if argv then
+        local result, err = host.exec(argv, { stdout = false, stderr = false, timeout = timeout })
+        if result and result.ok then
+          return {
+            opened = true,
+            method = "web_opener",
+            url = safe_url,
+            command = argv[1],
+            args = slice_tail(argv),
+            server = remote_ctx.server,
+            source = source,
+          }
+        end
+        local opener_label = "web_opener (" .. argv[1] .. ")"
+        failures[#failures + 1] = describe_exec_failure(opener_label, result, err)
+      else
+        failures[#failures + 1] = argv_err or "invalid web_opener"
+      end
+    end
+
+    -- 2. Rex client-side URL opener (`rex open <url>`)
+    if state.config.rex_open ~= false then
+      local rex_bin = non_empty(state.config.rex_bin) or "rex"
+      local rex_argv = { rex_bin, "open", safe_url }
+      local result, err = host.exec(rex_argv, { stdout = false, stderr = false, timeout = timeout })
+      if result and result.ok then
+        return {
+          opened = true,
+          method = "rex_open",
+          url = safe_url,
+          command = rex_bin,
+          args = { "open", safe_url },
+          server = remote_ctx.server,
+          source = source,
+        }
+      end
+      failures[#failures + 1] = describe_exec_failure(rex_bin .. " open", result, err)
+    end
+
+    -- 3. Local desktop OS browser via rex.exec (never os.execute / io.popen)
+    local sys_argv = resolve_system_browser_command(safe_url, remote_ctx)
+    if sys_argv then
+      local result, err = host.exec(sys_argv, { stdout = false, stderr = false, timeout = timeout })
+      if result and result.ok then
+        return {
+          opened = true,
+          method = "system",
+          url = safe_url,
+          command = sys_argv[1],
+          args = slice_tail(sys_argv),
+          server = remote_ctx.server,
+          source = source,
+        }
+      end
+      failures[#failures + 1] =
+        describe_exec_failure("system browser (" .. sys_argv[1] .. ")", result, err)
+    end
+  end
+
+  -- 4. Headless / fallback: OSC 8 clickable hyperlink + plain URL via rex.log
+  local fallback = M.format_browser_fallback(safe_url, label)
+  log_msg("info", label .. ": " .. fallback)
+  return {
+    opened = false,
+    method = "osc8_fallback",
+    url = safe_url,
+    server = remote_ctx.server,
+    source = source,
+    fallback = fallback,
+    error = #failures > 0 and table.concat(failures, "; ") or nil,
+  }
+end
+
+--- Resolve the active workspace's Supersonic web URL via `<supersonic_bin> open --print-url`
+--- (respecting per-host `hosts`/`host_bins`/`remote_supersonic_bin` and `repo_root` on
+--- remote `rex-server` targets), falling back cleanly to `https://gosupersonic.sh/projects`
+--- (or configured `server_url` / `project_id` / `board_id`).
+---@param opts? SupersonicOpenWebOpts
+---@param action_ctx? rex.Ctx
+---@return string url
+---@return SupersonicOpenSource source
+---@return SupersonicRemoteContext remote_ctx
+---@return string? resolve_err
+function M.resolve_web_url(opts, action_ctx)
+  local host = assert(state.host, "supersonic.setup must be called before resolve_web_url")
+  local remote_ctx = M.get_remote_context({
+    server = (opts and non_empty(opts.server)) or (action_ctx and action_ctx.server) or nil,
+    session_id = action_ctx and action_ctx.session_id or nil,
+    block_id = action_ctx and action_ctx.block_id or nil,
+    cwd = opts and non_empty(opts.cwd) or nil,
+  })
+  local bin = M.resolve_supersonic_bin(remote_ctx)
+  local cwd = remote_ctx.cwd or (state.config.repo_root ~= "." and state.config.repo_root or nil)
+
+  local resolve_err = nil
+  if host.exec then
+    local argv = { bin, "open", "--print-url" }
+    local task = opts and non_empty(opts.task) or nil
+    local view = opts and non_empty(opts.view) or nil
+
+    if task then
+      if is_safe_cli_arg(task) then
+        argv[#argv + 1] = task
+      else
+        resolve_err = "Invalid task argument."
+      end
+    elseif view and VALID_WEB_VIEWS[view] then
+      argv[#argv + 1] = VALID_WEB_VIEWS[view]
+    end
+
+    local project_id = opts and non_empty(opts.project_id) or nil
+    if project_id and is_safe_cli_arg(project_id) then
+      argv[#argv + 1] = "--project"
+      argv[#argv + 1] = project_id
+    end
+
+    local board_id = opts and non_empty(opts.board_id) or nil
+    if board_id and is_safe_cli_arg(board_id) then
+      argv[#argv + 1] = "--board"
+      argv[#argv + 1] = board_id
+    end
+
+    local server_url = opts and non_empty(opts.server_url) or nil
+    if server_url and is_safe_cli_arg(server_url) then
+      argv[#argv + 1] = "--server"
+      argv[#argv + 1] = server_url
+    end
+
+    if not resolve_err then
+      local result, err = host.exec(argv, {
+        cwd = cwd,
+        timeout = (opts and opts.timeout) or 10,
+      })
+      if result and result.ok and not result.timed_out then
+        local candidate = first_raw_non_empty_line(result.stdout)
+        local safe_url, url_err = M.validate_web_url(candidate)
+        if safe_url then
+          return safe_url, "supersonic_open", remote_ctx, nil
+        end
+        resolve_err = url_err or "supersonic open --print-url returned an invalid URL"
+        log_msg(
+          "warn",
+          string.format(
+            "Supersonic ignored unsafe URL from %s open --print-url (%s); using fallback.",
+            bin,
+            resolve_err
+          )
+        )
+      else
+        resolve_err = describe_exec_failure(bin .. " open --print-url", result, err)
+      end
+    end
+  else
+    resolve_err = "rex.exec is unavailable in this Rex context."
+  end
+
+  local fallback_url = build_web_fallback_url(opts)
+  return fallback_url, "config_fallback", remote_ctx, resolve_err
+end
+
+--- Open the active workspace's Supersonic web app (pinned board, project, task, or view)
+--- via `<supersonic_bin> open --print-url` and the unified client-side URL opener.
+---@param opts? SupersonicOpenWebOpts
+---@param action_ctx? rex.Ctx
+---@return SupersonicOpenResult
+function M.open_web(opts, action_ctx)
+  assert(state.host, "supersonic.setup must be called before open_web")
+  local url, source, remote_ctx = M.resolve_web_url(opts, action_ctx)
+  return M.open_url(url, {
+    label = "Open Supersonic in browser",
+    external = opts and opts.external == true or false,
+    server = remote_ctx.server,
+    timeout = opts and opts.timeout or nil,
+    source = source,
+  })
+end
+
+--- Open human-gated Supersonic tasks in the browser via the unified client-side opener
+--- (never `os.execute`/`io.popen` and never using shell-stored approval credentials).
+---@param opts? SupersonicHumanGatesOpts
+---@param action_ctx? rex.Ctx
+---@return SupersonicOpenResult
+function M.open_human_gates(opts, action_ctx)
+  assert(state.host, "supersonic.setup must be called before open_human_gates")
+  local remote_ctx = M.get_remote_context({
+    server = (opts and non_empty(opts.server)) or (action_ctx and action_ctx.server) or nil,
+    session_id = action_ctx and action_ctx.session_id or nil,
+    block_id = action_ctx and action_ctx.block_id or nil,
+    cwd = opts and non_empty(opts.cwd) or nil,
+  })
+
+  local has_explicit_target = (opts and (non_empty(opts.project_id) or non_empty(opts.board_id)))
+    or non_empty(state.config.project_id) ~= nil
+
+  local url = M.build_human_gates_url(opts)
+  ---@type SupersonicOpenSource
+  local source = "explicit"
+
+  if not has_explicit_target then
+    local resolved_url, resolved_source = M.resolve_web_url({
+      server = remote_ctx.server,
+      cwd = remote_ctx.cwd,
+      server_url = opts and non_empty(opts.server_url) or nil,
+      timeout = opts and opts.timeout or nil,
+    }, action_ctx)
+    if resolved_source == "supersonic_open" and resolved_url:match("/projects/[^/%?#]+") then
+      local sep = resolved_url:find("?", 1, true) and "&" or "?"
+      url = resolved_url .. sep .. "filter=human_gated"
+      source = "supersonic_open"
+    end
+  end
+
+  return M.open_url(url, {
+    label = "Open Supersonic human gates",
+    external = opts and opts.external == true or false,
+    server = remote_ctx.server,
+    timeout = opts and opts.timeout or nil,
+    source = source,
+  })
+end
+
+--- Run a one-shot `supersonic` CLI command via `rex.exec` (never `io.popen` / `os.execute`).
+---@param cli_args string[]
+---@param opts? rex.ExecOpts
+---@param remote_ctx? SupersonicRemoteContext | rex.Ctx
+---@return rex.ExecResult|nil result
+---@return string|nil err
+function M.run_cli(cli_args, opts, remote_ctx)
+  local host = assert(state.host, "supersonic.setup must be called before run_cli")
+  local bin = M.resolve_supersonic_bin(remote_ctx)
+  local argv = { bin }
+  for _, arg in ipairs(cli_args) do
+    argv[#argv + 1] = arg
+  end
+  return host.exec(argv, opts)
 end
 
 ---@param text? string
@@ -1532,6 +2307,7 @@ local function merge_config(raw_opts)
       quick_launch = M.DEFAULT_KEYBINDINGS.quick_launch,
       toggle_runner = M.DEFAULT_KEYBINDINGS.toggle_runner,
       open_human_gates = M.DEFAULT_KEYBINDINGS.open_human_gates,
+      open_web = M.DEFAULT_KEYBINDINGS.open_web,
       jump_blocked = M.DEFAULT_KEYBINDINGS.jump_blocked,
       status = M.DEFAULT_KEYBINDINGS.status,
     },
@@ -1611,6 +2387,18 @@ local function merge_config(raw_opts)
   end
   if raw_opts.browser_command ~= nil then
     merged.browser_command = raw_opts.browser_command
+  end
+  if raw_opts.web_opener ~= nil then
+    merged.web_opener = raw_opts.web_opener
+  end
+  if raw_opts.rex_bin then
+    merged.rex_bin = raw_opts.rex_bin
+  end
+  if raw_opts.rex_open ~= nil then
+    merged.rex_open = raw_opts.rex_open
+  end
+  if raw_opts.platform then
+    merged.platform = raw_opts.platform
   end
   if raw_opts.mode then
     merged.mode = raw_opts.mode
@@ -1815,15 +2603,61 @@ function M.setup(opts, api)
     end,
   })
 
-  -- 4. Open human-gated tasks in the local browser (human-gate security boundary preserved)
+  -- 4. Open human-gated tasks in the browser (human-gate security boundary preserved)
   host.action({
     name = "supersonic_open_human_gates",
     title = "Supersonic: Open Human Gates",
     description = "Open human-gated Supersonic tasks in the browser for approval",
     category = "Supersonic",
     keywords = "supersonic human gate approval browser",
-    run = function()
-      return M.open_human_gates()
+    args = {
+      server = "string?",
+      cwd = "string?",
+      project_id = "string?",
+      board_id = "string?",
+      server_url = "string?",
+      external = "boolean?",
+    },
+    run = function(ctx, args)
+      return M.open_human_gates({
+        server = args and non_empty(args.server) or nil,
+        cwd = args and non_empty(args.cwd) or nil,
+        project_id = args and non_empty(args.project_id) or nil,
+        board_id = args and non_empty(args.board_id) or nil,
+        server_url = args and non_empty(args.server_url) or nil,
+        external = args and args.external == true or nil,
+      }, ctx)
+    end,
+  })
+
+  -- 4b. Open the active workspace's Supersonic web app (board, project, task, or view)
+  host.action({
+    name = "supersonic_open_web",
+    title = "Supersonic: Open in Web",
+    description = "Open the Supersonic web app for the active workspace, board, or task",
+    category = "Supersonic",
+    keywords = "supersonic web open browser board project url",
+    args = {
+      server = "string?",
+      cwd = "string?",
+      task = "string?",
+      view = "string?",
+      project_id = "string?",
+      board_id = "string?",
+      server_url = "string?",
+      external = "boolean?",
+    },
+    run = function(ctx, args)
+      return M.open_web({
+        server = args and non_empty(args.server) or nil,
+        cwd = args and non_empty(args.cwd) or nil,
+        task = args and non_empty(args.task) or nil,
+        view = normalize_web_view(args and non_empty(args.view) or nil),
+        project_id = args and non_empty(args.project_id) or nil,
+        board_id = args and non_empty(args.board_id) or nil,
+        server_url = args and non_empty(args.server_url) or nil,
+        external = args and args.external == true or nil,
+      }, ctx)
     end,
   })
 
@@ -1902,6 +2736,9 @@ function M.setup(opts, api)
     end
     if type(kb.open_human_gates) == "string" then
       host.bind(qualify_key(kb.open_human_gates), "supersonic_open_human_gates")
+    end
+    if type(kb.open_web) == "string" then
+      host.bind(qualify_key(kb.open_web), "supersonic_open_web")
     end
     if type(kb.jump_blocked) == "string" then
       host.bind(qualify_key(kb.jump_blocked), "supersonic_jump_blocked")
