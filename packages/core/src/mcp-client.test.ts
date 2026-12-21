@@ -627,7 +627,7 @@ describe('McpClient', () => {
     await expect(client.listEvents('p-1')).rejects.toThrow(/cursor loop/i)
   })
 
-  it('preserves blockers and prerequisites in openBoard() and readTask()', async () => {
+  it('preserves blockers and prerequisites in listTasks() and readTask()', async () => {
     const boardMeta = {
       id: 'b-1',
       name: 'Engineering',
@@ -707,7 +707,7 @@ describe('McpClient', () => {
     )
 
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-    const snapshot = await client.openBoard('p-1', 'b-1')
+    const snapshot = await client.listTasks('p-1', 'b-1')
     expect(snapshot.tasks).toHaveLength(2)
     expect(snapshot.tasks[0]?.blockers).toEqual(['ENG-232'])
     expect(snapshot.tasks[0]?.prerequisites).toEqual(['ENG-231', 'ENG-232'])
