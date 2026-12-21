@@ -339,7 +339,7 @@ do
 
   -- Actions follow Rex naming (lowercase letters, digits, underscores) and have title + run
   assert_true(rec.actions["supersonic_cockpit"] ~= nil, "registers supersonic_cockpit action")
-  assert_eq(rec.actions["supersonic_cockpit"].title, "Supersonic: Open Cockpit", "sets title")
+  assert_eq(rec.actions["supersonic_cockpit"].title, "Supersonic: Open TUI", "sets title")
   assert_true(rec.actions["supersonic_open_web"] ~= nil, "registers supersonic_open_web action")
   assert_eq(
     rec.actions["supersonic_open_web"].title,
@@ -387,10 +387,15 @@ do
   rec.actions["supersonic_cockpit"].run({ session_id = "sess-1" }, { placement = "window" })
   assert_eq(#rec.windows, 1, "spawns cockpit in a new window")
 
-  -- Toggle runner ON (new_split) and OFF (rex.call("block.close", ...))
+  -- Toggle runner ON (unified `supersonic tui --run` split) and OFF (rex.call("block.close", ...))
   local on_res = rec.actions["supersonic_toggle_runner"].run({ session_id = "sess-1" }, {})
   assert_eq(on_res.runner_active, true, "runner toggled on")
   assert_eq(supersonic.get_state().runner_active, true, "state tracks runner_active")
+  assert_eq(
+    table.concat(rec.splits[#rec.splits].args.layout.block.options.command, " "),
+    "/usr/local/bin/supersonic tui --run",
+    "launches unified supersonic tui --run instead of removed runner subcommand"
+  )
   local runner_block_id = on_res.block_id
 
   local off_res = rec.actions["supersonic_toggle_runner"].run({ session_id = "sess-1" }, {})
