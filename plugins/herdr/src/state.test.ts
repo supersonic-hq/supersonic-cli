@@ -334,27 +334,6 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
-          const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
-          if (name === 'claim_task') {
-            activeRunId = String(args['run_id'])
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'lease-500',
-                    run_id: activeRunId,
-                    task: {
-                      id: 't-500',
-                      key: 'ENG-500',
-                      title: 'Blocked in Herdr',
-                      status: 'In progress',
-                    },
-                  }),
-                },
-              ],
-            }
-          }
           if (name === 'read_task') {
             return {
               content: [
@@ -383,6 +362,11 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
       platform: 'darwin',
       executor: async (_bin, args) => {
         if (args[0] === 'run') {
+          for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === '--label' && args[i + 1]?.startsWith('supersonic.run_id=')) {
+              activeRunId = args[i + 1]!.slice('supersonic.run_id='.length)
+            }
+          }
           return {
             stdout: JSON.stringify({
               address: 't50',

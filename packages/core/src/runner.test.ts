@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { z } from 'zod'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
 import {
@@ -55,14 +54,14 @@ function makeMemoryWorktreeProvider(clean: boolean): WorktreeProvider & { remove
   }
 }
 
-function claimableEvent(taskId: string, role = 'developer'): WorkspaceEvent {
+function claimableEvent(taskId: string, role = 'developer', taskKey?: string): WorkspaceEvent {
   return {
     event: 'task.claimable',
     eventId: `ev-${taskId}`,
     occurredAt: '2026-12-20T08:00:00.000Z',
     payload: {
       task_id: taskId,
-      task_key: `ENG-${taskId}`,
+      task_key: taskKey ?? `ENG-${taskId}`,
       title: `Task ${taskId}`,
       board_id: 'b-1',
       role,
@@ -71,30 +70,18 @@ function claimableEvent(taskId: string, role = 'developer'): WorkspaceEvent {
 }
 
 describe('AutonomousQueueRunner', () => {
-  it('claims task, enforces cooldown, and removes worktree after clean handoff when git status is clean', async () => {
+  it('dispatches task without pre-claiming, enforces cooldown, and removes worktree after clean handoff when git status is clean', async () => {
     const wt = makeMemoryWorktreeProvider(true)
     const launched: AgentLaunchSpec[] = []
     const statuses: string[] = []
+    const calledTools: string[] = []
     let nowMs = 1_000
 
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'claim_task') {
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'l-1',
-                    run_id: 'r-1',
-                    task: { id: 't-1', key: 'ENG-1', title: 'Task 1', status: 'In progress' },
-                  }),
-                },
-              ],
-            }
-          }
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          calledTools.push(name)
           if (name === 'read_task') {
             return {
               content: [
@@ -106,6 +93,7 @@ describe('AutonomousQueueRunner', () => {
                       key: 'ENG-1',
                       title: 'Task 1',
                       status: 'In review',
+                      leased: false,
                       lease_run: null,
                     },
                   }),
@@ -137,18 +125,143 @@ describe('AutonomousQueueRunner', () => {
       },
     })
 
-    expect(await runner.handleClaimableEvent(claimableEvent('t-1'))).toBe(true)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-1', 'developer', 'ENG-1'))).toBe(
+      true,
+    )
     await runner.waitForIdle()
 
+    expect(calledTools).not.toContain('claim_task')
+    expect(calledTools).not.toContain('claim_next')
     expect(launched).toHaveLength(1)
+    expect(launched[0]?.prompt).toContain('claim_task')
+    expect(launched[0]?.prompt).toContain('t-1')
+    expect(launched[0]?.prompt).toContain(launched[0]?.env['SUPERSONIC_RUN_ID'] ?? '')
+    expect(launched[0]?.prompt).toContain('task_locked')
+    expect(launched[0]?.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
     expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-1'])
     expect(runner.getPausedRoles()).toHaveLength(0)
     expect(statuses).toEqual(['working', 'done'])
 
     // Duplicate event inside cooldown is ignored
     nowMs += 5_000
-    expect(await runner.handleClaimableEvent(claimableEvent('t-1'))).toBe(false)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-1', 'developer', 'ENG-1'))).toBe(
+      false,
+    )
     expect(launched).toHaveLength(1)
+  })
+
+  it('treats competing task_locked race (leased by another run_id) as clean no-op without pausing role', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const statuses: string[] = []
+    const logs: string[] = []
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  task: {
+                    id: 't-race',
+                    key: 'ENG-99',
+                    title: 'Contested task',
+                    status: 'In progress',
+                    leased: true,
+                    lease_run: 'other-runner-run-id',
+                  },
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      onStatusChange: (status) => {
+        statuses.push(status)
+      },
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+    })
+
+    expect(await runner.handleClaimableEvent(claimableEvent('t-race', 'developer', 'ENG-99'))).toBe(
+      true,
+    )
+    await runner.waitForIdle()
+
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-99'])
+    expect(statuses).toEqual(['working', 'idle'])
+    expect(logs.some((line) => line.includes('other-runner-run-id'))).toBe(true)
+  })
+
+  it('pauses role with exit_without_handoff and preserves worktree when child exits 0 while still leased by slot.runId', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    let activeRunId = ''
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  task: {
+                    id: 't-abandoned',
+                    key: 'ENG-77',
+                    title: 'Abandoned lease task',
+                    status: 'In progress',
+                    leased: true,
+                    lease_run: activeRunId,
+                  },
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'claude-code', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        activeRunId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+
+    expect(
+      await runner.handleClaimableEvent(claimableEvent('t-abandoned', 'developer', 'ENG-77')),
+    ).toBe(true)
+    await runner.waitForIdle()
+
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.role).toBe('developer')
+    expect(paused[0]?.reason).toBe('exit_without_handoff')
+    expect(wt.removedPaths).toHaveLength(0)
   })
 
   it('pauses role slot and preserves dirty worktree on crash without handoff (no retry loop)', async () => {
@@ -160,22 +273,6 @@ describe('AutonomousQueueRunner', () => {
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
-          const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
-          if (name === 'claim_task') {
-            activeRunId = String(args['run_id'])
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'l-2',
-                    run_id: activeRunId,
-                    task: { id: 't-2', key: 'ENG-2', title: 'Crash task', status: 'In progress' },
-                  }),
-                },
-              ],
-            }
-          }
           if (name === 'read_task') {
             return {
               content: [
@@ -187,6 +284,7 @@ describe('AutonomousQueueRunner', () => {
                       key: 'ENG-2',
                       title: 'Crash task',
                       status: 'In progress',
+                      leased: true,
                       lease_run: activeRunId,
                     },
                   }),
@@ -209,11 +307,14 @@ describe('AutonomousQueueRunner', () => {
       worktreeProvider: wt,
       spawner: (spec) => {
         launched.push(spec)
+        activeRunId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
         return { waitForExit: async () => ({ exitCode: 1 }) }
       },
     })
 
-    expect(await runner.handleClaimableEvent(claimableEvent('t-2'))).toBe(true)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-2', 'developer', 'ENG-2'))).toBe(
+      true,
+    )
     await runner.waitForIdle()
 
     const paused = runner.getPausedRoles()
@@ -223,7 +324,9 @@ describe('AutonomousQueueRunner', () => {
     expect(wt.removedPaths).toHaveLength(0)
 
     // Subsequent task.claimable for paused role is NOT launched (no retry loop)
-    expect(await runner.handleClaimableEvent(claimableEvent('t-3'))).toBe(false)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-3', 'developer', 'ENG-3'))).toBe(
+      false,
+    )
     expect(launched).toHaveLength(1)
 
     // Explicit resume clears pause
@@ -237,20 +340,6 @@ describe('AutonomousQueueRunner', () => {
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
-          if (name === 'claim_task') {
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'l-3',
-                    run_id: 'r-3',
-                    task: { id: 't-4', key: 'ENG-4', title: 'Blocked task', status: 'In progress' },
-                  }),
-                },
-              ],
-            }
-          }
           if (name === 'read_task') {
             return {
               content: [
@@ -289,11 +378,143 @@ describe('AutonomousQueueRunner', () => {
       },
     })
 
-    expect(await runner.handleClaimableEvent(claimableEvent('t-4'))).toBe(true)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-4', 'developer', 'ENG-4'))).toBe(
+      true,
+    )
     await runner.waitForIdle()
     expect(runner.getPausedRoles()[0]?.reason).toBe('blocked')
     expect(wt.removedPaths).toHaveLength(0)
     expect(blockedStatuses).toEqual(['working', 'blocked'])
+  })
+
+  it('drains claimable tasks via list_tasks without pre-claiming, respecting max_concurrency and skipping leased or human-gated tasks', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const calledTools: string[] = []
+    const launchedKeys: string[] = []
+    const completedIds = new Set<string>()
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          calledTools.push(name)
+          if (name === 'list_tasks') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer', 'reviewer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: 'reviewer' },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-human',
+                  key: 'ENG-10',
+                  title: 'Human approval',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'human',
+                  leased: false,
+                },
+                {
+                  id: 't-leased',
+                  key: 'ENG-11',
+                  title: 'Already leased',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: true,
+                  lease_run: 'someone-else',
+                },
+                {
+                  id: 't-a',
+                  key: 'ENG-12',
+                  title: 'First claimable',
+                  status: completedIds.has('t-a') ? 'In review' : 'Ready',
+                  role: completedIds.has('t-a') ? 'reviewer' : 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                },
+                {
+                  id: 't-b',
+                  key: 'ENG-13',
+                  title: 'Second claimable',
+                  status: completedIds.has('t-b') ? 'In review' : 'Ready',
+                  role: completedIds.has('t-b') ? 'reviewer' : 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                },
+              ],
+              next: null,
+              total: 4,
+            }
+          }
+          if (name === 'read_task') {
+            const rawArgs = body.params?.['arguments']
+            const taskId =
+              typeof rawArgs === 'object' &&
+              rawArgs !== null &&
+              'task_id' in rawArgs &&
+              typeof rawArgs.task_id === 'string'
+                ? rawArgs.task_id
+                : ''
+            return {
+              task: {
+                id: taskId,
+                key: taskId === 't-a' ? 'ENG-12' : 'ENG-13',
+                title: 'Done',
+                status: 'In review',
+                leased: false,
+                lease_run: null,
+              },
+            }
+          }
+        }
+        if (body.method === 'events/poll') {
+          return { events: [], cursor: '1', hasMore: false }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const id = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        launchedKeys.push(key)
+        return {
+          waitForExit: async () => {
+            completedIds.add(id)
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    await runner.run(undefined, 1)
+
+    expect(calledTools).not.toContain('claim_task')
+    expect(calledTools).not.toContain('claim_next')
+    // Startup drain launches ENG-12 (max_concurrency=1), then slot completion drains ENG-13
+    expect(launchedKeys).toEqual(['ENG-12', 'ENG-13'])
+    expect(wt.removedPaths).toEqual([
+      '/tmp/repo/.supersonic/worktrees/ENG-12',
+      '/tmp/repo/.supersonic/worktrees/ENG-13',
+    ])
   })
 
   it('emits passive one-line updateNotice at startup without interrupting or restarting runner', async () => {
@@ -327,14 +548,11 @@ describe('AutonomousQueueRunner', () => {
     expect(logs).toContain('Update ready: v0.13.0 staged — restart supersonic runner to apply.')
   })
 
-  it('drains pre-existing claimable tasks on run() startup up to max_concurrency', async () => {
+  it('drains pre-existing claimable tasks on run() startup up to max_concurrency without pre-claiming', async () => {
     const wt = makeMemoryWorktreeProvider(true)
+    const calledTools: string[] = []
     const launchedKeys: string[] = []
-    const queue = [
-      { id: 't-10', key: 'ENG-10', title: 'Queued 10', status: 'In progress' },
-      { id: 't-11', key: 'ENG-11', title: 'Queued 11', status: 'In progress' },
-      { id: 't-12', key: 'ENG-12', title: 'Queued 12', status: 'In progress' },
-    ]
+    const completedIds = new Set<string>()
     const resolvers: Array<() => void> = []
 
     server.use(
@@ -343,37 +561,69 @@ describe('AutonomousQueueRunner', () => {
           return { events: [], cursor: '1', hasMore: false }
         }
         if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          if (name === 'claim_next') {
-            const next = queue.shift()
-            if (!next) {
-              return {
-                content: [{ type: 'text', text: JSON.stringify({ outcome: 'empty' }) }],
-              }
-            }
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          calledTools.push(name)
+          if (name === 'list_tasks') {
             return {
-              content: [
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: 'reviewer' },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
                 {
-                  type: 'text',
-                  text: JSON.stringify({
-                    outcome: 'claimed',
-                    lease_id: `lease-${next.id}`,
-                    run_id: `run-${next.id}`,
-                    task: next,
-                  }),
+                  id: 't-10',
+                  key: 'ENG-10',
+                  title: 'Queued 10',
+                  status: completedIds.has('t-10') ? 'In review' : 'Ready',
+                  role: 'developer',
+                  leased: false,
+                },
+                {
+                  id: 't-11',
+                  key: 'ENG-11',
+                  title: 'Queued 11',
+                  status: completedIds.has('t-11') ? 'In review' : 'Ready',
+                  role: 'developer',
+                  leased: false,
+                },
+                {
+                  id: 't-12',
+                  key: 'ENG-12',
+                  title: 'Queued 12',
+                  status: completedIds.has('t-12') ? 'In review' : 'Ready',
+                  role: 'developer',
+                  leased: false,
                 },
               ],
+              next: null,
+              total: 3,
             }
           }
           if (name === 'read_task') {
-            const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
+            const rawArgs = body.params?.['arguments']
+            const taskId =
+              typeof rawArgs === 'object' &&
+              rawArgs !== null &&
+              'task_id' in rawArgs &&
+              typeof rawArgs.task_id === 'string'
+                ? rawArgs.task_id
+                : ''
             return {
               content: [
                 {
                   type: 'text',
                   text: JSON.stringify({
                     task: {
-                      id: String(args['task_id']),
+                      id: taskId,
                       key: 'ENG-DONE',
                       title: 'Done',
                       status: 'In review',
@@ -399,11 +649,15 @@ describe('AutonomousQueueRunner', () => {
       worktreeProvider: wt,
       spawner: (spec) => {
         const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const id = spec.env['SUPERSONIC_TASK_ID'] ?? ''
         launchedKeys.push(key)
         return {
           waitForExit: () =>
             new Promise((resolve) => {
-              resolvers.push(() => resolve({ exitCode: 0 }))
+              resolvers.push(() => {
+                completedIds.add(id)
+                resolve({ exitCode: 0 })
+              })
             }),
         }
       },
@@ -427,64 +681,61 @@ describe('AutonomousQueueRunner', () => {
     }
     await runPromise
     expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(calledTools).not.toContain('claim_task')
+    expect(calledTools).not.toContain('claim_next')
   })
 
-  it('drains queued tasks immediately on resumeRole() after unpausing', async () => {
+  it('drains queued tasks immediately on resumeRole() after unpausing without pre-claiming', async () => {
     const wt = makeMemoryWorktreeProvider(true)
+    const calledTools: string[] = []
     const launchedKeys: string[] = []
-    let queuedForDrain: { id: string; key: string; title: string; status: string } | null = {
-      id: 't-20',
-      key: 'ENG-20',
-      title: 'Waiting after pause',
-      status: 'In progress',
-    }
+    let eng20Completed = false
 
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
-          if (name === 'claim_task') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          calledTools.push(name)
+          if (name === 'list_tasks') {
             return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'l-crash',
-                    run_id: String(args['run_id']),
-                    task: {
-                      id: 't-19',
-                      key: 'ENG-19',
-                      title: 'Crashed first',
-                      status: 'In progress',
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: 'reviewer' },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: eng20Completed
+                ? []
+                : [
+                    {
+                      id: 't-20',
+                      key: 'ENG-20',
+                      title: 'Waiting after pause',
+                      status: 'Ready',
+                      role: 'developer',
+                      leased: false,
                     },
-                  }),
-                },
-              ],
-            }
-          }
-          if (name === 'claim_next') {
-            if (!queuedForDrain) {
-              return { content: [{ type: 'text', text: JSON.stringify({ outcome: 'empty' }) }] }
-            }
-            const task = queuedForDrain
-            queuedForDrain = null
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    outcome: 'claimed',
-                    lease_id: 'l-20',
-                    run_id: String(args['run_id']),
-                    task,
-                  }),
-                },
-              ],
+                  ],
+              next: null,
+              total: eng20Completed ? 0 : 1,
             }
           }
           if (name === 'read_task') {
-            const taskId = String(args['task_id'])
+            const rawArgs = body.params?.['arguments']
+            const taskId =
+              typeof rawArgs === 'object' &&
+              rawArgs !== null &&
+              'task_id' in rawArgs &&
+              typeof rawArgs.task_id === 'string'
+                ? rawArgs.task_id
+                : ''
             return {
               content: [
                 {
@@ -518,24 +769,34 @@ describe('AutonomousQueueRunner', () => {
       worktreeProvider: wt,
       spawner: (spec) => {
         calls += 1
-        launchedKeys.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        launchedKeys.push(key)
         return {
-          waitForExit: async () =>
-            calls === 1 ? { exitCode: 2, stderr: 'bad flag\n' } : { exitCode: 0 },
+          waitForExit: async () => {
+            if (calls === 1) {
+              return { exitCode: 2, stderr: 'bad flag\n' }
+            }
+            eng20Completed = true
+            return { exitCode: 0 }
+          },
         }
       },
     })
 
-    expect(await runner.handleClaimableEvent(claimableEvent('t-19'))).toBe(true)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-19', 'developer', 'ENG-19'))).toBe(
+      true,
+    )
     await runner.waitForIdle()
     expect(runner.getPausedRoles()).toHaveLength(1)
     expect(launchedKeys).toEqual(['ENG-19'])
 
-    // Resuming immediately drains ENG-20 via claim_next
+    // Resuming immediately drains ENG-20 via list_tasks without pre-claiming
     expect(runner.resumeRole('developer')).toBe(true)
     await runner.waitForIdle()
     expect(launchedKeys).toEqual(['ENG-19', 'ENG-20'])
     expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(calledTools).not.toContain('claim_task')
+    expect(calledTools).not.toContain('claim_next')
   })
 
   it('surfaces exitCode and redacted last stderr line on crash_without_handoff', async () => {
@@ -545,27 +806,7 @@ describe('AutonomousQueueRunner', () => {
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
-          const name = body.params?.['name']
-          const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
-          if (name === 'claim_task') {
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    lease_id: 'l-err',
-                    run_id: String(args['run_id']),
-                    task: {
-                      id: 't-99',
-                      key: 'ENG-99',
-                      title: 'Crash with stderr',
-                      status: 'In progress',
-                    },
-                  }),
-                },
-              ],
-            }
-          }
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'read_task') {
             return {
               content: [

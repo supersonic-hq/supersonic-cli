@@ -4064,7 +4064,7 @@ export function renderCockpit(state: CockpitState, options: CockpitRenderOptions
 }
 
 export interface LaunchTaskFromCockpitOptions {
-  client: McpClient
+  client?: McpClient
   projectId: string
   boardId: string
   task: BoardTaskSummary
@@ -4087,12 +4087,6 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
   handle?: SpawnedAgentHandle
 }> {
   const runId = randomUUID()
-  const claimed = await options.client.claimTask(
-    options.projectId,
-    options.boardId,
-    options.task.id,
-    runId,
-  )
 
   const provider = options.worktreeProvider ?? new GitWorktreeManager()
   const wt = await provider.ensureWorktree({
@@ -4113,7 +4107,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
       role: options.task.role ?? null,
       runId,
       worktreePath: wt.path,
-      checkpoint: claimed.task?.checkpoint ?? options.task.checkpoint ?? null,
+      checkpoint: options.task.checkpoint ?? null,
     },
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     workspaceDir: options.repoRoot,

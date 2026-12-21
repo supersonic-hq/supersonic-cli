@@ -526,7 +526,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(state?.humanGated).toHaveLength(1)
       expect(state?.humanGated[0]?.task.key).toBe('ENG-170')
 
-      // Launch agent task -> claims task, creates Orca workspace, launches real Orca agent
+      // Launch agent task -> creates Orca workspace and launches real Orca agent (agent claims via claim_task)
       const launchRes = parseActionResult(
         await harness.requestPanel('supersonic.launchTask', {
           taskId: 'task-165',
@@ -535,7 +535,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
         }),
       )
       expect(launchRes?.ok).toBe(true)
-      expect(claimedTasks).toEqual(['task-165'])
+      expect(claimedTasks).toEqual([])
       expect(harness.createdWorkspaces).toEqual([
         { projectId: 'orca-proj-1', hostId: 'local', name: 'supersonic/eng-165' },
       ])
@@ -543,6 +543,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(harness.launchedAgents[0]?.agent).toBe('claude')
       expect(harness.launchedAgents[0]?.workspaceId).toBe('ws-2')
       expect(harness.launchedAgents[0]?.prompt).toContain('ENG-165')
+      expect(harness.launchedAgents[0]?.prompt).toContain('claim_task')
 
       // Open workspace via real workspace.open
       const openRes = parseActionResult(
