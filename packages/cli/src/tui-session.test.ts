@@ -166,6 +166,8 @@ const sampleSnapshot: BoardSnapshot = {
       role: 'developer',
       assignee_kind: 'role',
       checkpoint: 'In progress',
+      blockers: [],
+      prerequisites: [],
     },
   ],
 }
@@ -562,6 +564,8 @@ describe('runInteractiveTuiSession', () => {
           status: 'Ready',
           role: 'developer',
           assignee_kind: 'role',
+          blockers: [],
+          prerequisites: [],
         },
         {
           id: humanTaskUuid,
@@ -571,6 +575,8 @@ describe('runInteractiveTuiSession', () => {
           role: null,
           assignee_kind: 'human',
           assignee_handle: 'victor',
+          blockers: [],
+          prerequisites: [],
         },
       ],
     }
@@ -1841,6 +1847,8 @@ describe('runInteractiveTuiSession', () => {
           description: Array.from({ length: 20 }, (_, i) => `- Detail item ${String(i + 1)}`).join(
             '\n',
           ),
+          blockers: [],
+          prerequisites: [],
         },
       ],
     }
@@ -2351,6 +2359,8 @@ describe('runInteractiveTuiSession', () => {
               status: 'Ready',
               role: 'developer',
               assignee_kind: 'role',
+              blockers: [],
+              prerequisites: [],
             },
             {
               id: 't-2',
@@ -2359,6 +2369,8 @@ describe('runInteractiveTuiSession', () => {
               status: 'Ready',
               role: 'developer',
               assignee_kind: 'role',
+              blockers: [],
+              prerequisites: [],
             },
           ],
         },

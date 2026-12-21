@@ -53,6 +53,8 @@ export const BoardTaskSummarySchema = z.object({
   due_date: z.string().nullable().optional(),
   checkpoint: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
+  blockers: z.array(z.string()).default([]),
+  prerequisites: z.array(z.string()).default([]),
 })
 
 export type BoardTaskSummary = z.infer<typeof BoardTaskSummarySchema>
@@ -139,6 +141,8 @@ export interface BoardListResult {
 
 export const TaskDetailResponseSchema = z.object({
   task: BoardTaskSummarySchema,
+  board: BoardSnapshotSchema.shape.board.optional(),
+  prerequisites: z.array(z.string()).optional(),
 })
 
 export type TaskDetailResponse = z.infer<typeof TaskDetailResponseSchema>

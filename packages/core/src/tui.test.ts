@@ -105,6 +105,8 @@ const sampleSnapshot: BoardSnapshot = {
       assignee_kind: 'role',
       checkpoint: 'Ready for dev',
       description: 'Full description explaining keyboard input, raw mode, and layout rules.',
+      blockers: [],
+      prerequisites: [],
     },
     {
       id: 't-2',
@@ -114,6 +116,8 @@ const sampleSnapshot: BoardSnapshot = {
       role: null,
       assignee_kind: 'human',
       assignee_handle: 'victor',
+      blockers: [],
+      prerequisites: [],
     },
   ],
 }
@@ -133,6 +137,8 @@ function makeLargeBoardSnapshot(): BoardSnapshot {
       ...(i === 19 ? { lease_run: 'run-12345678-abcd' } : {}),
       checkpoint: `Checkpoint excerpt for task ${String(i)} describing completed checks and remaining polish.`,
       description: `Detailed specification for task ${String(i)} covering layout breakpoints, scrolling, and terminal restoration.`,
+      blockers: [],
+      prerequisites: [],
     })
   }
   return {
@@ -351,6 +357,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
             role: 'developer',
             assignee_kind: 'role',
             leased: true,
+            blockers: [],
+            prerequisites: [],
           },
         ],
       },
@@ -1111,6 +1119,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           status: 'Very Long Active Stage Name',
           role: 'developer',
           assignee_kind: 'role',
+          blockers: [],
+          prerequisites: [],
         },
       ],
     }
@@ -1634,6 +1644,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           role: 'developer',
           checkpoint: 'Verified **CSI 2026** and `ScrollView`.',
           description: longDescription,
+          blockers: [],
+          prerequisites: [],
         },
         {
           id: 't-md-2',
@@ -1643,6 +1655,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           role: 'developer',
           checkpoint: 'Pending review',
           description: 'Short description.',
+          blockers: [],
+          prerequisites: [],
         },
       ],
     }

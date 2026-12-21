@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
-import { McpClient } from './mcp-client'
+import { McpClient, type BoardSnapshot } from './mcp-client'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
@@ -126,6 +126,7 @@ export interface RunnerSlot {
   worktreePath: string
   inPlace: boolean
   startedAt: number
+  dispatchedStatus?: string
   target?: WorkerTargetInfo
 }
 
@@ -178,6 +179,7 @@ export class AutonomousQueueRunner {
   private readonly deferredClaimableRolesByTaskId = new Map<string, Set<string>>()
   private readonly pausedRoles = new Map<string, RunnerPausedRole>()
   private readonly pendingCompletions = new Set<Promise<void>>()
+  private lastBoardStatuses: BoardSnapshot['board']['statuses'] = {}
   private runSignal?: AbortSignal
 
   constructor(options: QueueRunnerOptions) {
@@ -326,6 +328,8 @@ export class AutonomousQueueRunner {
       return 0
     }
 
+    this.lastBoardStatuses = snapshot.board.statuses
+
     let launchedCount = 0
     for (const task of snapshot.tasks) {
       if (this.runSignal?.aborted) {
@@ -339,6 +343,9 @@ export class AutonomousQueueRunner {
         continue
       }
       if (task.assignee_kind === 'human') {
+        continue
+      }
+      if (task.blockers.length > 0) {
         continue
       }
       const role = task.role ?? statusMeta.role ?? undefined
@@ -355,6 +362,7 @@ export class AutonomousQueueRunner {
           role,
           taskKey: task.key,
           taskTitle: task.title,
+          status: task.status,
           ...(task.checkpoint ? { checkpoint: task.checkpoint } : {}),
         })
         if (launched) {
@@ -390,12 +398,14 @@ export class AutonomousQueueRunner {
       typeof payload['task_key'] === 'string' ? payload['task_key'] : taskId.slice(0, 8)
     const taskTitle = typeof payload['title'] === 'string' ? payload['title'] : taskKey
     const checkpoint = typeof payload['checkpoint'] === 'string' ? payload['checkpoint'] : undefined
+    const status = typeof payload['status'] === 'string' ? payload['status'] : undefined
 
     return await this.dispatchClaimableTask({
       taskId,
       role,
       taskKey,
       taskTitle,
+      ...(status ? { status } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     })
   }
@@ -405,9 +415,10 @@ export class AutonomousQueueRunner {
     role: string
     taskKey: string
     taskTitle: string
+    status?: string
     checkpoint?: string | null
   }): Promise<boolean> {
-    const { taskId, role, taskKey, taskTitle, checkpoint } = candidate
+    const { taskId, role, taskKey, taskTitle, status, checkpoint } = candidate
     const roleConfig = this.options.roles[role]
     if (!roleConfig) {
       return false
@@ -455,6 +466,7 @@ export class AutonomousQueueRunner {
       worktreePath: this.options.repoRoot,
       inPlace: !roleConfig.worktree,
       startedAt: currentTime,
+      ...(status ? { dispatchedStatus: status } : {}),
     }
     this.activeSlots.set(taskId, slot)
 
@@ -578,6 +590,9 @@ export class AutonomousQueueRunner {
         return
       }
       let taskStatus: string | undefined
+      let taskAssigneeKind: string | null | undefined
+      let taskBlockers: string[] = []
+      let detailBoardStatuses: BoardSnapshot['board']['statuses'] | undefined
       let stillLeasedByUs = false
       let otherLeaseRun: string | null = null
 
@@ -589,6 +604,12 @@ export class AutonomousQueueRunner {
         )
         taskStatus = detail.task.status
         handoffTargetRole = detail.task.role ?? undefined
+        taskAssigneeKind = detail.task.assignee_kind
+        taskBlockers = detail.task.blockers
+        if (detail.board?.statuses) {
+          detailBoardStatuses = detail.board.statuses
+          this.lastBoardStatuses = detail.board.statuses
+        }
         stillLeasedByUs = detail.task.lease_run === slot.runId
         if (!stillLeasedByUs) {
           if (detail.task.lease_run && detail.task.lease_run !== slot.runId) {
@@ -640,9 +661,8 @@ export class AutonomousQueueRunner {
         return
       }
 
-      shouldDrainNext = true
-
       if (leasedByOther) {
+        shouldDrainNext = true
         this.notifyStatus('idle', {
           taskKey: slot.taskKey,
           role: slot.role,
@@ -658,6 +678,47 @@ export class AutonomousQueueRunner {
         )
         return
       }
+
+      const boardStatuses = detailBoardStatuses ?? this.lastBoardStatuses
+      const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
+      const effectiveRole = handoffTargetRole ?? statusMeta?.role ?? undefined
+      const isHumanAssigned = taskAssigneeKind === 'human'
+      const hasBlockers = taskBlockers.length > 0
+      const sameDispatchedStage =
+        slot.dispatchedStatus !== undefined && taskStatus === slot.dispatchedStatus
+      const stillInClaimableStage = statusMeta?.kind === 'claimable'
+      const remainedUnclaimed =
+        !isHumanAssigned &&
+        effectiveRole === slot.role &&
+        (sameDispatchedStage || stillInClaimableStage)
+
+      if (hasBlockers || remainedUnclaimed) {
+        this.notifyStatus('idle', {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: hasBlockers ? 'task_blocked' : 'exit_without_claim',
+        })
+        const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: slot.inPlace,
+        })
+        const worktreeNote = removal.removed
+          ? 'removed clean worktree'
+          : `preserved worktree (${removal.reason ?? 'preserved'})`
+        if (hasBlockers) {
+          this.log(
+            `Worker for ${slot.taskKey} exited without claiming (task blocked by prerequisites: ${taskBlockers.join(', ')}); ${worktreeNote}.`,
+          )
+        } else {
+          this.log(
+            `Worker for ${slot.taskKey} exited without claiming or handing off (still unclaimed in "${taskStatus ?? 'claimable'}" for "${slot.role}"); ${worktreeNote}.`,
+          )
+        }
+        return
+      }
+
+      shouldDrainNext = true
 
       this.notifyStatus('done', {
         taskKey: slot.taskKey,

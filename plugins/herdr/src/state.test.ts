@@ -104,6 +104,8 @@ function makeSnapshot(): BoardSnapshot {
         assignee_kind: 'role',
         assignee_handle: null,
         checkpoint: null,
+        blockers: [],
+        prerequisites: [],
       },
       {
         id: 't-140',
@@ -115,6 +117,8 @@ function makeSnapshot(): BoardSnapshot {
         assignee_kind: 'human',
         assignee_handle: 'victor',
         checkpoint: null,
+        blockers: [],
+        prerequisites: [],
       },
     ],
   }

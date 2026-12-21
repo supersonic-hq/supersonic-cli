@@ -623,4 +623,96 @@ describe('McpClient', () => {
     await expect(client.searchLinks('p-1', 'q', 'document')).rejects.toThrow(/cursor loop/i)
     await expect(client.listEvents('p-1')).rejects.toThrow(/cursor loop/i)
   })
+
+  it('preserves blockers and prerequisites in openBoard() and readTask()', async () => {
+    const boardMeta = {
+      id: 'b-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        'In review': { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = body.params?.['name']
+        if (name === 'list_tasks') {
+          return {
+            structuredContent: {
+              board: boardMeta,
+              project: { id: 'p-1', name: 'Supersonic' },
+              items: [
+                {
+                  id: 't-blocked',
+                  key: 'ENG-233',
+                  title: 'Blocked task',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                  blockers: ['ENG-232'],
+                  prerequisites: ['ENG-231', 'ENG-232'],
+                },
+                {
+                  id: 't-ready',
+                  key: 'ENG-234',
+                  title: 'Ready task without explicit blockers field',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                },
+              ],
+              next: null,
+              total: 2,
+            },
+          }
+        }
+        if (name === 'read_task') {
+          return {
+            structuredContent: {
+              board: boardMeta,
+              task: {
+                id: 't-blocked',
+                key: 'ENG-233',
+                title: 'Blocked task',
+                status: 'Ready',
+                role: 'developer',
+                assignee_kind: 'role',
+                leased: false,
+                lease_run: null,
+                blockers: ['ENG-232'],
+                prerequisites: ['ENG-231', 'ENG-232'],
+              },
+              prerequisites: ['ENG-231', 'ENG-232'],
+            },
+          }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const snapshot = await client.openBoard('p-1', 'b-1')
+    expect(snapshot.tasks).toHaveLength(2)
+    expect(snapshot.tasks[0]?.blockers).toEqual(['ENG-232'])
+    expect(snapshot.tasks[0]?.prerequisites).toEqual(['ENG-231', 'ENG-232'])
+    expect(snapshot.tasks[1]?.blockers).toEqual([])
+    expect(snapshot.tasks[1]?.prerequisites).toEqual([])
+
+    const detail = await client.readTask('p-1', 'b-1', 't-blocked')
+    expect(detail.task.blockers).toEqual(['ENG-232'])
+    expect(detail.task.prerequisites).toEqual(['ENG-231', 'ENG-232'])
+  })
 })
