@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { stripAnsi, visibleLength } from './tui'
+import { formatOsc8Hyperlink } from './terminal'
+import { stripAnsi, visibleLength, type CockpitLayoutHitMap } from './tui'
 import {
   CockpitViewComponent,
   StreamTerminal,
@@ -10,6 +11,7 @@ import {
   createSupersonicMarkdownTheme,
   normalizePiTuiKey,
   renderMarkdownLines,
+  type TuiMouseEvent,
 } from './tui-components'
 
 class FakeStreamInput extends PassThrough {
@@ -183,5 +185,137 @@ describe('pi-tui key normalization, StreamTerminal, and CockpitViewComponent', (
 
     tui.stop({ preserveScreen: true })
     expect(input.rawModeHistory).toEqual([true, false])
+  })
+
+  it('routes SGR wheel and click through TuiAltScreen while preserving drag-to-select and OSC-8 openUrl clicks', async () => {
+    const input = new FakeStreamInput()
+    const output = new FakeStreamOutput(60, 12)
+    const terminal = new StreamTerminal(input, output)
+    const openedUrls: string[] = []
+    const copiedTexts: string[] = []
+    const receivedMouse: Array<{ event: TuiMouseEvent; hitMap: CockpitLayoutHitMap | null }> = []
+
+    const tui = new TuiAltScreen(terminal, false, undefined, {
+      mouse: true,
+      wheelScrollLines: 'auto',
+      openUrl: (url) => {
+        openedUrls.push(url)
+      },
+      copySelection: async (text) => {
+        copiedTexts.push(text)
+        return true
+      },
+    })
+
+    const linkUrl = 'https://gosupersonic.sh/projects/p-1/tasks/t-1'
+    const hitMap: CockpitLayoutHitMap = {
+      width: 60,
+      height: 12,
+      viewTabs: [{ view: 'docs', rect: { x: 0, y: 0, width: 10, height: 1 } }],
+      stageTabs: [],
+      panes: [{ kind: 'board_list', rect: { x: 0, y: 1, width: 60, height: 10 } }],
+    }
+
+    let state = { tick: 0 }
+    const view = new CockpitViewComponent({
+      getState: () => state,
+      getHeight: () => terminal.rows,
+      renderFrame: (_width, height) => ({
+        lines: Array.from({ length: height }, (_, row) => {
+          if (row === 0) {
+            return '1 Board · 2 Docs'
+          }
+          if (row === 2) {
+            return `Link: ${formatOsc8Hyperlink(linkUrl, 'ENG-1')}`
+          }
+          return `Selectable row ${String(row)} text`
+        }),
+        hitMap,
+      }),
+      onKey: () => {},
+      onMouse: (event, map) => {
+        receivedMouse.push({ event, hitMap: map })
+        state = { tick: state.tick + 1 }
+        return { handled: true, capture: true }
+      },
+    })
+
+    tui.setLayoutRoot(view)
+    tui.setFocus(view)
+    tui.start()
+    tui.renderNow(true)
+
+    // Direct handleMouse guard: press/drag/release/move return undefined and capture is stripped
+    expect(
+      view.handleMouse({
+        type: 'press',
+        button: 'left',
+        x: 1,
+        y: 1,
+        screenX: 1,
+        screenY: 1,
+        width: 60,
+        height: 12,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      }),
+    ).toBeUndefined()
+    const directWheel = view.handleMouse({
+      type: 'wheel',
+      button: 'none',
+      x: 2,
+      y: 3,
+      screenX: 2,
+      screenY: 3,
+      width: 60,
+      height: 12,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      wheelDelta: 1,
+    })
+    expect(directWheel).toEqual({ handled: true })
+    expect(directWheel?.capture).toBeUndefined()
+    receivedMouse.length = 0
+
+    // 1. SGR wheel down (button 65) at col=5, row=4 (1-based -> 0-based x=4, y=3)
+    input.write('\u001b[<65;5;4M')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(
+      receivedMouse.some((m) => m.event.type === 'wheel' && (m.event.wheelDelta ?? 0) > 0),
+    ).toBe(true)
+    expect(receivedMouse[0]?.hitMap).toBe(hitMap)
+
+    // 2. SGR left click on row 1 col 3 (0-based x=2, y=0) -> fires click event
+    receivedMouse.length = 0
+    input.write('\u001b[<0;3;1M')
+    input.write('\u001b[<0;3;1m')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(receivedMouse).toHaveLength(1)
+    expect(receivedMouse[0]?.event.type).toBe('click')
+    expect(receivedMouse[0]?.event.button).toBe('left')
+    expect(receivedMouse[0]?.event.x).toBe(2)
+    expect(receivedMouse[0]?.event.y).toBe(0)
+
+    // 3. SGR drag-to-select across row 4 (1-based row=4, cols 1..10) -> copies selection, does NOT fire click
+    receivedMouse.length = 0
+    input.write('\u001b[<0;1;4M')
+    input.write('\u001b[<32;10;4M')
+    input.write('\u001b[<0;10;4m')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(receivedMouse).toHaveLength(0)
+    expect(copiedTexts.length).toBeGreaterThan(0)
+    expect(copiedTexts[0]).toContain('Selectable')
+
+    // 4. SGR click on OSC-8 hyperlink at row 3 col 8 (0-based x=7, y=2 -> inside "ENG-1") -> triggers openUrl
+    receivedMouse.length = 0
+    input.write('\u001b[<0;8;3M')
+    input.write('\u001b[<0;8;3m')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(openedUrls).toEqual([linkUrl])
+    expect(receivedMouse).toHaveLength(0)
+
+    tui.stop({ preserveScreen: true })
   })
 })
