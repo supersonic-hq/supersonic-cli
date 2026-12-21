@@ -25,6 +25,27 @@ local osc = require("supersonic.osc")
 ---@field toggle_runner? string | false
 ---@field open_human_gates? string | false
 ---@field jump_blocked? string | false
+---@field status? string | false
+
+---@class SupersonicStatusOpts
+---@field server? string
+---@field cwd? string
+---@field timeout? number
+
+---@class SupersonicStatusReport
+---@field ok boolean
+---@field server? string
+---@field bin string
+---@field cwd? string
+---@field code? integer
+---@field authenticated boolean
+---@field project_configured boolean
+---@field auth? string
+---@field project? string
+---@field workspace_summary? string
+---@field hint? string
+---@field error? string
+---@field summary string
 
 ---@class SupersonicHostConfig
 ---@field supersonic_bin? string
@@ -169,6 +190,7 @@ M.DEFAULT_KEYBINDINGS = {
   toggle_runner = "ctrl+alt+r",
   open_human_gates = "ctrl+alt+h",
   jump_blocked = "ctrl+alt+b",
+  status = "ctrl+alt+i",
 }
 
 ---@type SupersonicConfig
@@ -617,6 +639,295 @@ function M.run_cli(cli_args, opts, remote_ctx)
     argv[#argv + 1] = arg
   end
   return host.exec(argv, opts)
+end
+
+---@param text? string
+---@return string
+local function sanitize_diagnostic_text(text)
+  if type(text) ~= "string" or text == "" then
+    return ""
+  end
+  local cleaned = text:gsub("\27%[[0-9;]*[A-Za-z]", "")
+  cleaned = cleaned:gsub("[Bb]earer%s+[%w%._%-]+", "Bearer [redacted]")
+  cleaned = cleaned:gsub("([sS][uU][pP]_[A-Za-z0-9_%-]+)", function(tok)
+    if #tok >= 16 then
+      return "[redacted]"
+    end
+    return tok
+  end)
+  cleaned = cleaned:gsub("([sS][sS]_[A-Za-z0-9_%-]+)", function(tok)
+    if #tok >= 16 then
+      return "[redacted]"
+    end
+    return tok
+  end)
+  cleaned = cleaned:gsub("([sS][kK]_[A-Za-z0-9_%-]+)", function(tok)
+    if #tok >= 16 then
+      return "[redacted]"
+    end
+    return tok
+  end)
+  cleaned = cleaned:gsub("([Aa]ccess_[Tt]oken[\"']?%s*[:=]%s*[\"']?)([^%s\"',}]+)", "%1[redacted]")
+  cleaned = cleaned:gsub("([Aa]pi_[Kk]ey[\"']?%s*[:=]%s*[\"']?)([^%s\"',}]+)", "%1[redacted]")
+  return cleaned
+end
+
+---@param value string
+---@return string
+local function trim_text(value)
+  return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+---@param text? string
+---@return string?
+local function first_non_empty_line(text)
+  local sanitized = sanitize_diagnostic_text(text)
+  for line in sanitized:gmatch("[^\r\n]+") do
+    local trimmed = trim_text(line)
+    if trimmed ~= "" then
+      return trimmed
+    end
+  end
+  return nil
+end
+
+---@param text? string
+---@param code? integer
+---@return boolean
+local function is_missing_binary_error(text, code)
+  if code == 127 then
+    return true
+  end
+  if type(text) ~= "string" then
+    return false
+  end
+  local lowered = text:lower()
+  return lowered:find("enoent", 1, true) ~= nil
+    or lowered:find("no such file", 1, true) ~= nil
+    or lowered:find("not found", 1, true) ~= nil
+    or lowered:find("cannot find", 1, true) ~= nil
+end
+
+---@param server? string
+---@return string
+local function build_missing_bin_hint(server)
+  if server then
+    return string.format(
+      "Install @supersonic-hq/cli on host %q or set hosts[%q].supersonic_bin / host_bins.",
+      server,
+      server
+    )
+  end
+  return "Install @supersonic-hq/cli (npm i -g @supersonic-hq/cli) or set supersonic_bin."
+end
+
+---@param stdout? string
+---@return string? auth_line, string? project_line, boolean authenticated, boolean project_configured
+local function parse_status_output(stdout)
+  local sanitized = sanitize_diagnostic_text(stdout)
+  local auth_line = nil
+  local project_line = nil
+
+  for line in sanitized:gmatch("[^\r\n]+") do
+    local trimmed = trim_text(line)
+    local auth_val = trimmed:match("^Auth:%s*(.+)$")
+    if auth_val and not auth_line then
+      auth_line = auth_val
+    end
+    local project_val = trimmed:match("^Project:%s*(.+)$")
+    if project_val and not project_line then
+      project_line = project_val
+    end
+  end
+
+  local authenticated = false
+  if auth_line then
+    local lowered = auth_line:lower()
+    authenticated = lowered:find("signed in", 1, true) ~= nil
+      and lowered:find("not signed in", 1, true) == nil
+  end
+
+  local project_configured = false
+  if project_line then
+    local lowered = project_line:lower()
+    project_configured = lowered:find("no .supersonic.json", 1, true) == nil
+  end
+
+  return auth_line, project_line, authenticated, project_configured
+end
+
+--- Run `<supersonic_bin> status` via `rex.exec` (never `os.execute`/`io.popen`),
+--- parse auth/project/binary health, and log concise actionable diagnostics via `rex.log`.
+---@param opts? SupersonicStatusOpts
+---@param action_ctx? rex.Ctx
+---@return SupersonicStatusReport
+function M.check_status(opts, action_ctx)
+  local host = assert(state.host, "supersonic.setup must be called before check_status")
+  local remote_ctx = M.get_remote_context({
+    server = (opts and non_empty(opts.server)) or (action_ctx and action_ctx.server) or nil,
+    session_id = action_ctx and action_ctx.session_id or nil,
+    block_id = action_ctx and action_ctx.block_id or nil,
+    cwd = opts and non_empty(opts.cwd) or nil,
+  })
+  local bin = M.resolve_supersonic_bin(remote_ctx)
+  local cwd = remote_ctx.cwd or (state.config.repo_root ~= "." and state.config.repo_root or nil)
+  local target_label = remote_ctx.server and ("host " .. remote_ctx.server) or "local"
+
+  if not host.exec then
+    local err_msg = "rex.exec is unavailable in this Rex context."
+    local summary = string.format("Supersonic status (%s, %s): %s", target_label, bin, err_msg)
+    log_msg("error", summary)
+    return {
+      ok = false,
+      server = remote_ctx.server,
+      bin = bin,
+      cwd = cwd,
+      authenticated = false,
+      project_configured = false,
+      error = err_msg,
+      summary = summary,
+    }
+  end
+
+  ---@type rex.ExecOpts
+  local exec_opts = {
+    cwd = cwd,
+    timeout = (opts and opts.timeout) or 10,
+  }
+  local result, exec_err = host.exec({ bin, "status" }, exec_opts)
+
+  if not result then
+    local safe_err = first_non_empty_line(exec_err) or "failed to execute supersonic status"
+    local hint = is_missing_binary_error(safe_err, nil)
+        and build_missing_bin_hint(remote_ctx.server)
+      or nil
+    local summary = string.format(
+      "Supersonic status (%s, %s): failed (%s)%s",
+      target_label,
+      bin,
+      safe_err,
+      hint and (" — " .. hint) or ""
+    )
+    log_msg("error", summary)
+    return {
+      ok = false,
+      server = remote_ctx.server,
+      bin = bin,
+      cwd = cwd,
+      authenticated = false,
+      project_configured = false,
+      error = safe_err,
+      hint = hint,
+      summary = summary,
+    }
+  end
+
+  if result.timed_out then
+    local err_msg = "timed out running supersonic status"
+    local summary = string.format("Supersonic status (%s, %s): %s.", target_label, bin, err_msg)
+    log_msg("error", summary)
+    return {
+      ok = false,
+      server = remote_ctx.server,
+      bin = bin,
+      cwd = cwd,
+      code = result.code,
+      authenticated = false,
+      project_configured = false,
+      error = err_msg,
+      summary = summary,
+    }
+  end
+
+  if not result.ok then
+    local detail = first_non_empty_line(result.stderr)
+      or first_non_empty_line(result.stdout)
+      or ("exit code " .. tostring(result.code))
+    local hint = is_missing_binary_error(detail, result.code)
+        and build_missing_bin_hint(remote_ctx.server)
+      or nil
+    local summary = string.format(
+      "Supersonic status (%s, %s): exit %s (%s)%s",
+      target_label,
+      bin,
+      tostring(result.code),
+      detail,
+      hint and (" — " .. hint) or ""
+    )
+    log_msg("error", summary)
+    return {
+      ok = false,
+      server = remote_ctx.server,
+      bin = bin,
+      cwd = cwd,
+      code = result.code,
+      authenticated = false,
+      project_configured = false,
+      error = detail,
+      hint = hint,
+      summary = summary,
+    }
+  end
+
+  local auth_line, project_line, authenticated, project_configured =
+    parse_status_output(result.stdout)
+  local workspace_summary = non_empty(M.get_status_summary())
+
+  local hints = {}
+  if not authenticated then
+    if remote_ctx.server then
+      hints[#hints + 1] = string.format(
+        'Run "supersonic login --device" on host %q (SSH/remote rex-server).',
+        remote_ctx.server
+      )
+    else
+      hints[#hints + 1] = 'Run "supersonic login" (or "supersonic login --device" over SSH).'
+    end
+  end
+  if not project_configured then
+    hints[#hints + 1] =
+      "Add .supersonic.json at your repository root (or set repo_root in ~/.config/rex/init.lua)."
+  end
+  local hint = #hints > 0 and table.concat(hints, " ") or nil
+
+  local parts = {
+    string.format("Supersonic status (%s, %s)", target_label, bin),
+  }
+  if auth_line then
+    parts[#parts + 1] = "Auth: " .. auth_line
+  else
+    parts[#parts + 1] = "Auth: unknown"
+  end
+  if project_line then
+    parts[#parts + 1] = "Project: " .. project_line
+  else
+    parts[#parts + 1] = "Project: unknown"
+  end
+  if workspace_summary then
+    parts[#parts + 1] = "Workspace: " .. workspace_summary
+  end
+  if hint then
+    parts[#parts + 1] = "Hint: " .. hint
+  end
+
+  local summary = table.concat(parts, " | ")
+  local level = (authenticated and project_configured) and "info" or "warn"
+  log_msg(level, summary)
+
+  return {
+    ok = true,
+    server = remote_ctx.server,
+    bin = bin,
+    cwd = cwd,
+    code = result.code,
+    authenticated = authenticated,
+    project_configured = project_configured,
+    auth = auth_line,
+    project = project_line,
+    workspace_summary = workspace_summary,
+    hint = hint,
+    summary = summary,
+  }
 end
 
 --- Invoke a Rex action by name via `rex.invoke`.
@@ -1222,6 +1533,7 @@ local function merge_config(raw_opts)
       toggle_runner = M.DEFAULT_KEYBINDINGS.toggle_runner,
       open_human_gates = M.DEFAULT_KEYBINDINGS.open_human_gates,
       jump_blocked = M.DEFAULT_KEYBINDINGS.jump_blocked,
+      status = M.DEFAULT_KEYBINDINGS.status,
     },
   }
 
@@ -1547,6 +1859,25 @@ function M.setup(opts, api)
     end,
   })
 
+  -- 7. Check local or remote `supersonic status` diagnostics via `rex.exec` + `rex.log`
+  host.action({
+    name = "supersonic_status",
+    title = "Supersonic: Check Status",
+    description = "Run supersonic status via rex.exec and log auth, project, and binary diagnostics",
+    category = "Supersonic",
+    keywords = "supersonic status auth diagnostics health doctor",
+    args = {
+      server = "string?",
+      cwd = "string?",
+    },
+    run = function(ctx, args)
+      return M.check_status({
+        server = args and non_empty(args.server) or nil,
+        cwd = args and non_empty(args.cwd) or nil,
+      }, ctx)
+    end,
+  })
+
   -- Declare optional Rex key mode when configured
   if non_empty(state.config.mode) and host.mode then
     host.mode(state.config.mode, {
@@ -1574,6 +1905,9 @@ function M.setup(opts, api)
     end
     if type(kb.jump_blocked) == "string" then
       host.bind(qualify_key(kb.jump_blocked), "supersonic_jump_blocked")
+    end
+    if type(kb.status) == "string" then
+      host.bind(qualify_key(kb.status), "supersonic_status")
     end
   end
 

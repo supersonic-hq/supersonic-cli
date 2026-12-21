@@ -66,7 +66,7 @@ Usage:
 
 Commands:
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
-  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force])
+  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
   tui      Open the live Supersonic task cockpit (--once, --open-human-gates)
   runner   Run the opt-in autonomous queue runner (--once)
@@ -762,7 +762,7 @@ async function runSetupCommand(
 
   const positional: string[] = []
   for (const arg of args) {
-    if (arg === '--dry-run' || arg === '--force') {
+    if (arg === '--dry-run' || arg === '--force' || arg === '--write-init') {
       continue
     }
     if (arg.startsWith('-')) {
@@ -787,10 +787,20 @@ async function runSetupCommand(
     }
   }
 
+  const writeInit = hasFlag(args, '--write-init')
+  if (writeInit && target !== 'rex') {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Option --write-init is only supported for the "rex" target.\n${SETUP_HELP_TEXT}`,
+    }
+  }
+
   return await runSetup({
     target,
     dryRun: hasFlag(args, '--dry-run'),
     force: hasFlag(args, '--force'),
+    writeInit,
     env: opts.env,
     platform: opts.platform,
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
