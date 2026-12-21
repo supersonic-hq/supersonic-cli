@@ -57,16 +57,44 @@ export interface HostNativeSpawnerOptions {
 
 export interface FocusWorkerResult {
   focused: boolean
-  action: 'focused' | 'tail_log' | 'failed'
+  action: 'focused' | 'read_output' | 'tail_log' | 'failed'
   message: string
   logPath?: string
 }
 
 export interface FocusWorkerOptions {
   env?: NodeJS.ProcessEnv
-  herdrAppBin?: string
   rexBin?: string
   executor?: HostCommandExecutor
+}
+
+export interface ReadWorkerOutputOptions {
+  maxLines?: number
+  env?: NodeJS.ProcessEnv
+  hcBin?: string
+  rexBin?: string
+  executor?: HostCommandExecutor
+}
+
+export interface ReadWorkerOutputResult {
+  lines: string[]
+  source: 'herdr' | 'rex' | 'log'
+  error?: string
+}
+
+export type ProcessKillFn = (pid: number, signal?: NodeJS.Signals | number) => void
+
+export interface StopWorkerOptions {
+  env?: NodeJS.ProcessEnv
+  hcBin?: string
+  rexBin?: string
+  executor?: HostCommandExecutor
+  killProcess?: ProcessKillFn
+}
+
+export interface StopWorkerResult {
+  stopped: boolean
+  message: string
 }
 
 export async function defaultHostCommandExecutor(
@@ -108,6 +136,30 @@ export function buildStandaloneLogPath(repoRoot: string, taskKey: string, runId:
   const safeKey = sanitizeTaskKey(taskKey || 'task')
   const shortRun = runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'run'
   return join(repoRoot, '.supersonic', 'runs', `${safeKey}-${shortRun}.log`)
+}
+
+/**
+ * Builds a valid unique Herdr terminal name matching `hc run --name`
+ * (`1-32` characters from `[a-z0-9-_]`), derived from task key + short run ID prefix.
+ */
+export function buildHerdrWorkerName(taskKey: string, runId: string): string {
+  const cleanKey = taskKey
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  const shortRun = runId
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 4)
+
+  const baseKey = cleanKey || 'worker'
+  if (!shortRun) {
+    return baseKey.slice(0, 32)
+  }
+
+  const maxKeyLen = Math.max(1, 32 - shortRun.length - 1)
+  const trimmedKey = baseKey.slice(0, maxKeyLen).replace(/-+$/g, '') || 'w'
+  return `${trimmedKey}-${shortRun}`
 }
 
 export function buildEnvWrappedArgv(
@@ -216,6 +268,7 @@ function spawnStandaloneWithLog(
     host: 'standalone',
     target: logPath,
     logPath,
+    ...(child.pid !== undefined ? { pid: child.pid } : {}),
   }
   options.onSpawned?.({
     spec,
@@ -270,6 +323,7 @@ async function spawnInHerdr(
   const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
   const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
   const role = spec.env['SUPERSONIC_ROLE'] ?? ''
+  const workerName = buildHerdrWorkerName(taskKey || taskId || 'worker', runId)
 
   const args: string[] = [
     'run',
@@ -277,6 +331,8 @@ async function spawnInHerdr(
     '--json',
     '--keep',
     '--outlive-parent',
+    '--name',
+    workerName,
     '--cwd',
     spec.cwd,
     '--label',
@@ -500,30 +556,10 @@ export async function focusWorkerTarget(
   }
 
   if (target.host === 'herdr') {
-    const herdrAppBin = options.herdrAppBin?.trim() || env['HERDR_APP_BIN']?.trim() || 'herdr-app'
-    try {
-      await executor(herdrAppBin, ['do', 'agent.focus', '--terminal', target.target], env)
-      return {
-        focused: true,
-        action: 'focused',
-        message: `Focused Herdr agent pane ${target.target}.`,
-      }
-    } catch {
-      try {
-        await executor(herdrAppBin, ['do', 'pane.focus', '--terminal', target.target], env)
-        return {
-          focused: true,
-          action: 'focused',
-          message: `Focused Herdr pane ${target.target}.`,
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        return {
-          focused: false,
-          action: 'failed',
-          message: `Failed to focus Herdr pane ${target.target}: ${msg}`,
-        }
-      }
+    return {
+      focused: false,
+      action: 'read_output',
+      message: `Viewing live output: hc:${target.target}`,
     }
   }
 
@@ -566,5 +602,142 @@ export function readWorkerLogTail(logPath: string, maxLines = 120): string[] {
     return lines.slice(lines.length - maxLines)
   } catch {
     return []
+  }
+}
+
+function splitOutputLines(raw: string, maxLines: number): string[] {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  if (lines.length <= maxLines) {
+    return lines
+  }
+  return lines.slice(lines.length - maxLines)
+}
+
+export async function readWorkerOutput(
+  target: WorkerTargetInfo,
+  options: ReadWorkerOutputOptions = {},
+): Promise<ReadWorkerOutputResult> {
+  const maxLines = Math.max(1, options.maxLines ?? 200)
+  const env = options.env ?? process.env
+  const executor = options.executor ?? defaultHostCommandExecutor
+
+  if (target.host === 'herdr') {
+    const hcBin = options.hcBin?.trim() || env['HC_BIN']?.trim() || 'hc'
+    try {
+      const { stdout } = await executor(
+        hcBin,
+        ['read', '--lines', String(maxLines), target.target],
+        env,
+      )
+      return {
+        lines: splitOutputLines(stdout, maxLines),
+        source: 'herdr',
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        lines: [],
+        source: 'herdr',
+        error: msg,
+      }
+    }
+  }
+
+  if (target.host === 'rex') {
+    if (target.logPath) {
+      return {
+        lines: readWorkerLogTail(target.logPath, maxLines),
+        source: 'rex',
+      }
+    }
+    return {
+      lines: [],
+      source: 'rex',
+    }
+  }
+
+  const logPath = target.logPath ?? target.target
+  return {
+    lines: readWorkerLogTail(logPath, maxLines),
+    source: 'log',
+  }
+}
+
+export async function stopWorkerTarget(
+  target: WorkerTargetInfo,
+  options: StopWorkerOptions = {},
+): Promise<StopWorkerResult> {
+  const env = options.env ?? process.env
+  const executor = options.executor ?? defaultHostCommandExecutor
+
+  if (target.host === 'herdr') {
+    const hcBin = options.hcBin?.trim() || env['HC_BIN']?.trim() || 'hc'
+    try {
+      await executor(hcBin, ['kill', target.target], env)
+      return {
+        stopped: true,
+        message: `Stopped Herdr worker ${target.target}.`,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        stopped: false,
+        message: `Failed to stop Herdr worker ${target.target}: ${msg}`,
+      }
+    }
+  }
+
+  if (target.host === 'rex') {
+    const rexBin = options.rexBin?.trim() || 'rex'
+    const payload: Record<string, unknown> = {
+      block_id: target.target,
+      ...(target.sessionId ? { session_id: target.sessionId } : {}),
+    }
+    try {
+      await executor(rexBin, ['api', 'call', 'block.close', JSON.stringify(payload)], env)
+      return {
+        stopped: true,
+        message: `Stopped Rex worker ${target.target}.`,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        stopped: false,
+        message: `Failed to stop Rex worker ${target.target}: ${msg}`,
+      }
+    }
+  }
+
+  // Standalone host
+  const pid = target.pid
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) {
+    return {
+      stopped: false,
+      message: 'Cannot stop standalone worker: process PID is unavailable.',
+    }
+  }
+  const killFn: ProcessKillFn = options.killProcess ?? process.kill.bind(process)
+  try {
+    killFn(pid, 'SIGTERM')
+    return {
+      stopped: true,
+      message: `Sent SIGTERM to standalone worker (PID ${String(pid)}).`,
+    }
+  } catch (err) {
+    const code = isRecord(err) && typeof err['code'] === 'string' ? err['code'] : undefined
+    if (code === 'ESRCH') {
+      return {
+        stopped: true,
+        message: `Standalone worker (PID ${String(pid)}) already exited.`,
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      stopped: false,
+      message: `Failed to stop standalone worker (PID ${String(pid)}): ${msg}`,
+    }
   }
 }

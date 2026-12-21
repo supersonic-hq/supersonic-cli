@@ -1502,10 +1502,15 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const withLog = {
       ...state,
       activeWorkerLog: {
+        taskId: 't-120',
         taskKey: 'ENG-120',
+        host: 'standalone' as const,
+        target: '/repo/.supersonic/runs/eng-120-run87654321.log',
         logPath: '/repo/.supersonic/runs/eng-120-run87654321.log',
         lines: ['[09:14:03] Starting codex worker...', '[09:14:05] Running bun test...'],
         scroll: 0,
+        followBottom: true,
+        live: true,
       },
     }
     const logRendered = renderCockpit(withLog, {
@@ -1515,8 +1520,76 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       interactive: true,
     })
     assertFitsViewport(logRendered, 140, 40)
-    expect(stripAnsi(logRendered)).toContain('Log · ENG-120')
+    expect(stripAnsi(logRendered)).toContain('Worker Output · ENG-120')
+    expect(stripAnsi(logRendered)).toContain('LIVE')
     expect(stripAnsi(logRendered)).toContain('Running bun test...')
+
+    // Phone/narrow layout (< 80 cols) takes over main viewport with Esc back hint
+    const narrowLogRendered = renderCockpit(withLog, {
+      width: 60,
+      height: 20,
+      color: 'none',
+      interactive: true,
+    })
+    assertFitsViewport(narrowLogRendered, 60, 20)
+    const narrowPlain = stripAnsi(narrowLogRendered)
+    expect(narrowPlain).toContain('Worker Output · ENG-120')
+    expect(narrowPlain).toContain('Running bun test...')
+    expect(narrowPlain).toContain('Esc back')
+
+    // Smart bottom-follow: scrolling up pauses auto-follow; G resumes bottom-follow
+    const withManyLines = {
+      ...withLog,
+      activeWorkerLog: {
+        ...withLog.activeWorkerLog,
+        lines: Array.from({ length: 40 }, (_, i) => `output line ${String(i + 1)}`),
+      },
+    }
+    const logScrolledUp = handleCockpitKey(withManyLines, '[', { pageSize: 10 }).state
+    expect(logScrolledUp.activeWorkerLog?.scroll).toBeGreaterThan(0)
+    expect(logScrolledUp.activeWorkerLog?.followBottom).toBe(false)
+    const pausedRendered = renderCockpit(logScrolledUp, {
+      width: 140,
+      height: 40,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(pausedRendered, 140, 40)
+    expect(stripAnsi(pausedRendered)).toContain('paused')
+
+    const resumedBottom = handleCockpitKey(logScrolledUp, 'G').state
+    expect(resumedBottom.activeWorkerLog?.scroll).toBe(0)
+    expect(resumedBottom.activeWorkerLog?.followBottom).toBe(true)
+
+    // Interactive attach (`a`): Herdr emits attach_worker; standalone shows non-error toast
+    const attachHerdr = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'a')
+    expect(attachHerdr.action.type).toBe('attach_worker')
+    if (attachHerdr.action.type === 'attach_worker') {
+      expect(attachHerdr.action.worker.host).toBe('herdr')
+      expect(attachHerdr.action.worker.target).toBe('vps/t7')
+    }
+    const attachStandalone = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, 'a')
+    expect(attachStandalone.action.type).toBe('none')
+    expect(attachStandalone.state.statusMessage).toBe(
+      'Live output is shown inline (press Enter); press K to stop.',
+    )
+
+    // Confirmed stop (`K`): prompts y/N, cancels on n/Esc, emits stop_worker on y
+    const promptStop = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'K')
+    expect(promptStop.action.type).toBe('none')
+    expect(promptStop.state.confirmStopWorker?.taskKey).toBe('ENG-119')
+    expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119 (herdr:vps/t7)? [y/N]')
+
+    const cancelledStop = handleCockpitKey(promptStop.state, 'n')
+    expect(cancelledStop.action.type).toBe('none')
+    expect(cancelledStop.state.confirmStopWorker).toBeNull()
+
+    const confirmedStop = handleCockpitKey(promptStop.state, 'y')
+    expect(confirmedStop.action.type).toBe('stop_worker')
+    expect(confirmedStop.state.confirmStopWorker).toBeNull()
+    if (confirmedStop.action.type === 'stop_worker') {
+      expect(confirmedStop.action.worker.taskKey).toBe('ENG-119')
+    }
 
     const afterEsc = handleCockpitKey(withLog, '\u001b').state
     expect(afterEsc.activeWorkerLog).toBeNull()
@@ -2155,5 +2228,114 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(resumeTap.handled).toBe(true)
     expect(resumeTap.action).toEqual({ type: 'resume_role', role: 'developer' })
+  })
+
+  it('mouse wheel on workers_log pauses and resumes followBottom in both wide and narrow (< 80) viewports', () => {
+    const baseWorkers = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+    const workerLogState = {
+      ...baseWorkers,
+      activeWorkerLog: {
+        taskId: 't-herdr',
+        taskKey: 'ENG-228',
+        host: 'herdr' as const,
+        target: 'mac-mini/t7',
+        logPath: 'mac-mini/t7',
+        lines: Array.from({ length: 40 }, (_, i) => `output line ${String(i + 1)}`),
+        scroll: 0,
+        followBottom: true,
+        live: true,
+        loading: false,
+        error: null,
+      },
+    }
+
+    // 1. Wide desktop viewport (>= 110 cols)
+    const wideFrame = renderCockpitFrame(workerLogState, { width: 120, height: 20, color: 'none' })
+    const wideLogPane = wideFrame.hitMap.panes.find((p) => p.kind === 'workers_log')
+    expect(wideLogPane).toBeDefined()
+    expect(wideLogPane!.maxScrollOffset).toBeGreaterThan(0)
+
+    const wideWheelUp = handleCockpitMouse(
+      workerLogState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        wheelDelta: -3,
+        x: wideLogPane!.rect.x + 2,
+        y: wideLogPane!.rect.y + 2,
+        width: 120,
+        height: 20,
+      }),
+      wideFrame.hitMap,
+    )
+    expect(wideWheelUp.handled).toBe(true)
+    expect(wideWheelUp.state.activeWorkerLog?.scroll).toBeGreaterThan(0)
+    expect(wideWheelUp.state.activeWorkerLog?.followBottom).toBe(false)
+
+    const wideWheelDown = handleCockpitMouse(
+      wideWheelUp.state,
+      makeTestMouseEvent({
+        type: 'wheel',
+        wheelDelta: 3,
+        x: wideLogPane!.rect.x + 2,
+        y: wideLogPane!.rect.y + 2,
+        width: 120,
+        height: 20,
+      }),
+      wideFrame.hitMap,
+    )
+    expect(wideWheelDown.handled).toBe(true)
+    expect(wideWheelDown.state.activeWorkerLog?.scroll).toBe(0)
+    expect(wideWheelDown.state.activeWorkerLog?.followBottom).toBe(true)
+
+    // 2. Narrow / phone viewport (< 80 cols) full-viewport takeover registers workers_log hit target
+    const narrowFrame = renderCockpitFrame(workerLogState, { width: 60, height: 18, color: 'none' })
+    const narrowLogPane = narrowFrame.hitMap.panes.find((p) => p.kind === 'workers_log')
+    expect(narrowLogPane).toBeDefined()
+    expect(narrowLogPane!.rect.width).toBe(60)
+    expect(narrowLogPane!.maxScrollOffset).toBeGreaterThan(0)
+
+    const narrowWheelUp = handleCockpitMouse(
+      workerLogState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        wheelDelta: -3,
+        x: narrowLogPane!.rect.x + 2,
+        y: narrowLogPane!.rect.y + 2,
+        width: 60,
+        height: 18,
+      }),
+      narrowFrame.hitMap,
+    )
+    expect(narrowWheelUp.handled).toBe(true)
+    expect(narrowWheelUp.state.activeWorkerLog?.scroll).toBeGreaterThan(0)
+    expect(narrowWheelUp.state.activeWorkerLog?.followBottom).toBe(false)
+
+    const narrowPausedFrame = renderCockpitFrame(narrowWheelUp.state, {
+      width: 60,
+      height: 18,
+      color: 'none',
+    })
+    expect(narrowPausedFrame.lines.join('\n')).toContain('paused · G ↓')
+
+    const narrowWheelDown = handleCockpitMouse(
+      narrowWheelUp.state,
+      makeTestMouseEvent({
+        type: 'wheel',
+        wheelDelta: 3,
+        x: narrowLogPane!.rect.x + 2,
+        y: narrowLogPane!.rect.y + 2,
+        width: 60,
+        height: 18,
+      }),
+      narrowFrame.hitMap,
+    )
+    expect(narrowWheelDown.handled).toBe(true)
+    expect(narrowWheelDown.state.activeWorkerLog?.scroll).toBe(0)
+    expect(narrowWheelDown.state.activeWorkerLog?.followBottom).toBe(true)
   })
 })
