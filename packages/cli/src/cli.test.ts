@@ -1506,6 +1506,68 @@ describe('runCli', () => {
     expect(onceNonTty.stdout).not.toContain('\u001b')
     expect(onceNonTty.stdout).toContain('ENG-1')
 
+    // TTY tui --once theme resolution across 60, 90, 140 columns (--theme light/dark, SUPERSONIC_THEME, COLORFGBG, NO_COLOR)
+    for (const cols of [60, 90, 140]) {
+      const lightTty = makeMockTty(cols, 28)
+      const lightRes = await runCli(['tui', '--once', '--theme', 'light'], {
+        configDir,
+        cwd: workspaceDir,
+        env: { COLORTERM: 'truecolor' },
+        stdout: lightTty.ttyOut,
+      })
+      expect(lightRes.exitCode).toBe(0)
+      expect(lightRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
+      expect(lightRes.stdout).not.toContain('38;2;243;239;230')
+
+      const darkTty = makeMockTty(cols, 28)
+      const darkRes = await runCli(['tui', '--once', '--theme', 'dark'], {
+        configDir,
+        cwd: workspaceDir,
+        env: { COLORTERM: 'truecolor', COLORFGBG: '0;15' },
+        stdout: darkTty.ttyOut,
+      })
+      expect(darkRes.exitCode).toBe(0)
+      expect(darkRes.stdout).toContain('\u001b[1;38;2;243;239;230m')
+
+      const envLightTty = makeMockTty(cols, 28)
+      const envLightRes = await runCli(['tui', '--once'], {
+        configDir,
+        cwd: workspaceDir,
+        env: { COLORTERM: 'truecolor', SUPERSONIC_THEME: 'light' },
+        stdout: envLightTty.ttyOut,
+      })
+      expect(envLightRes.exitCode).toBe(0)
+      expect(envLightRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
+
+      const fgbgTty = makeMockTty(cols, 28)
+      const fgbgRes = await runCli(['tui', '--once'], {
+        configDir,
+        cwd: workspaceDir,
+        env: { COLORTERM: 'truecolor', COLORFGBG: '0;15' },
+        stdout: fgbgTty.ttyOut,
+      })
+      expect(fgbgRes.exitCode).toBe(0)
+      expect(fgbgRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
+
+      const noColorTty = makeMockTty(cols, 28)
+      const noColorRes = await runCli(['tui', '--once', '--theme', 'light'], {
+        configDir,
+        cwd: workspaceDir,
+        env: { COLORTERM: 'truecolor', NO_COLOR: '1' },
+        stdout: noColorTty.ttyOut,
+      })
+      expect(noColorRes.exitCode).toBe(0)
+      expect(noColorRes.stdout).not.toContain('\u001b')
+    }
+
+    const badThemeRes = await runCli(['tui', '--once', '--theme', 'sepia'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(badThemeRes.exitCode).toBe(1)
+    expect(badThemeRes.stderr).toContain('Invalid --theme value "sepia"')
+
     // 1. Interactive session: raw mode, alt screen, cursor hide, resize, 'r' refresh, 'R' unconfigured -> configured, 'q' quit
     const s1 = makeMockTty(60, 20)
     const p1 = runCli(['tui'], {

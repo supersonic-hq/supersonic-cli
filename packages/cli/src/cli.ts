@@ -42,11 +42,13 @@ import {
   mcpEndpointForServer,
   openWebUrl,
   parseSupersonicProjectConfig,
+  parseTuiThemePreference,
   redactCredential,
   renderCockpit,
   resolveConfigDir,
   resolveLoginMethod,
   resolveProjectContext,
+  resolveTuiTheme,
   runBackgroundUpdateWorker,
   runMcpStdioBridge,
   saveUpdateState,
@@ -68,6 +70,7 @@ import {
   type PassiveUpdateNotice,
   type StoredCredential,
   type SupersonicProjectConfig,
+  type TuiThemePreference,
   type UpdateCommandJson,
   type WebAppView,
   type WebOpenerCommandRunner,
@@ -291,6 +294,7 @@ Description:
 Options:
   --view VIEW          Initial workspace view: board (default), docs, calendar, or workers
   --doc ID             Open or fetch a specific document ID (implies --view docs)
+  --theme THEME        Color theme: auto (default), dark, or light (or SUPERSONIC_THEME)
   --run                Start with the autonomous queue runner ON immediately
   --configure-runner   Open the interactive role-mapping setup wizard directly
   --headless           Run without a TUI (requires --run; supports --once for CI/cron)
@@ -1305,6 +1309,20 @@ function parseTuiViewFlag(args: readonly string[], hasDocFlag: boolean): Cockpit
   )
 }
 
+function parseTuiThemeFlag(args: readonly string[]): TuiThemePreference | undefined {
+  const rawTheme = parseFlagValue(args, '--theme')
+  if (rawTheme === undefined) {
+    return undefined
+  }
+  const parsed = parseTuiThemePreference(rawTheme)
+  if (!parsed) {
+    throw new Error(
+      `Invalid --theme value "${rawTheme.trim()}": expected one of auto, dark, light.`,
+    )
+  }
+  return parsed
+}
+
 async function runTuiCommand(
   args: readonly string[],
   ctx: CliRuntimeContext & {
@@ -1329,6 +1347,8 @@ async function runTuiCommand(
   const jsonRequested = hasFlag(args, '--json')
   const docIdFlag = parseFlagValue(args, '--doc')?.trim() || undefined
   const initialView = parseTuiViewFlag(args, Boolean(docIdFlag))
+  const themePreference = parseTuiThemeFlag(args)
+  const resolvedTheme = resolveTuiTheme({ theme: themePreference, env: ctx.env })
 
   if (headlessRequested && !runRequested) {
     return {
@@ -1645,6 +1665,7 @@ async function runTuiCommand(
       stdout: renderCockpit(state, {
         width,
         color: detectColorDepth({ env: ctx.env, isTTY: isStdoutTty }),
+        theme: resolvedTheme,
         hyperlink: isStdoutTty && environment.isHeadless,
       }),
       stderr: '',
@@ -1666,6 +1687,7 @@ async function runTuiCommand(
     platform: ctx.platform,
     environment,
     emitOscStatus,
+    theme: resolvedTheme,
     input,
     output,
     autoStartRunner,

@@ -14,7 +14,7 @@ import type {
 } from './mcp-client'
 import { formatOsc8Hyperlink } from './terminal'
 import { SupersonicMarkdownScrollPane } from './tui-components'
-import type { ColorDepth } from './tui'
+import type { TuiPalette } from './tui-theme'
 import { calendarEventWebUrl, documentWebUrl, taskWebUrl } from './web'
 
 export type CockpitWorkspaceView = 'board' | 'docs' | 'calendar' | 'workers'
@@ -112,27 +112,7 @@ export type CalendarLinkTarget =
   | { kind: 'document'; id: string; title: string }
   | { kind: 'task'; id: string; key: string; title: string }
 
-export interface WorkspacePalette {
-  enabled: boolean
-  depth: ColorDepth
-  bold: (s: string) => string
-  dim: (s: string) => string
-  underline: (s: string) => string
-  orange: (s: string) => string
-  boldOrange: (s: string) => string
-  teal: (s: string) => string
-  boldTeal: (s: string) => string
-  tealHi: (s: string) => string
-  paper: (s: string) => string
-  boldPaper: (s: string) => string
-  slate: (s: string) => string
-  border: (s: string) => string
-  amber: (s: string) => string
-  boldAmber: (s: string) => string
-  coral: (s: string) => string
-  boldCoral: (s: string) => string
-  paintRowSurface: (line: string, width: number) => string
-}
+export type WorkspacePalette = TuiPalette
 
 const DOCS_MAX_PROSE_MEASURE = 72
 
@@ -731,7 +711,12 @@ function renderDocsReaderPane(params: {
     const markdownSource = doc.markdown.trim()
       ? doc.markdown
       : '_This document has no content yet. Press `o` to edit it in the web app._'
-    const pane = new SupersonicMarkdownScrollPane(markdownSource, palette.depth, hyperlink)
+    const pane = new SupersonicMarkdownScrollPane(
+      markdownSource,
+      palette.depth,
+      hyperlink,
+      palette.theme,
+    )
     const viewport = pane.renderViewport(proseWidth, bodyBudget, docs.readerScrollOffset)
     scrollLabel = viewport.scrollLabel
     maxScrollOffset = viewport.maxOffset
@@ -926,7 +911,12 @@ export function renderDocsSnapshot(params: {
     lines.push(renderSectionRule(width, palette, doc.title, `rev ${String(doc.revision)}`))
     const url = documentWebUrl(serverUrl, projectId, doc.id)
     lines.push(`  Link: ${hyperlink ? formatOsc8Hyperlink(url) : url}`)
-    const pane = new SupersonicMarkdownScrollPane(doc.markdown, palette.depth, hyperlink)
+    const pane = new SupersonicMarkdownScrollPane(
+      doc.markdown,
+      palette.depth,
+      hyperlink,
+      palette.theme,
+    )
     const rendered = pane.render(proseWidth)
     for (const row of rendered) {
       lines.push(row)
