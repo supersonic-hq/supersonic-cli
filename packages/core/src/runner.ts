@@ -319,7 +319,7 @@ export class AutonomousQueueRunner {
 
     let snapshot
     try {
-      snapshot = await this.client.openBoard(
+      snapshot = await this.client.listTasks(
         this.options.projectId,
         this.options.boardId,
         this.runSignal,

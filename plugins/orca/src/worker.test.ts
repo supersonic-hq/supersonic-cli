@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -103,6 +103,7 @@ interface FakeOrcaWorkerHarness {
   postedSwitchTabEvents: SwitchTabEvent[]
   postedDocumentUpdatedEvents: DocumentUpdatedEvent[]
   launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }>
+  createdTerminals: Array<{ workspaceId: string; title?: string; command?: string }>
   openedWorkspaces: string[]
   notifications: Array<{ title: string; body?: string }>
   createdWorkspaces: Array<{ projectId: string; hostId?: string; name?: string }>
@@ -120,6 +121,7 @@ function createFakeOrcaWorker(options?: {
   focusedContext?: HostResult<'workspace.readContext'>
   initialStorage?: Record<string, JsonValue>
   initialSettings?: Record<string, JsonValue>
+  disabledHostMethods?: readonly string[]
 }): FakeOrcaWorkerHarness {
   const workspaces = [...(options?.workspaces ?? [])]
   const projects = [...(options?.projects ?? [])]
@@ -131,6 +133,7 @@ function createFakeOrcaWorker(options?: {
   const postedSwitchTabEvents: SwitchTabEvent[] = []
   const postedDocumentUpdatedEvents: DocumentUpdatedEvent[] = []
   const launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }> = []
+  const createdTerminals: Array<{ workspaceId: string; title?: string; command?: string }> = []
   const openedWorkspaces: string[] = []
   const notifications: Array<{ title: string; body?: string }> = []
   const createdWorkspaces: Array<{ projectId: string; hostId?: string; name?: string }> = []
@@ -163,9 +166,13 @@ function createFakeOrcaWorker(options?: {
     'workspace.create',
     'workspace.open',
     'agent.launch',
+    'terminal.create',
     'agents.list',
     'notifications.show',
   ])
+  for (const disabled of options?.disabledHostMethods ?? []) {
+    supportedMethods.delete(disabled)
+  }
 
   function hostCall<M extends HostMethodFor<'worker'>>(
     method: M,
@@ -221,6 +228,20 @@ function createFakeOrcaWorker(options?: {
           isRecord(params) && typeof params['prompt'] === 'string' ? params['prompt'] : undefined
         launchedAgents.push({ workspaceId, agent, ...(prompt !== undefined ? { prompt } : {}) })
         return Promise.resolve({ terminalId: `term-${String(launchedAgents.length)}` })
+      }
+      case 'terminal.create': {
+        const workspaceId =
+          isRecord(params) && typeof params['workspaceId'] === 'string' ? params['workspaceId'] : ''
+        const title =
+          isRecord(params) && typeof params['title'] === 'string' ? params['title'] : undefined
+        const command =
+          isRecord(params) && typeof params['command'] === 'string' ? params['command'] : undefined
+        createdTerminals.push({
+          workspaceId,
+          ...(title !== undefined ? { title } : {}),
+          ...(command !== undefined ? { command } : {}),
+        })
+        return Promise.resolve({ terminalId: `term-cmd-${String(createdTerminals.length)}` })
       }
       case 'agents.list':
         return Promise.resolve({ agents: [] })
@@ -386,6 +407,7 @@ function createFakeOrcaWorker(options?: {
     postedSwitchTabEvents,
     postedDocumentUpdatedEvents,
     launchedAgents,
+    createdTerminals,
     openedWorkspaces,
     notifications,
     createdWorkspaces,
@@ -446,6 +468,11 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       writeFileSync(
         join(tempDir, '.supersonic.json'),
         JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
+        'utf8',
+      )
+      writeFileSync(
+        join(tempDir, '.mcp.json'),
+        JSON.stringify({ mcpServers: { supersonic: { url: 'https://gosupersonic.sh/mcp' } } }),
         'utf8',
       )
 
@@ -758,25 +785,37 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
         defaultAgent: 'codex',
       },
     })
-    const workerConfigured = new OrcaSupersonicWorker(configured.orca, {
-      endpoint: DEFAULT_MCP_ENDPOINT,
-      token: 'tok-ssh',
-      startEventLoop: false,
-    })
-    await workerConfigured.start()
-    const res = parseActionResult(
-      await configured.requestPanel('supersonic.launchTask', {
-        taskId: 'task-165',
-        agent: null,
-        inPlace: false,
-      }),
-    )
-    expect(res?.ok).toBe(true)
-    expect(configured.createdWorkspaces).toEqual([
-      { projectId: 'proj-ssh-1', hostId: 'ssh:linux-box', name: 'supersonic/eng-165' },
-    ])
-    expect(configured.launchedAgents[0]?.agent).toBe('codex')
-    await workerConfigured.stop()
+    const codexHome = mkdtempSync(join(tmpdir(), 'orca-codex-home-'))
+    try {
+      mkdirSync(join(codexHome, '.codex'), { recursive: true })
+      writeFileSync(
+        join(codexHome, '.codex', 'config.toml'),
+        '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+        'utf8',
+      )
+      const workerConfigured = new OrcaSupersonicWorker(configured.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok-ssh',
+        homeDir: codexHome,
+        startEventLoop: false,
+      })
+      await workerConfigured.start()
+      const res = parseActionResult(
+        await configured.requestPanel('supersonic.launchTask', {
+          taskId: 'task-165',
+          agent: null,
+          inPlace: false,
+        }),
+      )
+      expect(res?.ok).toBe(true)
+      expect(configured.createdWorkspaces).toEqual([
+        { projectId: 'proj-ssh-1', hostId: 'ssh:linux-box', name: 'supersonic/eng-165' },
+      ])
+      expect(configured.launchedAgents[0]?.agent).toBe('codex')
+      await workerConfigured.stop()
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true })
+    }
   })
 
   it('handles SEP-3415 stream events via MSW and exports default activate(orca) + deactivate()', async () => {
@@ -1673,5 +1712,217 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     expect(liveHarness.postedDocumentUpdatedEvents).toContainEqual({ documentId: 'doc-1' })
 
     await liveWorker.stop()
+  })
+
+  it('launches unconfigured agents via terminal.create with bridge env/args, refuses silent drop without terminal.create, and drains Ready tasks when runner is enabled', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'orca-bridge-repo-'))
+    const emptyHome = mkdtempSync(join(tmpdir(), 'orca-bridge-home-'))
+    const claimedTasks: string[] = []
+    try {
+      writeFileSync(
+        join(tempDir, '.supersonic.json'),
+        JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
+        'utf8',
+      )
+
+      server.use(
+        createMcpHandler((req) => {
+          if (req.method === 'tools/call') {
+            const toolName = req.params?.['name']
+            if (toolName === 'list_tasks') {
+              return {
+                board: baseSnapshot.board,
+                project: { id: PROJECT_ID, name: 'Supersonic' },
+                items: baseSnapshot.tasks,
+                next: null,
+                total: baseSnapshot.tasks.length,
+              }
+            }
+            if (toolName === 'claim_task') {
+              claimedTasks.push(readArgString(req.params, 'task_id'))
+              return { outcome: 'claimed' }
+            }
+          }
+          return {}
+        }),
+      )
+
+      // 1. Unconfigured agent (autoWiredBridge = true) -> uses terminal.create with env + --mcp-config
+      const bridgeHarness = createFakeOrcaWorker({
+        focusedContext: {
+          workspaceId: 'ws-main',
+          branch: 'main',
+          displayName: 'supersonic',
+          terminals: [],
+        },
+        workspaces: [
+          {
+            id: 'ws-main',
+            kind: 'worktree',
+            name: 'main',
+            projectId: 'orca-proj-1',
+            path: tempDir,
+            branch: 'main',
+            hostId: 'local',
+          },
+        ],
+        projects: [
+          {
+            id: 'orca-proj-1',
+            name: 'supersonic',
+            kind: 'git',
+            hostId: 'local',
+            path: tempDir,
+          },
+        ],
+        initialSettings: {
+          serverUrl: 'https://gosupersonic.sh',
+          defaultAgent: 'claude',
+        },
+      })
+
+      const bridgeWorker = new OrcaSupersonicWorker(bridgeHarness.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok-bridge',
+        homeDir: emptyHome,
+        startEventLoop: false,
+      })
+      await bridgeWorker.start()
+
+      const bridgeLaunchRes = parseActionResult(
+        await bridgeHarness.requestPanel('supersonic.launchTask', {
+          taskId: 'task-165',
+          agent: null,
+          inPlace: false,
+        }),
+      )
+      expect(bridgeLaunchRes?.ok).toBe(true)
+      expect(claimedTasks).toEqual([])
+      expect(bridgeHarness.launchedAgents).toHaveLength(0)
+      expect(bridgeHarness.createdTerminals).toHaveLength(1)
+      expect(bridgeHarness.createdTerminals[0]?.workspaceId).toBe('ws-2')
+      expect(bridgeHarness.createdTerminals[0]?.title).toContain('ENG-165')
+      expect(bridgeHarness.createdTerminals[0]?.command).toContain('SUPERSONIC_MCP_BRIDGE_COMMAND=')
+      expect(bridgeHarness.createdTerminals[0]?.command).toContain('--mcp-config')
+      expect(bridgeHarness.createdTerminals[0]?.command).toContain('claim_task')
+      await bridgeWorker.stop()
+
+      // 2. Unconfigured agent when terminal.create is unavailable -> fails loudly instead of silently dropping args/env
+      const noTerminalHarness = createFakeOrcaWorker({
+        focusedContext: {
+          workspaceId: 'ws-main',
+          branch: 'main',
+          displayName: 'supersonic',
+          terminals: [],
+        },
+        workspaces: [
+          {
+            id: 'ws-main',
+            kind: 'worktree',
+            name: 'main',
+            projectId: 'orca-proj-1',
+            path: tempDir,
+            branch: 'main',
+            hostId: 'local',
+          },
+        ],
+        projects: [
+          {
+            id: 'orca-proj-1',
+            name: 'supersonic',
+            kind: 'git',
+            hostId: 'local',
+            path: tempDir,
+          },
+        ],
+        initialSettings: {
+          serverUrl: 'https://gosupersonic.sh',
+          defaultAgent: 'claude',
+        },
+        disabledHostMethods: ['terminal.create'],
+      })
+
+      const noTerminalWorker = new OrcaSupersonicWorker(noTerminalHarness.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok-no-term',
+        homeDir: emptyHome,
+        startEventLoop: false,
+      })
+      await noTerminalWorker.start()
+
+      const failedLaunchRes = parseActionResult(
+        await noTerminalHarness.requestPanel('supersonic.launchTask', {
+          taskId: 'task-165',
+          agent: null,
+          inPlace: false,
+        }),
+      )
+      expect(failedLaunchRes?.ok).toBe(false)
+      expect(failedLaunchRes?.message).toContain('terminal.create')
+      expect(noTerminalHarness.launchedAgents).toHaveLength(0)
+      await noTerminalWorker.stop()
+
+      // 3. Enabling runner drains pre-existing Ready tasks immediately without pre-claiming
+      writeFileSync(
+        join(tempDir, '.mcp.json'),
+        JSON.stringify({ mcpServers: { supersonic: { url: 'https://gosupersonic.sh/mcp' } } }),
+        'utf8',
+      )
+      const drainHarness = createFakeOrcaWorker({
+        focusedContext: {
+          workspaceId: 'ws-main',
+          branch: 'main',
+          displayName: 'supersonic',
+          terminals: [],
+        },
+        workspaces: [
+          {
+            id: 'ws-main',
+            kind: 'worktree',
+            name: 'main',
+            projectId: 'orca-proj-1',
+            path: tempDir,
+            branch: 'main',
+            hostId: 'local',
+          },
+        ],
+        projects: [
+          {
+            id: 'orca-proj-1',
+            name: 'supersonic',
+            kind: 'git',
+            hostId: 'local',
+            path: tempDir,
+          },
+        ],
+        initialSettings: {
+          serverUrl: 'https://gosupersonic.sh',
+          defaultAgent: 'claude',
+        },
+      })
+
+      const drainWorker = new OrcaSupersonicWorker(drainHarness.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok-drain',
+        homeDir: emptyHome,
+        runnerRoles: {
+          developer: { agent: 'claude-code', worktree: true, max_concurrency: 1 },
+        },
+        startEventLoop: false,
+      })
+      await drainWorker.start()
+      const toggleRes = parseActionResult(
+        await drainHarness.requestPanel('supersonic.toggleRunner', { enabled: true }),
+      )
+      expect(toggleRes?.ok).toBe(true)
+      expect(claimedTasks).toEqual([])
+      expect(drainHarness.launchedAgents).toHaveLength(1)
+      expect(drainHarness.launchedAgents[0]?.prompt).toContain('ENG-165')
+      expect(drainHarness.launchedAgents[0]?.prompt).toContain('claim_task')
+      await drainWorker.stop()
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+      rmSync(emptyHome, { recursive: true, force: true })
+    }
   })
 })

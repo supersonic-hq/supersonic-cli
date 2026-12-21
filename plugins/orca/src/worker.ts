@@ -5,6 +5,7 @@ import {
   McpClient,
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
+  buildEnvWrappedArgv,
   buildWebAppUrl,
   defaultWebOpenerCommandRunner,
   isHumanGatedTask,
@@ -92,6 +93,18 @@ export interface OrcaWorkerOptions {
   readonly maxFallbackPolls?: number
   readonly now?: () => Date
   readonly startEventLoop?: boolean
+}
+
+function shellQuoteArg(arg: string): string {
+  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg)) {
+    return arg
+  }
+  return `'${arg.replaceAll("'", "'\\''")}'`
+}
+
+export function buildOrcaBridgeTerminalCommand(spec: AgentLaunchSpec): string {
+  const argv = buildEnvWrappedArgv(spec.env, spec.command, spec.args)
+  return argv.map(shellQuoteArg).join(' ')
 }
 
 function toSidebarTaskSummary(task: BoardTaskSummary): SidebarTaskSummary {
@@ -388,7 +401,7 @@ export class OrcaSupersonicWorker {
       return null
     }
     try {
-      const next = await this.client.openBoard(this.projectId, this.boardId)
+      const next = await this.client.listTasks(this.projectId, this.boardId)
       this.snapshot = next
       this.loading = false
       this.errorMessage = null
@@ -1165,6 +1178,9 @@ export class OrcaSupersonicWorker {
     }
     if (enabled) {
       this.ensureRunnerInitialized()
+      if (this.runner) {
+        await this.runner.drainAllRoles()
+      }
     }
     this.postState()
     const result: ActionResult = {
@@ -1525,12 +1541,6 @@ export class OrcaSupersonicWorker {
 
   private createOrcaAgentSpawner(fallbackTaskKey?: string): AgentSpawner {
     return async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
-      if (!this.orca.host.has('agent.launch')) {
-        throw new Error(
-          'This version of Orca does not expose host method "agent.launch" (requires Orca >= 1.4.248).',
-        )
-      }
-
       const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? fallbackTaskKey ?? 'TASK'
       const runId = spec.env['SUPERSONIC_RUN_ID'] ?? randomUUID()
       const workspaceId = await this.workspaceProvider.resolveWorkspaceId(spec.cwd)
@@ -1538,12 +1548,33 @@ export class OrcaSupersonicWorker {
         throw new Error(`Could not resolve an Orca workspace ID for path "${spec.cwd}".`)
       }
 
-      const orcaAgent = mapCoreAgentToOrcaAgent(spec.agent)
-      const { terminalId } = await this.orca.host.call('agent.launch', {
-        workspaceId,
-        agent: orcaAgent,
-        prompt: spec.prompt,
-      })
+      let terminalId: string
+      if (spec.autoWiredBridge) {
+        if (!this.orca.host.has('terminal.create')) {
+          throw new Error(
+            `Agent "${spec.agent}" has no native Supersonic MCP config detected and Orca does not expose "terminal.create" to pass bridge args/env. Configure Supersonic MCP natively (for example: supersonic setup ${spec.agent}) or enable terminal.create in Orca.`,
+          )
+        }
+        const created = await this.orca.host.call('terminal.create', {
+          workspaceId,
+          title: `${taskKey} · ${spec.agent}`,
+          command: buildOrcaBridgeTerminalCommand(spec),
+        })
+        terminalId = created.terminalId
+      } else {
+        if (!this.orca.host.has('agent.launch')) {
+          throw new Error(
+            'This version of Orca does not expose host method "agent.launch" (requires Orca >= 1.4.248).',
+          )
+        }
+        const orcaAgent = mapCoreAgentToOrcaAgent(spec.agent)
+        const launched = await this.orca.host.call('agent.launch', {
+          workspaceId,
+          agent: orcaAgent,
+          prompt: spec.prompt,
+        })
+        terminalId = launched.terminalId
+      }
 
       const existing = this.bindingsByWorkspaceId.get(workspaceId)
       const matchedTask = this.snapshot?.tasks.find(
@@ -1602,8 +1633,14 @@ export class OrcaSupersonicWorker {
         ? { maxFallbackPolls: this.options.maxFallbackPolls }
         : {}),
       signal,
-      onOpen: ({ mode }) => {
+      onOpen: async ({ mode }) => {
         this.connectionMode = mode
+        if (this.runnerEnabled) {
+          this.ensureRunnerInitialized()
+          if (this.runner) {
+            await this.runner.drainAllRoles()
+          }
+        }
         this.postState()
       },
       onEvent: async (ev) => {

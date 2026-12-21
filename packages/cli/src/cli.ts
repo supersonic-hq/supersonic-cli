@@ -893,7 +893,7 @@ async function resolveTaskIdByKey(params: {
       return null
     }
     checkedBoardIds.add(candidateBoardId)
-    const snapshot = await params.client.openBoard(
+    const snapshot = await params.client.listTasks(
       params.projectId,
       candidateBoardId,
       params.signal,
@@ -1459,7 +1459,7 @@ async function runTuiCommand(
     }
   }
 
-  const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
+  const snapshot = await client.listTasks(projectId, boardId, ctx.signal)
 
   let autoStartRunner = runRequested
   if (configureRequested || (runRequested && !hasRoles && interactive && !runOnce)) {

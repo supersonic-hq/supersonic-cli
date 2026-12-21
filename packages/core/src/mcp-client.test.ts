@@ -28,7 +28,7 @@ describe('sendMcpRequest', () => {
       createMcpHandler((body, request) => {
         receivedAuth = request.headers.get('authorization')
         receivedMethod = body.method
-        return { protocolVersion: '2025-03-26', capabilities: { tools: {} } }
+        return { protocolVersion: '2025-11-25', capabilities: { tools: {} } }
       }),
     )
 
@@ -41,7 +41,7 @@ describe('sendMcpRequest', () => {
 
     expect(receivedAuth).toBe('Bearer sup_test_token')
     expect(receivedMethod).toBe('initialize')
-    expect(result).toEqual({ protocolVersion: '2025-03-26', capabilities: { tools: {} } })
+    expect(result).toEqual({ protocolVersion: '2025-11-25', capabilities: { tools: {} } })
   })
 
   it('throws on non-2xx HTTP status', async () => {
@@ -94,10 +94,12 @@ describe('McpClient', () => {
       },
     }
 
+    let seenInitProtocolVersion: unknown
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'initialize') {
-          return { protocolVersion: '2025-03-26' }
+          seenInitProtocolVersion = body.params?.['protocolVersion']
+          return { protocolVersion: '2025-11-25' }
         }
         if (body.method === 'tools/call') {
           const toolName = z.string().parse(body.params?.['name'])
@@ -225,13 +227,14 @@ describe('McpClient', () => {
     )
 
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-    await expect(client.initialize()).resolves.toEqual({ protocolVersion: '2025-03-26' })
+    await expect(client.initialize()).resolves.toEqual({ protocolVersion: '2025-11-25' })
+    expect(seenInitProtocolVersion).toBe('2025-11-25')
     await expect(client.listProjects()).resolves.toEqual([{ id: 'p-1', name: 'Supersonic' }])
     await expect(client.listBoards('p-1')).resolves.toEqual([
       { id: 'b-1', name: 'Engineering', key: 'ENG' },
     ])
 
-    const snapshot = await client.openBoard('p-1', 'b-1')
+    const snapshot = await client.listTasks('p-1', 'b-1')
     expect(snapshot.board.key).toBe('ENG')
     expect(snapshot.tasks).toHaveLength(1)
     expect(snapshot.tasks[0]?.key).toBe('ENG-1')
@@ -309,7 +312,7 @@ describe('McpClient', () => {
     expect(arrResult.archivedBoards.map((b) => b.id)).toEqual(['b-arr-arch'])
   })
 
-  it('paginates list_tasks next cursors in openBoard until exhausted', async () => {
+  it('paginates list_tasks next cursors in listTasks until exhausted', async () => {
     const seenCursors: Array<string | undefined> = []
     const boardMeta = {
       id: 'b-1',
@@ -381,7 +384,7 @@ describe('McpClient', () => {
     )
 
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-    const snapshot = await client.openBoard('p-1', 'b-1')
+    const snapshot = await client.listTasks('p-1', 'b-1')
 
     expect(seenCursors).toEqual([undefined, 'cursor-page-2'])
     expect(snapshot.board.id).toBe('b-1')
@@ -413,7 +416,7 @@ describe('McpClient', () => {
     )
 
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-    await expect(client.openBoard('p-1', 'b-1')).rejects.toThrow(/cursor loop/i)
+    await expect(client.listTasks('p-1', 'b-1')).rejects.toThrow(/cursor loop/i)
   })
 
   it('throws when a tool returns isError: true', async () => {
@@ -604,7 +607,7 @@ describe('McpClient', () => {
     expect(events[0]?.document_id).toBe('doc-1')
     expect(events[0]?.task_ids).toEqual(['t-1'])
 
-    const snapshot = await client.openBoard('p-1', 'b-1')
+    const snapshot = await client.listTasks('p-1', 'b-1')
     expect(snapshot.tasks[0]?.due_date).toBe('2026-12-22')
   })
 

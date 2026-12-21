@@ -117,9 +117,6 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
         accept: 'application/json',
         authorization: `Bearer ${options.token}`,
       }
-      if (options.runId) {
-        headers['x-supersonic-run-id'] = options.runId
-      }
 
       try {
         const response = await fetch(options.endpoint, {

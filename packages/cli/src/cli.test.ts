@@ -188,7 +188,7 @@ describe('runCli', () => {
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'initialize') {
-          return { protocolVersion: '2025-03-26', capabilities: {} }
+          return { protocolVersion: '2025-11-25', capabilities: {} }
         }
         const meta = resolveDefaultProjectBoardTool(
           body,
@@ -273,7 +273,7 @@ describe('runCli', () => {
       stdout,
     })
     expect(mcpRes.exitCode).toBe(0)
-    expect(bridgeChunks.join('')).toContain('2025-03-26')
+    expect(bridgeChunks.join('')).toContain('2025-11-25')
 
     // 4. tui --once
     const tuiRes = await runCli(['tui', '--once'], {
@@ -410,7 +410,7 @@ describe('runCli', () => {
       createMcpHandler((body, request) => {
         if (body.method === 'initialize') {
           seenTokens.push(request.headers.get('authorization') ?? '')
-          return { protocolVersion: '2025-03-26', capabilities: {} }
+          return { protocolVersion: '2025-11-25', capabilities: {} }
         }
         return {}
       }, TEST_MCP),
@@ -2326,7 +2326,7 @@ describe('supersonic update & hybrid auto-update', () => {
     server.use(
       createMcpHandler((body) => {
         if (body.method === 'initialize') {
-          return { protocolVersion: '2025-03-26', capabilities: {} }
+          return { protocolVersion: '2025-11-25', capabilities: {} }
         }
         const meta = resolveDefaultProjectBoardTool(
           body,

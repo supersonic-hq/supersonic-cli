@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { SUPERSONIC_VERSION } from './config'
 
+export const MCP_PROTOCOL_VERSION = '2025-11-25'
+
 export interface McpRequestOptions {
   endpoint: string
   token?: string
@@ -340,7 +342,7 @@ export class McpClient {
     clientVersion = SUPERSONIC_VERSION,
   ): Promise<unknown> {
     return this.request('initialize', {
-      protocolVersion: '2025-03-26',
+      protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
       clientInfo: { name: clientName, version: clientVersion },
     })
@@ -398,7 +400,7 @@ export class McpClient {
     return result.boards
   }
 
-  async openBoard(
+  async listTasks(
     projectId: string,
     boardId: string,
     signal?: AbortSignal,
