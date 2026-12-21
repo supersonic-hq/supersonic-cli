@@ -7,9 +7,12 @@ import { runCli } from './cli'
 import {
   defaultHerdrToggleChord,
   defaultSetupCommandRunner,
+  formatRexInitBlock,
   HERDR_TOGGLE_ACTION,
   HERDR_TOGGLE_CLI_FALLBACK,
   HERDR_TOGGLE_PALETTE_TITLE,
+  REX_INIT_END_MARKER,
+  REX_INIT_START_MARKER,
   isSetupTarget,
   resolveAssetsDir,
   runSetup,
@@ -83,6 +86,13 @@ const failingHerdrRunner: SetupCommandRunner = async (bin) =>
   bin === 'herdr-app'
     ? { ok: false, exitCode: 1, stdout: '', stderr: 'invalid gpui export' }
     : { ok: true, exitCode: 0, stdout: '', stderr: '' }
+
+const failingLuaRunner: SetupCommandRunner = async (bin) => {
+  if (bin === 'lua5.4') {
+    return { ok: false, exitCode: 1, stdout: '', stderr: 'syntax error near unexpected symbol' }
+  }
+  return { ok: false, notFound: true, exitCode: 127, stdout: '', stderr: '' }
+}
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -436,6 +446,7 @@ describe('supersonic setup', () => {
       homeDir,
       env: {},
       assetsDir,
+      runCommand: missingBinRunner,
     })
 
     expect(res.exitCode).toBe(0)
@@ -446,6 +457,220 @@ describe('supersonic setup', () => {
     expect(res.stdout).toContain('package.path =')
     expect(res.stdout).toContain('require("supersonic")')
     expect(res.stdout).toContain(luaDest)
+    expect(res.stdout).toContain('supersonic setup rex --write-init')
+    expect(res.stdout).toContain('supersonic login --device')
+    expect(res.stdout).toContain('ctrl+alt+i')
+    expect(res.stdout).toContain('supersonic_status')
+    expect(res.stdout).toContain('npx skills add supersonic-hq/supersonic-agent-skills')
+    expect(res.stdout).toContain('skipped (rex not found on PATH)')
+    expect(res.stdout).toContain('skipped (lua5.4/lua/luajit not found on PATH)')
+  })
+
+  it('runs Rex host checks (rex version, rex config check, and Lua runtime loadability) and reports failures', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-')
+    const calls: Array<{ bin: string; args: readonly string[] }> = []
+
+    // Case 1: rex + lua fallback (lua5.4 missing, lua present) + rex config check after --write-init
+    const fallbackRunner: SetupCommandRunner = async (bin, args) => {
+      calls.push({ bin, args })
+      if (bin === 'rex') {
+        return { ok: true, exitCode: 0, stdout: 'rex 1.1.0-preview.1\n', stderr: '' }
+      }
+      if (bin === 'lua5.4') {
+        return { ok: false, notFound: true, exitCode: 127, stdout: '', stderr: '' }
+      }
+      if (bin === 'lua') {
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      }
+      return { ok: false, notFound: true, exitCode: 127, stdout: '', stderr: '' }
+    }
+
+    const initLuaPath = join(homeDir, '.config', 'rex', 'init.lua')
+    const okRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: fallbackRunner,
+    })
+
+    expect(okRes.exitCode).toBe(0)
+    expect(okRes.stderr).toBe('')
+    expect(okRes.stdout).toContain('rex version: ok')
+    expect(okRes.stdout).toContain(`rex config check ${initLuaPath}: ok`)
+    expect(okRes.stdout).toContain('lua require("supersonic"): ok')
+    expect(calls.map((c) => c.bin)).toEqual(['rex', 'rex', 'lua5.4', 'lua'])
+    expect(calls[0]?.args).toEqual(['version'])
+    expect(calls[1]?.args).toEqual(['config', 'check', initLuaPath])
+    expect(calls[3]?.args[0]).toBe('-e')
+    expect(calls[3]?.args[1]).toContain('require("supersonic")')
+
+    // Case 2: Lua load check fails non-zero
+    const failRes = await runSetup({
+      target: 'rex',
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: failingLuaRunner,
+    })
+    expect(failRes.exitCode).toBe(1)
+    expect(failRes.stdout).toContain('lua5.4 require("supersonic"): failed (exit 1)')
+    expect(failRes.stderr).toContain('syntax error near unexpected symbol')
+  })
+
+  it('safely wires ~/.config/rex/init.lua with --write-init (create, append, idempotent, conflict, --force, --dry-run)', async () => {
+    const assetsDir = createFixtureAssets()
+
+    // 1. Dry-run previews creation without writing init.lua or executing host commands
+    const dryHome = makeTempDir('supersonic-rex-dry-')
+    const dryInitPath = join(dryHome, '.config', 'rex', 'init.lua')
+    const dryRunner = vi.fn<SetupCommandRunner>()
+    const dryRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      dryRun: true,
+      homeDir: dryHome,
+      env: {},
+      assetsDir,
+      runCommand: dryRunner,
+    })
+    expect(dryRes.exitCode).toBe(0)
+    expect(dryRes.stdout).toContain('[dry-run] create:')
+    expect(dryRes.stdout).toContain(dryInitPath)
+    expect(dryRes.stdout).toContain('rex version')
+    expect(dryRes.stdout).toContain(`rex config check ${dryInitPath}`)
+    expect(dryRes.stdout).toContain('lua module load check')
+    expect(dryRunner).not.toHaveBeenCalled()
+    expect(existsSync(dryInitPath)).toBe(false)
+
+    // 2. Append to existing user init.lua without clobbering user config
+    const homeDir = makeTempDir('supersonic-rex-write-')
+    const initLuaPath = join(homeDir, '.config', 'rex', 'init.lua')
+    const luaDest = join(homeDir, '.config', 'rex', 'plugins', 'supersonic', 'lua')
+    mkdirSync(dirname(initLuaPath), { recursive: true })
+    writeFileSync(
+      initLuaPath,
+      '-- my custom Rex bindings\nrex.bind("cmd+k", "pane.close")\n',
+      'utf8',
+    )
+
+    const appendRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(appendRes.exitCode).toBe(0)
+    expect(appendRes.stdout).toContain('appended marker-delimited Supersonic plugin block')
+    const afterAppend = readFileSync(initLuaPath, 'utf8')
+    expect(afterAppend).toContain('-- my custom Rex bindings\nrex.bind("cmd+k", "pane.close")\n')
+    expect(afterAppend).toContain(REX_INIT_START_MARKER)
+    expect(afterAppend).toContain(REX_INIT_END_MARKER)
+    expect(afterAppend).toContain(formatRexInitBlock(luaDest))
+
+    // 3. Idempotent re-run leaves init.lua unchanged
+    const rerunRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(rerunRes.exitCode).toBe(0)
+    expect(rerunRes.stdout).toContain('marker-delimited Supersonic block already up to date')
+    expect(readFileSync(initLuaPath, 'utf8')).toBe(afterAppend)
+
+    // 4. Modified marker block conflicts without --force, updates only marker block with --force
+    const modifiedContent =
+      afterAppend.replace('cockpit_placement = "split"', 'cockpit_placement = "layer"') +
+      '\n-- trailing user config\n'
+    writeFileSync(initLuaPath, modifiedContent, 'utf8')
+
+    const conflictRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(conflictRes.exitCode).toBe(1)
+    expect(conflictRes.stderr).toContain('Modified Supersonic marker block')
+    expect(conflictRes.stderr).toContain('--write-init --force')
+    expect(readFileSync(initLuaPath, 'utf8')).toBe(modifiedContent)
+
+    const forcedRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      force: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(forcedRes.exitCode).toBe(0)
+    expect(forcedRes.stdout).toContain('updated marker-delimited Supersonic plugin block')
+    const afterForce = readFileSync(initLuaPath, 'utf8')
+    expect(afterForce).toContain('-- my custom Rex bindings')
+    expect(afterForce).toContain('cockpit_placement = "split"')
+    expect(afterForce).toContain('-- trailing user config')
+
+    // 5. Already-configured init.lua (without markers) is never duplicated or clobbered
+    const manualHome = makeTempDir('supersonic-rex-manual-')
+    const manualInitPath = join(manualHome, '.config', 'rex', 'init.lua')
+    const manualContent = 'local s = require("supersonic")\ns.setup({ in_place = true })\n'
+    mkdirSync(dirname(manualInitPath), { recursive: true })
+    writeFileSync(manualInitPath, manualContent, 'utf8')
+
+    const manualRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir: manualHome,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(manualRes.exitCode).toBe(0)
+    expect(manualRes.stdout).toContain('already requires "supersonic"; not modified')
+    expect(readFileSync(manualInitPath, 'utf8')).toBe(manualContent)
+
+    // 6. Malformed/partial marker fails cleanly even with --force
+    const brokenHome = makeTempDir('supersonic-rex-broken-')
+    const brokenInitPath = join(brokenHome, '.config', 'rex', 'init.lua')
+    mkdirSync(dirname(brokenInitPath), { recursive: true })
+    writeFileSync(brokenInitPath, `${REX_INIT_START_MARKER}\n-- missing end marker\n`, 'utf8')
+
+    const brokenRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      force: true,
+      homeDir: brokenHome,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(brokenRes.exitCode).toBe(1)
+    expect(brokenRes.stderr).toContain('Unmatched Supersonic marker')
+
+    // 7. Honors REX_CONFIG environment variable when wiring init.lua
+    const customRexHome = makeTempDir('supersonic-rex-env-')
+    const customInitPath = join(customRexHome, 'custom-rex-init.lua')
+    const envRes = await runSetup({
+      target: 'rex',
+      writeInit: true,
+      homeDir: customRexHome,
+      env: { REX_CONFIG: customInitPath },
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(envRes.exitCode).toBe(0)
+    expect(existsSync(customInitPath)).toBe(true)
+    expect(readFileSync(customInitPath, 'utf8')).toContain(REX_INIT_START_MARKER)
   })
 
   it('supports --dry-run without writing files or executing host commands', async () => {
@@ -556,13 +781,21 @@ describe('supersonic setup', () => {
     expect(badFlagRes.exitCode).toBe(1)
     expect(badFlagRes.stderr).toContain('Unknown option for setup: --unknown')
 
-    const dryRunRes = await runCli(['setup', 'rex', '--dry-run'], {
+    const badWriteInitTarget = await runCli(['setup', 'herdr', '--write-init'])
+    expect(badWriteInitTarget.exitCode).toBe(1)
+    expect(badWriteInitTarget.stderr).toContain(
+      '--write-init is only supported for the "rex" target',
+    )
+
+    const dryRunRes = await runCli(['setup', 'rex', '--dry-run', '--write-init'], {
       homeDir,
       env: {},
       setupAssetsDir: assetsDir,
+      setupRunCommand: missingBinRunner,
     })
     expect(dryRunRes.exitCode).toBe(0)
     expect(dryRunRes.stdout).toContain('Dry run: supersonic setup rex')
+    expect(dryRunRes.stdout).toContain('wrote marker-delimited Supersonic plugin block')
   })
 
   it('handles missing binaries cleanly in defaultSetupCommandRunner', async () => {

@@ -16,6 +16,10 @@ export type SetupTarget = 'herdr' | 'orca' | 'rex'
 
 export const SETUP_TARGETS: readonly SetupTarget[] = ['herdr', 'orca', 'rex']
 
+export const REX_INIT_START_MARKER = '-- >>> supersonic rex plugin >>>'
+export const REX_INIT_END_MARKER = '-- <<< supersonic rex plugin <<<'
+export const REX_LUA_RUNTIMES = ['lua5.4', 'lua', 'luajit'] as const
+
 export interface ExternalCommandResult {
   ok: boolean
   notFound?: boolean
@@ -33,6 +37,7 @@ export interface SetupOptions {
   target: SetupTarget
   dryRun?: boolean
   force?: boolean
+  writeInit?: boolean
   homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
@@ -52,6 +57,25 @@ interface PlannedCopy {
   action: 'create' | 'unchanged' | 'overwrite' | 'conflict'
 }
 
+type HostCheck =
+  | { kind: 'single'; bin: string; args: readonly string[]; label: string }
+  | {
+      kind: 'first_available'
+      bins: readonly string[]
+      args: readonly string[]
+      dryRunLabel: string
+      formatLabel: (bin: string) => string
+      missingLabel: string
+    }
+
+type RexInitPlan =
+  | { status: 'not_requested'; initLuaPath: string; alreadyConfigured: boolean }
+  | { status: 'create'; initLuaPath: string; nextContent: string }
+  | { status: 'append'; initLuaPath: string; nextContent: string }
+  | { status: 'update'; initLuaPath: string; nextContent: string }
+  | { status: 'unchanged'; initLuaPath: string; reason: 'markers' | 'already_configured' }
+  | { status: 'conflict'; initLuaPath: string; reason: string; allowForce: boolean }
+
 export const SETUP_HELP_TEXT = `Usage:
   supersonic setup <herdr|orca|rex> [options]
 
@@ -61,9 +85,10 @@ Targets:
   rex      Install the Rex Lua 5.1 modules to ~/.config/rex/plugins/supersonic/lua
 
 Options:
-  --dry-run   Preview file changes and checks without modifying disk or running host CLIs
-  --force     Overwrite existing modified files
-  -h, --help  Show help for setup
+  --dry-run     Preview file changes and checks without modifying disk or running host CLIs
+  --force       Overwrite existing modified files (and modified Rex init.lua marker blocks)
+  --write-init  (rex only) Safely append or update a marker-delimited block in ~/.config/rex/init.lua
+  -h, --help    Show help for setup
 `
 
 export function isSetupTarget(value: string | undefined): value is SetupTarget {
@@ -361,13 +386,159 @@ function formatPlannedActions(plan: readonly PlannedCopy[], dryRun: boolean): st
   return lines
 }
 
-function formatRexInitSnippet(luaDestDir: string): string {
+function resolveRexInitPath(configHome: string, env: NodeJS.ProcessEnv): string {
+  const rexConfig = env['REX_CONFIG']?.trim()
+  return rexConfig ? resolve(rexConfig) : join(configHome, 'rex', 'init.lua')
+}
+
+function escapeLuaDoubleQuoted(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+}
+
+export function formatRexInitBlock(luaDestDir: string): string {
+  const escaped = escapeLuaDoubleQuoted(luaDestDir)
   return [
-    'Add the following to ~/.config/rex/init.lua (your existing init.lua was not modified):',
+    REX_INIT_START_MARKER,
+    'package.path =',
+    `  "${escaped}/?.lua;"`,
+    `  .. "${escaped}/?/init.lua;"`,
+    '  .. package.path',
+    '',
+    'local supersonic = require("supersonic")',
+    'supersonic.setup({',
+    '  supersonic_bin = "supersonic",',
+    '  cockpit_placement = "split",',
+    '})',
+    REX_INIT_END_MARKER,
+  ].join('\n')
+}
+
+function hasUncommentedSupersonicRequire(content: string): boolean {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const codeOnly = rawLine.replace(/--.*$/, '')
+    if (/\brequire\s*(?:\(\s*["']supersonic["']\s*\)|["']supersonic["'])/.test(codeOnly)) {
+      return true
+    }
+  }
+  return false
+}
+
+function planRexInitUpdate(
+  initLuaPath: string,
+  luaDestDir: string,
+  writeInit: boolean,
+  force: boolean,
+): RexInitPlan {
+  const exists = existsSync(initLuaPath)
+  const existing = exists ? readFileSync(initLuaPath, 'utf8') : ''
+  const block = formatRexInitBlock(luaDestDir)
+
+  const startIdx = existing.indexOf(REX_INIT_START_MARKER)
+  const endIdx = existing.indexOf(REX_INIT_END_MARKER)
+  const hasMarkers = startIdx !== -1 && endIdx !== -1 && startIdx < endIdx
+  const hasMalformedMarkers = (startIdx !== -1 || endIdx !== -1) && !hasMarkers
+  const alreadyRequires = hasMarkers || hasUncommentedSupersonicRequire(existing)
+
+  if (!writeInit) {
+    return {
+      status: 'not_requested',
+      initLuaPath,
+      alreadyConfigured: alreadyRequires,
+    }
+  }
+
+  if (hasMalformedMarkers) {
+    return {
+      status: 'conflict',
+      initLuaPath,
+      reason: `Unmatched Supersonic marker found in ${initLuaPath}. Fix the markers manually before re-running --write-init.`,
+      allowForce: false,
+    }
+  }
+
+  if (!exists) {
+    return {
+      status: 'create',
+      initLuaPath,
+      nextContent: `${block}\n`,
+    }
+  }
+
+  if (hasMarkers) {
+    const blockEnd = endIdx + REX_INIT_END_MARKER.length
+    const existingBlock = existing.slice(startIdx, blockEnd)
+    if (existingBlock === block) {
+      return { status: 'unchanged', initLuaPath, reason: 'markers' }
+    }
+    if (!force) {
+      return {
+        status: 'conflict',
+        initLuaPath,
+        reason: `Modified Supersonic marker block in ${initLuaPath}`,
+        allowForce: true,
+      }
+    }
+    const nextContent = `${existing.slice(0, startIdx)}${block}${existing.slice(blockEnd)}`
+    return {
+      status: 'update',
+      initLuaPath,
+      nextContent: nextContent.endsWith('\n') ? nextContent : `${nextContent}\n`,
+    }
+  }
+
+  if (alreadyRequires) {
+    return { status: 'unchanged', initLuaPath, reason: 'already_configured' }
+  }
+
+  const separator =
+    existing.length === 0
+      ? ''
+      : existing.endsWith('\n\n')
+        ? ''
+        : existing.endsWith('\n')
+          ? '\n'
+          : '\n\n'
+  return {
+    status: 'append',
+    initLuaPath,
+    nextContent: `${existing}${separator}${block}\n`,
+  }
+}
+
+function formatRexInitAction(plan: RexInitPlan, dryRun: boolean): string | undefined {
+  const prefix = dryRun ? '[dry-run] ' : ''
+  if (plan.status === 'create') {
+    return `  ${prefix}${dryRun ? 'create' : 'created'}: ${plan.initLuaPath} (wrote marker-delimited Supersonic plugin block)`
+  }
+  if (plan.status === 'append') {
+    return `  ${prefix}${dryRun ? 'append' : 'updated'}: ${plan.initLuaPath} (appended marker-delimited Supersonic plugin block)`
+  }
+  if (plan.status === 'update') {
+    return `  ${prefix}${dryRun ? 'update' : 'updated'}: ${plan.initLuaPath} (updated marker-delimited Supersonic plugin block)`
+  }
+  if (plan.status === 'unchanged') {
+    const detail =
+      plan.reason === 'markers'
+        ? 'marker-delimited Supersonic block already up to date'
+        : 'already requires "supersonic"; not modified'
+    return `  ${prefix}unchanged: ${plan.initLuaPath} (${detail})`
+  }
+  return undefined
+}
+
+function buildRexLuaLoadCheckScript(luaDestDir: string): string {
+  const escaped = escapeLuaDoubleQuoted(luaDestDir)
+  return `package.path="${escaped}/?.lua;${escaped}/?/init.lua;"..package.path; local m=require("supersonic"); assert(type(m)=="table" and type(m.setup)=="function", "invalid supersonic Lua module")`
+}
+
+function formatRexInitSnippet(luaDestDir: string, initLuaPath: string): string {
+  const escaped = escapeLuaDoubleQuoted(luaDestDir)
+  return [
+    `Add the following to ${initLuaPath} (your existing init.lua was not modified):`,
     '',
     '  package.path =',
-    `    "${luaDestDir}/?.lua;"`,
-    `    .. "${luaDestDir}/?/init.lua;"`,
+    `    "${escaped}/?.lua;"`,
+    `    .. "${escaped}/?/init.lua;"`,
     '    .. package.path',
     '',
     '  local supersonic = require("supersonic")',
@@ -375,12 +546,28 @@ function formatRexInitSnippet(luaDestDir: string): string {
     '    supersonic_bin = "supersonic",',
     '    cockpit_placement = "split",',
     '  })',
+    '',
+    'Or run "supersonic setup rex --write-init" to safely append a marker-delimited block.',
   ].join('\n')
+}
+
+function formatRexKeybindingsSummary(): string[] {
+  return [
+    'Default Rex keybindings (customize or set to false in supersonic.setup):',
+    '  ctrl+alt+s  supersonic_cockpit          Open supersonic tui cockpit',
+    '  ctrl+alt+o  supersonic_cockpit (layer)  Open cockpit in a floating layer',
+    '  ctrl+alt+l  supersonic_quick_launch     Launch a task in a Git worktree',
+    '  ctrl+alt+r  supersonic_toggle_runner    Toggle autonomous queue runner',
+    '  ctrl+alt+h  supersonic_open_human_gates Open human-gated tasks in browser',
+    '  ctrl+alt+b  supersonic_jump_blocked     Focus a blocked agent block',
+    '  ctrl+alt+i  supersonic_status           Check local/remote supersonic status',
+  ]
 }
 
 export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const dryRun = options.dryRun === true
   const force = options.force === true
+  const writeInit = options.writeInit === true
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const homeDir = options.homeDir ?? homedir()
@@ -390,9 +577,10 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const runCommand = options.runCommand ?? defaultSetupCommandRunner
 
   const plan: PlannedCopy[] = []
-  const checks: Array<{ bin: string; args: readonly string[]; label: string }> = []
+  const checks: HostCheck[] = []
   const nextSteps: string[] = []
   let herdrKeysPlan: HerdrKeysPlan | undefined
+  let rexInitPlan: RexInitPlan | undefined
 
   if (options.target === 'herdr') {
     const modSrc = join(assetsRoot, 'herdr', 'mods', 'supersonic')
@@ -408,8 +596,13 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     herdrKeysPlan = planHerdrKeysUpdate(keysPath, toggleChord)
 
     checks.push(
-      { bin: 'herdr-app', args: ['check', modDest], label: `herdr-app check ${modDest}` },
-      { bin: 'hc', args: ['templates'], label: 'hc templates' },
+      {
+        kind: 'single',
+        bin: 'herdr-app',
+        args: ['check', modDest],
+        label: `herdr-app check ${modDest}`,
+      },
+      { kind: 'single', bin: 'hc', args: ['templates'], label: 'hc templates' },
     )
 
     nextSteps.push(
@@ -430,11 +623,13 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
 
     checks.push(
       {
+        kind: 'single',
         bin: 'orca',
         args: ['plugin', 'validate', orcaDest],
         label: `orca plugin validate ${orcaDest}`,
       },
       {
+        kind: 'single',
         bin: 'orca',
         args: ['plugin', 'check', orcaDest],
         label: `orca plugin check ${orcaDest}`,
@@ -453,48 +648,110 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   } else {
     const rexSrc = join(assetsRoot, 'rex', 'lua')
     const rexDest = join(configHome, 'rex', 'plugins', 'supersonic', 'lua')
+    const initLuaPath = resolveRexInitPath(configHome, env)
 
     plan.push(...planDirectoryCopies(rexSrc, rexDest, force))
+    rexInitPlan = planRexInitUpdate(initLuaPath, rexDest, writeInit, force)
+
+    checks.push({
+      kind: 'single',
+      bin: 'rex',
+      args: ['version'],
+      label: 'rex version',
+    })
+
+    const hasInitAfterWrite =
+      existsSync(initLuaPath) ||
+      rexInitPlan.status === 'create' ||
+      rexInitPlan.status === 'append' ||
+      rexInitPlan.status === 'update'
+    if (hasInitAfterWrite) {
+      checks.push({
+        kind: 'single',
+        bin: 'rex',
+        args: ['config', 'check', initLuaPath],
+        label: `rex config check ${initLuaPath}`,
+      })
+    }
+
+    checks.push({
+      kind: 'first_available',
+      bins: REX_LUA_RUNTIMES,
+      args: ['-e', buildRexLuaLoadCheckScript(rexDest)],
+      dryRunLabel: `lua module load check (${REX_LUA_RUNTIMES.join('/')})`,
+      formatLabel: (bin) => `${bin} require("supersonic")`,
+      missingLabel: `lua module load check: skipped (${REX_LUA_RUNTIMES.join('/')} not found on PATH)`,
+    })
+
+    nextSteps.push(`Rex Lua modules: ${rexDest}`)
+    if (rexInitPlan.status === 'not_requested') {
+      if (rexInitPlan.alreadyConfigured) {
+        nextSteps.push(`Rex init.lua:    ${initLuaPath} (already loads "supersonic"; not modified)`)
+      } else {
+        nextSteps.push('', formatRexInitSnippet(rexDest, initLuaPath))
+      }
+    } else if (rexInitPlan.status === 'create' || rexInitPlan.status === 'append') {
+      nextSteps.push(
+        `Rex init.lua:    ${initLuaPath} (${dryRun ? 'would write' : 'wired'} marker-delimited block)`,
+      )
+    } else if (rexInitPlan.status === 'update') {
+      nextSteps.push(
+        `Rex init.lua:    ${initLuaPath} (${dryRun ? 'would update' : 'updated'} marker-delimited block)`,
+      )
+    } else if (rexInitPlan.status === 'unchanged') {
+      nextSteps.push(`Rex init.lua:    ${initLuaPath} (already configured; not modified)`)
+    }
 
     nextSteps.push(
-      `Rex Lua modules: ${rexDest}`,
       '',
-      formatRexInitSnippet(rexDest),
+      ...formatRexKeybindingsSummary(),
       '',
       'Next steps:',
-      '  1. Authenticate once:      supersonic login',
-      '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+      '  1. Authenticate once:      supersonic login (use "supersonic login --device" over SSH / remote rex-server)',
+      '  2. Check diagnostics:      supersonic status (or press ctrl+alt+i / "Supersonic: Check Status" in Rex)',
+      '  3. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+      '  4. Manage boards & gates:  https://gosupersonic.sh',
     )
   }
 
   const conflicts = plan.filter((item) => item.action === 'conflict')
-  if (conflicts.length > 0) {
-    const conflictLines = conflicts.map((item) => `  - ${item.dest}`).join('\n')
+  const rexInitConflict = rexInitPlan?.status === 'conflict' ? rexInitPlan : undefined
+  if (conflicts.length > 0 || rexInitConflict) {
+    const conflictEntries = conflicts.map((item) => `  - ${item.dest}`)
+    if (rexInitConflict) {
+      conflictEntries.push(`  - ${rexInitConflict.initLuaPath} (${rexInitConflict.reason})`)
+    }
+    const forceHint =
+      conflicts.length > 0 || rexInitConflict?.allowForce
+        ? `Re-run with "supersonic setup ${options.target}${writeInit ? ' --write-init' : ''} --force" to overwrite.`
+        : 'Resolve the conflict manually and re-run setup.'
     return {
       exitCode: 1,
       stdout: '',
       stderr:
         [
           `Refusing to overwrite modified file(s) for "${options.target}" without --force:`,
-          conflictLines,
-          `Re-run with "supersonic setup ${options.target} --force" to overwrite.`,
+          ...conflictEntries,
+          forceHint,
         ].join('\n') + '\n',
     }
   }
 
+  const rexInitActionLine = rexInitPlan ? formatRexInitAction(rexInitPlan, dryRun) : undefined
   const outLines: string[] = [
     dryRun
       ? `Dry run: supersonic setup ${options.target}`
       : `Setting up Supersonic plugin for ${options.target}:`,
     ...formatPlannedActions(plan, dryRun),
     ...(herdrKeysPlan ? [formatHerdrKeysAction(herdrKeysPlan, dryRun)] : []),
+    ...(rexInitActionLine ? [rexInitActionLine] : []),
   ]
 
   if (dryRun) {
     if (checks.length > 0) {
       outLines.push('Checks (skipped in --dry-run):')
       for (const check of checks) {
-        outLines.push(`  - ${check.label}`)
+        outLines.push(`  - ${check.kind === 'single' ? check.label : check.dryRunLabel}`)
       }
     }
     outLines.push('', ...nextSteps)
@@ -512,19 +769,52 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     writeFileSync(herdrKeysPlan.keysPath, herdrKeysPlan.nextContent, 'utf8')
   }
 
+  if (
+    rexInitPlan &&
+    (rexInitPlan.status === 'create' ||
+      rexInitPlan.status === 'append' ||
+      rexInitPlan.status === 'update')
+  ) {
+    mkdirSync(dirname(rexInitPlan.initLuaPath), { recursive: true })
+    writeFileSync(rexInitPlan.initLuaPath, rexInitPlan.nextContent, 'utf8')
+  }
+
   const checkFailures: string[] = []
   if (checks.length > 0) {
     outLines.push('Host checks:')
     for (const check of checks) {
-      const res = await runCommand(check.bin, check.args)
-      if (res.ok) {
-        outLines.push(`  - ${check.label}: ok`)
-      } else if (res.notFound) {
-        outLines.push(`  - ${check.label}: skipped (${check.bin} not found on PATH)`)
+      if (check.kind === 'single') {
+        const res = await runCommand(check.bin, check.args)
+        if (res.ok) {
+          outLines.push(`  - ${check.label}: ok`)
+        } else if (res.notFound) {
+          outLines.push(`  - ${check.label}: skipped (${check.bin} not found on PATH)`)
+        } else {
+          const detail = (res.stderr || res.stdout).trim()
+          outLines.push(`  - ${check.label}: failed (exit ${String(res.exitCode)})`)
+          checkFailures.push(`${check.label} failed: ${detail || `exit ${String(res.exitCode)}`}`)
+        }
       } else {
-        const detail = (res.stderr || res.stdout).trim()
-        outLines.push(`  - ${check.label}: failed (exit ${String(res.exitCode)})`)
-        checkFailures.push(`${check.label} failed: ${detail || `exit ${String(res.exitCode)}`}`)
+        let matched = false
+        for (const bin of check.bins) {
+          const res = await runCommand(bin, check.args)
+          if (res.notFound) {
+            continue
+          }
+          matched = true
+          const label = check.formatLabel(bin)
+          if (res.ok) {
+            outLines.push(`  - ${label}: ok`)
+          } else {
+            const detail = (res.stderr || res.stdout).trim()
+            outLines.push(`  - ${label}: failed (exit ${String(res.exitCode)})`)
+            checkFailures.push(`${label} failed: ${detail || `exit ${String(res.exitCode)}`}`)
+          }
+          break
+        }
+        if (!matched) {
+          outLines.push(`  - ${check.missingLabel}`)
+        }
       }
     }
   }

@@ -121,6 +121,7 @@ end
 
 ---@class MockRexOpts
 ---@field exec_ok? boolean
+---@field exec_handler? fun(argv: string[], opts?: rex.ExecOpts): rex.ExecResult|nil, string|nil
 ---@field servers? string[]
 ---@field live_blocks? table[]
 ---@field live_program_status? table<string, table[]>
@@ -166,6 +167,9 @@ local function create_mock_rex(opts)
   }, {
     __call = function(_, argv, exec_opts)
       records.execs[#records.execs + 1] = { argv = argv, opts = exec_opts, async = false }
+      if opts and opts.exec_handler then
+        return opts.exec_handler(argv, exec_opts)
+      end
       local ok = not (opts and opts.exec_ok == false)
       return {
         code = ok and 0 or 1,
@@ -336,6 +340,13 @@ do
   -- Actions follow Rex naming (lowercase letters, digits, underscores) and have title + run
   assert_true(rec.actions["supersonic_cockpit"] ~= nil, "registers supersonic_cockpit action")
   assert_eq(rec.actions["supersonic_cockpit"].title, "Supersonic: Open Cockpit", "sets title")
+  assert_true(rec.actions["supersonic_status"] ~= nil, "registers supersonic_status action")
+  assert_eq(rec.actions["supersonic_status"].title, "Supersonic: Check Status", "sets status title")
+  assert_eq(
+    rec.bindings["supersonic/ctrl+alt+i"].action,
+    "supersonic_status",
+    "binds default status keybinding under mode"
+  )
 
   -- Client mode enter uses rex.client.queue("client.mode.enter", ...)
   assert_eq(supersonic.enter_mode(true), true, "enter_mode returns true")
@@ -633,6 +644,164 @@ do
   assert_eq(from_init.version, "0.2.0", "init.lua exports supersonic module")
   local from_root = dofile("plugins/rex/supersonic.lua")
   assert_eq(from_root.version, "0.2.0", "root supersonic.lua exports supersonic module")
+end
+
+-- 7. supersonic_status action & diagnostics (local, unauth, missing binary, redaction, remote host)
+do
+  -- Verify default keybindings have zero collisions
+  local seen_keys = {}
+  for name, chord in pairs(supersonic.DEFAULT_KEYBINDINGS) do
+    assert_true(type(chord) == "string", "default keybinding is string: " .. name)
+    assert_eq(seen_keys[chord], nil, "no default keybinding collision for " .. chord)
+    seen_keys[chord] = name
+  end
+  assert_eq(supersonic.DEFAULT_KEYBINDINGS.status, "ctrl+alt+i", "default status keybinding")
+
+  -- 7a. Healthy signed-in local status
+  local mock_ok, rec_ok = create_mock_rex({
+    exec_handler = function()
+      return {
+        code = 0,
+        signal = nil,
+        stdout = table.concat({
+          "Auth: signed in (oauth, https://gosupersonic.sh, sup_…cdef)",
+          "Project: proj-1 (board board-1) [file]",
+          "MCP Clients:",
+          "  - Claude Code: configured (/home/user/.claude.json)",
+        }, "\n") .. "\n",
+        stderr = "",
+        timed_out = false,
+        ok = true,
+      },
+        nil
+    end,
+  })
+
+  supersonic.setup({
+    supersonic_bin = "/usr/local/bin/supersonic",
+    repo_root = "/workspace/app",
+  }, mock_ok)
+
+  assert_eq(
+    rec_ok.bindings["ctrl+alt+i"].action,
+    "supersonic_status",
+    "binds default ctrl+alt+i to supersonic_status"
+  )
+
+  local report = rec_ok.actions["supersonic_status"].run({}, {})
+  assert_eq(report.ok, true, "healthy status reports ok=true")
+  assert_eq(report.authenticated, true, "parses authenticated=true")
+  assert_eq(report.project_configured, true, "parses project_configured=true")
+  assert_eq(report.bin, "/usr/local/bin/supersonic", "reports resolved local bin")
+  assert_eq(report.cwd, "/workspace/app", "passes repo_root as cwd")
+  assert_eq(rec_ok.execs[1].argv[1], "/usr/local/bin/supersonic", "executes configured bin")
+  assert_eq(rec_ok.execs[1].argv[2], "status", "executes status subcommand")
+  assert_eq(rec_ok.execs[1].opts.cwd, "/workspace/app", "executes with repo_root cwd")
+  assert_eq(rec_ok.logs[#rec_ok.logs].level, "info", "logs healthy status at info level")
+  assert_true(
+    rec_ok.logs[#rec_ok.logs].message:find("sup_…cdef", 1, true) ~= nil,
+    "preserves redacted token preview in status log"
+  )
+
+  -- 7b. Unauthenticated + missing .supersonic.json logs actionable warnings & redacts raw secrets
+  local mock_warn, rec_warn = create_mock_rex({
+    exec_handler = function()
+      return {
+        code = 0,
+        signal = nil,
+        stdout = table.concat({
+          'Auth: not signed in (run "supersonic login") Bearer secret_token_1234567890',
+          "Project: no .supersonic.json found sup_1234567890abcdef123456",
+        }, "\n") .. "\n",
+        stderr = "",
+        timed_out = false,
+        ok = true,
+      },
+        nil
+    end,
+  })
+
+  supersonic.setup({
+    supersonic_bin = "supersonic",
+    keybindings = { status = false },
+  }, mock_warn)
+  assert_eq(rec_warn.bindings["ctrl+alt+i"], nil, "allows disabling status keybinding with false")
+
+  local warn_report = rec_warn.actions["supersonic_status"].run({}, {})
+  assert_eq(warn_report.ok, true, "unauthenticated status exits 0 with structured diagnostics")
+  assert_eq(warn_report.authenticated, false, "detects not signed in")
+  assert_eq(warn_report.project_configured, false, "detects missing .supersonic.json")
+  assert_eq(rec_warn.logs[#rec_warn.logs].level, "warn", "logs missing auth/project at warn level")
+  assert_true(
+    warn_report.hint ~= nil and warn_report.hint:find("supersonic login", 1, true) ~= nil,
+    "includes supersonic login hint"
+  )
+  assert_true(
+    warn_report.hint ~= nil and warn_report.hint:find(".supersonic.json", 1, true) ~= nil,
+    "includes .supersonic.json hint"
+  )
+  assert_eq(
+    rec_warn.logs[#rec_warn.logs].message:find("secret_token_1234567890", 1, true),
+    nil,
+    "redacts Bearer tokens from status logs"
+  )
+  assert_eq(
+    rec_warn.logs[#rec_warn.logs].message:find("sup_1234567890abcdef123456", 1, true),
+    nil,
+    "redacts raw sup_ tokens from status logs"
+  )
+
+  -- 7c. Remote host binary resolution + missing binary actionable error + timeout handling
+  local mock_remote, rec_remote = create_mock_rex({
+    servers = { "devbox" },
+    exec_handler = function(argv)
+      if argv[1] == "/home/dev/.local/bin/supersonic" then
+        return nil, "ENOENT: no such file or directory"
+      end
+      return {
+        code = -1,
+        signal = "SIGTERM",
+        stdout = "",
+        stderr = "",
+        timed_out = true,
+        ok = false,
+      },
+        nil
+    end,
+  })
+
+  supersonic.setup({
+    supersonic_bin = "/opt/homebrew/bin/supersonic",
+    remote_supersonic_bin = "/usr/local/bin/supersonic-remote",
+    hosts = {
+      devbox = {
+        supersonic_bin = "/home/dev/.local/bin/supersonic",
+        repo_root = "/srv/repos/app",
+      },
+    },
+    host_bins = {
+      ["linux-build"] = "/home/ci/.local/bin/supersonic",
+    },
+  }, mock_remote)
+
+  local missing_res = rec_remote.actions["supersonic_status"].run({}, { server = "devbox" })
+  assert_eq(missing_res.ok, false, "missing remote binary returns ok=false")
+  assert_eq(missing_res.server, "devbox", "reports target remote server")
+  assert_eq(missing_res.bin, "/home/dev/.local/bin/supersonic", "resolves per-host binary")
+  assert_eq(rec_remote.execs[1].opts.cwd, "/srv/repos/app", "uses remote host repo_root as cwd")
+  assert_eq(rec_remote.logs[#rec_remote.logs].level, "error", "logs missing binary at error level")
+  assert_true(
+    missing_res.hint ~= nil and missing_res.hint:find("devbox", 1, true) ~= nil,
+    "missing remote binary hint names target host"
+  )
+
+  local timeout_res = rec_remote.actions["supersonic_status"].run({}, { server = "linux-build" })
+  assert_eq(timeout_res.ok, false, "timed out status returns ok=false")
+  assert_eq(timeout_res.bin, "/home/ci/.local/bin/supersonic", "resolves host_bins entry")
+  assert_true(
+    timeout_res.error ~= nil and timeout_res.error:find("timed out", 1, true) ~= nil,
+    "reports timeout error"
+  )
 end
 
 print(string.format("Lua tests passed: %d assertions across supersonic.lua & osc.lua", passed))
