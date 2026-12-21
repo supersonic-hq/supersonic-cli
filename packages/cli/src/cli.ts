@@ -299,8 +299,9 @@ const TUI_HELP_TEXT = `Usage:
 
 Description:
   Open the unified Supersonic TUI app with live board stages, Workers tab,
-  in-place role setup wizard (press R or C), and host-native worker spawning
-  (Herdr hc panes, Rex terminal blocks, or standalone .supersonic/runs/*.log files).
+  in-place role setup wizard (press R or C), and universal interactive PTY
+  worker spawning with full-screen attach/detach (a / Ctrl+\\) and detached
+  headless fallback (.supersonic/runs/*.log).
   The autonomous queue runner starts OFF by default unless --run is passed.
 
 Options:
@@ -309,7 +310,7 @@ Options:
   --theme THEME        Color theme: auto (default), dark, or light (or SUPERSONIC_THEME)
   --run                Start with the autonomous queue runner ON immediately
   --configure-runner   Open the interactive role-mapping setup wizard directly
-  --headless           Run without a TUI (requires --run; supports --once for CI/cron)
+  --headless           Force detached headless one-shot workers (even in a TTY; combinable with --run and --once)
   --once               Render one snapshot (or run a single poll cycle with --run --headless)
   --json               Output machine-readable JSON snapshot (supports --view board|docs|calendar)
   --open-human-gates   Open or list pending human-gated tasks
@@ -1426,15 +1427,6 @@ async function runTuiCommand(
   const themePreference = parseTuiThemeFlag(args)
   const resolvedTheme = resolveTuiTheme({ theme: themePreference, env: ctx.env })
 
-  if (headlessRequested && !runRequested) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr:
-        'Option --headless requires --run (e.g. "supersonic tui --run --headless" or "supersonic tui --run --headless --once").\n',
-    }
-  }
-
   if (headlessRequested && configureRequested) {
     return {
       exitCode: 1,
@@ -1456,6 +1448,7 @@ async function runTuiCommand(
   const input = (ctx.stdin ?? process.stdin) as TtyReadable
   const output = (ctx.stdout ?? process.stdout) as TtyWritable
   const interactive = isInteractiveTty(input, output)
+  const runHeadlessWithoutTui = headlessRequested && runRequested && (!interactive || runOnce)
   const configPath = join(ctx.configDir, 'config.json')
   let userConfig = loadUserConfig(ctx.configDir)
   const hasRoles = Object.keys(userConfig.runner.roles).length > 0
@@ -1468,7 +1461,7 @@ async function runTuiCommand(
     }
   }
 
-  if (headlessRequested && !hasRoles) {
+  if (runHeadlessWithoutTui && !hasRoles) {
     return {
       exitCode: 1,
       stdout: '',
@@ -1495,7 +1488,7 @@ async function runTuiCommand(
     cwd: ctx.cwd,
     ...(projectIdArg ? { projectIdArg } : {}),
     ...(boardIdArg ? { boardIdArg } : {}),
-    interactive: interactive && !headlessRequested,
+    interactive: interactive && !runHeadlessWithoutTui,
     jsonMode: jsonRequested,
     input,
     output,
@@ -1505,8 +1498,8 @@ async function runTuiCommand(
 
   const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
 
-  // Headless autonomous queue runner mode (--run --headless [--once])
-  if (headlessRequested && runRequested) {
+  // Headless autonomous queue runner mode without TUI (non-TTY or --once with --run --headless)
+  if (runHeadlessWithoutTui) {
     const logs: string[] = []
     const streamLogsLive = interactive && !runOnce
     const runnerUpdateNotice = ctx.updateNotice
@@ -1770,6 +1763,7 @@ async function runTuiCommand(
     input,
     output,
     autoStartRunner,
+    headless: headlessRequested,
     ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),

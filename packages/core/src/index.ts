@@ -307,6 +307,8 @@ export {
   parseCockpitKeys,
   renderCockpit,
   renderCockpitFrame,
+  countActiveInteractivePtyWorkers,
+  formatWorkerStateBadge,
   renderCockpitLines,
   renderHalfBlockPixelArt,
   shouldUseColor,
@@ -342,6 +344,8 @@ export {
   type HumanGatedItem,
   type LaunchTaskFromCockpitOptions,
   type PixelColorToken,
+  type WorkerStateBadge,
+  type WorkerStateBadgeKind,
 } from './tui'
 
 export {

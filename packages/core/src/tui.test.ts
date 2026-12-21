@@ -1676,7 +1676,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const attachStandalone = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, 'a')
     expect(attachStandalone.action.type).toBe('none')
     expect(attachStandalone.state.statusMessage).toBe(
-      'Live output is shown inline (press Enter); press X to stop.',
+      'Headless worker — live output is shown inline (press Enter); press s to stop.',
     )
 
     // Confirmed stop (`X`): prompts y/N, cancels on n/Esc, emits stop_worker on y
@@ -1871,7 +1871,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       20,
     )
     expect(narrowHints).toContain('jk/^D/^U scroll')
-    expect(narrowHints).toContain('X stop')
+    expect(narrowHints).toContain('s stop')
 
     const mediumHints = stripAnsi(
       renderCockpit(withWorkerLog, {
@@ -1892,7 +1892,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       28,
     )
     expect(mediumHints).toContain('J/K/^D/^U scroll')
-    expect(mediumHints).toContain('X stop')
+    expect(mediumHints).toContain('s stop')
 
     const wideListHints = stripAnsi(
       renderCockpit(baseWorkersState, {
@@ -1913,7 +1913,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       40,
     )
     expect(wideListHints).toContain('J/K/^D/^U scroll')
-    expect(wideListHints).toContain('X stop')
+    expect(wideListHints).toContain('s stop')
 
     const helpRendered = stripAnsi(
       renderCockpit(
@@ -1923,7 +1923,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(helpRendered).toContain('Scroll detail / log pane')
     expect(helpRendered).toContain('Move / scroll narrow log')
-    expect(helpRendered).toContain('⏎/f, a, X')
+    expect(helpRendered).toContain('a / ⏎, Ctrl+\\')
   })
 
   it('renders styled Markdown in scrollable task detail pane, supports J/K/^D/^U/PgUp/PgDn, and resets scroll on task or stage switch', () => {
@@ -3814,5 +3814,167 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       renderSpy.mockRestore()
       resetSharedMarkdownScrollPanes()
     }
+  })
+
+  it('renders clear worker state badges, Enter/a PTY attach, s stop, and active-worker quit guard across 120x36 and 80x24', () => {
+    const base = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+      runnerConfigured: true,
+    })
+
+    const state: CockpitState = {
+      ...base,
+      runnerEnabled: true,
+      workers: [
+        {
+          taskId: 't-run',
+          taskKey: 'ENG-254',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-1',
+          worktreePath: '.supersonic/worktrees/ENG-254',
+          state: 'working',
+          host: 'pty',
+          target: 'pty-1',
+          claimedSeen: true,
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-wait',
+          taskKey: 'ENG-255',
+          role: 'reviewer',
+          agent: 'codex',
+          runId: 'run-2',
+          worktreePath: '.supersonic/worktrees/ENG-255',
+          state: 'working',
+          host: 'pty',
+          target: 'pty-2',
+          claimedSeen: false,
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-attn',
+          taskKey: 'ENG-256',
+          role: 'developer',
+          agent: 'pi',
+          runId: 'run-3',
+          worktreePath: '.supersonic/worktrees/ENG-256',
+          state: 'blocked',
+          host: 'pty',
+          target: 'pty-3',
+          attentionReason: 'unclaimed_timeout',
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-done',
+          taskKey: 'ENG-257',
+          role: 'developer',
+          agent: 'agy',
+          runId: 'run-4',
+          worktreePath: '.supersonic/worktrees/ENG-257',
+          state: 'done',
+          host: 'headless',
+          target: '.supersonic/runs/ENG-257.log',
+          startedAt: Date.now(),
+        },
+      ],
+    }
+
+    // Standard 120x36 and narrow 80x24 Workers tab renders
+    const wide = renderCockpit(state, {
+      width: 120,
+      height: 36,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(wide, 120, 36)
+    const widePlain = stripAnsi(wide)
+    expect(widePlain).toContain('[Running]')
+    expect(widePlain).toContain('[Waiting to claim]')
+    expect(widePlain).toContain('[Needs attention]')
+    expect(widePlain).toContain('[Exited]')
+    expect(widePlain).toContain('a Attach · Ctrl+\\ Detach · s Stop')
+
+    const narrow = renderCockpit(state, {
+      width: 80,
+      height: 24,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(narrow, 80, 24)
+    const narrowPlain = stripAnsi(narrow)
+    expect(narrowPlain).toContain('ENG-254')
+    expect(narrowPlain).toContain('Ctrl+\\')
+    expect(narrowPlain).toContain('s stop')
+
+    // Enter on active PTY worker emits attach_worker; f opens inline output; s prompts stop
+    const enterPty = handleCockpitKey(state, '\r')
+    expect(enterPty.action.type).toBe('attach_worker')
+    const fPty = handleCockpitKey(state, 'f')
+    expect(fPty.action.type).toBe('focus_worker')
+    const stopPrompt = handleCockpitKey(state, 's')
+    expect(stopPrompt.state.confirmStopWorker?.taskKey).toBe('ENG-254')
+
+    // Enter on exited/headless worker opens inline output rather than attach
+    const enterExited = handleCockpitKey({ ...state, selectedWorkerIndex: 3 }, '\r')
+    expect(enterExited.action.type).toBe('focus_worker')
+
+    // Active-worker quit guard: q prompts when active PTY workers exist (3 active PTYs, 1 exited headless)
+    const quitGuard = handleCockpitKey(state, 'q')
+    expect(quitGuard.action.type).toBe('none')
+    expect(quitGuard.state.confirmQuitActiveWorkers).toBe(3)
+    expect(quitGuard.state.statusMessage).toContain('3 interactive workers running')
+    expect(quitGuard.state.statusMessage).toContain('press y/q again to stop & quit, Esc to cancel')
+
+    // Guard banner renders cleanly at 120x36 and 80x24
+    const guardWide = renderCockpit(quitGuard.state, {
+      width: 120,
+      height: 36,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(guardWide, 120, 36)
+    expect(stripAnsi(guardWide)).toContain('[y/q] Stop & quit')
+    expect(stripAnsi(guardWide)).toContain('[Esc] Cancel')
+
+    const guardNarrow = renderCockpit(quitGuard.state, {
+      width: 80,
+      height: 24,
+      color: 'none',
+      interactive: true,
+    })
+    assertFitsViewport(guardNarrow, 80, 24)
+    expect(stripAnsi(guardNarrow)).toContain('[y/q] Stop & quit')
+
+    // Esc cancels quit guard
+    const cancelled = handleCockpitKey(quitGuard.state, '\u001b')
+    expect(cancelled.action.type).toBe('none')
+    expect(cancelled.state.confirmQuitActiveWorkers).toBeNull()
+
+    // Pressing y or q again confirms quit with stopActivePtys: true
+    const confirmedY = handleCockpitKey(quitGuard.state, 'y')
+    expect(confirmedY.action).toEqual({ type: 'quit', stopActivePtys: true })
+    const confirmedQ = handleCockpitKey(quitGuard.state, 'q')
+    expect(confirmedQ.action).toEqual({ type: 'quit', stopActivePtys: true })
+
+    // With only headless workers, q quits immediately without guard
+    const headlessOnly: CockpitState = {
+      ...state,
+      workers: [state.workers[3]!],
+    }
+    expect(handleCockpitKey(headlessOnly, 'q').action).toEqual({ type: 'quit' })
+
+    // Help overlay documents attach/detach and has no stale hc/rex focus-block copy
+    const helpFrame = stripAnsi(
+      renderCockpit({ ...state, showHelp: true }, { width: 120, height: 36, color: 'none' }),
+    )
+    expect(helpFrame).toContain('Ctrl+\\')
+    expect(helpFrame).toContain('Attach PTY / detach to TUI')
+    expect(helpFrame).not.toContain('hc ')
+    expect(helpFrame).not.toContain('rex ')
   })
 })
