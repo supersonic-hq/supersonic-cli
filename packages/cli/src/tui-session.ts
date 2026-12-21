@@ -33,6 +33,7 @@ import {
   type InstallChannel,
   type McpClient,
   type OpenWebUrlResult,
+  type SubscribeEventsOptions,
   type SupersonicUserConfig,
   type TerminalEnvironment,
   type WebOpenerCommandRunner,
@@ -110,6 +111,20 @@ export interface InteractiveTuiSessionOptions {
   updateChannel?: InstallChannel
   autoUpdateAllowed?: boolean
   currentVersion?: string
+  eventStreamOptions?: Partial<
+    Pick<
+      SubscribeEventsOptions,
+      | 'heartbeatMs'
+      | 'readTimeoutMs'
+      | 'reconnectMinMs'
+      | 'reconnectMaxMs'
+      | 'reconnectJitterRatio'
+      | 'maxConsecutiveStreamFailures'
+      | 'streamUpgradeIntervalMs'
+      | 'fallbackPollMs'
+      | 'maxFallbackPolls'
+    >
+  >
 }
 
 export function createTuiBackgroundSpawner(spawnFn: BackgroundSpawnFn = spawn): AgentSpawner {
@@ -251,6 +266,8 @@ export async function runInteractiveTuiSession(
   let activeRunnerTask: Promise<void> | null = null
   const manualWorkers = new Map<string, CockpitWorkerItem>()
   let refreshInFlight = false
+  let refreshDirty = false
+  let refreshReportStatus = false
   let wizardInProgress = false
   let enteredAltScreen = false
   let enabledRawMode = false
@@ -405,35 +422,55 @@ export async function runInteractiveTuiSession(
     }
   }
 
-  const triggerRefresh = () => {
-    if (refreshInFlight || controller.signal.aborted) {
+  const scheduleBoardRefresh = (opts: { reportStatus?: boolean } = {}) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    if (opts.reportStatus) {
+      refreshReportStatus = true
+    }
+    if (refreshInFlight) {
+      refreshDirty = true
       return
     }
     refreshInFlight = true
-    void client
-      .openBoard(projectId, boardId, controller.signal)
-      .then((updated) => {
-        if (controller.signal.aborted) {
-          return
-        }
-        state = {
-          ...updateCockpitSnapshot(state, updated),
-          statusMessage: `Board refreshed (${String(updated.tasks.length)} ${updated.tasks.length === 1 ? 'task' : 'tasks'}).`,
-        }
-        syncWorkersState()
-        redraw()
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) {
-          return
-        }
-        const msg = err instanceof Error ? err.message : String(err)
-        state = { ...state, statusMessage: `Refresh failed: ${msg}` }
-        redraw()
-      })
-      .finally(() => {
+    void (async () => {
+      try {
+        do {
+          refreshDirty = false
+          const shouldReportStatus = refreshReportStatus
+          refreshReportStatus = false
+          try {
+            const updated = await client.openBoard(projectId, boardId, controller.signal)
+            if (controller.signal.aborted) {
+              return
+            }
+            const nextState = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
+            state = shouldReportStatus
+              ? {
+                  ...nextState,
+                  statusMessage: `Board refreshed (${String(updated.tasks.length)} ${updated.tasks.length === 1 ? 'task' : 'tasks'}).`,
+                }
+              : nextState
+            syncWorkersState()
+            redraw()
+          } catch (err: unknown) {
+            if (controller.signal.aborted) {
+              return
+            }
+            const msg = err instanceof Error ? err.message : String(err)
+            state = { ...state, statusMessage: `Refresh failed: ${msg}` }
+            redraw()
+          }
+        } while (refreshDirty && !controller.signal.aborted)
+      } finally {
         refreshInFlight = false
-      })
+      }
+    })()
+  }
+
+  const triggerRefresh = () => {
+    scheduleBoardRefresh({ reportStatus: true })
   }
 
   let detachCurrentInput: (() => void) | null = null
@@ -705,6 +742,7 @@ export async function runInteractiveTuiSession(
     }
 
     eventsTask = subscribeSep3415Events({
+      ...options.eventStreamOptions,
       endpoint,
       token,
       events: ['board.updated', 'task.claimable', 'task.human_gated'],
@@ -717,23 +755,29 @@ export async function runInteractiveTuiSession(
         state = { ...state, connectionMode: mode }
         redraw()
       },
-      onEvent: async () => {
-        const updated = await client.openBoard(projectId, boardId, controller.signal)
+      onStateChange: ({ state: nextMode }) => {
         if (controller.signal.aborted) {
           return
         }
-        state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
-        syncWorkersState()
-        redraw()
+        if (nextMode === 'reconnecting' && state.connectionMode !== 'reconnecting') {
+          state = { ...state, connectionMode: 'reconnecting' }
+          redraw()
+        } else if (
+          (nextMode === 'stream' || nextMode === 'poll') &&
+          state.connectionMode !== nextMode
+        ) {
+          state = { ...state, connectionMode: nextMode }
+          redraw()
+        }
       },
-      onFallbackTick: async () => {
-        const updated = await client.openBoard(projectId, boardId, controller.signal)
-        if (controller.signal.aborted) {
-          return
-        }
-        state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
-        syncWorkersState()
-        redraw()
+      onResync: () => {
+        scheduleBoardRefresh()
+      },
+      onEvent: () => {
+        scheduleBoardRefresh()
+      },
+      onFallbackTick: () => {
+        scheduleBoardRefresh()
       },
       onRevoked: () => {
         state = appendRunnerActivity(
