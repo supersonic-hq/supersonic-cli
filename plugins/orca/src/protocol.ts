@@ -159,6 +159,13 @@ export const DismissAlertInputSchema = z.object({
 
 export type DismissAlertInput = z.infer<typeof DismissAlertInputSchema>
 
+export const FocusHumanGatesEventSchema = z.object({
+  count: z.number().int().nonnegative(),
+  taskKeys: z.array(z.string()),
+})
+
+export type FocusHumanGatesEvent = z.infer<typeof FocusHumanGatesEventSchema>
+
 export function parseSidebarState(raw: unknown): SidebarState | null {
   const parsed = SidebarStateSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
@@ -166,6 +173,11 @@ export function parseSidebarState(raw: unknown): SidebarState | null {
 
 export function parseActionResult(raw: unknown): ActionResult | null {
   const parsed = ActionResultSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
+export function parseFocusHumanGatesEvent(raw: unknown): FocusHumanGatesEvent | null {
+  const parsed = FocusHumanGatesEventSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
 }
 
@@ -200,5 +212,6 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'supersonic.stateChanged': SidebarState
     'supersonic.actionResult': ActionResult
+    'supersonic.focusHumanGates': FocusHumanGatesEvent
   }
 }

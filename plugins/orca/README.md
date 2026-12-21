@@ -1,6 +1,57 @@
 # Supersonic Plugin for Orca (`plugins/orca`)
 
-Official Supersonic plugin for **Orca**, developed in [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) (`plugins/orca`) against Orca's v2 plugin manifest schema and trusted-worker Host API (`stablyai/orca` @ `792687b82184aa97f2b55ad7f63d5025ff852097`).
+Official Supersonic plugin for **Orca**, developed in [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) (`plugins/orca`) against Orca's v2 plugin manifest schema and trusted-worker Host API (`stablyai/orca` @ `792687b82184aa97f2b55ad7f63d5025ff852097` / `v1.4.316`).
+
+## Install, Authenticate & Load in Orca
+
+Install `@supersonic-hq/cli` globally with npm or Bun, extract the pre-built Orca v2 plugin bundle with `supersonic setup orca`, sign in once, and load it in Orca (see also the [Orca guide on gosupersonic.sh](https://gosupersonic.sh/docs/orca)):
+
+```bash
+# With npm
+npm install -g @supersonic-hq/cli
+# Or with Bun
+bun add -g @supersonic-hq/cli
+
+# Extract the pre-built Orca plugin bundle and run `orca plugin validate` + `orca plugin check`
+supersonic setup orca
+# Or also invoke `orca plugin dev load` automatically when the `orca` CLI is on PATH:
+supersonic setup orca --load
+
+# Sign in once (use `supersonic login --device` over SSH / headless shells)
+supersonic login
+supersonic status
+```
+
+`supersonic setup orca` extracts `orca-plugin.json`, `worker/main.mjs`, `dist/worker.mjs`, `dist/sidebar.js`, `sidebar.html`, and `sidebar.css` to `~/.local/share/supersonic/plugins/orca` (supporting `--dry-run`, `--force`, and `--load`).
+
+Load `~/.local/share/supersonic/plugins/orca` in Orca:
+
+- **Via Orca UI:** **Settings → Plugins → Turn on plugins → Development folders…** → select `~/.local/share/supersonic/plugins/orca`, then review and approve its declared capabilities.
+- **Via Orca CLI (when `orca` is installed):**
+  ```bash
+  orca plugin validate ~/.local/share/supersonic/plugins/orca
+  orca plugin check ~/.local/share/supersonic/plugins/orca
+  orca plugin dev load ~/.local/share/supersonic/plugins/orca
+  ```
+  On first load, Orca prints the plugin's declared capabilities and the exact `--approve <fingerprint>` command so you can review and approve them explicitly.
+
+## Getting Started (All Three Supersonic Pillars)
+
+1. **Web workspace:** Manage projects, boards, and human-gated approvals at [gosupersonic.sh](https://gosupersonic.sh) and commit a non-secret `.supersonic.json` at your repository root (or configure **Project ID override** and optional **Board ID override** in **Orca Settings → Plugins → Supersonic** for remote/SSH workspaces).
+2. **Single-login MCP access:** Run `supersonic login` once (or `supersonic login --device` over SSH) so the Orca trusted worker and your connected MCP clients (**Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, and **Standard MCP (OAuth)**) authenticate automatically.
+3. **Official agent skills:** Install the [official Supersonic agent skills](https://github.com/supersonic-hq/supersonic-agent-skills) in project scope from your repository root so every Orca worktree inherits them:
+   ```bash
+   npx skills add supersonic-hq/supersonic-agent-skills
+   ```
+
+## Command Palette Actions
+
+The plugin registers four command-palette actions in `orca-plugin.json`:
+
+- `supersonic.refreshBoard` (**Supersonic: Refresh Board**) — refreshes the active board snapshot and reconnects if credentials or settings were updated.
+- `supersonic.toggleRunner` (**Supersonic: Toggle Queue Runner**) — enables or pauses the opt-in autonomous queue runner (persisted in `orca.storage`).
+- `supersonic.jumpBlocked` (**Supersonic: Jump to Blocked Agent**) — opens/focuses the Orca workspace of the first blocked, waiting, or failed Supersonic agent via `workspace.open` (or shows a desktop notification when none need attention).
+- `supersonic.openHumanGates` (**Supersonic: Open Human Gates**) — highlights pending human-gated tasks in the Supersonic sidebar and posts a desktop notification listing them so you can click **Review** to open the browser deep-link with Orca user activation.
 
 ## Architecture
 
@@ -9,34 +60,25 @@ Official Supersonic plugin for **Orca**, developed in [`supersonic-hq/supersonic
 - **Native Orca workspaces & agents:** Lists and opens workspaces via `workspace.list`, `workspace.readContext`, `project.list`, and `workspace.open`; creates per-task Git worktree workspaces (local or SSH) via `workspace.create`; launches coding agents via `agent.launch`; and reacts to `workspace.created`, `workspace.removed`, `workspace.changed`, and `agent.status.changed` (pausing affected roles and preserving workspaces when an agent becomes `blocked`, `waiting`, or fails).
 - **Human-gate security boundary:** Human-gated tasks open in your default browser directly from a panel click via `window.orca.shell.openExternal(url)` (with user activation) rather than storing static human-approval credentials in agent environments.
 
-## Getting Started (All Three Supersonic Pillars)
+## SSH & Remote Workspaces
 
-1. **Web workspace:** Manage projects, boards, and human-gated approvals at [gosupersonic.sh](https://gosupersonic.sh) and add `.supersonic.json` to your repository root (or configure **Project ID override** in Orca Settings → Plugins → Supersonic for remote/SSH workspaces).
-2. **Single-login MCP access:** Build or run the `supersonic` CLI from [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) and run `supersonic login` once so the Orca worker and your connected MCP clients (**Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, or **Standard MCP**) authenticate automatically.
-3. **Official agent skills:** Install the [official Supersonic agent skills](https://github.com/supersonic-hq/supersonic-agent-skills) (`npx skills add supersonic-hq/supersonic-agent-skills`) in project scope so launched agents follow your board workflow and handoff conventions.
+Orca runs trusted-worker code on the desktop machine even when a workspace lives on an SSH (`ssh:…`) or runtime (`runtime:…`) host:
 
-## Local Build & Load in Orca
+- **Project configuration on remote hosts:** Because the desktop worker cannot read remote `.supersonic.json` files via local `fs`, set **Project ID override** (and optional **Board ID override**) under **Orca Settings → Plugins → Supersonic**.
+- **Remote agent authentication:** Sign in on the remote SSH host with `supersonic login --device` (or a revocable API key).
+- **Native remote worktrees and launches:** `workspace.create` and `agent.launch` run through Orca's host API using the remote project's `projectId` and `hostId`.
+- **Local browser approvals:** Clicking **Review** or **Open web** on a human-gated task invokes `window.orca.shell.openExternal(url)` on your desktop while remote agents execute on the SSH host.
+
+## Build from Source (Development)
+
+When developing `plugins/orca` locally from a checkout of [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins):
 
 ```bash
 git clone https://github.com/supersonic-hq/supersonic-plugins.git
 cd supersonic-plugins
 bun install --frozen-lockfile
 bun run --cwd plugins/orca build
+orca plugin validate plugins/orca
+orca plugin check plugins/orca
+orca plugin dev load plugins/orca
 ```
-
-Then validate and load `plugins/orca` in Orca desktop:
-
-- **Via Orca UI:** **Settings → Plugins → Turn on plugins → Development folders…** → select `plugins/orca`, then review and approve its capabilities.
-- **Via Orca CLI (when `orca` is installed):**
-  ```bash
-  orca plugin validate plugins/orca
-  orca plugin dev load plugins/orca
-  ```
-
-## SSH & Remote Workspaces
-
-Orca runs trusted-worker code on the desktop machine even when a workspace lives on an SSH (`ssh:…`) or runtime (`runtime:…`) host:
-
-- **Project configuration on remote hosts:** Because the desktop worker cannot read remote `.supersonic.json` files via local `fs`, set **Project ID override** (and optional **Board ID override**) under **Orca Settings → Plugins → Supersonic**.
-- **Native remote worktrees and launches:** `workspace.create` and `agent.launch` run through Orca's host API using the remote project's `projectId` and `hostId`.
-- **Local browser approvals:** Clicking **Review** or **Open web** on a human-gated task invokes `window.orca.shell.openExternal(url)` on your desktop while remote agents execute on the SSH host.

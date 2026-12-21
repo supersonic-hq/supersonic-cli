@@ -41,6 +41,7 @@ import {
   ResumeRoleInputSchema,
   ToggleRunnerInputSchema,
   type ActionResult,
+  type FocusHumanGatesEvent,
   type HumanGatedSummary,
   type OrcaAgentState,
   type OrcaAlert,
@@ -117,6 +118,17 @@ function readStringSetting(value: unknown): string | undefined {
   }
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
+}
+
+function formatConnectionError(err: unknown, hasToken: boolean): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const isAuthStatus = /\b401\b|\b403\b|unauthoriz|unauthenticat|not signed in/i.test(raw)
+  if (isAuthStatus) {
+    return hasToken
+      ? `Supersonic authentication failed (${raw}). Re-authenticate with "supersonic login" (or "supersonic login --device" over SSH), then retry.`
+      : `Not signed in to Supersonic (${raw}). Run "supersonic login" locally or "supersonic login --device" over SSH, then retry.`
+  }
+  return raw
 }
 
 interface PendingAgentExit {
@@ -232,17 +244,17 @@ export class OrcaSupersonicWorker {
       await this.syncOrcaWorkspaces()
       await this.restorePersistedRunnerPreference()
       await this.resolveRuntimeConfig()
-      await this.refreshBoard()
+      const board = await this.refreshBoard()
+      if (board && !this.eventLoopPromise) {
+        this.startEventStream()
+      }
     } catch (err) {
       this.loading = false
       this.connectionMode = 'error'
-      this.errorMessage = err instanceof Error ? err.message : String(err)
+      this.errorMessage = formatConnectionError(err, Boolean(this.token))
       this.orca.log(`Supersonic startup failed: ${this.errorMessage}`)
       this.postState()
-      return
     }
-
-    this.startEventStream()
   }
 
   async stop(): Promise<void> {
@@ -266,6 +278,41 @@ export class OrcaSupersonicWorker {
   }
 
   async refreshBoard(): Promise<BoardSnapshot | null> {
+    const prevEndpoint = this.endpoint
+    const prevProjectId = this.projectId
+    const prevBoardId = this.boardId
+    const prevToken = this.token
+    const wasErrorOrRevoked = this.connectionMode === 'error' || this.connectionMode === 'revoked'
+    const needsConfigReload =
+      !this.client || !this.projectId || !this.boardId || !this.token || wasErrorOrRevoked
+
+    let targetChanged = false
+    if (needsConfigReload) {
+      try {
+        await this.syncOrcaWorkspaces()
+        await this.resolveRuntimeConfig()
+        targetChanged =
+          prevEndpoint !== this.endpoint ||
+          prevProjectId !== this.projectId ||
+          prevBoardId !== this.boardId ||
+          prevToken !== this.token
+        if (targetChanged) {
+          this.runner = null
+          if (this.runnerEnabled) {
+            this.ensureRunnerInitialized()
+          }
+        }
+        if (targetChanged || wasErrorOrRevoked) {
+          await this.stopEventStream()
+        }
+      } catch (err) {
+        this.loading = false
+        this.connectionMode = 'error'
+        this.errorMessage = formatConnectionError(err, Boolean(this.token))
+        this.postState()
+        return null
+      }
+    }
     if (!this.client || !this.projectId || !this.boardId) {
       return null
     }
@@ -276,11 +323,21 @@ export class OrcaSupersonicWorker {
       this.errorMessage = null
       this.lastUpdatedAt = this.now().toISOString()
       this.reconcileBindingsWithSnapshot(next)
+      if (this.connectionMode === 'error' || this.connectionMode === 'revoked' || targetChanged) {
+        this.connectionMode = 'connecting'
+      }
+      if (!this.eventLoopPromise) {
+        this.startEventStream()
+      }
       this.postState()
       return next
     } catch (err) {
       this.loading = false
-      this.errorMessage = err instanceof Error ? err.message : String(err)
+      const message = formatConnectionError(err, Boolean(this.token))
+      if (/\b401\b|\b403\b|unauthoriz|not signed in/i.test(message)) {
+        this.connectionMode = 'error'
+      }
+      this.errorMessage = message
       this.postState()
       return null
     }
@@ -323,6 +380,14 @@ export class OrcaSupersonicWorker {
       }),
       this.orca.commands.register('supersonic.toggleRunner', async () => {
         const result = await this.setRunnerEnabled(!this.runnerEnabled)
+        return result.message
+      }),
+      this.orca.commands.register('supersonic.jumpBlocked', async () => {
+        const result = await this.jumpToBlockedAgent()
+        return result.message
+      }),
+      this.orca.commands.register('supersonic.openHumanGates', async () => {
+        const result = await this.openHumanGates()
         return result.message
       }),
       this.orca.events.on('workspace.created', (payload) => {
@@ -375,21 +440,23 @@ export class OrcaSupersonicWorker {
         prevBoardId !== this.boardId ||
         prevToken !== this.token
 
-      if (targetChanged) {
-        this.runner = null
-        if (this.runnerEnabled) {
-          this.ensureRunnerInitialized()
+      if (targetChanged || this.connectionMode === 'revoked') {
+        if (targetChanged) {
+          this.runner = null
+          if (this.runnerEnabled) {
+            this.ensureRunnerInitialized()
+          }
         }
         await this.stopEventStream()
       }
 
-      if (this.connectionMode === 'error' || targetChanged) {
+      if (this.connectionMode === 'error' || this.connectionMode === 'revoked' || targetChanged) {
         this.connectionMode = 'connecting'
       }
 
-      await this.refreshBoard()
+      const board = await this.refreshBoard()
 
-      if (!this.eventLoopPromise) {
+      if (board && !this.eventLoopPromise) {
         this.startEventStream()
       }
     } catch (err) {
@@ -924,6 +991,138 @@ export class OrcaSupersonicWorker {
           ok: false,
           message: 'This Orca version does not support opening workspaces from a worker.',
         }
+    this.postActionResult(result)
+    return result
+  }
+
+  private findFirstBlockedTarget(): {
+    taskKey: string
+    workspaceId: string | null
+    reason: string
+  } | null {
+    for (const binding of this.bindingsByWorkspaceId.values()) {
+      if (binding.agentState === 'blocked' || binding.agentState === 'waiting') {
+        return {
+          taskKey: binding.taskKey,
+          workspaceId: binding.workspaceId,
+          reason: binding.agentState,
+        }
+      }
+    }
+
+    const state = this.getState()
+    for (const paused of state.runner.pausedRoles) {
+      if (paused.workspaceId) {
+        return {
+          taskKey: paused.taskKey,
+          workspaceId: paused.workspaceId,
+          reason: paused.reason,
+        }
+      }
+    }
+
+    for (const alert of this.alerts) {
+      if ((alert.severity === 'warning' || alert.severity === 'error') && alert.workspaceId) {
+        return {
+          taskKey: alert.taskKey ?? 'Agent',
+          workspaceId: alert.workspaceId,
+          reason: alert.severity === 'error' ? 'failed' : 'blocked',
+        }
+      }
+    }
+
+    const unlinkedPaused = state.runner.pausedRoles[0]
+    if (unlinkedPaused) {
+      return {
+        taskKey: unlinkedPaused.taskKey,
+        workspaceId: null,
+        reason: unlinkedPaused.reason,
+      }
+    }
+
+    const unlinkedAlert = this.alerts.find(
+      (alert) => alert.severity === 'warning' || alert.severity === 'error',
+    )
+    if (unlinkedAlert) {
+      return {
+        taskKey: unlinkedAlert.taskKey ?? 'Agent',
+        workspaceId: null,
+        reason: unlinkedAlert.severity === 'error' ? 'failed' : 'blocked',
+      }
+    }
+
+    return null
+  }
+
+  private async jumpToBlockedAgent(): Promise<ActionResult> {
+    const target = this.findFirstBlockedTarget()
+    if (!target) {
+      const message = 'No blocked or failed Supersonic agents.'
+      this.showDesktopNotification('Supersonic', message)
+      const result: ActionResult = { ok: true, message }
+      this.postActionResult(result)
+      return result
+    }
+
+    if (!target.workspaceId) {
+      const message = `${target.taskKey} (${target.reason}) has no Orca workspace ID recorded.`
+      this.showDesktopNotification('Supersonic: Blocked Agent', message)
+      const result: ActionResult = { ok: false, message }
+      this.postActionResult(result)
+      return result
+    }
+
+    const opened = await this.workspaceProvider.openWorkspace(target.workspaceId)
+    if (opened) {
+      const result: ActionResult = {
+        ok: true,
+        message: `Opened workspace for ${target.taskKey} (${target.reason}).`,
+      }
+      this.postActionResult(result)
+      return result
+    }
+
+    const message = `Unable to open workspace ${target.workspaceId} for ${target.taskKey} (${target.reason}).`
+    this.showDesktopNotification('Supersonic: Blocked Agent', message)
+    const result: ActionResult = { ok: false, message }
+    this.postActionResult(result)
+    return result
+  }
+
+  private async openHumanGates(): Promise<ActionResult> {
+    if (!this.snapshot && this.client && this.projectId && this.boardId) {
+      await this.refreshBoard()
+    }
+
+    const { humanGated } = this.getState()
+    if (humanGated.length === 0) {
+      const message = 'No pending human-gated tasks.'
+      this.showDesktopNotification('Supersonic: Human Gates', message)
+      const result: ActionResult = { ok: true, message }
+      this.postActionResult(result)
+      return result
+    }
+
+    const summaries = humanGated.map((item) => {
+      const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
+      return `${item.task.key} (${assignee}): ${item.task.title}`
+    })
+    const preview = summaries.slice(0, 3).join('; ')
+    const suffix = summaries.length > 3 ? ` (+${String(summaries.length - 3)} more)` : ''
+    const title = `Supersonic: ${String(humanGated.length)} human-gated ${humanGated.length === 1 ? 'task' : 'tasks'}`
+    const body = `${preview}${suffix}. Open the Supersonic panel and click Review to open in your browser.`
+
+    const focusEvent: FocusHumanGatesEvent = {
+      count: humanGated.length,
+      taskKeys: humanGated.map((item) => item.task.key),
+    }
+    this.orca.panels.post('supersonic.focusHumanGates', focusEvent)
+    this.showDesktopNotification(title, body)
+
+    const result: ActionResult = {
+      ok: true,
+      message: `${title} — ${body}`,
+    }
     this.postActionResult(result)
     return result
   }

@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   DismissAlertInputSchema,
+  FocusHumanGatesEventSchema,
   LaunchTaskInputSchema,
   OpenWorkspaceInputSchema,
   OrcaAgentStateSchema,
   ResumeRoleInputSchema,
   ToggleRunnerInputSchema,
   parseActionResult,
+  parseFocusHumanGatesEvent,
   parseSidebarState,
 } from './protocol'
 
@@ -32,6 +34,17 @@ describe('Orca panel <-> worker protocol', () => {
       message: 'Launched ENG-1',
     })
     expect(parseActionResult({ ok: 'yes' })).toBeNull()
+    expect(
+      FocusHumanGatesEventSchema.parse({ count: 2, taskKeys: ['ENG-170', 'ENG-171'] }),
+    ).toEqual({
+      count: 2,
+      taskKeys: ['ENG-170', 'ENG-171'],
+    })
+    expect(parseFocusHumanGatesEvent({ count: 1, taskKeys: ['ENG-170'] })).toEqual({
+      count: 1,
+      taskKeys: ['ENG-170'],
+    })
+    expect(parseFocusHumanGatesEvent({ count: -1 })).toBeNull()
 
     const state = parseSidebarState({
       loading: false,

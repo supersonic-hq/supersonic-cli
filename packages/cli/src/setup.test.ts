@@ -431,7 +431,167 @@ describe('supersonic setup', () => {
       { bin: 'orca', args: ['plugin', 'check', orcaDest] },
     ])
     expect(res.stdout).toContain(`orca plugin dev load ${orcaDest}`)
+    expect(res.stdout).toContain('supersonic setup orca --load')
     expect(res.stdout).toContain('Settings → Plugins → Development folders…')
+    expect(res.stdout).toContain('Project ID override')
+    expect(res.stdout).toContain('Board ID override')
+    expect(res.stdout).toContain('supersonic login --device')
+  })
+
+  it('supports supersonic setup orca --load (ok, approval_required exit 3, missing orca, check failure, load failure, and --dry-run)', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-')
+    const orcaDest = join(homeDir, '.local', 'share', 'supersonic', 'plugins', 'orca')
+
+    // 1. --dry-run with --load previews dev load without writing or calling host CLI
+    const dryRunCmd = vi.fn<SetupCommandRunner>()
+    const dryRes = await runSetup({
+      target: 'orca',
+      dryRun: true,
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: dryRunCmd,
+    })
+    expect(dryRes.exitCode).toBe(0)
+    expect(dryRes.stdout).toContain(`orca plugin dev load ${orcaDest}`)
+    expect(dryRunCmd).not.toHaveBeenCalled()
+
+    // 2. --load succeeds when validate, check, and dev load exit 0
+    const okCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const okRes = await runSetup({
+      target: 'orca',
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: async (bin, args) => {
+        okCalls.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'Reloaded local.supersonic\n', stderr: '' }
+      },
+    })
+    expect(okRes.exitCode).toBe(0)
+    expect(okCalls).toEqual([
+      { bin: 'orca', args: ['plugin', 'validate', orcaDest] },
+      { bin: 'orca', args: ['plugin', 'check', orcaDest] },
+      { bin: 'orca', args: ['plugin', 'dev', 'load', orcaDest] },
+    ])
+    expect(okRes.stdout).toContain(`orca plugin dev load ${orcaDest}: ok`)
+
+    // 3. --load handles Orca's first-load approval_required (exit code 3) cleanly without failing setup
+    const approvalRes = await runSetup({
+      target: 'orca',
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: async (_bin, args) => {
+        if (args[1] === 'dev' && args[2] === 'load') {
+          return {
+            ok: false,
+            exitCode: 3,
+            stdout: '',
+            stderr: `approval_required\nTo approve, run: orca plugin dev load ${orcaDest} --approve fp_1234`,
+          }
+        }
+        return { ok: true, exitCode: 0, stdout: '{"ok":true}\n', stderr: '' }
+      },
+    })
+    expect(approvalRes.exitCode).toBe(0)
+    expect(approvalRes.stderr).toBe('')
+    expect(approvalRes.stdout).toContain('approval required')
+    expect(approvalRes.stdout).toContain('--approve fp_1234')
+
+    // 4. --load skips dev load cleanly when orca is missing on PATH
+    const missingCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const missingRes = await runSetup({
+      target: 'orca',
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: async (bin, args) => {
+        missingCalls.push({ bin, args })
+        return { ok: false, notFound: true, exitCode: 127, stdout: '', stderr: '' }
+      },
+    })
+    expect(missingRes.exitCode).toBe(0)
+    expect(missingCalls).toEqual([
+      { bin: 'orca', args: ['plugin', 'validate', orcaDest] },
+      { bin: 'orca', args: ['plugin', 'check', orcaDest] },
+    ])
+    expect(missingRes.stdout).toContain(
+      `orca plugin dev load ${orcaDest}: skipped (orca not found on PATH)`,
+    )
+
+    // 5. --load skips dev load when validate/check fails
+    const checkFailCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const checkFailRes = await runSetup({
+      target: 'orca',
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: async (bin, args) => {
+        checkFailCalls.push({ bin, args })
+        if (args[1] === 'check') {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'panel check failed' }
+        }
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      },
+    })
+    expect(checkFailRes.exitCode).toBe(1)
+    expect(checkFailCalls).toEqual([
+      { bin: 'orca', args: ['plugin', 'validate', orcaDest] },
+      { bin: 'orca', args: ['plugin', 'check', orcaDest] },
+    ])
+    expect(checkFailRes.stdout).toContain('skipped (host checks failed)')
+
+    // 6. --load fails non-zero when dev load hits a real runtime error (e.g. Orca not running)
+    const loadErrRes = await runSetup({
+      target: 'orca',
+      load: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: async (_bin, args) => {
+        if (args[1] === 'dev' && args[2] === 'load') {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'Orca host is not running' }
+        }
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+      },
+    })
+    expect(loadErrRes.exitCode).toBe(1)
+    expect(loadErrRes.stderr).toContain('Orca host is not running')
+  })
+
+  it('rejects --load for non-orca targets and forwards --load for orca through runCli', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-')
+
+    const badHerdr = await runCli(['setup', 'herdr', '--load'], {
+      homeDir,
+      env: {},
+      setupAssetsDir: assetsDir,
+    })
+    expect(badHerdr.exitCode).toBe(1)
+    expect(badHerdr.stderr).toContain(
+      'Option "--load" is only supported for "supersonic setup orca"',
+    )
+
+    const calls: Array<{ bin: string; args: readonly string[] }> = []
+    const orcaCliLoad = await runCli(['setup', 'orca', '--load', '--force'], {
+      homeDir,
+      env: {},
+      setupAssetsDir: assetsDir,
+      setupRunCommand: async (bin, args) => {
+        calls.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'Loaded\n', stderr: '' }
+      },
+    })
+    expect(orcaCliLoad.exitCode).toBe(0)
+    expect(calls.at(-1)?.args.slice(0, 3)).toEqual(['plugin', 'dev', 'load'])
   })
 
   it('installs Rex Lua modules and prints init.lua snippet without modifying existing init.lua', async () => {

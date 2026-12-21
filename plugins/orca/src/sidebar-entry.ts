@@ -39,6 +39,10 @@ export function createOrcaFrameClient(frame: OrcaFrameApi): SidebarPanelClient {
       const sub = frame.plugin.on('supersonic.actionResult', listener)
       return () => sub.dispose()
     },
+    onFocusHumanGates: (listener) => {
+      const sub = frame.plugin.on('supersonic.focusHumanGates', listener)
+      return () => sub.dispose()
+    },
     onThemeChanged: (listener) => {
       const sub = frame.on('theme', ({ colorScheme }) => listener(colorScheme))
       return () => sub.dispose()
