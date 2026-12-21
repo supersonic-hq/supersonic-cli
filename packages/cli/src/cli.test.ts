@@ -1,14 +1,30 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
+  GITHUB_RELEASES_DOWNLOAD_BASE,
+  GITHUB_RELEASES_LATEST_URL,
+  UpdateCommandJsonSchema,
+  computeBufferSha256,
+  loadUpdateState,
   loadUserConfig,
   saveCredential,
+  saveUpdateState,
   saveUserConfig,
   stripAnsi,
   SUPERSONIC_VERSION,
+  type BackgroundUpdateSpawnSpec,
 } from '@supersonic/core'
 import {
   createMcpHandler,
@@ -1189,6 +1205,7 @@ describe('runCli', () => {
     expect(loadUserConfig(configDir)).toEqual({
       server_url: TEST_SERVER,
       default_agent: 'codex',
+      auto_update: true,
       custom_templates: {
         'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
       },
@@ -1868,5 +1885,452 @@ describe('runCli', () => {
     expect(gateOrcaRes.exitCode).toBe(0)
     expect(gateOrcaRes.stdout).toContain(`Opened ENG-205: ${expectedGateUrl}`)
     expect(cmds).toEqual([{ command: 'orca', args: ['open-url', '--url', expectedGateUrl] }])
+  })
+})
+
+describe('supersonic update & hybrid auto-update', () => {
+  it('prints update help without exposing hidden --background flag', async () => {
+    const res = await runCli(['update', '--help'])
+    expect(res.exitCode).toBe(0)
+    expect(res.stdout).toContain('supersonic update [options]')
+    expect(res.stdout).toContain('--check')
+    expect(res.stdout).toContain('--json')
+    expect(res.stdout).not.toContain('--background')
+  })
+
+  it('supports standalone supersonic update --check --json, atomic swap, and host plugin reminder', async () => {
+    const configDir = makeTempDir()
+    const binDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, 'old-v0.12.0-binary', { mode: 0o755 })
+
+    // Pre-populate installed Herdr and Rex plugin directories (must not be mutated)
+    const herdrDir = join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic')
+    const rexDir = join(homeDir, '.config', 'rex', 'plugins', 'supersonic', 'lua')
+    mkdirSync(herdrDir, { recursive: true })
+    mkdirSync(rexDir, { recursive: true })
+    writeFileSync(join(herdrDir, 'main.js'), '// user customized mod')
+
+    // Pre-populate fresh cache to verify manual `supersonic update --check` ALWAYS bypasses 24h cache
+    const nowMs = Date.parse('2026-12-21T08:30:00.000Z')
+    saveUpdateState(
+      {
+        last_checked_at: new Date(nowMs - 1_000).toISOString(),
+        latest_version: '0.12.0',
+        channel: 'standalone',
+      },
+      configDir,
+    )
+
+    const newBinary = Buffer.from('#!/bin/sh\necho "0.13.0"\n', 'utf8')
+    const newHash = computeBufferSha256(newBinary)
+
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${newHash}  supersonic-darwin-arm64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
+        () => new HttpResponse(newBinary, { status: 200 }),
+      ),
+    )
+
+    // Manual update works even when SUPERSONIC_NO_AUTO_UPDATE=1 and auto_update=false
+    saveUserConfig({ auto_update: false }, configDir)
+    const env: NodeJS.ProcessEnv = {
+      SUPERSONIC_NO_AUTO_UPDATE: '1',
+      XDG_CONFIG_HOME: join(homeDir, '.config'),
+      XDG_DATA_HOME: join(homeDir, '.local', 'share'),
+    }
+
+    const checkRes = await runCli(['update', '--check', '--json'], {
+      configDir,
+      homeDir,
+      env,
+      platform: 'darwin',
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: binPath,
+        argv1: '/$bunfs/root/supersonic',
+        arch: 'arm64',
+        now: () => nowMs,
+      },
+    })
+    expect(checkRes.exitCode).toBe(0)
+    const checkJson = UpdateCommandJsonSchema.parse(JSON.parse(checkRes.stdout))
+    expect(checkJson).toMatchObject({
+      current_version: '0.12.0',
+      latest_version: '0.13.0',
+      update_available: true,
+      channel: 'standalone',
+      package_manager: null,
+      action: 'check_only',
+      updated: false,
+      installed_plugins: ['herdr', 'rex'],
+    })
+
+    const updateRes = await runCli(['update'], {
+      configDir,
+      homeDir,
+      env,
+      platform: 'darwin',
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: binPath,
+        argv1: '/$bunfs/root/supersonic',
+        arch: 'arm64',
+        now: () => nowMs,
+      },
+    })
+    expect(updateRes.exitCode).toBe(0)
+    expect(updateRes.stdout).toContain('Updated supersonic: v0.12.0 → v0.13.0')
+    expect(updateRes.stdout).toContain('supersonic setup herdr && supersonic setup rex')
+    expect(readFileSync(binPath).equals(newBinary)).toBe(true)
+    // Host plugin files are never mutated
+    expect(readFileSync(join(herdrDir, 'main.js'), 'utf8')).toBe('// user customized mod')
+  })
+
+  it('rejects SHA-256 mismatch and handles unwritable standalone directory cleanly', async () => {
+    const configDir = makeTempDir()
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, 'original-safe-binary', { mode: 0o755 })
+
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${'f'.repeat(64)}  supersonic-linux-x64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-linux-x64`,
+        () => new HttpResponse(Buffer.from('corrupt-bytes'), { status: 200 }),
+      ),
+    )
+
+    const badRes = await runCli(['update', '--json'], {
+      configDir,
+      env: {},
+      platform: 'linux',
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: binPath,
+        argv1: '/$bunfs/root/supersonic',
+        arch: 'x64',
+      },
+    })
+    expect(badRes.exitCode).toBe(1)
+    const badJson = UpdateCommandJsonSchema.parse(JSON.parse(badRes.stdout))
+    expect(badJson.action).toBe('failed')
+    expect(badJson.error).toContain('SHA-256 checksum mismatch')
+    expect(readFileSync(binPath, 'utf8')).toBe('original-safe-binary')
+
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      chmodSync(binDir, 0o555)
+      try {
+        const unwritableRes = await runCli(['update'], {
+          configDir,
+          env: {},
+          platform: 'linux',
+          updater: {
+            currentVersion: '0.12.0',
+            execPath: binPath,
+            argv1: '/$bunfs/root/supersonic',
+            arch: 'x64',
+          },
+        })
+        expect(unwritableRes.exitCode).toBe(1)
+        expect(unwritableRes.stderr).toContain('Cannot write to')
+      } finally {
+        chmodSync(binDir, 0o755)
+      }
+    }
+  })
+
+  it('executes detected npm/bun/pnpm upgrade commands and prints fallback on failure', async () => {
+    const configDir = makeTempDir()
+    const homeDir = makeTempDir()
+
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
+        HttpResponse.json({ version: '0.13.0' }),
+      ),
+    )
+
+    const ran: Array<{ bin: string; args: readonly string[] }> = []
+    const bunRes = await runCli(['update'], {
+      configDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        runPackageManagerCommand: async (bin, args) => {
+          ran.push({ bin, args })
+          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
+        },
+      },
+    })
+    expect(bunRes.exitCode).toBe(0)
+    expect(bunRes.stdout).toContain('Updated supersonic via bun: v0.12.0 → v0.13.0')
+    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@latest'] }])
+
+    const failRes = await runCli(['update'], {
+      configDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        runPackageManagerCommand: async () => ({
+          ok: false,
+          exitCode: 1,
+          stdout: '',
+          stderr: 'permission denied',
+        }),
+      },
+    })
+    expect(failRes.exitCode).toBe(1)
+    expect(failRes.stderr).toContain('npm install -g @supersonic-hq/cli@latest')
+
+    // Dev / ephemeral skips mutation cleanly
+    const devRes = await runCli(['update', '--json'], {
+      configDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/Users/dev/.asdf/installs/bun/1.4.5/bin/bun',
+        argv1: '/Users/dev/supersonic-plugins/packages/cli/src/index.ts',
+      },
+    })
+    expect(devRes.exitCode).toBe(0)
+    const devJson = UpdateCommandJsonSchema.parse(JSON.parse(devRes.stdout))
+    expect(devJson.action).toBe('dev_skipped')
+    expect(devJson.updated).toBe(false)
+  })
+
+  it('produces zero update checks, zero background spawns, and zero extra stdout/stderr on supersonic mcp, --json, CI, non-TTY, and opt-out', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({
+        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+      }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_mcp_pure_token',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+
+    // Pre-populate a cached newer version so any accidental notice emission would show up immediately
+    saveUpdateState(
+      {
+        last_checked_at: '2020-01-01T00:00:00.000Z',
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'initialize') {
+          return { protocolVersion: '2025-03-26', capabilities: {} }
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Ready'],
+                    statuses: { Ready: { kind: 'claimable', role: null } },
+                  },
+                  items: [],
+                  next: null,
+                  total: 0,
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const spawned: BackgroundUpdateSpawnSpec[] = []
+    const standaloneUpdater = {
+      currentVersion: '0.12.0',
+      execPath: '/usr/local/bin/supersonic',
+      argv1: '/$bunfs/root/supersonic',
+      spawnBackground: (spec: BackgroundUpdateSpawnSpec) => {
+        spawned.push(spec)
+      },
+    }
+
+    // 1. supersonic mcp: zero update checks, zero spawns, zero extra stdout/stderr bytes
+    const mcpIn = new PassThrough()
+    const mcpOut = Object.assign(new PassThrough(), { isTTY: true })
+    const mcpChunks: string[] = []
+    mcpOut.on('data', (c: Buffer) => mcpChunks.push(c.toString('utf8')))
+    mcpIn.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`)
+
+    const mcpRes = await runCli(['mcp'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdin: mcpIn,
+      stdout: mcpOut,
+      updater: standaloneUpdater,
+    })
+    expect(mcpRes.exitCode).toBe(0)
+    expect(mcpRes.stdout).toBe('')
+    expect(mcpRes.stderr).toBe('')
+    expect(spawned).toHaveLength(0)
+    const mcpLines = mcpChunks.join('').trim().split('\n')
+    expect(mcpLines).toHaveLength(1)
+    expect(() => JSON.parse(mcpLines[0]!)).not.toThrow()
+
+    // 2. supersonic tui --once --json on TTY: zero spawns, pure JSON, zero stderr
+    const ttyForJson = makeMockTty(90, 24)
+    const jsonRes = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdout: ttyForJson.ttyOut,
+      updater: standaloneUpdater,
+    })
+    expect(jsonRes.exitCode).toBe(0)
+    expect(jsonRes.stderr).toBe('')
+    expect(spawned).toHaveLength(0)
+    expect(() => TuiBoardSnapshotJsonSchema.parse(JSON.parse(jsonRes.stdout))).not.toThrow()
+
+    // 3. CI=1, SUPERSONIC_NO_AUTO_UPDATE=1, non-TTY, config auto_update: false -> all suppressed
+    const ttyOut = makeMockTty(90, 24).ttyOut
+    for (const testEnv of [{ CI: '1' }, { CI: 'true' }, { SUPERSONIC_NO_AUTO_UPDATE: '1' }]) {
+      const res = await runCli(['status'], {
+        configDir,
+        cwd: workspaceDir,
+        homeDir,
+        env: testEnv,
+        stdout: ttyOut,
+        updater: standaloneUpdater,
+      })
+      expect(res.exitCode).toBe(0)
+      expect(res.stderr).toBe('')
+      expect(spawned).toHaveLength(0)
+    }
+
+    const nonTtyRes = await runCli(['status'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdout: new PassThrough(),
+      updater: standaloneUpdater,
+    })
+    expect(nonTtyRes.exitCode).toBe(0)
+    expect(nonTtyRes.stderr).toBe('')
+    expect(spawned).toHaveLength(0)
+
+    saveUserConfig({ auto_update: false }, configDir)
+    const configDisabledRes = await runCli(['status'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdout: ttyOut,
+      updater: standaloneUpdater,
+    })
+    expect(configDisabledRes.exitCode).toBe(0)
+    expect(configDisabledRes.stderr).toBe('')
+    expect(spawned).toHaveLength(0)
+
+    // 4. Interactive TTY with auto_update enabled: spawns detached worker + emits passive notice
+    saveUserConfig({ auto_update: true }, configDir)
+    const activeRes = await runCli(['status'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdout: ttyOut,
+      updater: standaloneUpdater,
+    })
+    expect(activeRes.exitCode).toBe(0)
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]?.args).toEqual(['update', '--background'])
+    expect(activeRes.stderr).toContain('Update ready: v9.9.9 staged')
+
+    // 5. Interactive TUI --once shows passive badge without interrupting
+    const tuiOnceRes = await runCli(['tui', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdout: ttyOut,
+      updater: standaloneUpdater,
+    })
+    expect(tuiOnceRes.exitCode).toBe(0)
+    expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · restart')
+
+    // 6. Background worker flag executes silently and updates cache for npm without mutating
+    const bgConfigDir = makeTempDir()
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
+        HttpResponse.json({ version: '0.15.0' }),
+      ),
+    )
+    const bgRes = await runCli(['update', '--background'], {
+      configDir: bgConfigDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      },
+    })
+    expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
+    expect(loadUpdateState(bgConfigDir).latest_version).toBe('0.15.0')
   })
 })

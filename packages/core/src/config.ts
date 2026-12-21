@@ -58,11 +58,13 @@ export const SupersonicUserConfigSchema = z.object({
   server_url: z.url().optional(),
   default_agent: z.string().min(1).optional(),
   web_opener: WebOpenerConfigSchema.optional(),
+  auto_update: z.boolean().default(true),
   custom_templates: z.record(z.string(), CustomAgentTemplateSchema).default({}),
   runner: RunnerUserConfigSchema.default({ cooldown_ms: 30_000, roles: {} }),
 })
 
 export type SupersonicUserConfig = z.infer<typeof SupersonicUserConfigSchema>
+export type SupersonicUserConfigInput = z.input<typeof SupersonicUserConfigSchema>
 
 export function parseSupersonicProjectConfig(rawJson: string): SupersonicProjectConfig {
   const parsed: unknown = JSON.parse(rawJson)
@@ -102,7 +104,7 @@ export function loadUserConfig(configDir: string = resolveConfigDir()): Superson
 }
 
 export function saveUserConfig(
-  config: SupersonicUserConfig,
+  config: SupersonicUserConfigInput,
   configDir: string = resolveConfigDir(),
 ): string {
   const validated = SupersonicUserConfigSchema.parse(config)

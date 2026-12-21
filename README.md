@@ -36,7 +36,20 @@ supersonic status
 
 # Open the live task cockpit
 supersonic tui
+
+# Check for or install CLI updates
+supersonic update --check
+supersonic update
 ```
+
+### Automatic Updates & Opt-Out
+
+Interactive `supersonic` invocations check for updates at most once every 24 hours (cached in `~/.config/supersonic/update-state.json`):
+
+- **Standalone binaries:** Spawn a detached background worker that verifies `SHA256SUMS.txt` and atomically swaps the binary in place for the next launch.
+- **Global npm / Bun / pnpm installs:** Surface a non-blocking update notice and upgrade when you run `supersonic update`.
+- **Long-running sessions (`supersonic tui`, `supersonic runner`):** Show passive update notices only and never auto-restart mid-session.
+- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, and `npx`/`bunx` runs. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` or `"auto_update": false` in `~/.config/supersonic/config.json` (manual `supersonic update` always works).
 
 ## Workspace Layout
 

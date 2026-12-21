@@ -78,15 +78,17 @@ describe('server URL and config dir helpers', () => {
     expect(resolveConfigDir({})).toMatch(/\.config\/supersonic$/)
   })
 
-  it('loads defaults and round-trips user config', () => {
+  it('loads defaults and round-trips user config including auto_update', () => {
     const dir = makeTempDir()
     const defaults = loadUserConfig(dir)
+    expect(defaults.auto_update).toBe(true)
     expect(defaults.runner.cooldown_ms).toBe(30_000)
     expect(defaults.runner.roles).toEqual({})
 
     saveUserConfig(
       {
         default_agent: 'claude-code',
+        auto_update: false,
         web_opener: { command: 'herdr-web-browser', args: ['--url', '{url}'] },
         custom_templates: {
           mybot: { command: 'mybot', args: ['--prompt', '{{prompt}}'] },
@@ -102,6 +104,7 @@ describe('server URL and config dir helpers', () => {
     )
 
     const reloaded = loadUserConfig(dir)
+    expect(reloaded.auto_update).toBe(false)
     expect(reloaded.default_agent).toBe('claude-code')
     expect(reloaded.web_opener).toEqual({
       command: 'herdr-web-browser',

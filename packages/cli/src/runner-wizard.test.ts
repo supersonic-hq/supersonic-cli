@@ -314,6 +314,7 @@ describe('runRunnerSetupWizard', () => {
     expect(saved).toEqual({
       server_url: 'https://custom.supersonic.test',
       default_agent: 'claude-code',
+      auto_update: true,
       custom_templates: {
         'custom-bot': { command: 'my-bot', args: ['--prompt', '{{prompt}}'] },
       },
