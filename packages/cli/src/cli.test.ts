@@ -11,7 +11,7 @@ import {
 } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { runCli } from './cli'
+import { TuiBoardSnapshotJsonSchema, runCli } from './cli'
 
 const TEST_SERVER = 'https://cli.supersonic.test'
 const TEST_MCP = `${TEST_SERVER}/mcp`
@@ -717,5 +717,254 @@ describe('runCli', () => {
 
     expect(runnerRes.exitCode).toBe(0)
     expect(runnerChunks.join('')).toContain('\u001b]7501;state=idle\u0007')
+  })
+
+  it('outputs clean validated JSON for tui --once --json with zero ANSI codes or secrets', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const secretToken = 'sup_ultra_secret_token_9876543210'
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({
+        project_id: projectId,
+        board_id: boardId,
+      }),
+    )
+
+    saveCredential(
+      {
+        kind: 'oauth',
+        server_url: `${TEST_SERVER}/`,
+        mcp_endpoint: TEST_MCP,
+        access_token: secretToken,
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: boardId,
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer', 'reviewer'],
+                    stage_order: [
+                      'Backlog',
+                      'Ready',
+                      'In progress',
+                      'In review',
+                      'Human review',
+                      'Done',
+                    ],
+                    statuses: {
+                      Backlog: { kind: 'waiting', role: null },
+                      Ready: { kind: 'claimable', role: null },
+                      'In progress': { kind: 'working', role: null },
+                      'In review': { kind: 'claimable', role: 'reviewer' },
+                      'Human review': { kind: 'human', role: null },
+                      Done: { kind: 'completed', role: null },
+                    },
+                  },
+                  project: {
+                    id: projectId,
+                    name: 'Supersonic',
+                  },
+                  items: [
+                    {
+                      id: 't-ready',
+                      key: 'ENG-10',
+                      title: 'Claimable ready task',
+                      status: 'Ready',
+                      role: 'developer',
+                      assignee_kind: 'role',
+                      leased: false,
+                    },
+                    {
+                      id: 't-working',
+                      key: 'ENG-11',
+                      title: 'Active leased task',
+                      status: 'In progress',
+                      role: 'developer',
+                      assignee_kind: 'role',
+                      leased: true,
+                    },
+                    {
+                      id: 't-review',
+                      key: 'ENG-12',
+                      title: 'Reviewer task',
+                      status: 'In review',
+                      role: 'reviewer',
+                      assignee_kind: 'role',
+                      leased: false,
+                    },
+                    {
+                      id: 't-human-assignee',
+                      key: 'ENG-13',
+                      title: 'Human assigned approval',
+                      status: 'Ready',
+                      role: null,
+                      assignee_kind: 'human',
+                      assignee_handle: 'victor',
+                      leased: false,
+                    },
+                    {
+                      id: 't-human-stage',
+                      key: 'ENG-14',
+                      title: 'Human review stage approval',
+                      status: 'Human review',
+                      role: null,
+                      assignee_kind: null,
+                      leased: false,
+                    },
+                  ],
+                  next: null,
+                  total: 5,
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const result = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_CONNECTION: '10.0.0.1 12345 10.0.0.2 22' },
+      platform: 'linux',
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).not.toContain('\u001b')
+    expect(result.stdout).not.toContain(secretToken)
+    expect(result.stdout).not.toContain('sup_ultra')
+    expect(result.stdout).not.toContain('9876543210')
+
+    const parsed = TuiBoardSnapshotJsonSchema.parse(JSON.parse(result.stdout))
+    expect(parsed.schema_version).toBe(1)
+    expect(parsed.server_url).toBe(TEST_SERVER)
+    expect(parsed.auth).toEqual({
+      signed_in: true,
+      kind: 'oauth',
+      server_url: TEST_SERVER,
+    })
+    expect(parsed.project).toEqual({
+      id: projectId,
+      source: 'file',
+    })
+    expect(parsed.board.id).toBe(boardId)
+    expect(parsed.board.name).toBe('Engineering')
+    expect(parsed.board.key).toBe('ENG')
+    expect(parsed.board.stage_order).toEqual([
+      'Backlog',
+      'Ready',
+      'In progress',
+      'In review',
+      'Human review',
+      'Done',
+    ])
+
+    const byKey = new Map(parsed.tasks.map((task) => [task.key, task]))
+    expect(byKey.get('ENG-10')).toEqual({
+      id: 't-ready',
+      key: 'ENG-10',
+      title: 'Claimable ready task',
+      status: 'Ready',
+      stage_kind: 'claimable',
+      role: 'developer',
+      assignee_kind: 'role',
+      assignee_handle: null,
+      leased: false,
+      human_gated: false,
+      claimable: true,
+      url: `${TEST_SERVER}/projects/${projectId}/tasks/t-ready`,
+      human_gate_url: null,
+    })
+    expect(byKey.get('ENG-11')?.leased).toBe(true)
+    expect(byKey.get('ENG-11')?.claimable).toBe(false)
+    expect(byKey.get('ENG-11')?.human_gated).toBe(false)
+
+    expect(byKey.get('ENG-12')?.claimable).toBe(true)
+    expect(byKey.get('ENG-12')?.role).toBe('reviewer')
+
+    expect(byKey.get('ENG-13')).toEqual({
+      id: 't-human-assignee',
+      key: 'ENG-13',
+      title: 'Human assigned approval',
+      status: 'Ready',
+      stage_kind: 'claimable',
+      role: null,
+      assignee_kind: 'human',
+      assignee_handle: 'victor',
+      leased: false,
+      human_gated: true,
+      claimable: false,
+      url: `${TEST_SERVER}/projects/${projectId}/tasks/t-human-assignee`,
+      human_gate_url: `${TEST_SERVER}/projects/${projectId}/tasks/t-human-assignee`,
+    })
+
+    expect(byKey.get('ENG-14')?.human_gated).toBe(true)
+    expect(byKey.get('ENG-14')?.claimable).toBe(false)
+    expect(byKey.get('ENG-14')?.human_gate_url).toBe(
+      `${TEST_SERVER}/projects/${projectId}/tasks/t-human-stage`,
+    )
+  })
+
+  it('returns clean non-zero error without corrupting stdout when tui --once --json fails', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+
+    const unauthRes = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+    })
+    expect(unauthRes.exitCode).toBe(1)
+    expect(unauthRes.stdout).toBe('')
+    expect(unauthRes.stderr).toContain('Not signed in')
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({
+        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+      }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_fail_secret_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    server.use(
+      http.post(TEST_MCP, () => HttpResponse.json({ error: 'unauthorized' }, { status: 401 })),
+    )
+
+    const httpFailRes = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+    })
+    expect(httpFailRes.exitCode).toBe(1)
+    expect(httpFailRes.stdout).toBe('')
+    expect(httpFailRes.stderr).toContain('MCP HTTP 401')
+    expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
   })
 })

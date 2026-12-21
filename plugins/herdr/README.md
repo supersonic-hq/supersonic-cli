@@ -64,9 +64,11 @@ npx skills add supersonic-hq/supersonic-agent-skills
     - **Command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`):** `Supersonic: Toggle Panel`
     - **CLI fallback:** `herdr-app do mod.open --name supersonic`
 - **`main.js`:** Native GPUI JavaScript panel using `gpui-kit`, `gpui-base`, and `herdr` (type-checked against verbatim `gpui-kit.d.ts` / `herdr` declarations and verified with `herdr-app check`):
-  - Shows the active space's machine (`This computer` or `space.machine`) and Git branch.
+  - Shows the active board name, space machine (`This computer` or `space.machine`), and Git branch.
   - Opens `supersonic tui` (`Cockpit`) or `supersonic runner` (`Runner`) directly in Herdr panes/tabs.
-  - Polls `supersonic status` via `exec("supersonic", ["status"], { cwd, on: space?.machine })`, formats a clean summary (`Auth`, `Project`, and configured MCP client count), and pauses automatically when `window()?.visible === false`.
+  - Polls `supersonic status` and `supersonic tui --once --json` via `exec("supersonic", ..., { cwd, on: space?.machine })`, formats a clean status summary (`Auth`, `Project`, and configured MCP client count), and pauses automatically when `window()?.visible === false`.
+  - Surfaces **Human Gates** prominently with one-click **Open** (invoking GPUI `Context.open_url` so human approvals always open in the local desktop browser, even for remote `hc machine` spaces, and never spawn an agent).
+  - Renders an inline **Board Tasks** section with live counts and stage filters (`All`, `Ready`, `In progress`, `In review`, and `Human Gates`), supporting one-click **Launch** on claimable `Ready` / `In review` tasks via `hc run --bg --json --keep --outlive-parent [--on <machine>] [--cwd <cwd>] ... supersonic-dev|supersonic-reviewer "<task>"` (falling back to a pre-targeted `supersonic tui` tab if templates are not yet installed).
   - Lists live Supersonic-labeled `hc` terminals (`supersonic.managed=true`, `supersonic.task_key`, `supersonic.run_id`) and Herdr `agents()` sorted by urgency (`blocked` / `error` > `done` > `working` > `idle`), with one-click focus (`agent.focus` / `pane.focus`).
 
 ### `herdr-core` (`hc`) Templates (`templates/`)
@@ -109,9 +111,10 @@ Then run workspaces, `supersonic` commands, and agent templates on that machine:
 herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
 hc run --bg --on vps --cwd /srv/api supersonic-dev "Implement ENG-164"
 hc exec --on vps --cwd /srv/api supersonic status
+hc exec --on vps --cwd /srv/api supersonic tui --once --json
 ```
 
-When you trigger `open-human-gates` from your local Herdr session, approval deep-links still open in your local desktop browser.
+When you click **Open** on a human-gated task in the Herdr sidebar (or trigger `open-human-gates` from your local Herdr session), approval deep-links open directly in your local desktop browser via GPUI's `Context.open_url`.
 
 ### 2. Plain-SSH fallback (`standalone-ssh` mode)
 
