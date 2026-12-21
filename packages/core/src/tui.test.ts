@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
+import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
@@ -110,10 +111,75 @@ function makeLargeBoardSnapshot(): BoardSnapshot {
   }
 }
 
+function assertBalancedEscapes(input: string): void {
+  let i = 0
+  const len = input.length
+  let osc8Open = false
+
+  while (i < len) {
+    if (input.charCodeAt(i) === 0x1b) {
+      expect(i + 1).toBeLessThan(len)
+      const next = input.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        // CSI must terminate with 0x40..0x7e
+        let j = i + 2
+        let terminated = false
+        while (j < len) {
+          const c = input.charCodeAt(j)
+          j += 1
+          if (c >= 0x40 && c <= 0x7e) {
+            terminated = true
+            break
+          }
+        }
+        expect(terminated).toBe(true)
+        i = j
+        continue
+      }
+      if (next === 0x5d) {
+        // OSC must terminate with BEL (\u0007) or ST (\u001b\\)
+        let j = i + 2
+        let terminatorLen = 0
+        while (j < len) {
+          const c = input.charCodeAt(j)
+          if (c === 0x07) {
+            terminatorLen = 1
+            j += 1
+            break
+          }
+          if (c === 0x1b && j + 1 < len && input.charCodeAt(j + 1) === 0x5c) {
+            terminatorLen = 2
+            j += 2
+            break
+          }
+          j += 1
+        }
+        expect(terminatorLen).toBeGreaterThan(0)
+        const seq = input.slice(i, j)
+        if (seq.startsWith('\u001b]8;')) {
+          const payload = seq.slice(4, seq.length - terminatorLen)
+          const semiIdx = payload.indexOf(';')
+          const uri = semiIdx === -1 ? '' : payload.slice(semiIdx + 1)
+          osc8Open = uri.length > 0
+        }
+        i = j
+        continue
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  expect(osc8Open).toBe(false)
+}
+
 function assertFitsViewport(rendered: string, width: number, height: number): string[] {
-  const lines = rendered.replace(/\n$/, '').split('\n')
-  expect(lines.length).toBeLessThanOrEqual(height)
+  expect(rendered.endsWith('\n')).toBe(false)
+  const lines = rendered.split('\n')
+  expect(lines.length).toBe(height)
   for (const line of lines) {
+    assertBalancedEscapes(line)
     expect(visibleLength(line)).toBeLessThanOrEqual(width)
   }
   return lines
@@ -467,6 +533,157 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       assertFitsViewport(helpRendered, w, h)
       expect(stripAnsi(helpRendered)).toContain('Keyboard Shortcuts')
     }
+
+    // 7. Snapshot mode (--once) still ends with a trailing newline, while interactive frames never do
+    const snapshot = renderCockpit(state)
+    expect(snapshot.endsWith('\n')).toBe(true)
+  })
+
+  it('truncates OSC 8 hyperlinks and SGR-styled text without ever leaving unterminated escape sequences', () => {
+    const projectUuid = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const taskUuid = '7597ec86-0251-40f3-9e70-6d48c950d5ee'
+    const url = taskDeepLinkUrl('https://gosupersonic.sh', projectUuid, 'b-1', taskUuid)
+    const sshStatus = `Open in browser: ${formatTerminalLinkLine(url, 'ENG-199')}`
+
+    // Verify direct truncateText at 60, 90, and tight widths (mid-OSC-8 label and right before OSC-8)
+    for (const width of [90, 60, 24, 20, 18, 10, 1]) {
+      const truncated = truncateText(sshStatus, width)
+      assertBalancedEscapes(truncated)
+      expect(visibleLength(truncated)).toBeLessThanOrEqual(width)
+    }
+
+    // At 60 and 90 cols, the clickable ENG-199 OSC 8 link survives intact while the trailing URL truncates
+    for (const width of [60, 90]) {
+      const truncated = truncateText(sshStatus, width)
+      expect(truncated).toContain(`\u001b]8;;${url}\u001b\\ENG-199\u001b]8;;\u001b\\`)
+      expect(stripAnsi(truncated)).toContain('Open in browser: ENG-199 (https://')
+      expect(stripAnsi(truncated).endsWith('…')).toBe(true)
+    }
+
+    // Truncation inside a long BEL-terminated OSC 8 label closes cleanly with \u001b]8;;\u0007
+    const belLink = `Link: \u001b]8;;${url}\u0007${url}\u001b]8;;\u0007`
+    const truncatedBel = truncateText(belLink, 40)
+    assertBalancedEscapes(truncatedBel)
+    expect(visibleLength(truncatedBel)).toBeLessThanOrEqual(40)
+    expect(truncatedBel).toContain('\u001b]8;;\u0007')
+
+    // SGR-styled text resets cleanly on truncation
+    const styled = '\u001b[1;36mSuper long cyan status message that must truncate\u001b[0m'
+    const truncatedStyled = truncateText(styled, 16)
+    assertBalancedEscapes(truncatedStyled)
+    expect(visibleLength(truncatedStyled)).toBeLessThanOrEqual(16)
+    expect(truncatedStyled.endsWith('\u001b[0m')).toBe(true)
+
+    // Interactive cockpit frames at 60x20 and 90x28 with real UUID SSH statusMessage stay balanced
+    const state = {
+      ...createInitialCockpitState({
+        serverUrl: 'https://gosupersonic.sh',
+        projectId: projectUuid,
+        boardId: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        snapshot: sampleSnapshot,
+      }),
+      statusMessage: sshStatus,
+    }
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+    ] as const) {
+      const rendered = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: true,
+        hyperlink: true,
+        interactive: true,
+      })
+      assertFitsViewport(rendered, w, h)
+      expect(rendered).toContain(`\u001b]8;;${url}\u001b\\ENG-199\u001b]8;;\u001b\\`)
+    }
+
+    // Truncating raw formatOsc8Hyperlink(url, url) directly also stays balanced
+    const rawOsc = formatOsc8Hyperlink(url, url)
+    const truncatedRawOsc = truncateText(rawOsc, 35)
+    assertBalancedEscapes(truncatedRawOsc)
+    expect(visibleLength(truncatedRawOsc)).toBeLessThanOrEqual(35)
+  })
+
+  it('guards renderTabStrip against indicator overflow when activeTab.width + initialInd > width', () => {
+    const longStageSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-overflow',
+        name: 'Board',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: [
+          'Backlog',
+          'Very Long Active Stage Name', // plain active tab = "[Very Long Active Stage Name (1)]" (33 cols)
+          'Done',
+        ],
+        statuses: {
+          Backlog: { kind: 'waiting', role: null },
+          'Very Long Active Stage Name': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-1',
+          key: 'ENG-1',
+          title: 'Active task',
+          status: 'Very Long Active Stage Name',
+          role: 'developer',
+          assignee_kind: 'role',
+        },
+      ],
+    }
+
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-overflow',
+      snapshot: longStageSnapshot,
+    })
+
+    // Active tab width is 33; at width 34..36, activeTab.width <= width,
+    // yet activeTab.width + 4 ("‹ " + " ›") = 37 > width!
+    for (const width of [30, 33, 34, 35, 36, 37]) {
+      const middleActiveState = { ...baseState, selectedColumnIndex: 1 }
+      const rendered = renderCockpit(middleActiveState, {
+        width,
+        height: 16,
+        color: true,
+        interactive: true,
+      })
+      const lines = assertFitsViewport(rendered, width, 16)
+      const tabLine = stripAnsi(lines[2] ?? '')
+      expect(visibleLength(tabLine)).toBeLessThanOrEqual(width)
+      expect(tabLine).toContain('‹ ')
+      expect(tabLine).toContain(' ›')
+    }
+
+    // Also test first tab active with long name (only right indicator " ›")
+    const firstLongSnapshot: BoardSnapshot = {
+      ...longStageSnapshot,
+      board: {
+        ...longStageSnapshot.board,
+        stage_order: ['Very Long First Stage Name Now', 'Done'],
+        statuses: {
+          'Very Long First Stage Name Now': { kind: 'claimable', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+    }
+    const firstState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-overflow',
+      snapshot: firstLongSnapshot,
+    })
+    // "[Very Long First Stage Name Now (0)]" = 36 cols; width 37 needs "+2" = 38 > 37
+    const firstRendered = renderCockpit(firstState, {
+      width: 37,
+      height: 16,
+      color: true,
+      interactive: true,
+    })
+    assertFitsViewport(firstRendered, 37, 16)
   })
 
   it('preserves selected task identity across board snapshot refreshes and clamps when removed', () => {

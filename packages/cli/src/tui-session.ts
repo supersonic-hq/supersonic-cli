@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import type { EventEmitter } from 'node:events'
 import type { Readable, Writable } from 'node:stream'
@@ -15,6 +16,7 @@ import {
   shouldUseColor,
   subscribeSep3415Events,
   updateCockpitSnapshot,
+  type AgentLaunchSpec,
   type AgentSpawner,
   type CockpitState,
   type McpClient,
@@ -42,6 +44,21 @@ export type TtyWritable = Writable & {
   rows?: number
 }
 
+export interface BackgroundChildProcess {
+  readonly pid?: number | undefined
+  once(
+    event: 'exit',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown
+  once(event: 'error', listener: (err: Error) => void): unknown
+}
+
+export type BackgroundSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdio: 'ignore' },
+) => BackgroundChildProcess
+
 export interface InteractiveTuiSessionOptions {
   initialState: CockpitState
   client: McpClient
@@ -61,9 +78,36 @@ export interface InteractiveTuiSessionOptions {
   openBrowser: (url: string) => void | Promise<void>
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
+  spawnProcess?: BackgroundSpawnFn
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
   onBeforeLoop?: () => void | Promise<void>
+}
+
+export function createTuiBackgroundSpawner(spawnFn: BackgroundSpawnFn = spawn): AgentSpawner {
+  return (spec: AgentLaunchSpec) => {
+    const child = spawnFn(spec.command, spec.args, {
+      cwd: spec.cwd,
+      env: { ...process.env, ...spec.env },
+      stdio: 'ignore',
+    })
+
+    const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>(
+      (resolveExit) => {
+        child.once('exit', (code, sig) => {
+          resolveExit({ exitCode: code, signal: sig })
+        })
+        child.once('error', () => {
+          resolveExit({ exitCode: 1, signal: null })
+        })
+      },
+    )
+
+    return {
+      ...(child.pid !== undefined ? { pid: child.pid } : {}),
+      waitForExit: () => exitPromise,
+    }
+  }
 }
 
 export function readViewportSize(output: TtyWritable): { width: number; height: number } {
@@ -103,6 +147,7 @@ export async function runInteractiveTuiSession(
   } = options
 
   const signalTarget = options.signalTarget ?? process
+  const effectiveSpawner: AgentSpawner = spawner ?? createTuiBackgroundSpawner(options.spawnProcess)
   const isRawCapable = Boolean(input.isTTY && typeof input.setRawMode === 'function')
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
@@ -275,7 +320,7 @@ export async function runInteractiveTuiSession(
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
-      ...(spawner ? { spawner } : {}),
+      spawner: effectiveSpawner,
       onLog: (msg) => {
         if (controller.signal.aborted) {
           return
@@ -442,9 +487,12 @@ export async function runInteractiveTuiSession(
             if (environment.canOpenLocalBrowser) {
               void openBrowser(next.action.url)
             } else {
+              const linkText = useHyperlink
+                ? formatTerminalLinkLine(next.action.url, next.action.task.key)
+                : `${next.action.task.key} (${next.action.url})`
               state = {
                 ...state,
-                statusMessage: `Open in browser: ${formatTerminalLinkLine(next.action.url, next.action.task.key)}`,
+                statusMessage: `Open in browser: ${linkText}`,
               }
             }
           } else if (next.action.type === 'launch') {
@@ -467,7 +515,7 @@ export async function runInteractiveTuiSession(
               ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
               customTemplates: latestConfig.custom_templates,
               ...(worktreeProvider ? { worktreeProvider } : {}),
-              ...(spawner ? { spawner } : {}),
+              spawner: effectiveSpawner,
             })
               .then((res) => {
                 if (controller.signal.aborted) {

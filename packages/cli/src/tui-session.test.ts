@@ -8,20 +8,74 @@ import {
   createInitialCockpitState,
   saveUserConfig,
   stripAnsi,
+  visibleLength,
   type BoardSnapshot,
+  type WorktreeProvider,
 } from '@supersonic/core'
 import { createTestServer, McpJsonRpcBodySchema } from '@supersonic/core/testing/msw'
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
+  CLEAR_HOME,
   ENTER_ALT_SCREEN,
   HIDE_CURSOR,
   LEAVE_ALT_SCREEN,
   SHOW_CURSOR,
+  createTuiBackgroundSpawner,
   readViewportSize,
   runInteractiveTuiSession,
+  type BackgroundChildProcess,
+  type BackgroundSpawnFn,
   type TtyWritable,
 } from './tui-session'
+
+function assertBalancedOsc8(frame: string): void {
+  let i = 0
+  let open = false
+  while (i < frame.length) {
+    if (frame.charCodeAt(i) === 0x1b && frame.charCodeAt(i + 1) === 0x5d) {
+      let j = i + 2
+      let termLen = 0
+      while (j < frame.length) {
+        if (frame.charCodeAt(j) === 0x07) {
+          termLen = 1
+          j += 1
+          break
+        }
+        if (frame.charCodeAt(j) === 0x1b && frame.charCodeAt(j + 1) === 0x5c) {
+          termLen = 2
+          j += 2
+          break
+        }
+        j += 1
+      }
+      expect(termLen).toBeGreaterThan(0)
+      const seq = frame.slice(i, j)
+      if (seq.startsWith('\u001b]8;')) {
+        const payload = seq.slice(4, seq.length - termLen)
+        const semiIdx = payload.indexOf(';')
+        const uri = semiIdx === -1 ? '' : payload.slice(semiIdx + 1)
+        open = uri.length > 0
+      }
+      i = j
+      continue
+    }
+    i += 1
+  }
+  expect(open).toBe(false)
+}
+
+class FakeBackgroundChild extends EventEmitter implements BackgroundChildProcess {
+  readonly pid: number
+
+  constructor(pid: number, exitCode: number | null = 0) {
+    super()
+    this.pid = pid
+    queueMicrotask(() => {
+      this.emit('exit', exitCode, null)
+    })
+  }
+}
 
 const TEST_SERVER = 'https://tui-session.supersonic.test'
 const TEST_MCP = `${TEST_SERVER}/mcp`
@@ -195,7 +249,12 @@ describe('runInteractiveTuiSession', () => {
       output.resize(140, 40)
       await new Promise((r) => setTimeout(r, 15))
       expect(output.chunks.length).toBeGreaterThan(countBeforeResize)
-      const latestFrame = stripAnsi(output.chunks[output.chunks.length - 1] ?? '')
+      const latestRawChunk = output.chunks[output.chunks.length - 1] ?? ''
+      expect(latestRawChunk.startsWith(CLEAR_HOME)).toBe(true)
+      const latestFrameBody = latestRawChunk.slice(CLEAR_HOME.length)
+      expect(latestFrameBody.endsWith('\n')).toBe(false)
+      expect(latestFrameBody.split('\n')).toHaveLength(40)
+      const latestFrame = stripAnsi(latestFrameBody)
       expect(latestFrame).toContain(' │ ')
       expect(latestFrame).toContain('Detail · ENG-1')
 
@@ -451,5 +510,350 @@ describe('runInteractiveTuiSession', () => {
       .slice(1)
       .some((part) => /^[0-9;]*m/.test(part))
     expect(hasSgr).toBe(false)
+  })
+
+  it('keeps SSH o and human-gated x OSC 8 links balanced and bounded at 60x20 and 90x28 with real UUID URLs', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const projectUuid = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardUuid = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const taskUuid = '7597ec86-0251-40f3-9e70-6d48c950d5ee'
+    const humanTaskUuid = '9a0b1c2d-3e4f-5a6b-7c8d-9e0f1a2b3c4d'
+
+    const sshSnapshot: BoardSnapshot = {
+      board: {
+        id: boardUuid,
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready', 'Human review'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'Human review': { kind: 'human', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: taskUuid,
+          key: 'ENG-199',
+          title: 'TUI overhaul task',
+          status: 'Ready',
+          role: 'developer',
+          assignee_kind: 'role',
+        },
+        {
+          id: humanTaskUuid,
+          key: 'ENG-200',
+          title: 'Human approval gate',
+          status: 'Human review',
+          role: null,
+          assignee_kind: 'human',
+          assignee_handle: 'victor',
+        },
+      ],
+    }
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    for (const [cols, rows] of [
+      [60, 20],
+      [90, 28],
+    ] as const) {
+      const input = new MockTtyInput()
+      const output = new MockTtyOutput(cols, rows)
+      const signalTarget = new EventEmitter()
+      const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+      const initialState = createInitialCockpitState({
+        serverUrl: 'https://gosupersonic.sh',
+        projectId: projectUuid,
+        boardId: boardUuid,
+        snapshot: sshSnapshot,
+      })
+
+      const sessionPromise = runInteractiveTuiSession({
+        initialState,
+        client,
+        endpoint: TEST_MCP,
+        token: 'tok',
+        projectId: projectUuid,
+        boardId: boardUuid,
+        cwd: repoDir,
+        configDir,
+        env: { SSH_CONNECTION: '10.0.0.1 50000 10.0.0.2 22' },
+        environment: {
+          isSsh: true,
+          isHeadless: true,
+          canOpenLocalBrowser: false,
+          reason: 'ssh',
+        },
+        emitOscStatus: false,
+        input,
+        output,
+        openBrowser: () => {
+          throw new Error('should not call openBrowser over SSH')
+        },
+        signalTarget,
+      })
+
+      await new Promise((r) => setTimeout(r, 20))
+
+      // 1. Press 'o' over SSH on ENG-199
+      input.write('o')
+      await new Promise((r) => setTimeout(r, 20))
+      const afterOpenChunk = output.chunks[output.chunks.length - 1] ?? ''
+      expect(afterOpenChunk.startsWith(CLEAR_HOME)).toBe(true)
+      const openFrame = afterOpenChunk.slice(CLEAR_HOME.length)
+      expect(openFrame.endsWith('\n')).toBe(false)
+      const openLines = openFrame.split('\n')
+      expect(openLines).toHaveLength(rows)
+      for (const line of openLines) {
+        assertBalancedOsc8(line)
+        expect(visibleLength(line)).toBeLessThanOrEqual(cols)
+      }
+      expect(openFrame).toContain(
+        `\u001b]8;;https://gosupersonic.sh/projects/${projectUuid}/tasks/${taskUuid}\u001b\\ENG-199\u001b]8;;\u001b\\`,
+      )
+
+      // 2. Switch to Human review tab and press 'x' on human-gated ENG-200
+      input.write('lx')
+      await new Promise((r) => setTimeout(r, 20))
+      const afterHumanChunk = output.chunks[output.chunks.length - 1] ?? ''
+      expect(afterHumanChunk.startsWith(CLEAR_HOME)).toBe(true)
+      const humanFrame = afterHumanChunk.slice(CLEAR_HOME.length)
+      expect(humanFrame.endsWith('\n')).toBe(false)
+      const humanLines = humanFrame.split('\n')
+      expect(humanLines).toHaveLength(rows)
+      for (const line of humanLines) {
+        assertBalancedOsc8(line)
+        expect(visibleLength(line)).toBeLessThanOrEqual(cols)
+      }
+      expect(humanFrame).toContain(
+        `\u001b]8;;https://gosupersonic.sh/projects/${projectUuid}/tasks/${humanTaskUuid}\u001b\\ENG-200\u001b]8;;\u001b\\`,
+      )
+
+      input.write('q')
+      await sessionPromise
+    }
+  })
+
+  it('spawns background AutonomousQueueRunner agents with stdio: ignore (never inherit) inside raw-mode TUI', async () => {
+    // 1. Direct unit test of createTuiBackgroundSpawner
+    const observedOptions: Array<{ cwd: string; env: NodeJS.ProcessEnv; stdio: string }> = []
+    const fakeSpawn: BackgroundSpawnFn = (_cmd, _args, opts) => {
+      observedOptions.push(opts)
+      return new FakeBackgroundChild(4242, 0)
+    }
+
+    const bgSpawner = createTuiBackgroundSpawner(fakeSpawn)
+    const handle = await bgSpawner({
+      agent: 'codex',
+      command: 'codex',
+      args: ['--prompt', 'hello'],
+      cwd: '/tmp/worktree',
+      env: { SUPERSONIC_RUN_ID: 'run-1' },
+      prompt: 'hello',
+      autoWiredBridge: false,
+    })
+    expect(handle.pid).toBe(4242)
+    expect(await handle.waitForExit()).toEqual({ exitCode: 0, signal: null })
+    expect(observedOptions).toHaveLength(1)
+    expect(observedOptions[0]?.stdio).toBe('ignore')
+
+    // Real process spawned via createTuiBackgroundSpawner() does not leak stdout/stderr
+    const realHandle = await createTuiBackgroundSpawner()({
+      agent: 'custom',
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("NOISE"); process.stderr.write("ERR");'],
+      cwd: tmpdir(),
+      env: {},
+      prompt: '',
+      autoWiredBridge: false,
+    })
+    expect(await realHandle.waitForExit()).toEqual({ exitCode: 0, signal: null })
+
+    // 2. End-to-end inside runInteractiveTuiSession with options.spawner omitted
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    saveUserConfig(
+      {
+        custom_templates: {},
+        runner: {
+          cooldown_ms: 30_000,
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+        },
+      },
+      configDir,
+    )
+
+    let deliveredClaimable = false
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'events/poll') {
+          const rawEvents = body.params?.['events']
+          const isRunnerPoll =
+            Array.isArray(rawEvents) && rawEvents.length === 1 && rawEvents[0] === 'task.claimable'
+          if (isRunnerPoll && !deliveredClaimable) {
+            deliveredClaimable = true
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                events: [
+                  {
+                    event: 'task.claimable',
+                    eventId: 'ev-bg-1',
+                    occurredAt: '2026-12-21T06:00:00Z',
+                    payload: {
+                      task_id: 't-1',
+                      task_key: 'ENG-1',
+                      title: 'Fix raw keyboard input',
+                      role: 'developer',
+                      board_id: 'b-1',
+                    },
+                  },
+                ],
+                cursor: 'c-2',
+                hasMore: false,
+              },
+            })
+          }
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-2', hasMore: false },
+          })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'claim_task') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    lease_id: 'lease-bg-1',
+                    run_id: 'run-bg-1',
+                    task: {
+                      id: 't-1',
+                      key: 'ENG-1',
+                      title: 'Fix raw keyboard input',
+                      status: 'In progress',
+                    },
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: 't-1',
+                      key: 'ENG-1',
+                      title: 'Fix raw keyboard input',
+                      status: 'In review',
+                      leased: false,
+                    },
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const runnerSpawnCalls: Array<{ command: string; stdio: string }> = []
+    const spySpawn: BackgroundSpawnFn = (cmd, _args, opts) => {
+      runnerSpawnCalls.push({ command: cmd, stdio: opts.stdio })
+      return new FakeBackgroundChild(9001, 0)
+    }
+
+    const wtProvider: WorktreeProvider = {
+      async ensureWorktree(opts) {
+        return {
+          path: join(repoDir, '.supersonic', 'worktrees', opts.taskKey),
+          inPlace: false,
+          created: true,
+          bootstrapped: false,
+        }
+      },
+      async isClean() {
+        return true
+      },
+      async removeWorktree() {
+        return { removed: true }
+      },
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(90, 28)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {},
+      worktreeProvider: wtProvider,
+      spawnProcess: spySpawn,
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('R')
+    // Wait for runner poll -> claim_task -> spySpawn
+    for (let attempt = 0; attempt < 40 && runnerSpawnCalls.length === 0; attempt++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    expect(runnerSpawnCalls.length).toBeGreaterThanOrEqual(1)
+    expect(runnerSpawnCalls[0]?.stdio).toBe('ignore')
+    expect(runnerSpawnCalls[0]?.stdio).not.toBe('inherit')
+
+    input.write('q')
+    await sessionPromise
   })
 })

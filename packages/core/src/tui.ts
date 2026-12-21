@@ -160,19 +160,119 @@ export function truncateText(input: string, maxWidth: number): string {
     return '…'
   }
 
+  const budget = maxWidth - 1
+  const len = clean.length
   let acc = ''
   let used = 0
-  const budget = maxWidth - 1
-  for (const ch of clean) {
-    const cp = ch.codePointAt(0)
-    const w = cp !== undefined ? codePointWidth(cp) : 1
+  let i = 0
+  let sgrActive = false
+  let pendingOsc8Open: { seq: string; terminator: string } | null = null
+  let activeOsc8Terminator: string | null = null
+
+  while (i < len) {
+    const code = clean.charCodeAt(i)
+    if (code === 0x1b) {
+      if (i + 1 >= len) {
+        break
+      }
+      const next = clean.charCodeAt(i + 1)
+      // CSI: ESC [ ... finalByte (0x40..0x7e)
+      if (next === 0x5b) {
+        let j = i + 2
+        let terminated = false
+        let finalByte = 0
+        while (j < len) {
+          const c = clean.charCodeAt(j)
+          j += 1
+          if (c >= 0x40 && c <= 0x7e) {
+            terminated = true
+            finalByte = c
+            break
+          }
+        }
+        if (!terminated) {
+          break
+        }
+        const seq = clean.slice(i, j)
+        acc += seq
+        if (finalByte === 0x6d) {
+          sgrActive = seq !== '\u001b[0m' && seq !== '\u001b[m'
+        }
+        i = j
+        continue
+      }
+      // OSC: ESC ] ... (BEL or ST)
+      if (next === 0x5d) {
+        let j = i + 2
+        let terminator: string | null = null
+        while (j < len) {
+          const c = clean.charCodeAt(j)
+          if (c === 0x07) {
+            terminator = '\u0007'
+            j += 1
+            break
+          }
+          if (c === 0x1b && j + 1 < len && clean.charCodeAt(j + 1) === 0x5c) {
+            terminator = '\u001b\\'
+            j += 2
+            break
+          }
+          j += 1
+        }
+        if (terminator === null) {
+          break
+        }
+        const seq = clean.slice(i, j)
+        if (seq.startsWith('\u001b]8;')) {
+          const payload = seq.slice(4, seq.length - terminator.length)
+          const semiIdx = payload.indexOf(';')
+          const uri = semiIdx === -1 ? '' : payload.slice(semiIdx + 1)
+          if (uri.length > 0) {
+            pendingOsc8Open = { seq, terminator }
+          } else {
+            pendingOsc8Open = null
+            if (activeOsc8Terminator !== null) {
+              acc += seq
+              activeOsc8Terminator = null
+            }
+          }
+        } else {
+          acc += seq
+        }
+        i = j
+        continue
+      }
+      i += 2
+      continue
+    }
+
+    const cp = clean.codePointAt(i)
+    if (cp === undefined) {
+      break
+    }
+    const ch = String.fromCodePoint(cp)
+    const w = codePointWidth(cp)
     if (used + w > budget) {
       break
     }
+    if (pendingOsc8Open !== null) {
+      acc += pendingOsc8Open.seq
+      activeOsc8Terminator = pendingOsc8Open.terminator
+      pendingOsc8Open = null
+    }
     acc += ch
     used += w
+    i += ch.length
   }
-  return `${acc.trimEnd()}…`
+
+  let result = `${acc.trimEnd()}…`
+  if (activeOsc8Terminator !== null) {
+    result += `\u001b]8;;${activeOsc8Terminator}`
+  }
+  if (sgrActive) {
+    result += '\u001b[0m'
+  }
+  return result
 }
 
 function padRightVisible(text: string, width: number): string {
@@ -858,12 +958,20 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
   let start = activeIdx
   let end = activeIdx
   const activeTab = formattedTabs[activeIdx]!
-  if (activeTab.width > width) {
-    return palette.boldCyan(truncateText(activeTab.plain, width))
+  const indicatorWidth = 2 // "‹ " or " ›"
+  const initialLeftInd = start > 0 ? indicatorWidth : 0
+  const initialRightInd = end < formattedTabs.length - 1 ? indicatorWidth : 0
+  const initialInd = initialLeftInd + initialRightInd
+
+  if (activeTab.width + initialInd > width) {
+    const leftMark = start > 0 && width > initialInd ? palette.dim('‹ ') : ''
+    const rightMark = end < formattedTabs.length - 1 && width > initialInd ? palette.dim(' ›') : ''
+    const usedInd = (leftMark ? indicatorWidth : 0) + (rightMark ? indicatorWidth : 0)
+    const tabBudget = Math.max(1, width - usedInd)
+    return `${leftMark}${palette.boldCyan(truncateText(activeTab.plain, tabBudget))}${rightMark}`
   }
 
   let used = activeTab.width
-  const indicatorWidth = 2 // "‹ " or " ›"
 
   const canExpand = (candidateIdx: number): boolean => {
     const cand = formattedTabs[candidateIdx]
@@ -1353,7 +1461,7 @@ function renderInteractiveCockpit(
     lines.push(renderKeyHintsBar(safeWidth, palette))
   }
 
-  return `${lines.slice(0, safeHeight).join('\n')}\n`
+  return lines.slice(0, safeHeight).join('\n')
 }
 
 function renderSnapshotCockpit(
