@@ -340,6 +340,17 @@ do
   -- Actions follow Rex naming (lowercase letters, digits, underscores) and have title + run
   assert_true(rec.actions["supersonic_cockpit"] ~= nil, "registers supersonic_cockpit action")
   assert_eq(rec.actions["supersonic_cockpit"].title, "Supersonic: Open Cockpit", "sets title")
+  assert_true(rec.actions["supersonic_open_web"] ~= nil, "registers supersonic_open_web action")
+  assert_eq(
+    rec.actions["supersonic_open_web"].title,
+    "Supersonic: Open in Web",
+    "sets open_web title"
+  )
+  assert_eq(
+    rec.bindings["supersonic/ctrl+alt+w"].action,
+    "supersonic_open_web",
+    "binds default open_web keybinding under mode"
+  )
   assert_true(rec.actions["supersonic_status"] ~= nil, "registers supersonic_status action")
   assert_eq(rec.actions["supersonic_status"].title, "Supersonic: Check Status", "sets status title")
   assert_eq(
@@ -387,13 +398,14 @@ do
   assert_eq(rec.calls[1].method, "block.close", "closes runner block via rex.call('block.close')")
   assert_eq(rec.calls[1].args.block_id, runner_block_id, "closes the exact runner block_id")
 
-  -- Open human gates uses rex.exec (never os.execute/io.popen)
+  -- Open human gates uses unified client-side opener (`rex open` via rex.exec, never os.execute)
   local open_res = rec.actions["supersonic_open_human_gates"].run({}, {})
-  assert_eq(open_res.opened, true, "opens human gates via rex.exec")
-  assert_eq(open_res.method, "rex.exec", "reports rex.exec method")
-  assert_eq(rec.execs[1].argv[1], "open", "invokes default browser command via rex.exec")
+  assert_eq(open_res.opened, true, "opens human gates via unified opener")
+  assert_eq(open_res.method, "rex_open", "prefers rex open when no browser_command is set")
+  assert_eq(rec.execs[1].argv[1], "rex", "invokes rex CLI via rex.exec")
+  assert_eq(rec.execs[1].argv[2], "open", "invokes rex open subcommand")
   assert_eq(
-    rec.execs[1].argv[2],
+    rec.execs[1].argv[3],
     "https://gosupersonic.sh/projects/proj-1/boards/board-1?filter=human_gated",
     "passes human-gated deep-link URL"
   )
@@ -801,6 +813,389 @@ do
   assert_true(
     timeout_res.error ~= nil and timeout_res.error:find("timed out", 1, true) ~= nil,
     "reports timeout error"
+  )
+end
+
+-- 8. supersonic_open_web & unified client-side browser opening
+do
+  assert_eq(supersonic.DEFAULT_KEYBINDINGS.open_web, "ctrl+alt+w", "default open_web keybinding")
+
+  -- 8a. Local workspace URL resolution via `supersonic open --print-url` + `rex open <url>`
+  local mock_local, rec_local = create_mock_rex({
+    exec_handler = function(argv)
+      if argv[1] == "/usr/local/bin/supersonic" and argv[2] == "open" then
+        if argv[4] == "ENG-208" then
+          return {
+            code = 0,
+            stdout = "https://gosupersonic.sh/projects/proj-local/tasks/task-208\n",
+            stderr = "",
+            timed_out = false,
+            ok = true,
+          },
+            nil
+        end
+        if argv[4] == "--documents" then
+          return {
+            code = 0,
+            stdout = "https://gosupersonic.sh/projects/proj-local/documents\n",
+            stderr = "",
+            timed_out = false,
+            ok = true,
+          },
+            nil
+        end
+        return {
+          code = 0,
+          stdout = "https://gosupersonic.sh/projects/proj-local/boards/board-local\n",
+          stderr = "",
+          timed_out = false,
+          ok = true,
+        },
+          nil
+      end
+      return {
+        code = 0,
+        stdout = "",
+        stderr = "",
+        timed_out = false,
+        ok = true,
+      },
+        nil
+    end,
+  })
+
+  supersonic.setup({
+    supersonic_bin = "/usr/local/bin/supersonic",
+    repo_root = "/workspace/app",
+  }, mock_local)
+
+  assert_eq(
+    rec_local.bindings["ctrl+alt+w"].action,
+    "supersonic_open_web",
+    "binds default ctrl+alt+w to supersonic_open_web"
+  )
+
+  local local_res = rec_local.actions["supersonic_open_web"].run({}, {})
+  assert_eq(local_res.opened, true, "local open_web opens successfully")
+  assert_eq(local_res.method, "rex_open", "local open_web prefers rex open")
+  assert_eq(local_res.source, "supersonic_open", "resolved URL via supersonic open --print-url")
+  assert_eq(
+    local_res.url,
+    "https://gosupersonic.sh/projects/proj-local/boards/board-local",
+    "opens board URL from supersonic open --print-url"
+  )
+  assert_eq(rec_local.execs[1].argv[1], "/usr/local/bin/supersonic", "resolves with local bin")
+  assert_eq(rec_local.execs[1].argv[2], "open", "invokes open subcommand")
+  assert_eq(rec_local.execs[1].argv[3], "--print-url", "passes --print-url")
+  assert_eq(rec_local.execs[1].opts.cwd, "/workspace/app", "passes repo_root as cwd")
+  assert_eq(rec_local.execs[2].argv[1], "rex", "opens via rex CLI")
+  assert_eq(rec_local.execs[2].argv[2], "open", "passes open subcommand to rex")
+  assert_eq(
+    rec_local.execs[2].argv[3],
+    "https://gosupersonic.sh/projects/proj-local/boards/board-local",
+    "passes resolved URL to rex open"
+  )
+
+  local task_res = rec_local.actions["supersonic_open_web"].run({}, { task = "ENG-208" })
+  assert_eq(
+    task_res.url,
+    "https://gosupersonic.sh/projects/proj-local/tasks/task-208",
+    "supports opening a specific task key"
+  )
+
+  local docs_res = rec_local.actions["supersonic_open_web"].run({}, { view = "documents" })
+  assert_eq(
+    docs_res.url,
+    "https://gosupersonic.sh/projects/proj-local/documents",
+    "supports opening a specific project view"
+  )
+
+  -- Human gates without hardcoded project_id/board_id resolves via supersonic open --print-url
+  local hg_resolved = rec_local.actions["supersonic_open_human_gates"].run({}, {})
+  assert_eq(hg_resolved.opened, true, "open_human_gates opens via unified opener")
+  assert_eq(hg_resolved.method, "rex_open", "open_human_gates prefers rex open")
+  assert_eq(hg_resolved.source, "supersonic_open", "open_human_gates resolves workspace URL")
+  assert_eq(
+    hg_resolved.url,
+    "https://gosupersonic.sh/projects/proj-local/boards/board-local?filter=human_gated",
+    "appends filter=human_gated to resolved board URL"
+  )
+
+  -- 8b. Remote rex-server URL resolution (`hosts`, `host_bins`, `remote_supersonic_bin`, `repo_root`)
+  --     and client-side `rex open` + headless OSC 8 fallback when `rex open` fails on remote host
+  local rex_open_should_fail = false
+  local mock_remote, rec_remote = create_mock_rex({
+    servers = { "devbox", "linux-build", "staging" },
+    exec_handler = function(argv)
+      if argv[1] == "/home/dev/.local/bin/supersonic" and argv[2] == "open" then
+        return {
+          code = 0,
+          stdout = "https://gosupersonic.sh/projects/proj-devbox/boards/board-devbox\n",
+          stderr = "",
+          timed_out = false,
+          ok = true,
+        },
+          nil
+      end
+      if argv[1] == "/home/ci/.local/bin/supersonic" and argv[2] == "open" then
+        return nil, "ENOENT: supersonic not found"
+      end
+      if argv[1] == "/usr/local/bin/supersonic-remote" and argv[2] == "open" then
+        return {
+          code = 0,
+          stdout = "https://gosupersonic.sh/projects/proj-staging\n",
+          stderr = "",
+          timed_out = false,
+          ok = true,
+        },
+          nil
+      end
+      if argv[1] == "rex" and argv[2] == "open" then
+        if rex_open_should_fail then
+          return {
+            code = 1,
+            stdout = "",
+            stderr = "no client attached\n",
+            timed_out = false,
+            ok = false,
+          },
+            nil
+        end
+        return { code = 0, stdout = "", stderr = "", timed_out = false, ok = true }, nil
+      end
+      return { code = 1, stdout = "", stderr = "unexpected\n", timed_out = false, ok = false }, nil
+    end,
+  })
+
+  supersonic.setup({
+    supersonic_bin = "/opt/homebrew/bin/supersonic",
+    remote_supersonic_bin = "/usr/local/bin/supersonic-remote",
+    hosts = {
+      devbox = {
+        supersonic_bin = "/home/dev/.local/bin/supersonic",
+        repo_root = "/srv/repos/devbox-app",
+      },
+    },
+    host_bins = {
+      ["linux-build"] = "/home/ci/.local/bin/supersonic",
+    },
+    keybindings = { open_web = false },
+  }, mock_remote)
+
+  assert_eq(
+    rec_remote.bindings["ctrl+alt+w"],
+    nil,
+    "allows disabling open_web keybinding with false"
+  )
+
+  local devbox_res = rec_remote.actions["supersonic_open_web"].run({}, { server = "devbox" })
+  assert_eq(devbox_res.opened, true, "remote devbox opens via rex open")
+  assert_eq(devbox_res.method, "rex_open", "remote devbox uses rex_open")
+  assert_eq(devbox_res.server, "devbox", "records target remote server")
+  assert_eq(
+    devbox_res.url,
+    "https://gosupersonic.sh/projects/proj-devbox/boards/board-devbox",
+    "resolves remote workspace URL"
+  )
+  assert_eq(rec_remote.execs[1].argv[1], "/home/dev/.local/bin/supersonic", "uses per-host bin")
+  assert_eq(rec_remote.execs[1].opts.cwd, "/srv/repos/devbox-app", "uses remote host repo_root")
+
+  local staging_res = rec_remote.actions["supersonic_open_web"].run({}, { server = "staging" })
+  assert_eq(
+    staging_res.url,
+    "https://gosupersonic.sh/projects/proj-staging",
+    "resolves remote_supersonic_bin fallback"
+  )
+
+  -- Missing remote CLI falls back cleanly to https://gosupersonic.sh/projects
+  -- and failing `rex open` on remote rex-server skips remote OS browser -> OSC 8 fallback
+  rex_open_should_fail = true
+  local execs_before = #rec_remote.execs
+  local fallback_res = rec_remote.actions["supersonic_open_web"].run({}, { server = "linux-build" })
+  assert_eq(fallback_res.opened, false, "remote headless fallback reports opened=false")
+  assert_eq(fallback_res.method, "osc8_fallback", "remote failure falls back to OSC 8 + plain URL")
+  assert_eq(fallback_res.source, "config_fallback", "uses fallback URL when CLI is missing")
+  assert_eq(
+    fallback_res.url,
+    "https://gosupersonic.sh/projects",
+    "falls back cleanly to https://gosupersonic.sh/projects"
+  )
+  assert_eq(
+    #rec_remote.execs - execs_before,
+    2,
+    "only runs supersonic open --print-url and rex open (skips remote OS browser)"
+  )
+  local last_remote_log = rec_remote.logs[#rec_remote.logs].message
+  assert_true(
+    last_remote_log:find("\27]8;;https://gosupersonic.sh/projects", 1, true) ~= nil,
+    "logs clickable OSC 8 hyperlink for fallback URL"
+  )
+
+  -- 8c. Custom `browser_command` / `web_opener` override, `{url}` placeholder with `%`,
+  --     `external = true` bypass, and `browser_command = false` headless disable
+  local mock_custom, rec_custom = create_mock_rex({
+    exec_handler = function(argv)
+      if argv[1] == "supersonic" and argv[2] == "open" then
+        return {
+          code = 0,
+          stdout = "https://gosupersonic.sh/projects/proj%201/boards/board-1\n",
+          stderr = "",
+          timed_out = false,
+          ok = true,
+        },
+          nil
+      end
+      return { code = 0, stdout = "", stderr = "", timed_out = false, ok = true }, nil
+    end,
+  })
+
+  supersonic.setup({
+    web_opener = 'rexweb --title "Supersonic Web" --url {url}',
+  }, mock_custom)
+
+  local custom_res = supersonic.open_web()
+  assert_eq(custom_res.opened, true, "opens via custom web_opener template")
+  assert_eq(custom_res.method, "web_opener", "reports web_opener method")
+  assert_eq(custom_res.command, "rexweb", "parses quoted web_opener executable")
+  assert_eq(rec_custom.execs[2].argv[1], "rexweb", "executes web_opener before rex open")
+  assert_eq(rec_custom.execs[2].argv[2], "--title", "preserves flags in command template")
+  assert_eq(rec_custom.execs[2].argv[3], "Supersonic Web", "unquotes spaces without a shell")
+  assert_eq(rec_custom.execs[2].argv[4], "--url", "preserves --url flag")
+  assert_eq(
+    rec_custom.execs[2].argv[5],
+    "https://gosupersonic.sh/projects/proj%201/boards/board-1",
+    "substitutes {url} safely even when URL contains %20"
+  )
+
+  -- external = true bypasses web_opener and falls through to rex open
+  local ext_res = supersonic.open_web({ external = true })
+  assert_eq(ext_res.opened, true, "external=true opens via rex open")
+  assert_eq(ext_res.method, "rex_open", "external=true bypasses web_opener")
+
+  -- browser_command array override works for both open_web and open_human_gates
+  supersonic.setup({
+    browser_command = { "custom-browser", "--tab" },
+    project_id = "proj-2",
+    board_id = "board-2",
+  }, mock_custom)
+
+  local hg_custom = supersonic.open_human_gates()
+  assert_eq(hg_custom.opened, true, "open_human_gates respects browser_command")
+  assert_eq(hg_custom.method, "web_opener", "open_human_gates reports web_opener method")
+  assert_eq(rec_custom.execs[#rec_custom.execs].argv[1], "custom-browser", "runs browser_command")
+  assert_eq(rec_custom.execs[#rec_custom.execs].argv[2], "--tab", "passes browser_command args")
+  assert_eq(
+    rec_custom.execs[#rec_custom.execs].argv[3],
+    "https://gosupersonic.sh/projects/proj-2/boards/board-2?filter=human_gated",
+    "appends URL when {url} placeholder is omitted"
+  )
+
+  -- browser_command = false forces headless OSC 8 fallback without spawning any opener
+  local execs_before_disabled = #rec_custom.execs
+  supersonic.setup({
+    browser_command = false,
+    project_id = "proj-3",
+  }, mock_custom)
+  local disabled_res = supersonic.open_human_gates()
+  assert_eq(disabled_res.opened, false, "browser_command=false does not spawn opener")
+  assert_eq(disabled_res.method, "osc8_fallback", "browser_command=false logs OSC 8 fallback")
+  assert_eq(#rec_custom.execs, execs_before_disabled, "spawns zero processes when disabled")
+
+  -- 8d. OS browser fallback (`open` on macOS, `xdg-open` on Linux, `rundll32.exe` on Windows)
+  local function test_os_fallback(platform, expected_cmd, expected_arg1)
+    local mock_os, rec_os = create_mock_rex({
+      exec_handler = function(argv)
+        if argv[1] == "rex" and argv[2] == "open" then
+          return { code = 1, stdout = "", stderr = "unsupported\n", timed_out = false, ok = false },
+            nil
+        end
+        return { code = 0, stdout = "", stderr = "", timed_out = false, ok = true }, nil
+      end,
+    })
+    supersonic.setup({ platform = platform }, mock_os)
+    local res = supersonic.open_url("https://gosupersonic.sh/projects")
+    assert_eq(res.opened, true, platform .. " falls back to OS browser")
+    assert_eq(res.method, "system", platform .. " reports system method")
+    assert_eq(res.command, expected_cmd, platform .. " invokes " .. expected_cmd)
+    assert_eq(rec_os.execs[1].argv[1], "rex", platform .. " tries rex open first")
+    assert_eq(rec_os.execs[2].argv[1], expected_cmd, platform .. " invokes OS browser second")
+    assert_eq(rec_os.execs[2].argv[2], expected_arg1, platform .. " passes expected first arg")
+  end
+
+  test_os_fallback("darwin", "open", "https://gosupersonic.sh/projects")
+  test_os_fallback("linux", "xdg-open", "https://gosupersonic.sh/projects")
+  test_os_fallback("win32", "rundll32.exe", "url.dll,FileProtocolHandler")
+
+  -- 8e. URL validation security invariants
+  local ok_url, ok_err = supersonic.validate_web_url("HTTPS://gosupersonic.sh/projects/p1#%ZZ=1")
+  assert_eq(ok_err, nil, "accepts valid https URL with benign malformed fragment")
+  assert_eq(ok_url, "https://gosupersonic.sh/projects/p1#%ZZ=1", "lowercases scheme")
+
+  local ipv6_url, ipv6_err = supersonic.validate_web_url("http://[::1]:4000/projects")
+  assert_eq(ipv6_err, nil, "accepts IPv6 localhost URL")
+  assert_eq(ipv6_url, "http://[::1]:4000/projects", "preserves IPv6 host")
+
+  local bad_urls = {
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "https://user:pass@gosupersonic.sh/projects",
+    "https://gosupersonic.sh/projects?token=secret123",
+    "https://gosupersonic.sh/projects?access%5Ftoken=secret123",
+    "https://gosupersonic.sh/projects#%ZZ=1&bearer=secret123",
+    "https://gosupersonic.sh/projects/\27]8;;https://evil.test",
+    "https://gosupersonic.sh/projects/foo bar",
+    'https://gosupersonic.sh/projects/"evil"',
+    "https://gosupersonic.sh/projects/\194\155bad",
+  }
+  for _, bad in ipairs(bad_urls) do
+    local validated, verr = supersonic.validate_web_url(bad)
+    assert_eq(validated, nil, "rejects unsafe URL: " .. bad)
+    assert_true(type(verr) == "string" and #verr > 0, "returns error message for unsafe URL")
+  end
+
+  -- Unsafe URL from `supersonic open --print-url` is rejected and falls back cleanly
+  local mock_unsafe, rec_unsafe = create_mock_rex({
+    exec_handler = function(argv)
+      if argv[1] == "supersonic" and argv[2] == "open" then
+        return {
+          code = 0,
+          stdout = "https://gosupersonic.sh/projects?access_token=leaked_secret_123\n",
+          stderr = "",
+          timed_out = false,
+          ok = true,
+        },
+          nil
+      end
+      return { code = 0, stdout = "", stderr = "", timed_out = false, ok = true }, nil
+    end,
+  })
+  supersonic.setup({}, mock_unsafe)
+  local safe_fallback = supersonic.open_web()
+  assert_eq(safe_fallback.opened, true, "falls back cleanly when CLI prints unsafe URL")
+  assert_eq(safe_fallback.source, "config_fallback", "marks unsafe CLI URL as config_fallback")
+  assert_eq(
+    safe_fallback.url,
+    "https://gosupersonic.sh/projects",
+    "never opens unsafe credential URL from CLI stdout"
+  )
+  for _, entry in ipairs(rec_unsafe.logs) do
+    assert_eq(
+      entry.message:find("leaked_secret_123", 1, true),
+      nil,
+      "never logs leaked secret from rejected URL"
+    )
+  end
+
+  -- Direct open_url refuses unsafe URLs without spawning any command
+  local execs_before_bad = #rec_unsafe.execs
+  local refused = supersonic.open_url("https://user:supersecret@gosupersonic.sh/projects")
+  assert_eq(refused.opened, false, "refuses unsafe direct URL")
+  assert_eq(refused.url, "", "clears url field on refused unsafe URL")
+  assert_eq(#rec_unsafe.execs, execs_before_bad, "spawns zero commands for unsafe URL")
+  assert_eq(
+    rec_unsafe.logs[#rec_unsafe.logs].message:find("supersecret", 1, true),
+    nil,
+    "never logs embedded credentials on refusal"
   )
 end
 

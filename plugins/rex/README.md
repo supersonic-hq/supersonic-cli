@@ -68,6 +68,7 @@ supersonic.setup({
     quick_launch = "ctrl+alt+l",
     toggle_runner = "ctrl+alt+r",
     open_human_gates = "ctrl+alt+h",
+    open_web = "ctrl+alt+w",
     jump_blocked = "ctrl+alt+b",
     status = "ctrl+alt+i",
   },
@@ -80,16 +81,17 @@ Set any keybinding to `false` to disable its default shortcut while keeping the 
 
 All actions are registered via `rex.action` (visible in Rex's command palette and runnable via `rex do <name>`) and bound via `rex.bind(key, action, args)`:
 
-| Action                        | Default Keybinding | Rex API Used                                                              | Description                                                                       |
-| ----------------------------- | ------------------ | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the shared `supersonic tui` cockpit                                          |
-| `supersonic_cockpit` (layer)  | `ctrl+alt+o`       | `rex.session.new_layer` + `rex.layout.block`                              | Open `supersonic tui` in a floating layer (`{ placement = "layer" }`)             |
-| `supersonic_quick_launch`     | `ctrl+alt+l`       | `rex.session.new_split` / `new_layer` + `rex.layout.block`                | Launch a task into a CLI-managed Git worktree (or interactive picker)             |
-| `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the opt-in autonomous queue runner (`supersonic runner`)            |
-| `supersonic_open_human_gates` | `ctrl+alt+h`       | `rex.exec` / `rex.log` (OSC 8 fallback)                                   | Open human-gated tasks in the local browser (no shell approval credentials)       |
-| `supersonic_jump_blocked`     | `ctrl+alt+b`       | `rex.session.focus_block` / `rex.session.list_blocks` + `rex.block.call`  | Focus the Rex terminal block of a blocked Supersonic agent                        |
-| `supersonic_status`           | `ctrl+alt+i`       | `rex.exec` + `rex.log`                                                    | Check local or remote `supersonic status` and log auth/project/binary diagnostics |
-| `supersonic_resume_role`      | _(palette / CLI)_  | State update + policy callback                                            | Resume a role paused by the queue runner's safe-by-default policy                 |
+| Action                        | Default Keybinding | Rex API Used                                                              | Description                                                                              |
+| ----------------------------- | ------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the shared `supersonic tui` cockpit                                                 |
+| `supersonic_cockpit` (layer)  | `ctrl+alt+o`       | `rex.session.new_layer` + `rex.layout.block`                              | Open `supersonic tui` in a floating layer (`{ placement = "layer" }`)                    |
+| `supersonic_quick_launch`     | `ctrl+alt+l`       | `rex.session.new_split` / `new_layer` + `rex.layout.block`                | Launch a task into a CLI-managed Git worktree (or interactive picker)                    |
+| `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the opt-in autonomous queue runner (`supersonic runner`)                   |
+| `supersonic_open_human_gates` | `ctrl+alt+h`       | `rex.exec` / `rex.log` (OSC 8 fallback)                                   | Open human-gated tasks in the browser via unified opener (no shell approval credentials) |
+| `supersonic_open_web`         | `ctrl+alt+w`       | `rex.exec` (`supersonic open --print-url`, `rex open`) / `rex.log`        | Open the active workspace's Supersonic web app (pinned board, project, task, or view)    |
+| `supersonic_jump_blocked`     | `ctrl+alt+b`       | `rex.session.focus_block` / `rex.session.list_blocks` + `rex.block.call`  | Focus the Rex terminal block of a blocked Supersonic agent                               |
+| `supersonic_status`           | `ctrl+alt+i`       | `rex.exec` + `rex.log`                                                    | Check local or remote `supersonic status` and log auth/project/binary diagnostics        |
+| `supersonic_resume_role`      | _(palette / CLI)_  | State update + policy callback                                            | Resume a role paused by the queue runner's safe-by-default policy                        |
 
 ### Live Status & Diagnostics (`supersonic_status`)
 
@@ -144,7 +146,15 @@ When a tracked agent reports `blocked` or `error` (or exits without handing off)
 
 ## Browser Deep-Links & Headless Fallback
 
-`supersonic_open_human_gates` runs the configured local browser command (default `{ "open" }`, override with `browser_command = { "xdg-open" }` on Linux or `browser_command = false` on headless machines) via `rex.exec` (never `os.execute` or `io.popen`). If `rex.exec` fails or `browser_command` is disabled, it logs an OSC 8 clickable hyperlink alongside the plain URL via `rex.log`.
+Both `supersonic_open_web` (`ctrl+alt+w`, Command Palette **Supersonic: Open in Web**, or `rex do supersonic_open_web`) and `supersonic_open_human_gates` (`ctrl+alt+h`) share the unified client-side URL opener via `rex.exec` (never `os.execute` or `io.popen`).
+
+- **Workspace URL resolution:** `supersonic_open_web` resolves the active workspace's Supersonic web URL via `<supersonic_bin> open --print-url` (honoring per-host `hosts[server].supersonic_bin`, `host_bins[server]`, `remote_supersonic_bin`, and `repo_root` on remote `rex-server` targets, and falling back cleanly to `https://gosupersonic.sh/projects`).
+- **Opener priority order:**
+  1. Custom `web_opener` or `browser_command` (supports a string command template with optional `{url}`, a `{ command, args }` table, or a `string[]` argv list—e.g. `web_opener = { "rexweb", "{url}" }`—unless `external = true`). Set `browser_command = false` or `web_opener = false` on headless machines to force OSC 8 fallback.
+  2. `rex open <url>` (verified against upstream `rex 1.1.0-preview.1`) so URLs opened from a remote `rex-server` launch in the browser on your connected Rex client machine.
+  3. Local desktop OS browser (`open` on macOS, `xdg-open` on Linux, `rundll32.exe url.dll,FileProtocolHandler` on Windows) via `rex.exec` (skipped on remote `rex-server` / SSH / headless sessions).
+  4. OSC 8 clickable hyperlink alongside the plain copyable URL logged via `rex.log`.
+- **URL security invariant:** Only validated `http://` and `https://` URLs without control characters, embedded credentials, or sensitive credential query/fragment parameters are opened; browser authentication stays strictly in your web session.
 
 ## Development / Install from Source
 
