@@ -459,7 +459,8 @@ export class FakeBoard {
       checkpoint: task.checkpoint,
     })
 
-    // Emit SEP-3415 task.claimable immediately (before worker process exits)
+    // Emit SEP-3415 board.updated + task.claimable immediately (before worker process exits)
+    this.emitBoardUpdated(task)
     if (this.isClaimable(task.id)) {
       this.emitTaskClaimable(task)
     }
@@ -474,6 +475,39 @@ export class FakeBoard {
     }
 
     return { outcome: 'handed_off', cursor: task.cursor, task: this.serializeTask(task) }
+  }
+
+  expireLease(taskId: string): FakeBoardTaskRecord {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      throw new Error(`Task ${taskId} not found`)
+    }
+    task.lease = null
+    task.cursor = ++this.historySeq
+    this.emitBoardUpdated(task)
+    return task
+  }
+
+  emitBoardUpdated(task: FakeBoardTaskRecord): WorkspaceEvent {
+    const seq = ++this.eventSeq
+    const cursor = `evt-${String(seq)}`
+    const event: WorkspaceEvent = {
+      event: 'board.updated',
+      eventId: `ev-board-${String(seq)}-${task.id}`,
+      occurredAt: new Date().toISOString(),
+      cursor,
+      payload: {
+        task_id: task.id,
+        task_key: task.key,
+        board_id: this.boardId,
+        status: task.status,
+        role: task.role,
+        task_cursor: task.cursor,
+      },
+    }
+    this.eventLog.push(event)
+    this.broadcastEvent(event)
+    return event
   }
 
   emitTaskClaimable(task: FakeBoardTaskRecord): WorkspaceEvent {

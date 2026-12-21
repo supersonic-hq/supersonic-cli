@@ -63,7 +63,6 @@ import {
   type CockpitWorkspaceView,
   type DocumentSnapshot,
   type FetchLike,
-  type HostCommandExecutor,
   type InstallChannel,
   type PackageManagerCommandRunner,
   type PageRecord,
@@ -261,7 +260,6 @@ export interface CliRuntimeContext {
   runOpenerCommand?: WebOpenerCommandRunner
   pickProjectBoard?: (client: ProjectResolutionClient) => Promise<SupersonicProjectConfig>
   spawner?: AgentSpawner
-  hostExecutor?: HostCommandExecutor
   worktreeProvider?: WorktreeProvider
   signal?: AbortSignal
   setupAssetsDir?: string
@@ -1523,6 +1521,7 @@ async function runTuiCommand(
       ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       roles: userConfig.runner.roles,
       cooldownMs: userConfig.runner.cooldown_ms,
+      permissions: userConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: userConfig.custom_templates,
       ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
@@ -1774,7 +1773,6 @@ async function runTuiCommand(
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
-    ...(ctx.hostExecutor ? { hostExecutor: ctx.hostExecutor } : {}),
     ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.updateChannel ? { updateChannel: ctx.updateChannel } : {}),

@@ -714,6 +714,7 @@ export async function runRunnerSetupWizard(
         custom_templates: userConfig.custom_templates,
         runner: {
           cooldown_ms: userConfig.runner.cooldown_ms,
+          permissions: userConfig.runner.permissions,
           roles: nextRoles,
         },
       }

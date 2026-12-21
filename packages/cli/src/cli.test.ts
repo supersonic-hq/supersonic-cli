@@ -1309,6 +1309,7 @@ describe('runCli', () => {
       },
       runner: {
         cooldown_ms: 42_000,
+        permissions: 'auto',
         roles: {
           developer: { agent: 'codex', max_concurrency: 2, worktree: true },
         },
@@ -1400,8 +1401,8 @@ describe('runCli', () => {
           const rawEvents = body.params?.['events']
           if (
             Array.isArray(rawEvents) &&
-            rawEvents.length === 1 &&
-            rawEvents[0] === 'task.claimable'
+            rawEvents.includes('task.claimable') &&
+            !rawEvents.includes('document.updated')
           ) {
             runnerStreamCalls += 1
           }

@@ -882,6 +882,8 @@ describe('AutonomousQueueRunner', () => {
 
     const handle = defaultAgentSpawner({
       agent: 'custom',
+      mode: 'headless',
+      permissions: 'auto',
       command: process.execPath,
       args: ['-e', 'console.error("first line"); console.error("fatal boom"); process.exit(2)'],
       cwd: process.cwd(),
@@ -1896,5 +1898,385 @@ describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
     expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
     expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-30'])
     expect(logs.some((line) => line.includes('external-winner-run'))).toBe(true)
+  })
+})
+
+describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + fake PTY)', () => {
+  interface FakePtyHandle {
+    readonly spec: AgentLaunchSpec
+    readonly killedSignals: Array<NodeJS.Signals | number | undefined>
+    exit: (exitCode: number | null, stderr?: string) => void
+  }
+
+  function createFakeInteractiveSpawner() {
+    const handles: FakePtyHandle[] = []
+    const spawner = (spec: AgentLaunchSpec) => {
+      let resolveExit!: (exit: {
+        exitCode: number | null
+        signal?: string | null
+        stderr?: string | null
+      }) => void
+      const exitPromise = new Promise<{
+        exitCode: number | null
+        signal?: string | null
+        stderr?: string | null
+      }>((res) => {
+        resolveExit = res
+      })
+      const killedSignals: Array<NodeJS.Signals | number | undefined> = []
+      const fake: FakePtyHandle = {
+        spec,
+        killedSignals,
+        exit: (exitCode, stderr) => {
+          resolveExit({ exitCode, signal: null, ...(stderr ? { stderr } : {}) })
+        },
+      }
+      handles.push(fake)
+      const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'task'
+      const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run'
+      return {
+        pid: 10_000 + handles.length,
+        interactive: spec.mode === 'interactive',
+        target: {
+          host: spec.mode === 'interactive' ? ('pty' as const) : ('headless' as const),
+          target: `${taskKey}-${runId.slice(0, 8)}`,
+          logPath: `/tmp/repo/.supersonic/runs/${taskKey}-${runId.slice(0, 8)}.log`,
+          backend: spec.mode === 'interactive' ? ('bun-pty' as const) : ('headless' as const),
+        },
+        kill: (sig?: NodeJS.Signals | number) => {
+          killedSignals.push(sig)
+          resolveExit({ exitCode: 0, signal: typeof sig === 'string' ? sig : 'SIGTERM' })
+        },
+        waitForExit: () => exitPromise,
+      }
+    }
+    return { handles, spawner }
+  }
+
+  it('claim -> handoff frees concurrency slot immediately, auto-closes idle PTY, preserves worktree, and drains next role', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-pty-1',
+          key: 'ENG-253',
+          title: 'Universal PTY spawner',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const statuses: string[] = []
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'codex', max_concurrency: 1, worktree: true },
+      },
+      interactivePollIntervalMs: 60_000,
+      unclaimedStartupTimeoutMs: 90_000,
+      worktreeProvider: wt,
+      spawner,
+      onStatusChange: (s) => statuses.push(s),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    expect(handles).toHaveLength(1)
+    expect(handles[0]?.spec.mode).toBe('interactive')
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+
+    // 1. Agent claims task -> board.updated notifies runner -> PTY stays alive
+    const claimRes = await workerClient.claimTask(board.projectId, board.boardId, 't-pty-1', runId)
+    expect(claimRes.outcome).toBe('claimed')
+    const claimEvt = board.emitBoardUpdated(board.getTask('t-pty-1')!)
+    await runner.handleWorkspaceEvent(claimEvt)
+    // Wait a tick for async readTask confirmation
+    await new Promise((r) => setTimeout(r, 25))
+    expect(handles[0]!.killedSignals).toEqual([])
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    // 2. Agent hands off to reviewer in In review (PTY process itself stays idle/open!)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-pty-1',
+      lease_id: claimRes.lease_id!,
+      run_id: runId,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'PR opened and verified',
+    })
+
+    // Deliver the board.updated event to the runner
+    const boardEvents = board.getEvents().filter((e) => e.event === 'board.updated')
+    const lastBoardEvt = boardEvents[boardEvents.length - 1]!
+    await runner.handleWorkspaceEvent(lastBoardEvt)
+
+    // Wait for developer slot completion + reviewer drain
+    await new Promise((r) => setTimeout(r, 50))
+
+    // Developer PTY was auto-closed, slot freed, worktree preserved, and reviewer was dispatched!
+    expect(handles[0]!.killedSignals).toEqual(['SIGTERM'])
+    expect(wt.removedPaths).toEqual([])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(statuses).toContain('done')
+    expect(handles).toHaveLength(2)
+    expect(handles[1]!.spec.env['SUPERSONIC_ROLE']).toBe('reviewer')
+
+    // Complete reviewer handoff so waitForIdle settles
+    const revRunId = handles[1]!.spec.env['SUPERSONIC_RUN_ID']!
+    const revClaim = await workerClient.claimTask(
+      board.projectId,
+      board.boardId,
+      't-pty-1',
+      revRunId,
+    )
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-pty-1',
+      lease_id: revClaim.lease_id!,
+      run_id: revRunId,
+      status: 'Done',
+      checkpoint: 'Approved',
+    })
+    const doneEvts = board.getEvents().filter((e) => e.event === 'board.updated')
+    await runner.handleWorkspaceEvent(doneEvts[doneEvts.length - 1]!)
+    await runner.waitForIdle()
+    expect(wt.removedPaths).toEqual([])
+  })
+
+  it('unclaimed ~90s startup timeout preserves PTY and worktree and pauses role', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-timeout',
+          key: 'ENG-254',
+          title: 'Stuck startup task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const statuses: Array<{ state: string; reason?: string }> = []
+    let nowMs = 1_000
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'claude-code', max_concurrency: 1, worktree: true } },
+      unclaimedStartupTimeoutMs: 40,
+      interactivePollIntervalMs: 60_000,
+      worktreeProvider: wt,
+      spawner,
+      now: () => nowMs,
+      onStatusChange: (state, meta) =>
+        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) }),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    expect(handles).toHaveLength(1)
+
+    // Advance logical clock past the 90s/configured startup window without claiming
+    nowMs += 90_000
+    await runner.waitForIdle()
+
+    // PTY MUST NOT be auto-closed; worktree MUST be preserved; role MUST be paused!
+    expect(handles[0]!.killedSignals).toEqual([])
+    expect(wt.removedPaths).toEqual([])
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.reason).toBe('unclaimed_timeout')
+    expect(paused[0]?.ptyPreserved).toBe(true)
+    expect(paused[0]?.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-254')
+    expect(statuses).toContainEqual({ state: 'blocked', reason: 'unclaimed_timeout' })
+  })
+
+  it('lease expiry preserves PTY and worktree and pauses role', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-expire',
+          key: 'ENG-255',
+          title: 'Lease expiry task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const statuses: Array<{ state: string; reason?: string }> = []
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      interactivePollIntervalMs: 60_000,
+      unclaimedStartupTimeoutMs: 90_000,
+      worktreeProvider: wt,
+      spawner,
+      onStatusChange: (state, meta) =>
+        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) }),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+
+    // 1. Agent claims task -> runner observes lease_run === runId (claimedSeen = true)
+    await workerClient.claimTask(board.projectId, board.boardId, 't-expire', runId)
+    await runner.handleWorkspaceEvent(board.emitBoardUpdated(board.getTask('t-expire')!))
+    await new Promise((r) => setTimeout(r, 25))
+    expect(runner.getPausedRoles()).toHaveLength(0)
+
+    // 2. Lease expires without handoff (task remains in "In progress" with leased: false)
+    board.expireLease('t-expire')
+    const evts = board.getEvents().filter((e) => e.event === 'board.updated')
+    await runner.handleWorkspaceEvent(evts[evts.length - 1]!)
+    await runner.waitForIdle()
+
+    // PTY MUST NOT be auto-closed; worktree preserved; role paused with lease_expired!
+    expect(handles[0]!.killedSignals).toEqual([])
+    expect(wt.removedPaths).toEqual([])
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.reason).toBe('lease_expired')
+    expect(paused[0]?.ptyPreserved).toBe(true)
+    expect(statuses).toContainEqual({ state: 'blocked', reason: 'lease_expired' })
+  })
+
+  it('crash without handoff preserves PTY state and worktree and pauses role', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-crash',
+          key: 'ENG-256',
+          title: 'Crashing interactive task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'antigravity', max_concurrency: 1, worktree: true } },
+      interactivePollIntervalMs: 60_000,
+      unclaimedStartupTimeoutMs: 90_000,
+      worktreeProvider: wt,
+      spawner,
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    await workerClient.claimTask(board.projectId, board.boardId, 't-crash', runId)
+
+    // Interactive PTY crashes with exitCode 1 without calling handoff
+    handles[0]!.exit(1, 'Error: segmentation fault')
+    await runner.waitForIdle()
+
+    expect(handles[0]!.killedSignals).toEqual([])
+    expect(wt.removedPaths).toEqual([])
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.reason).toBe('crash_without_handoff')
+    expect(paused[0]?.ptyPreserved).toBe(true)
+    expect(paused[0]?.lastStderrLine).toContain('segmentation fault')
+  })
+
+  it('headless fallback uses exit-driven lifecycle and removes clean worktree on handoff', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-headless',
+          key: 'ENG-257',
+          title: 'Headless fallback task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      headless: true,
+      roles: { developer: { agent: 'pi', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner,
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    expect(handles).toHaveLength(1)
+    expect(handles[0]!.spec.mode).toBe('headless')
+    expect(handles[0]!.spec.args).toContain('-p')
+
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claimRes = await workerClient.claimTask(
+      board.projectId,
+      board.boardId,
+      't-headless',
+      runId,
+    )
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-headless',
+      lease_id: claimRes.lease_id!,
+      run_id: runId,
+      status: 'Done',
+      checkpoint: 'Headless run completed',
+    })
+
+    // Exit-driven: slot stays active until headless process exits
+    expect(runner.getActiveSlots()).toHaveLength(1)
+    handles[0]!.exit(0)
+    await runner.waitForIdle()
+
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-257'])
   })
 })

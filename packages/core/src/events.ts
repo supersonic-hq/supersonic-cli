@@ -3,6 +3,7 @@ import { McpRpcError, sendMcpRequest } from './mcp-client'
 
 export const SEP_3415_EVENT_TYPES = [
   'task.claimable',
+  'task.updated',
   'task.human_gated',
   'board.updated',
   'document.updated',

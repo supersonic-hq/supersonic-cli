@@ -276,6 +276,7 @@ describe('runRunnerSetupWizard', () => {
       },
       runner: {
         cooldown_ms: 45_000,
+        permissions: 'auto',
         roles: {},
       },
     })
@@ -322,6 +323,7 @@ describe('runRunnerSetupWizard', () => {
       },
       runner: {
         cooldown_ms: 45_000,
+        permissions: 'auto',
         roles: {
           developer: { agent: 'claude-code', max_concurrency: 2, worktree: false },
           reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },

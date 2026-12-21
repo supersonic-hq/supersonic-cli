@@ -95,10 +95,10 @@ export interface CockpitWorkerItem {
   runId: string
   worktreePath: string
   state: 'working' | 'blocked' | 'error' | 'done'
-  host: 'herdr' | 'rex' | 'standalone'
+  host: 'pty' | 'headless'
   target: string
   logPath?: string
-  sessionId?: string
+  backend?: 'bun-pty' | 'node-pty' | 'headless'
   pid?: number
   startedAt: number
 }
@@ -121,10 +121,9 @@ export interface CockpitRunnerActivityEntry {
 export interface CockpitWorkerLogView {
   taskId?: string
   taskKey: string
-  host?: 'herdr' | 'rex' | 'standalone'
+  host?: 'pty' | 'headless'
   target?: string
   logPath: string
-  sessionId?: string
   lines: string[]
   scroll: number
   followBottom?: boolean
@@ -1727,7 +1726,7 @@ export function handleCockpitKey(
           action: { type: 'none' },
         }
       }
-      if (worker.host === 'standalone') {
+      if (worker.host === 'headless') {
         return {
           state: {
             ...state,
@@ -1739,10 +1738,7 @@ export function handleCockpitKey(
       return {
         state: {
           ...state,
-          statusMessage:
-            worker.host === 'herdr'
-              ? `Attaching to hc:${worker.target} (${worker.taskKey})…`
-              : `Focusing Rex block ${worker.target} (${worker.taskKey})…`,
+          statusMessage: `Attaching to pty:${worker.target} (${worker.taskKey})…`,
         },
         action: { type: 'attach_worker', worker },
       }
@@ -3464,11 +3460,8 @@ function renderStatusToast(
 }
 
 function formatWorkerLocation(worker: CockpitWorkerItem): string {
-  if (worker.host === 'herdr') {
-    return `hc:${worker.target}`
-  }
-  if (worker.host === 'rex') {
-    return `rex:${worker.target}`
+  if (worker.host === 'pty') {
+    return `pty:${worker.target}`
   }
   const log = worker.logPath ?? worker.target
   const marker = '.supersonic/runs/'
@@ -3579,7 +3572,7 @@ function renderActiveWorkerRow(params: {
   if (maxRightBudget >= 10) {
     const clippedLoc = truncateText(location, maxRightBudget)
     const locStyled =
-      worker.host === 'standalone' ? palette.slate(clippedLoc) : palette.tealHi(clippedLoc)
+      worker.host === 'headless' ? palette.slate(clippedLoc) : palette.tealHi(clippedLoc)
     const gap = Math.max(1, width - visibleLength(leftBase) - visibleLength(clippedLoc) - rightPad)
     line = `${leftBase}${' '.repeat(gap)}${locStyled}${' '.repeat(rightPad)}`
   } else {
@@ -3693,10 +3686,7 @@ function renderActivityLogPane(params: {
         ),
       )
     } else if (visible.length === 0) {
-      const emptyHint =
-        view.host === 'rex'
-          ? 'No inline log for Rex block. Press a to focus block (Esc back).'
-          : 'Waiting for worker output… (Esc back)'
+      const emptyHint = 'Waiting for worker output… (Esc back)'
       const wrapped = wrapText(emptyHint, Math.max(1, width - 2), height)
       for (const wLine of wrapped) {
         lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
@@ -3709,12 +3699,12 @@ function renderActivityLogPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    const host = view.host ?? 'standalone'
+    const host = view.host ?? 'headless'
     const rawTarget = view.target ?? view.logPath
     const marker = '.supersonic/runs/'
     const markerIdx = rawTarget.indexOf(marker)
     const displayTarget =
-      host === 'standalone' && markerIdx >= 0 ? rawTarget.slice(markerIdx) : rawTarget
+      host === 'headless' && markerIdx >= 0 ? rawTarget.slice(markerIdx) : rawTarget
     const liveBadge = view.live === false ? 'EXITED' : 'LIVE'
     const isFollowing = (view.followBottom ?? scroll === 0) && scroll === 0
     const meta = !isFollowing

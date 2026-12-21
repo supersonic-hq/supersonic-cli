@@ -22,7 +22,7 @@ describe('@supersonic/core entrypoint', () => {
     expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
     expect(SUPERSONIC_VERSION).toBe(corePackage.version)
     expect(OFFICIAL_MCP_CLIENTS).toHaveLength(5)
-    expect(SEP_3415_EVENT_TYPES).toHaveLength(5)
+    expect(SEP_3415_EVENT_TYPES).toHaveLength(6)
     expect(typeof sendMcpRequest).toBe('function')
     expect(typeof loginWithApiKey).toBe('function')
     expect(typeof runMcpStdioBridge).toBe('function')

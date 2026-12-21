@@ -28,16 +28,22 @@ export const CustomAgentTemplateSchema = z.object({
 
 export type CustomAgentTemplate = z.infer<typeof CustomAgentTemplateSchema>
 
+export const AgentPermissionModeSchema = z.enum(['auto', 'prompt'])
+
+export type AgentPermissionMode = z.infer<typeof AgentPermissionModeSchema>
+
 export const RoleRunnerConfigSchema = z.object({
   agent: z.string().min(1),
   max_concurrency: z.number().int().positive().default(1),
   worktree: z.boolean().default(true),
+  permissions: AgentPermissionModeSchema.optional(),
 })
 
 export type RoleRunnerConfig = z.infer<typeof RoleRunnerConfigSchema>
 
 export const RunnerUserConfigSchema = z.object({
   cooldown_ms: z.number().int().nonnegative().default(30_000),
+  permissions: AgentPermissionModeSchema.default('auto'),
   roles: z.record(z.string(), RoleRunnerConfigSchema).default({}),
 })
 
@@ -60,7 +66,7 @@ export const SupersonicUserConfigSchema = z.object({
   web_opener: WebOpenerConfigSchema.optional(),
   auto_update: z.boolean().default(true),
   custom_templates: z.record(z.string(), CustomAgentTemplateSchema).default({}),
-  runner: RunnerUserConfigSchema.default({ cooldown_ms: 30_000, roles: {} }),
+  runner: RunnerUserConfigSchema.default({ cooldown_ms: 30_000, permissions: 'auto', roles: {} }),
 })
 
 export type SupersonicUserConfig = z.infer<typeof SupersonicUserConfigSchema>

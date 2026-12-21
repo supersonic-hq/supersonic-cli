@@ -3,7 +3,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
 import { z } from 'zod'
-import type { CustomAgentTemplate } from './config'
+import type { AgentPermissionMode, CustomAgentTemplate } from './config'
+
+export type AgentLaunchMode = 'interactive' | 'headless'
 
 export const OFFICIAL_MCP_CLIENTS = [
   'claude-code',
@@ -281,6 +283,8 @@ export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
 export interface BuildLaunchSpecOptions {
   agent: string
   task: TaskPromptInput
+  mode?: AgentLaunchMode
+  permissions?: AgentPermissionMode
   homeDir?: string
   workspaceDir: string
   supersonicBin?: string
@@ -289,6 +293,8 @@ export interface BuildLaunchSpecOptions {
 
 export interface AgentLaunchSpec {
   agent: string
+  mode: AgentLaunchMode
+  permissions: AgentPermissionMode
   command: string
   args: string[]
   cwd: string
@@ -307,6 +313,8 @@ function expandTemplate(template: string, vars: Record<string, string>): string 
 }
 
 export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaunchSpec {
+  const mode: AgentLaunchMode = options.mode ?? 'interactive'
+  const permissions: AgentPermissionMode = options.permissions ?? 'auto'
   const supersonicBin = options.supersonicBin ?? 'supersonic'
   const prompt = buildTaskLaunchPrompt(options.task)
   const bridgeCmd = `${supersonicBin} mcp --run-id ${options.task.runId}`
@@ -316,6 +324,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     SUPERSONIC_BOARD_ID: options.task.boardId,
     SUPERSONIC_TASK_ID: options.task.taskId,
     SUPERSONIC_TASK_KEY: options.task.taskKey,
+    ...(options.task.role ? { SUPERSONIC_ROLE: options.task.role } : {}),
   }
 
   if (isOfficialClient(options.agent)) {
@@ -339,73 +348,97 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     }
 
     switch (options.agent) {
-      case 'claude-code':
+      case 'claude-code': {
+        const autoFlags = permissions === 'auto' ? ['--dangerously-skip-permissions'] : []
+        const bridgeFlags = autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []
+        const promptFlags = mode === 'headless' ? ['--print', prompt] : [prompt]
         return {
           agent: options.agent,
+          mode,
+          permissions,
           command: 'claude',
-          args: [
-            '--dangerously-skip-permissions',
-            ...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []),
-            '--print',
-            prompt,
-          ],
+          args: [...autoFlags, ...bridgeFlags, ...promptFlags],
           cwd: options.task.worktreePath,
           env,
           prompt,
           autoWiredBridge,
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
-      case 'codex':
+      }
+      case 'codex': {
+        const bridgeFlags = autoWiredBridge
+          ? [
+              '-c',
+              `mcp_servers.supersonic.command=${JSON.stringify(supersonicBin)}`,
+              '-c',
+              `mcp_servers.supersonic.args=${JSON.stringify(['mcp', '--run-id', options.task.runId])}`,
+            ]
+          : []
+        const args =
+          mode === 'headless'
+            ? ['exec', '--sandbox', 'workspace-write', ...bridgeFlags, prompt]
+            : [
+                '--sandbox',
+                'workspace-write',
+                '--ask-for-approval',
+                permissions === 'auto' ? 'never' : 'on-request',
+                ...bridgeFlags,
+                prompt,
+              ]
         return {
           agent: options.agent,
+          mode,
+          permissions,
           command: 'codex',
-          args: [
-            'exec',
-            '--sandbox',
-            'workspace-write',
-            ...(autoWiredBridge
-              ? [
-                  '-c',
-                  `mcp_servers.supersonic.command=${JSON.stringify(supersonicBin)}`,
-                  '-c',
-                  `mcp_servers.supersonic.args=${JSON.stringify(['mcp', '--run-id', options.task.runId])}`,
-                ]
-              : []),
-            prompt,
-          ],
+          args,
           cwd: options.task.worktreePath,
           env,
           prompt,
           autoWiredBridge,
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
-      case 'antigravity':
+      }
+      case 'antigravity': {
+        const autoFlags =
+          permissions === 'auto' ? ['--dangerously-skip-permissions', '--mode', 'auto'] : []
+        const promptFlags =
+          mode === 'headless' ? ['--print', prompt] : ['--prompt-interactive', prompt]
         return {
           agent: options.agent,
+          mode,
+          permissions,
           command: 'agy',
-          args: ['--dangerously-skip-permissions', '--mode', 'auto', '--print', prompt],
+          args: [...autoFlags, ...promptFlags],
           cwd: options.task.worktreePath,
           env,
           prompt,
           autoWiredBridge,
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
-      case 'pi':
+      }
+      case 'pi': {
+        const autoFlags = permissions === 'auto' ? ['--approve'] : []
+        const promptFlags = mode === 'headless' ? ['-p', '--', prompt] : ['--', prompt]
         return {
           agent: options.agent,
+          mode,
+          permissions,
           command: 'pi',
-          args: ['--approve', '-p', '--', prompt],
+          args: [...autoFlags, ...promptFlags],
           cwd: options.task.worktreePath,
           env,
           prompt,
           autoWiredBridge,
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
+      }
       case 'opencode':
         return {
           agent: options.agent,
+          mode,
+          permissions,
           command: 'opencode',
-          args: ['run', prompt],
+          args: mode === 'headless' ? ['run', prompt] : ['--prompt', prompt],
           cwd: options.task.worktreePath,
           env: {
             ...env,
@@ -452,6 +485,8 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 
   return {
     agent: options.agent,
+    mode,
+    permissions,
     command: expandTemplate(custom.command, templateVars),
     args: custom.args.map((arg) => expandTemplate(arg, templateVars)),
     cwd: options.task.worktreePath,
