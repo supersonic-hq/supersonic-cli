@@ -1,7 +1,15 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
+import { CURSOR_MARKER, isFocusable } from '@earendil-works/pi-tui'
 import { formatOsc8Hyperlink } from './terminal'
-import { stripAnsi, visibleLength, type CockpitLayoutHitMap } from './tui'
+import {
+  createInitialCockpitState,
+  handleCockpitKey,
+  renderCockpitFrame,
+  stripAnsi,
+  visibleLength,
+  type CockpitLayoutHitMap,
+} from './tui'
 import {
   CockpitViewComponent,
   StreamTerminal,
@@ -327,5 +335,69 @@ describe('pi-tui key normalization, StreamTerminal, and CockpitViewComponent', (
     expect(receivedMouse).toHaveLength(0)
 
     tui.stop({ preserveScreen: true })
+  })
+
+  it('implements Focusable on CockpitViewComponent, propagates focus to Docs search Input for IME CURSOR_MARKER, and forwards raw Unicode/editing sequences', () => {
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        board: {
+          id: 'b-1',
+          name: 'Engineering',
+          key: 'ENG',
+          roles: ['developer'],
+          statuses: { Ready: { kind: 'claimable', role: null } },
+          stage_order: ['Ready'],
+        },
+        tasks: [],
+      },
+    })
+    state = { ...state, activeView: 'docs' }
+    state = handleCockpitKey(state, '/').state
+
+    const view = new CockpitViewComponent({
+      getState: () => state,
+      getHeight: () => 20,
+      isTextInputActive: () =>
+        state.activeView === 'docs' && state.docs.searchActive && !state.showHelp,
+      getSearchInput: () => state.docs.searchInput ?? null,
+      renderFrame: (width, height, opts) =>
+        renderCockpitFrame(state, {
+          width,
+          height,
+          color: 'truecolor',
+          interactive: true,
+          focused: opts?.focused ?? true,
+        }),
+      onKey: (key, hitMap) => {
+        state = handleCockpitKey(state, key, { pageSize: 10, hitMap }).state
+      },
+    })
+
+    expect(isFocusable(view)).toBe(true)
+
+    // Unfocused: Input.focused is false and rendered frame omits CURSOR_MARKER
+    view.focused = false
+    const unfocusedLines = view.render(90)
+    expect(state.docs.searchInput?.focused).toBe(false)
+    expect(unfocusedLines.join('\n')).not.toContain(CURSOR_MARKER)
+
+    // Focused: Input.focused is true and rendered frame emits CURSOR_MARKER for IME positioning
+    view.focused = true
+    const focusedLines = view.render(90)
+    expect(state.docs.searchInput?.focused).toBe(true)
+    expect(focusedLines.join('\n')).toContain(CURSOR_MARKER)
+    for (const line of focusedLines) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(90)
+    }
+
+    // Raw multi-byte Unicode, cursor left, Delete, and Ctrl+W pass straight through handleInput
+    view.handleInput('日本語')
+    view.handleInput(' café')
+    expect(state.docs.searchQuery).toBe('日本語 café')
+    view.handleInput('\u0017')
+    expect(state.docs.searchQuery).toBe('日本語 ')
   })
 })

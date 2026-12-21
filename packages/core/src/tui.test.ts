@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { CURSOR_MARKER, visibleWidth } from '@earendil-works/pi-tui'
 import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
@@ -3225,5 +3226,382 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(clickedBoard.handled).toBe(true)
     expect(clickedBoard.state.activeView).toBe('board')
     expect(clickedBoard.state.docs.searchActive).toBe(false)
+  })
+
+  it('matches pi-tui visibleWidth for APC markers, ZWJ emoji, and NFD accents with zero line overflows across 60/90/140 cols', () => {
+    const apcSample = `Search ${CURSOR_MARKER}query\u001b_pi:fc\u0007 \u001b_pi:/fc\u0007`
+    expect(stripAnsi(apcSample)).toBe('Search query ')
+    expect(visibleLength(apcSample)).toBe(visibleWidth(apcSample))
+    expect(visibleLength(CURSOR_MARKER)).toBe(0)
+
+    const zwjEmoji = '👨‍👩‍👧‍👦'
+    expect(visibleLength(zwjEmoji)).toBe(2)
+    expect(visibleLength(zwjEmoji)).toBe(visibleWidth(zwjEmoji))
+
+    const nfdAccent = 'cafe\u0301'
+    expect(visibleLength(nfdAccent)).toBe(4)
+    expect(visibleLength(nfdAccent)).toBe(visibleWidth(nfdAccent))
+    expect(visibleLength('e\u0301')).toBe(1)
+
+    // Verify truncateText and wrapText preserve visible width bounds with ZWJ emoji & NFD accents
+    const unicodeTitle = `Team ${zwjEmoji} cafe\u0301 日本語 roadmap planning`
+    expect(visibleLength(truncateText(unicodeTitle, 16))).toBeLessThanOrEqual(16)
+    for (const line of wrapText(unicodeTitle, 14, 3)) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(14)
+    }
+
+    // Verify Docs `/` search active frame (emitting APC CURSOR_MARKER) never overflows 60/90/140 cols
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        ...sampleSnapshot,
+        tasks: [
+          {
+            ...sampleSnapshot.tasks[0]!,
+            title: `Ship ${zwjEmoji} cafe\u0301 日本語 TUI hardening`,
+          },
+          ...sampleSnapshot.tasks.slice(1),
+        ],
+      },
+    })
+    state = {
+      ...state,
+      activeView: 'docs',
+      docs: {
+        ...state.docs,
+        loaded: true,
+        searchActive: true,
+        searchQuery: `cafe\u0301 ${zwjEmoji} 日本語`,
+        pages: [
+          {
+            id: 'doc-1',
+            title: `Spec ${zwjEmoji} cafe\u0301 日本語`,
+            parent_id: null,
+            position: 1,
+          },
+        ],
+      },
+    }
+
+    for (const width of [60, 90, 140]) {
+      for (const color of ['truecolor', 'none'] as const) {
+        const frame = renderCockpitFrame(state, { width, height: 24, color })
+        for (const line of frame.lines) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(width)
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+    }
+  })
+
+  it('clamps keyboard scroll offsets on PgDn x10 + K across Board detail, Docs reader, Calendar detail, and Help (including G)', () => {
+    const longMarkdown = Array.from(
+      { length: 40 },
+      (_, i) => `- Section line ${String(i + 1)} with extra detail content for scroll clamping.`,
+    ).join('\n')
+
+    // 1. Board detail pane: PgDn x10 followed by a single K immediately scrolls up 1 line
+    let boardState = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        ...sampleSnapshot,
+        tasks: [
+          {
+            ...sampleSnapshot.tasks[0]!,
+            description: longMarkdown,
+          },
+          ...sampleSnapshot.tasks.slice(1),
+        ],
+      },
+    })
+    boardState = { ...boardState, showDetail: true }
+    const boardFrame = renderCockpitFrame(boardState, { width: 90, height: 20, color: 'none' })
+    const boardDetailPane = boardFrame.hitMap.panes.find((p) => p.kind === 'board_detail')
+    expect(boardDetailPane?.maxScrollOffset).toBeGreaterThan(2)
+    const boardMax = boardDetailPane!.maxScrollOffset!
+
+    for (let i = 0; i < 10; i++) {
+      boardState = handleCockpitKey(boardState, '\u001b[6~', {
+        pageSize: 8,
+        hitMap: boardFrame.hitMap,
+      }).state
+    }
+    expect(boardState.detailScrollOffset).toBe(boardMax)
+    boardState = handleCockpitKey(boardState, 'K', {
+      pageSize: 8,
+      hitMap: boardFrame.hitMap,
+    }).state
+    expect(boardState.detailScrollOffset).toBe(boardMax - 1)
+
+    // 2. Docs reader pane: PgDn x10 followed by a single K immediately scrolls up 1 line
+    let docsState = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+    docsState = {
+      ...docsState,
+      activeView: 'docs',
+      docs: {
+        ...docsState.docs,
+        loaded: true,
+        pages: [{ id: 'doc-1', title: 'Long Spec', parent_id: null, position: 1 }],
+        activeDocumentId: 'doc-1',
+        activeDocument: {
+          id: 'doc-1',
+          title: 'Long Spec',
+          revision: 1,
+          markdown: longMarkdown,
+          parent_id: null,
+        },
+      },
+    }
+    const docsFrame = renderCockpitFrame(docsState, { width: 120, height: 20, color: 'none' })
+    const docsReaderPane = docsFrame.hitMap.panes.find((p) => p.kind === 'docs_reader')
+    expect(docsReaderPane?.maxScrollOffset).toBeGreaterThan(2)
+    const docsMax = docsReaderPane!.maxScrollOffset!
+
+    for (let i = 0; i < 10; i++) {
+      docsState = handleCockpitKey(docsState, '\u001b[6~', {
+        pageSize: 8,
+        hitMap: docsFrame.hitMap,
+      }).state
+    }
+    expect(docsState.docs.readerScrollOffset).toBe(docsMax)
+    docsState = handleCockpitKey(docsState, 'K', {
+      pageSize: 8,
+      hitMap: docsFrame.hitMap,
+    }).state
+    expect(docsState.docs.readerScrollOffset).toBe(docsMax - 1)
+
+    // 3. Calendar detail pane: PgDn x10 followed by a single K immediately scrolls up 1 line
+    const calLinkedTasks: BoardTaskSummary[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...sampleSnapshot.tasks[0]!,
+      id: `cal-t-${String(idx + 1)}`,
+      key: `ENG-${String(300 + idx)}`,
+      title: `Calendar linked deliverable ${String(idx + 1)}`,
+    }))
+    let calState = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        ...sampleSnapshot,
+        tasks: calLinkedTasks,
+      },
+    })
+    calState = {
+      ...calState,
+      activeView: 'calendar',
+      calendar: {
+        ...calState.calendar,
+        loaded: true,
+        nowIso: '2026-12-20T09:00:00Z',
+        events: [
+          {
+            id: 'ev-1',
+            title: 'Architecture Review',
+            starts_at: '2026-12-21T10:00:00Z',
+            ends_at: '2026-12-21T11:00:00Z',
+            document_id: null,
+            task_ids: calLinkedTasks.map((t) => t.id),
+          },
+        ],
+      },
+    }
+    const calFrame = renderCockpitFrame(calState, { width: 120, height: 14, color: 'none' })
+    const calDetailPane = calFrame.hitMap.panes.find((p) => p.kind === 'calendar_detail')
+    expect(calDetailPane?.maxScrollOffset).toBeGreaterThan(2)
+    const calMax = calDetailPane!.maxScrollOffset!
+
+    for (let i = 0; i < 10; i++) {
+      calState = handleCockpitKey(calState, '\u001b[6~', {
+        pageSize: 8,
+        hitMap: calFrame.hitMap,
+      }).state
+    }
+    expect(calState.calendar.detailScrollOffset).toBe(calMax)
+    calState = handleCockpitKey(calState, 'K', {
+      pageSize: 8,
+      hitMap: calFrame.hitMap,
+    }).state
+    expect(calState.calendar.detailScrollOffset).toBe(calMax - 1)
+
+    // 4. Help overlay: G clamps to actual helpMaxScrollOffset, and single k scrolls up 1 line
+    let helpState = { ...boardState, showHelp: true, helpScrollOffset: 0 }
+    const helpFrame = renderCockpitFrame(helpState, { width: 60, height: 14, color: 'none' })
+    expect(helpFrame.hitMap.helpMaxScrollOffset).toBeGreaterThan(2)
+    const helpMax = helpFrame.hitMap.helpMaxScrollOffset!
+
+    helpState = handleCockpitKey(helpState, 'G', {
+      pageSize: 8,
+      hitMap: helpFrame.hitMap,
+    }).state
+    expect(helpState.helpScrollOffset).toBe(helpMax)
+    helpState = handleCockpitKey(helpState, 'k', {
+      pageSize: 8,
+      hitMap: helpFrame.hitMap,
+    }).state
+    expect(helpState.helpScrollOffset).toBe(helpMax - 1)
+  })
+
+  it('pins worker stop confirmation at 40/60/90/140 cols and cancels on any mouse click outside confirm affordance', () => {
+    const worker = {
+      taskId: 't-1',
+      taskKey: 'ENG-243',
+      role: 'developer',
+      agent: 'claude-code',
+      runId: 'run-243',
+      worktreePath: '/repo/.supersonic/worktrees/ENG-243',
+      state: 'working' as const,
+      host: 'herdr' as const,
+      target: 'mac-mini/t7',
+      startedAt: Date.now(),
+    }
+
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+    state = {
+      ...state,
+      activeView: 'workers',
+      workers: [worker],
+      selectedWorkerIndex: 0,
+    }
+
+    // Arm confirmStopWorker via X
+    state = handleCockpitKey(state, 'X').state
+    expect(state.confirmStopWorker?.taskKey).toBe('ENG-243')
+
+    // At 40 cols: [y/N] stays visible and no line overflows
+    const frame40 = renderCockpitFrame(state, { width: 40, height: 18, color: 'truecolor' })
+    expect(stripAnsi(frame40.lines.join('\n'))).toContain('[y/N]')
+    expect(frame40.hitMap.confirmStopRect).toBeDefined()
+    for (const line of frame40.lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(40)
+    }
+
+    // At 60, 90, 140 cols: [y] Stop · [n/Esc] Cancel stays pinned and no line overflows
+    for (const width of [60, 90, 140]) {
+      const frame = renderCockpitFrame(state, { width, height: 22, color: 'truecolor' })
+      expect(stripAnsi(frame.lines.join('\n'))).toContain('[y] Stop · [n/Esc] Cancel')
+      expect(frame.hitMap.confirmStopRect).toBeDefined()
+      for (const line of frame.lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Clicking another workspace tab (1 Board) cancels confirmation so subsequent 'y' does NOT fire stop_worker
+    const frame90 = renderCockpitFrame(state, { width: 90, height: 22, color: 'none' })
+    const boardTab = frame90.hitMap.viewTabs.find((t) => t.view === 'board')
+    expect(boardTab).toBeDefined()
+    const afterTabClick = handleCockpitMouse(
+      state,
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'left',
+        x: boardTab!.rect.x + 1,
+        y: boardTab!.rect.y,
+        width: 90,
+        height: 22,
+      }),
+      frame90.hitMap,
+    )
+    expect(afterTabClick.handled).toBe(true)
+    expect(afterTabClick.state.activeView).toBe('board')
+    expect(afterTabClick.state.confirmStopWorker).toBeNull()
+    const afterPressY = handleCockpitKey(afterTabClick.state, 'y')
+    expect(afterPressY.action).toEqual({ type: 'none' })
+
+    // Clicking outside confirmStopRect (e.g. on Cancel text) cancels confirmation cleanly
+    const confirmRect = frame90.hitMap.confirmStopRect!
+    const afterOutsideClick = handleCockpitMouse(
+      state,
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'left',
+        x: Math.min(89, confirmRect.x + confirmRect.width + 2),
+        y: confirmRect.y,
+        width: 90,
+        height: 22,
+      }),
+      frame90.hitMap,
+    )
+    expect(afterOutsideClick.handled).toBe(true)
+    expect(afterOutsideClick.state.confirmStopWorker).toBeNull()
+    expect(afterOutsideClick.action).toEqual({ type: 'none' })
+
+    // Clicking directly on confirmStopRect confirms and fires stop_worker
+    const afterConfirmClick = handleCockpitMouse(
+      state,
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'left',
+        x: confirmRect.x + 1,
+        y: confirmRect.y,
+        width: 90,
+        height: 22,
+      }),
+      frame90.hitMap,
+    )
+    expect(afterConfirmClick.handled).toBe(true)
+    expect(afterConfirmClick.state.confirmStopWorker).toBeNull()
+    expect(afterConfirmClick.action).toEqual({ type: 'stop_worker', worker })
+  })
+
+  it('routes Docs / search through a retained pi-tui Input supporting Unicode, cursor navigation, Ctrl+W, and Ctrl+U', () => {
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+    state = { ...state, activeView: 'docs' }
+
+    // Open search with '/'
+    state = handleCockpitKey(state, '/').state
+    expect(state.docs.searchActive).toBe(true)
+    const retainedInput = state.docs.searchInput
+    expect(retainedInput).toBeDefined()
+
+    // Type Unicode: accented Latin ('é') and CJK ('日本語')
+    state = handleCockpitKey(state, 'caf').state
+    state = handleCockpitKey(state, 'é').state
+    state = handleCockpitKey(state, ' ').state
+    state = handleCockpitKey(state, '日本語').state
+    expect(state.docs.searchQuery).toBe('café 日本語')
+    expect(state.docs.searchInput).toBe(retainedInput)
+
+    // Cursor navigation: Home (\x1b[H) -> insert prefix -> End (\x1b[F) -> Left (\x1b[D) -> Delete (\x1b[3~)
+    state = handleCockpitKey(state, '\u001b[H').state
+    state = handleCockpitKey(state, 'doc ').state
+    expect(state.docs.searchQuery).toBe('doc café 日本語')
+
+    state = handleCockpitKey(state, '\u001b[F').state
+    state = handleCockpitKey(state, '\u001b[D').state
+    state = handleCockpitKey(state, '\u001b[3~').state
+    expect(state.docs.searchQuery).toBe('doc café 日本')
+
+    // Ctrl+W deletes previous word ('日本')
+    state = handleCockpitKey(state, '\u0017').state
+    expect(state.docs.searchQuery).toBe('doc café ')
+
+    // Submit with Enter fires search_docs with trimmed Unicode query
+    const submitted = handleCockpitKey(state, '\r')
+    expect(submitted.action).toEqual({ type: 'search_docs', query: 'doc café' })
+    expect(submitted.state.docs.searchActive).toBe(false)
+
+    // Re-open search and test Ctrl+U (delete to line start)
+    state = handleCockpitKey(submitted.state, '/').state
+    state = handleCockpitKey(state, '\u0015').state
+    expect(state.docs.searchQuery).toBe('')
   })
 })

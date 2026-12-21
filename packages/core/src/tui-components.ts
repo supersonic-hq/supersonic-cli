@@ -16,6 +16,8 @@ import {
   visibleWidth,
   type Component,
   type DefaultTextStyle,
+  type Focusable,
+  type Input,
   type MarkdownTheme,
   type ProgramStatus,
   type Terminal,
@@ -348,6 +350,9 @@ export function normalizePiTuiKey(data: string): string | null {
   if (matchesKey(data, Key.backspace)) {
     return '\u007f'
   }
+  if (matchesKey(data, Key.delete)) {
+    return '\u001b[3~'
+  }
   if (matchesKey(data, Key.shift('tab'))) {
     return '\u001b[Z'
   }
@@ -571,9 +576,15 @@ export class StreamTerminal implements Terminal {
 export interface CockpitViewComponentOptions {
   getState: () => unknown
   renderLines?: (width: number, height: number) => string[]
-  renderFrame?: (width: number, height: number) => CockpitRenderedFrame
+  renderFrame?: (
+    width: number,
+    height: number,
+    options?: { focused: boolean },
+  ) => CockpitRenderedFrame
   getHeight: () => number
-  onKey: (key: string) => void
+  onKey: (key: string, hitMap: CockpitLayoutHitMap | null) => void
+  isTextInputActive?: () => boolean
+  getSearchInput?: () => Input | null
   onMouse?: (
     event: TuiMouseEvent,
     hitMap: CockpitLayoutHitMap | null,
@@ -581,20 +592,23 @@ export interface CockpitViewComponentOptions {
 }
 
 /**
- * Root `@earendil-works/pi-tui` `Component` for the interactive Supersonic cockpit.
- * Caches rendered lines (and deterministic layout hit-map) by `(stateRef, width, height)`
+ * Root `@earendil-works/pi-tui` `Component` & `Focusable` for the interactive Supersonic cockpit.
+ * Caches rendered lines (and deterministic layout hit-map) by `(stateRef, width, height, focused)`
  * so unchanged frames reuse the exact same array reference, enabling `TuiAltScreen`
- * differential rendering with zero redundant redraws.
+ * differential rendering with zero redundant redraws and proper IME hardware cursor placement.
  */
-export class CockpitViewComponent implements Component {
+export class CockpitViewComponent implements Component, Focusable {
   readonly capturesViewportInput = true
+  private isFocused = false
   private readonly getState: () => unknown
   private readonly renderLinesFn: ((width: number, height: number) => string[]) | undefined
   private readonly renderFrameFn:
-    | ((width: number, height: number) => CockpitRenderedFrame)
+    | ((width: number, height: number, options?: { focused: boolean }) => CockpitRenderedFrame)
     | undefined
   private readonly getHeight: () => number
-  private readonly onKey: (key: string) => void
+  private readonly onKey: (key: string, hitMap: CockpitLayoutHitMap | null) => void
+  private readonly isTextInputActiveFn: (() => boolean) | undefined
+  private readonly getSearchInputFn: (() => Input | null) | undefined
   private readonly onMouseFn:
     | ((
         event: TuiMouseEvent,
@@ -604,6 +618,7 @@ export class CockpitViewComponent implements Component {
   private cachedState: unknown
   private cachedWidth = -1
   private cachedHeight = -1
+  private cachedFocused: boolean | undefined
   private cachedLines: readonly string[] = []
   private cachedHitMap: CockpitLayoutHitMap | null = null
 
@@ -613,13 +628,31 @@ export class CockpitViewComponent implements Component {
     this.renderFrameFn = options.renderFrame
     this.getHeight = options.getHeight
     this.onKey = options.onKey
+    this.isTextInputActiveFn = options.isTextInputActive
+    this.getSearchInputFn = options.getSearchInput
     this.onMouseFn = options.onMouse
+  }
+
+  get focused(): boolean {
+    return this.isFocused
+  }
+
+  set focused(value: boolean) {
+    if (this.isFocused !== value) {
+      this.isFocused = value
+      this.invalidate()
+    }
+    const input = this.getSearchInputFn?.()
+    if (input) {
+      input.focused = value && Boolean(this.isTextInputActiveFn?.())
+    }
   }
 
   invalidate(): void {
     this.cachedState = undefined
     this.cachedWidth = -1
     this.cachedHeight = -1
+    this.cachedFocused = undefined
     this.cachedLines = []
     this.cachedHitMap = null
   }
@@ -629,9 +662,16 @@ export class CockpitViewComponent implements Component {
   }
 
   handleInput(data: string): void {
+    if (!data || isKeyRelease(data)) {
+      return
+    }
+    if (this.isTextInputActiveFn?.()) {
+      this.onKey(data, this.cachedHitMap)
+      return
+    }
     const key = normalizePiTuiKey(data)
     if (key !== null) {
-      this.onKey(key)
+      this.onKey(key, this.cachedHitMap)
     }
   }
 
@@ -666,12 +706,19 @@ export class CockpitViewComponent implements Component {
     const safeWidth = Math.max(1, Math.floor(width))
     const safeHeight = Math.max(1, Math.floor(this.getHeight()))
     const currentState = this.getState()
+    const currentFocused = this.isFocused
+
+    const input = this.getSearchInputFn?.()
+    if (input) {
+      input.focused = currentFocused && Boolean(this.isTextInputActiveFn?.())
+    }
 
     if (
       this.cachedLines.length > 0 &&
       this.cachedState === currentState &&
       this.cachedWidth === safeWidth &&
-      this.cachedHeight === safeHeight
+      this.cachedHeight === safeHeight &&
+      this.cachedFocused === currentFocused
     ) {
       return this.cachedLines
     }
@@ -679,7 +726,7 @@ export class CockpitViewComponent implements Component {
     let rawLines: string[]
     let hitMap: CockpitLayoutHitMap | null = null
     if (this.renderFrameFn) {
-      const frame = this.renderFrameFn(safeWidth, safeHeight)
+      const frame = this.renderFrameFn(safeWidth, safeHeight, { focused: currentFocused })
       rawLines = frame.lines
       hitMap = frame.hitMap
     } else if (this.renderLinesFn) {
@@ -694,6 +741,7 @@ export class CockpitViewComponent implements Component {
     this.cachedState = currentState
     this.cachedWidth = safeWidth
     this.cachedHeight = safeHeight
+    this.cachedFocused = currentFocused
     this.cachedLines = clamped
     this.cachedHitMap = hitMap
     return clamped

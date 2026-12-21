@@ -1485,12 +1485,12 @@ export async function runInteractiveTuiSession(
     redraw()
   }
 
-  const handleKey = (key: string) => {
+  const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
     if (wizardInProgress || attachInProgress || cleanedUp) {
       return
     }
     const pageSize = Math.max(1, terminal.rows - 8)
-    const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns })
+    const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap })
     state = next.state
     if (!state.activeWorkerLog && workerOutputTimer !== null) {
       stopWorkerOutputPolling()
@@ -1520,7 +1520,10 @@ export async function runInteractiveTuiSession(
   const viewComponent = new CockpitViewComponent({
     getState: () => state,
     getHeight: () => terminal.rows,
-    renderFrame: (width, height) =>
+    isTextInputActive: () =>
+      state.activeView === 'docs' && state.docs.searchActive && !state.showHelp,
+    getSearchInput: () => state.docs.searchInput ?? null,
+    renderFrame: (width, height, renderOpts) =>
       renderCockpitFrame(state, {
         width,
         height,
@@ -1528,6 +1531,7 @@ export async function runInteractiveTuiSession(
         theme: resolvedTheme,
         hyperlink: useHyperlink,
         interactive: true,
+        focused: renderOpts?.focused ?? true,
       }),
     onKey: handleKey,
     onMouse: handleMouse,

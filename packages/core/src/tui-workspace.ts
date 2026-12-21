@@ -55,6 +55,7 @@ export interface DocsViewState {
   readerScrollOffset: number
   searchActive: boolean
   searchQuery: string
+  searchInput?: Input
   searchResults: LinkSearchItem[] | null
   searchLoading: boolean
   searchError: string | null
@@ -115,8 +116,29 @@ export type CalendarLinkTarget =
 export type WorkspacePalette = TuiPalette
 
 const DOCS_MAX_PROSE_MEASURE = 72
+const searchInputPlaceholderStyles = new WeakMap<Input, (text: string) => string>()
+
+export function createDocsSearchInput(initialQuery = ''): Input {
+  const input = new Input({
+    prompt: '/ ',
+    placeholder: 'Search docs (Enter to search, Esc to close)',
+    placeholderStyle: (text) => {
+      const style = searchInputPlaceholderStyles.get(input)
+      return style ? style(text) : text
+    },
+  })
+  if (initialQuery) {
+    input.setValue(initialQuery)
+  }
+  return input
+}
 
 export function createInitialDocsState(initial: Partial<DocsViewState> = {}): DocsViewState {
+  const initialQuery = initial.searchQuery ?? ''
+  const searchInput = initial.searchInput ?? createDocsSearchInput(initialQuery)
+  if (initial.searchInput && initial.searchInput.getValue() !== initialQuery) {
+    initial.searchInput.setValue(initialQuery)
+  }
   return {
     pages: initial.pages ?? [],
     loaded: initial.loaded ?? false,
@@ -133,7 +155,8 @@ export function createInitialDocsState(initial: Partial<DocsViewState> = {}): Do
     documentError: initial.documentError ?? null,
     readerScrollOffset: initial.readerScrollOffset ?? 0,
     searchActive: initial.searchActive ?? false,
-    searchQuery: initial.searchQuery ?? '',
+    searchQuery: initialQuery,
+    searchInput,
     searchResults: initial.searchResults ?? null,
     searchLoading: initial.searchLoading ?? false,
     searchError: initial.searchError ?? null,
@@ -434,14 +457,18 @@ function renderDocsSearchInputLine(
   docs: DocsViewState,
   width: number,
   palette: WorkspacePalette,
+  hostFocused = true,
 ): string {
-  const input = new Input({
-    prompt: '/ ',
-    placeholder: 'Search docs (Enter to search, Esc to close)',
-    ...(palette.enabled ? { placeholderStyle: palette.slate } : {}),
-  })
-  input.focused = docs.searchActive
-  input.setValue(docs.searchQuery)
+  const input = docs.searchInput ?? createDocsSearchInput(docs.searchQuery)
+  if (palette.enabled) {
+    searchInputPlaceholderStyles.set(input, palette.slate)
+  } else {
+    searchInputPlaceholderStyles.delete(input)
+  }
+  if (input.getValue() !== docs.searchQuery) {
+    input.setValue(docs.searchQuery)
+  }
+  input.focused = docs.searchActive && hostFocused
   const rendered = input.render(Math.max(4, width))[0] ?? '/ '
   return fitLine(rendered, width)
 }
@@ -452,6 +479,7 @@ function renderDocsTreePane(params: {
   height: number
   palette: WorkspacePalette
   originY?: number
+  focused?: boolean
 }): {
   lines: string[]
   scrollLabel: string
@@ -460,6 +488,7 @@ function renderDocsTreePane(params: {
 } {
   const { docs, width, height, palette } = params
   const originY = params.originY ?? 0
+  const hostFocused = params.focused ?? true
   const lines: string[] = []
   const rows: WorkspaceRowHitTarget[] = []
   if (height <= 0) {
@@ -468,7 +497,7 @@ function renderDocsTreePane(params: {
 
   let listBudget = height
   if (docs.searchActive || docs.searchResults !== null) {
-    lines.push(renderDocsSearchInputLine(docs, width, palette))
+    lines.push(renderDocsSearchInputLine(docs, width, palette, hostFocused))
     listBudget = Math.max(0, height - 1)
   }
 
@@ -746,9 +775,11 @@ export function renderDocsViewWithLayout(params: {
   palette: WorkspacePalette
   hyperlink: boolean
   originY?: number
+  focused?: boolean
 }): { lines: string[]; panes: WorkspacePaneHitTarget[] } {
   const { docs, serverUrl, projectId, width, height, palette, hyperlink } = params
   const originY = params.originY ?? 0
+  const hostFocused = params.focused ?? true
   const lines: string[] = []
   const panes: WorkspacePaneHitTarget[] = []
   if (height <= 0) {
@@ -768,6 +799,7 @@ export function renderDocsViewWithLayout(params: {
       height: bodyHeight,
       palette,
       originY: contentOriginY,
+      focused: hostFocused,
     })
     const reader = renderDocsReaderPane({
       docs,
@@ -850,6 +882,7 @@ export function renderDocsViewWithLayout(params: {
     height: bodyHeight,
     palette,
     originY: contentOriginY,
+    focused: hostFocused,
   })
   lines.push(renderSectionRule(width, palette, tree.headerTitle, tree.scrollLabel))
   lines.push(...tree.lines)
