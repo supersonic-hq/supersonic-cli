@@ -1451,4 +1451,422 @@ describe('runCli', () => {
     expect(s3.rawCalls).toEqual([true, false])
     expect(s3.chunks.join('')).toContain('\u001b[?25h\u001b[?1049l')
   })
+
+  it('supports supersonic open / web URL resolution, sub-views, task-key lookup, and validation', async () => {
+    const configDir = makeTempDir()
+    const pinnedDir = makeTempDir()
+    const projectOnlyDir = makeTempDir()
+    const unpinnedDir = makeTempDir()
+
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const otherBoardId = 'e5a60829-f2ef-41bc-a26e-80e4ba66c999'
+    const taskUuid = '2182c266-29f5-4cb9-b38b-372ddba96c0c'
+    const opsTaskUuid = '7597ec86-0251-40f3-9e70-6d48c950d5ee'
+
+    writeFileSync(
+      join(pinnedDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
+    )
+    writeFileSync(
+      join(projectOnlyDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, server_url: TEST_SERVER }),
+    )
+
+    // Help text includes open & web alias
+    const rootHelp = await runCli(['--help'])
+    expect(rootHelp.stdout).toContain('open')
+    expect(rootHelp.stdout).toContain('alias: web')
+
+    const openHelp = await runCli(['open', '--help'])
+    expect(openHelp.exitCode).toBe(0)
+    expect(openHelp.stdout).toContain('supersonic open [task-key-or-id]')
+    expect(openHelp.stdout).toContain('supersonic web [task-key-or-id]')
+    const webHelp = await runCli(['web', '--help'])
+    expect(webHelp.exitCode).toBe(0)
+    expect(webHelp.stdout).toBe(openHelp.stdout)
+
+    // 1. Default board -> project -> /projects fallback (--print-url non-TTY plain single line)
+    const boardUrlRes = await runCli(['open', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(boardUrlRes.exitCode).toBe(0)
+    expect(boardUrlRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/boards/${boardId}\n`)
+
+    const projectUrlRes = await runCli(['web', '--print-url'], {
+      configDir,
+      cwd: projectOnlyDir,
+      env: {},
+    })
+    expect(projectUrlRes.exitCode).toBe(0)
+    expect(projectUrlRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}\n`)
+
+    const unpinnedRes = await runCli(['open', '--print-url'], {
+      configDir,
+      cwd: unpinnedDir,
+      env: {},
+    })
+    expect(unpinnedRes.exitCode).toBe(0)
+    expect(unpinnedRes.stdout).toBe('https://gosupersonic.sh/projects\n')
+
+    // 2. Sub-views and flag overrides (no auth required)
+    const docsRes = await runCli(['open', '--documents', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(docsRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/documents\n`)
+
+    const calRes = await runCli(['web', '--calendar', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(calRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/calendar\n`)
+
+    const actRes = await runCli(['open', '--activity', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(actRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/activity\n`)
+
+    const projsRes = await runCli(['open', '--projects', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(projsRes.stdout).toBe(`${TEST_SERVER}/projects\n`)
+
+    const directUuidRes = await runCli(
+      ['open', taskUuid, '--server', 'https://override.supersonic.test', '--print-url'],
+      { configDir, cwd: pinnedDir, env: {} },
+    )
+    expect(directUuidRes.exitCode).toBe(0)
+    expect(directUuidRes.stdout).toBe(
+      `https://override.supersonic.test/projects/${projectId}/tasks/${taskUuid}\n`,
+    )
+
+    // 3. Task key without login errors cleanly
+    const unauthKeyRes = await runCli(['open', 'ENG-205', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(unauthKeyRes.exitCode).toBe(1)
+    expect(unauthKeyRes.stderr).toContain('supersonic login')
+
+    // 4. Task key resolution via MCP list_tasks (pinned board + cross-board fallback)
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_open_tok_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          const rawArgs = body.params['arguments']
+          const requestedBoardId =
+            typeof rawArgs === 'object' && rawArgs !== null && 'board_id' in rawArgs
+              ? (rawArgs as { board_id?: unknown }).board_id
+              : undefined
+          if (requestedBoardId === boardId) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: { id: boardId, name: 'Engineering', key: 'ENG' },
+                    items: [
+                      {
+                        id: taskUuid,
+                        key: 'ENG-205',
+                        title: 'Add supersonic open',
+                        status: 'In progress',
+                      },
+                    ],
+                    next: null,
+                    total: 1,
+                  }),
+                },
+              ],
+            }
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: { id: otherBoardId, name: 'Operations', key: 'OPS' },
+                  items: [
+                    {
+                      id: opsTaskUuid,
+                      key: 'OPS-9',
+                      title: 'Rotate keys',
+                      status: 'Ready',
+                    },
+                  ],
+                  next: null,
+                  total: 1,
+                }),
+              },
+            ],
+          }
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  boards: [
+                    { id: boardId, name: 'Engineering', key: 'ENG' },
+                    { id: otherBoardId, name: 'Operations', key: 'OPS' },
+                  ],
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const engKeyRes = await runCli(['open', 'eng-205', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(engKeyRes.exitCode).toBe(0)
+    expect(engKeyRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/tasks/${taskUuid}\n`)
+
+    const opsKeyRes = await runCli(['web', 'OPS-9', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(opsKeyRes.exitCode).toBe(0)
+    expect(opsKeyRes.stdout).toBe(`${TEST_SERVER}/projects/${projectId}/tasks/${opsTaskUuid}\n`)
+
+    // TTY --print-url emits OSC 8 hyperlink + plain URL
+    const ttyOut = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyPrintRes = await runCli(['open', 'ENG-205', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+      stdout: ttyOut,
+    })
+    expect(ttyPrintRes.exitCode).toBe(0)
+    const expectedTaskUrl = `${TEST_SERVER}/projects/${projectId}/tasks/${taskUuid}`
+    expect(ttyPrintRes.stdout).toBe(
+      `\u001b]8;;${expectedTaskUrl}\u001b\\ENG-205\u001b]8;;\u001b\\ (${expectedTaskUrl})\n`,
+    )
+
+    // Unknown task key returns exitCode 1
+    const missingTaskRes = await runCli(['open', 'ENG-999', '--print-url'], {
+      configDir,
+      cwd: pinnedDir,
+      env: {},
+    })
+    expect(missingTaskRes.exitCode).toBe(1)
+    expect(missingTaskRes.stderr).toContain('ENG-999')
+
+    // Validation errors
+    expect(
+      (await runCli(['open', '--documents', '--calendar'], { configDir, cwd: pinnedDir })).exitCode,
+    ).toBe(1)
+    expect(
+      (await runCli(['open', taskUuid, '--documents'], { configDir, cwd: pinnedDir })).exitCode,
+    ).toBe(1)
+    expect((await runCli(['open', '--documents'], { configDir, cwd: unpinnedDir })).exitCode).toBe(
+      1,
+    )
+    expect((await runCli(['open', '--bogus'], { configDir, cwd: pinnedDir })).exitCode).toBe(1)
+    expect(
+      (await runCli(['open', '--project', 'not-a-uuid'], { configDir, cwd: unpinnedDir })).exitCode,
+    ).toBe(1)
+  })
+
+  it('enforces unified opener priority across supersonic open and tui --open-human-gates', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const expectedBoardUrl = `${TEST_SERVER}/projects/${projectId}/boards/${boardId}`
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
+    )
+    saveUserConfig(
+      {
+        web_opener: 'herdr-web-browser --pane {url}',
+        custom_templates: {},
+        runner: { cooldown_ms: 30_000, roles: {} },
+      },
+      configDir,
+    )
+
+    // 1. web_opener beats Orca & local browser
+    const cmds: Array<{ command: string; args: readonly string[] }> = []
+    const browserUrls: string[] = []
+    const webOpenerRes = await runCli(['open'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { TERM_PROGRAM: 'Orca' },
+      platform: 'darwin',
+      runOpenerCommand: async (command, args) => {
+        cmds.push({ command, args })
+        return { exitCode: 0 }
+      },
+      openBrowser: (url) => {
+        browserUrls.push(url)
+      },
+    })
+    expect(webOpenerRes.exitCode).toBe(0)
+    expect(webOpenerRes.stdout).toContain(expectedBoardUrl)
+    expect(cmds).toEqual([{ command: 'herdr-web-browser', args: ['--pane', expectedBoardUrl] }])
+    expect(browserUrls).toEqual([])
+
+    // 2. --external bypasses web_opener and Orca -> local system browser AND prints URL
+    cmds.length = 0
+    const externalRes = await runCli(['open', '--external'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { TERM_PROGRAM: 'Orca' },
+      platform: 'darwin',
+      runOpenerCommand: async (command, args) => {
+        cmds.push({ command, args })
+        return { exitCode: 0 }
+      },
+      openBrowser: (url) => {
+        browserUrls.push(url)
+      },
+    })
+    expect(externalRes.exitCode).toBe(0)
+    expect(externalRes.stdout).toBe(`Opened ${expectedBoardUrl}\n`)
+    expect(cmds).toEqual([])
+    expect(browserUrls).toEqual([expectedBoardUrl])
+
+    // 3. Remove web_opener: inside Orca invokes `orca open-url --url <url>`
+    saveUserConfig({ custom_templates: {}, runner: { cooldown_ms: 30_000, roles: {} } }, configDir)
+    const orcaRes = await runCli(['web'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { ORCA_TAB_ID: 'tab-7' },
+      platform: 'darwin',
+      runOpenerCommand: async (command, args) => {
+        cmds.push({ command, args })
+        return { exitCode: 0 }
+      },
+    })
+    expect(orcaRes.exitCode).toBe(0)
+    expect(orcaRes.stdout).toContain(expectedBoardUrl)
+    expect(cmds).toEqual([{ command: 'orca', args: ['open-url', '--url', expectedBoardUrl] }])
+
+    // 4. Inside Rex over SSH invokes `rex open <url>`
+    cmds.length = 0
+    const rexRes = await runCli(['open'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22', REX_BLOCK: 'blk-4' },
+      platform: 'linux',
+      runOpenerCommand: async (command, args) => {
+        cmds.push({ command, args })
+        return { exitCode: 0 }
+      },
+    })
+    expect(rexRes.exitCode).toBe(0)
+    expect(rexRes.stdout).toContain(expectedBoardUrl)
+    expect(cmds).toEqual([{ command: 'rex', args: ['open', expectedBoardUrl] }])
+
+    // 5. Over SSH without Orca/Rex -> OSC 8 hyperlink + plain URL, never opens local browser
+    const sshRes = await runCli(['open'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' },
+      platform: 'linux',
+      openBrowser: () => {
+        throw new Error('must not invoke system browser over SSH')
+      },
+    })
+    expect(sshRes.exitCode).toBe(0)
+    expect(sshRes.stdout).toContain(
+      `\u001b]8;;${expectedBoardUrl}\u001b\\${expectedBoardUrl}\u001b]8;;\u001b\\`,
+    )
+
+    // 6. tui --open-human-gates uses the same shared opener (Orca embedded browser)
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_gate_orca_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: boardId,
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Human review'],
+                    statuses: { 'Human review': { kind: 'human', role: null } },
+                  },
+                  items: [
+                    {
+                      id: 't-gate-orca',
+                      key: 'ENG-205',
+                      title: 'Review browser opener',
+                      status: 'Human review',
+                      assignee_kind: 'human',
+                      assignee_handle: 'victor',
+                    },
+                  ],
+                  next: null,
+                  total: 1,
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    cmds.length = 0
+    const gateOrcaRes = await runCli(['tui', '--open-human-gates'], {
+      configDir,
+      cwd: workspaceDir,
+      env: { TERM_PROGRAM: 'Orca' },
+      platform: 'darwin',
+      runOpenerCommand: async (command, args) => {
+        cmds.push({ command, args })
+        return { exitCode: 0 }
+      },
+    })
+    const expectedGateUrl = `${TEST_SERVER}/projects/${projectId}/tasks/t-gate-orca`
+    expect(gateOrcaRes.exitCode).toBe(0)
+    expect(gateOrcaRes.stdout).toContain(`Opened ENG-205: ${expectedGateUrl}`)
+    expect(cmds).toEqual([{ command: 'orca', args: ['open-url', '--url', expectedGateUrl] }])
+  })
 })

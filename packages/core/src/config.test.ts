@@ -87,6 +87,7 @@ describe('server URL and config dir helpers', () => {
     saveUserConfig(
       {
         default_agent: 'claude-code',
+        web_opener: { command: 'herdr-web-browser', args: ['--url', '{url}'] },
         custom_templates: {
           mybot: { command: 'mybot', args: ['--prompt', '{{prompt}}'] },
         },
@@ -102,8 +103,15 @@ describe('server URL and config dir helpers', () => {
 
     const reloaded = loadUserConfig(dir)
     expect(reloaded.default_agent).toBe('claude-code')
+    expect(reloaded.web_opener).toEqual({
+      command: 'herdr-web-browser',
+      args: ['--url', '{url}'],
+    })
     expect(reloaded.runner.roles['developer']?.agent).toBe('codex')
     expect(reloaded.runner.roles['developer']?.max_concurrency).toBe(2)
+
+    saveUserConfig({ ...reloaded, web_opener: 'rexweb {url}' }, dir)
+    expect(loadUserConfig(dir).web_opener).toBe('rexweb {url}')
 
     if (process.platform !== 'win32') {
       const configPath = join(dir, 'config.json')

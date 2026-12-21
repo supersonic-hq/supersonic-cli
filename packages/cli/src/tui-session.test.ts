@@ -856,4 +856,119 @@ describe('runInteractiveTuiSession', () => {
     input.write('q')
     await sessionPromise
   })
+
+  it('routes interactive TUI o key through shared openWebUrl (Orca, web_opener, Rex, and fallback)', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const expectedUrl = `${TEST_SERVER}/projects/p-1/tasks/t-1`
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    // 1. Inside Orca -> invokes `orca open-url --url <url>` and keeps bounded alt-screen frame
+    const orcaCalls: Array<{ command: string; args: readonly string[] }> = []
+    const input1 = new MockTtyInput()
+    const output1 = new MockTtyOutput(90, 28)
+    const signalTarget1 = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const session1 = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { TERM_PROGRAM: 'Orca' },
+      platform: 'darwin',
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: input1,
+      output: output1,
+      runOpenerCommand: async (command, args) => {
+        orcaCalls.push({ command, args })
+        return { exitCode: 0 }
+      },
+      signalTarget: signalTarget1,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    input1.write('o')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(orcaCalls).toEqual([{ command: 'orca', args: ['open-url', '--url', expectedUrl] }])
+    const lastChunk1 = output1.chunks[output1.chunks.length - 1] ?? ''
+    expect(lastChunk1.startsWith(CLEAR_HOME)).toBe(true)
+    const frame1 = lastChunk1.slice(CLEAR_HOME.length)
+    expect(frame1.endsWith('\n')).toBe(false)
+    expect(frame1.split('\n')).toHaveLength(28)
+    expect(stripAnsi(frame1)).toContain('Opened ENG-1 in Orca browser')
+
+    input1.write('q')
+    await session1
+
+    // 2. Inside Rex over SSH -> invokes `rex open <url>`; if it fails, falls back to balanced OSC 8
+    const rexCalls: Array<{ command: string; args: readonly string[] }> = []
+    const input2 = new MockTtyInput()
+    const output2 = new MockTtyOutput(60, 20)
+    const signalTarget2 = new EventEmitter()
+
+    const session2 = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22', REX_BLOCK: 'blk-2' },
+      platform: 'linux',
+      environment: { isSsh: true, isHeadless: true, canOpenLocalBrowser: false, reason: 'ssh' },
+      emitOscStatus: false,
+      input: input2,
+      output: output2,
+      runOpenerCommand: async (command, args) => {
+        rexCalls.push({ command, args })
+        return { exitCode: 1 }
+      },
+      signalTarget: signalTarget2,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    input2.write('o')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(rexCalls).toEqual([{ command: 'rex', args: ['open', expectedUrl] }])
+    const lastChunk2 = output2.chunks[output2.chunks.length - 1] ?? ''
+    const frame2 = lastChunk2.slice(CLEAR_HOME.length)
+    expect(frame2.endsWith('\n')).toBe(false)
+    const lines2 = frame2.split('\n')
+    expect(lines2).toHaveLength(20)
+    for (const line of lines2) {
+      assertBalancedOsc8(line)
+      expect(visibleLength(line)).toBeLessThanOrEqual(60)
+    }
+    expect(frame2).toContain(`\u001b]8;;${expectedUrl}\u001b\\ENG-1\u001b]8;;\u001b\\`)
+
+    input2.write('q')
+    await session2
+  })
 })

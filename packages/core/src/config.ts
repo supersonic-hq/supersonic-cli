@@ -43,9 +43,21 @@ export const RunnerUserConfigSchema = z.object({
 
 export type RunnerUserConfig = z.infer<typeof RunnerUserConfigSchema>
 
+export const WebOpenerObjectSchema = z.object({
+  command: z.string().trim().min(1),
+  args: z.array(z.string()).default([]),
+})
+
+export type WebOpenerObjectConfig = z.infer<typeof WebOpenerObjectSchema>
+
+export const WebOpenerConfigSchema = z.union([z.string().trim().min(1), WebOpenerObjectSchema])
+
+export type WebOpenerConfig = z.infer<typeof WebOpenerConfigSchema>
+
 export const SupersonicUserConfigSchema = z.object({
   server_url: z.url().optional(),
   default_agent: z.string().min(1).optional(),
+  web_opener: WebOpenerConfigSchema.optional(),
   custom_templates: z.record(z.string(), CustomAgentTemplateSchema).default({}),
   runner: RunnerUserConfigSchema.default({ cooldown_ms: 30_000, roles: {} }),
 })
