@@ -13,7 +13,7 @@ import type {
   PageRecord,
 } from './mcp-client'
 import { formatOsc8Hyperlink } from './terminal'
-import { SupersonicMarkdownScrollPane } from './tui-components'
+import { getSharedMarkdownScrollPane } from './tui-components'
 import type { TuiPalette } from './tui-theme'
 import { calendarEventWebUrl, documentWebUrl, taskWebUrl } from './web'
 
@@ -740,12 +740,8 @@ function renderDocsReaderPane(params: {
     const markdownSource = doc.markdown.trim()
       ? doc.markdown
       : '_This document has no content yet. Press `o` to edit it in the web app._'
-    const pane = new SupersonicMarkdownScrollPane(
-      markdownSource,
-      palette.depth,
-      hyperlink,
-      palette.theme,
-    )
+    const pane = getSharedMarkdownScrollPane('docs_reader', palette.depth, hyperlink, palette.theme)
+    pane.setContent(markdownSource, palette.depth, hyperlink, palette.theme)
     const viewport = pane.renderViewport(proseWidth, bodyBudget, docs.readerScrollOffset)
     scrollLabel = viewport.scrollLabel
     maxScrollOffset = viewport.maxOffset
@@ -944,12 +940,13 @@ export function renderDocsSnapshot(params: {
     lines.push(renderSectionRule(width, palette, doc.title, `rev ${String(doc.revision)}`))
     const url = documentWebUrl(serverUrl, projectId, doc.id)
     lines.push(`  Link: ${hyperlink ? formatOsc8Hyperlink(url) : url}`)
-    const pane = new SupersonicMarkdownScrollPane(
-      doc.markdown,
+    const pane = getSharedMarkdownScrollPane(
+      'docs_snapshot',
       palette.depth,
       hyperlink,
       palette.theme,
     )
+    pane.setContent(doc.markdown, palette.depth, hyperlink, palette.theme)
     const rendered = pane.render(proseWidth)
     for (const row of rendered) {
       lines.push(row)

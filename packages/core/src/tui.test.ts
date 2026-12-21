@@ -1,8 +1,9 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { CURSOR_MARKER, visibleWidth } from '@earendil-works/pi-tui'
+import { CURSOR_MARKER, Markdown, visibleWidth } from '@earendil-works/pi-tui'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
+import { getSharedMarkdownScrollPane, resetSharedMarkdownScrollPanes } from './tui-components'
 import {
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
@@ -2173,7 +2174,25 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(treeScroll.handled).toBe(true)
     expect(treeScroll.state.docs.selectedPageIndex).toBe(3) // clamped to max 3
-    expect(treeScroll.action).toEqual({ type: 'load_document', documentId: 'd-4' })
+    expect(treeScroll.action).toEqual({
+      type: 'load_document',
+      documentId: 'd-4',
+      debounce: true,
+    })
+
+    // Keyboard navigation in docs_tree also marks preview load_document as debounced,
+    // while explicit Enter loads immediately without debounce.
+    const keyNav = handleCockpitKey(docsState, 'j')
+    expect(keyNav.action).toEqual({
+      type: 'load_document',
+      documentId: 'd-2',
+      debounce: true,
+    })
+    const enterOpen = handleCockpitKey(keyNav.state, '\r')
+    expect(enterOpen.action).toEqual({
+      type: 'load_document',
+      documentId: 'd-2',
+    })
 
     // Calendar view: wheel on agenda vs detail pane
     const calState = createInitialCockpitState({
@@ -3682,5 +3701,95 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(calPlain).not.toContain('⏎/g')
     expect(calPlain).toContain('⏎ jump doc/task')
+  })
+
+  it('reuses persistent SupersonicMarkdownScrollPane instances across repeated board detail and docs reader scroll frames', () => {
+    resetSharedMarkdownScrollPanes()
+    const renderSpy = vi.spyOn(Markdown.prototype, 'render')
+
+    try {
+      const longBody = Array.from(
+        { length: 30 },
+        (_, i) => `- Reuse frame verification item ${String(i + 1)}`,
+      ).join('\n')
+      const richSnap: BoardSnapshot = {
+        ...sampleSnapshot,
+        tasks: [
+          {
+            ...sampleSnapshot.tasks[0]!,
+            description: longBody,
+            checkpoint: '## Progress\n\nVerified scroll reuse.',
+          },
+        ],
+      }
+
+      // 1. Board detail pane reuse across repeated 1-line scrolls
+      let boardState = {
+        ...createInitialCockpitState({
+          projectId: 'p-1',
+          boardId: 'b-1',
+          snapshot: richSnap,
+        }),
+        showDetail: true,
+      }
+      renderCockpitFrame(boardState, { width: 140, height: 24, color: 'truecolor' })
+      const boardPane = getSharedMarkdownScrollPane('board_detail')
+      const boardMd = boardPane.getMarkdownComponent()
+      const boardScroll = boardPane.getScrollView()
+      const rendersAfterFirstBoardFrame = renderSpy.mock.calls.length
+      expect(rendersAfterFirstBoardFrame).toBe(1)
+
+      for (const offset of [1, 2, 3, 4]) {
+        boardState = { ...boardState, detailScrollOffset: offset }
+        renderCockpitFrame(boardState, { width: 140, height: 24, color: 'truecolor' })
+        expect(getSharedMarkdownScrollPane('board_detail')).toBe(boardPane)
+        expect(boardPane.getMarkdownComponent()).toBe(boardMd)
+        expect(boardPane.getScrollView()).toBe(boardScroll)
+      }
+      expect(renderSpy.mock.calls.length).toBe(rendersAfterFirstBoardFrame)
+
+      // 2. Docs reader pane reuse across repeated scroll renders
+      let docsState = createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: richSnap,
+        initialView: 'docs',
+        docs: {
+          loaded: true,
+          pages: [{ id: 'd-reuse', title: 'Reuse Spec', parent_id: null, position: 0 }],
+          activeDocumentId: 'd-reuse',
+          activeDocument: {
+            id: 'd-reuse',
+            title: 'Reuse Spec',
+            revision: 3,
+            markdown: Array.from(
+              { length: 32 },
+              (_, i) => `- Docs reader reuse paragraph ${String(i + 1)}`,
+            ).join('\n'),
+          },
+        },
+      })
+      renderCockpitFrame(docsState, { width: 140, height: 24, color: 'truecolor' })
+      const docsPane = getSharedMarkdownScrollPane('docs_reader')
+      const docsMd = docsPane.getMarkdownComponent()
+      const docsScroll = docsPane.getScrollView()
+      const rendersAfterFirstDocsFrame = renderSpy.mock.calls.length
+      expect(rendersAfterFirstDocsFrame).toBe(2)
+
+      for (const offset of [1, 2, 5, 3]) {
+        docsState = {
+          ...docsState,
+          docs: { ...docsState.docs, readerScrollOffset: offset },
+        }
+        renderCockpitFrame(docsState, { width: 140, height: 24, color: 'truecolor' })
+        expect(getSharedMarkdownScrollPane('docs_reader')).toBe(docsPane)
+        expect(docsPane.getMarkdownComponent()).toBe(docsMd)
+        expect(docsPane.getScrollView()).toBe(docsScroll)
+      }
+      expect(renderSpy.mock.calls.length).toBe(rendersAfterFirstDocsFrame)
+    } finally {
+      renderSpy.mockRestore()
+      resetSharedMarkdownScrollPanes()
+    }
   })
 })

@@ -66,6 +66,7 @@ export const HIDE_CURSOR = '\u001b[?25l'
 export const SHOW_CURSOR = '\u001b[?25h'
 export const BEGIN_SYNC_OUTPUT = '\u001b[?2026h'
 export const END_SYNC_OUTPUT = '\u001b[?2026l'
+export const DEFAULT_DOC_LOAD_DEBOUNCE_MS = 135
 
 export type TtyReadable = Readable & {
   isTTY?: boolean
@@ -130,6 +131,7 @@ export interface InteractiveTuiSessionOptions {
   hostExecutor?: HostCommandExecutor
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
+  docLoadDebounceMs?: number
   isBinaryInstalled?: BinaryInstalledChecker
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
@@ -699,7 +701,17 @@ export async function runInteractiveTuiSession(
   }
 
   let latestDocRequestId = 0
+  const docLoadDebounceMs = Math.max(0, options.docLoadDebounceMs ?? DEFAULT_DOC_LOAD_DEBOUNCE_MS)
+  let docLoadDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  const clearPendingDocLoadTimer = () => {
+    if (docLoadDebounceTimer !== null) {
+      clearTimeout(docLoadDebounceTimer)
+      docLoadDebounceTimer = null
+    }
+  }
+
   const loadDocumentById = async (documentId: string, opts: { silent?: boolean } = {}) => {
+    clearPendingDocLoadTimer()
     if (controller.signal.aborted) {
       return
     }
@@ -748,6 +760,41 @@ export async function runInteractiveTuiSession(
       }
       redraw()
     }
+  }
+
+  const scheduleDebouncedDocumentLoad = (documentId: string) => {
+    clearPendingDocLoadTimer()
+    if (controller.signal.aborted || cleanedUp) {
+      return
+    }
+    if (state.docs.activeDocument?.id === documentId && !state.docs.documentError) {
+      if (state.docs.documentLoading) {
+        state = {
+          ...state,
+          docs: {
+            ...state.docs,
+            activeDocumentId: documentId,
+            documentLoading: false,
+          },
+        }
+        redraw()
+      }
+      return
+    }
+    if (docLoadDebounceMs === 0) {
+      void loadDocumentById(documentId)
+      return
+    }
+    docLoadDebounceTimer = setTimeout(() => {
+      docLoadDebounceTimer = null
+      if (controller.signal.aborted || cleanedUp) {
+        return
+      }
+      if (state.docs.activeDocumentId !== documentId) {
+        return
+      }
+      void loadDocumentById(documentId)
+    }, docLoadDebounceMs)
   }
 
   const refreshDocsPages = async (
@@ -1122,6 +1169,7 @@ export async function runInteractiveTuiSession(
 
   const applyCockpitAction = (action: CockpitAction) => {
     if (action.type === 'quit') {
+      clearPendingDocLoadTimer()
       if (emitOscStatus) {
         emitOsc7501(output, 'done')
       }
@@ -1137,6 +1185,9 @@ export async function runInteractiveTuiSession(
     }
 
     if (action.type === 'switch_view') {
+      if (action.view !== 'docs') {
+        clearPendingDocLoadTimer()
+      }
       redraw()
       if (action.view === 'docs' && !state.docs.loaded && !state.docs.loading) {
         void refreshDocsPages()
@@ -1153,7 +1204,12 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'load_document') {
       redraw()
-      void loadDocumentById(action.documentId)
+      if (action.debounce) {
+        scheduleDebouncedDocumentLoad(action.documentId)
+      } else {
+        clearPendingDocLoadTimer()
+        void loadDocumentById(action.documentId)
+      }
       return
     }
 
@@ -1556,6 +1612,7 @@ export async function runInteractiveTuiSession(
       return
     }
     cleanedUp = true
+    clearPendingDocLoadTimer()
     stopWorkerOutputPolling()
     remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     stopActiveRunner()

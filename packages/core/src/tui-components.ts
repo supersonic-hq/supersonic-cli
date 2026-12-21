@@ -107,33 +107,11 @@ export function createSupersonicMarkdownDefaultStyle(
 const MARKDOWN_CACHE_LIMIT = 64
 const markdownRenderCache = new Map<string, readonly string[]>()
 
-/**
- * Renders Markdown to width-clamped terminal lines using `@earendil-works/pi-tui`'s
- * `Markdown` component with Supersonic's theme, OSC 8 link control, and memoization.
- */
-export function renderMarkdownLines(
-  markdown: string,
-  width: number,
-  depth: ColorDepth,
+function renderMarkdownComponent(
+  md: Markdown,
+  safeWidth: number,
   hyperlink: boolean,
-  theme: TuiTheme = 'dark',
 ): readonly string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const trimmed = markdown.trim()
-  if (!trimmed) {
-    return []
-  }
-
-  const cacheKey = `${depth}|${theme}|${hyperlink ? '1' : '0'}|${String(safeWidth)}|${trimmed}`
-  const cached = markdownRenderCache.get(cacheKey)
-  if (cached) {
-    return cached
-  }
-
-  const mdTheme = createSupersonicMarkdownTheme(depth, theme)
-  const defaultStyle = createSupersonicMarkdownDefaultStyle(depth, theme)
-  const md = new Markdown(trimmed, 0, 0, mdTheme, defaultStyle)
-
   const prevCaps = getCapabilities()
   const needsCapOverride = prevCaps.hyperlinks !== hyperlink
   if (needsCapOverride) {
@@ -160,14 +138,47 @@ export function renderMarkdownLines(
     const line = rawLines[i] ?? ''
     normalized.push(visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth, '…') : line)
   }
+  return normalized
+}
 
+function cacheMarkdownLines(cacheKey: string, lines: readonly string[]): void {
   if (markdownRenderCache.size >= MARKDOWN_CACHE_LIMIT) {
     const oldestKey = markdownRenderCache.keys().next().value
     if (oldestKey !== undefined) {
       markdownRenderCache.delete(oldestKey)
     }
   }
-  markdownRenderCache.set(cacheKey, normalized)
+  markdownRenderCache.set(cacheKey, lines)
+}
+
+/**
+ * Renders Markdown to width-clamped terminal lines using `@earendil-works/pi-tui`'s
+ * `Markdown` component with Supersonic's theme, OSC 8 link control, and memoization.
+ */
+export function renderMarkdownLines(
+  markdown: string,
+  width: number,
+  depth: ColorDepth,
+  hyperlink: boolean,
+  theme: TuiTheme = 'dark',
+): readonly string[] {
+  const safeWidth = Math.max(1, Math.floor(width))
+  const trimmed = markdown.trim()
+  if (!trimmed) {
+    return []
+  }
+
+  const cacheKey = `${depth}|${theme}|${hyperlink ? '1' : '0'}|${String(safeWidth)}|${trimmed}`
+  const cached = markdownRenderCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
+  const mdTheme = createSupersonicMarkdownTheme(depth, theme)
+  const defaultStyle = createSupersonicMarkdownDefaultStyle(depth, theme)
+  const md = new Markdown(trimmed, 0, 0, mdTheme, defaultStyle)
+  const normalized = renderMarkdownComponent(md, safeWidth, hyperlink)
+  cacheMarkdownLines(cacheKey, normalized)
   return normalized
 }
 
@@ -206,7 +217,7 @@ export class SupersonicMarkdownScrollPane implements Component {
     this.theme = theme
     this.hyperlink = hyperlink
     this.markdownComponent = new Markdown(
-      markdown,
+      markdown.trim(),
       0,
       0,
       createSupersonicMarkdownTheme(depth, theme),
@@ -239,7 +250,7 @@ export class SupersonicMarkdownScrollPane implements Component {
     this.hyperlink = hyperlink
     if (themeChanged) {
       this.markdownComponent = new Markdown(
-        markdown,
+        markdown.trim(),
         0,
         0,
         createSupersonicMarkdownTheme(depth, theme),
@@ -250,9 +261,13 @@ export class SupersonicMarkdownScrollPane implements Component {
         scrollbar: 'auto',
       })
     } else {
-      this.markdownComponent.setText(markdown)
+      this.markdownComponent.setText(markdown.trim())
     }
     this.invalidate()
+  }
+
+  getMarkdownComponent(): Markdown {
+    return this.markdownComponent
   }
 
   getScrollView(): ScrollView {
@@ -276,17 +291,25 @@ export class SupersonicMarkdownScrollPane implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    const key = `${this.depth}|${this.theme}|${this.hyperlink ? '1' : '0'}|${String(safeWidth)}|${this.markdownText}`
+    const trimmed = this.markdownText.trim()
+    const key = `${this.depth}|${this.theme}|${this.hyperlink ? '1' : '0'}|${String(safeWidth)}|${trimmed}`
     if (this.cachedKey === key) {
       return this.cachedLines
     }
-    this.cachedLines = renderMarkdownLines(
-      this.markdownText,
-      safeWidth,
-      this.depth,
-      this.hyperlink,
-      this.theme,
-    )
+    if (!trimmed) {
+      this.cachedLines = []
+      this.cachedKey = key
+      return this.cachedLines
+    }
+    const cached = markdownRenderCache.get(key)
+    if (cached) {
+      this.cachedLines = cached
+      this.cachedKey = key
+      return this.cachedLines
+    }
+    const normalized = renderMarkdownComponent(this.markdownComponent, safeWidth, this.hyperlink)
+    cacheMarkdownLines(key, normalized)
+    this.cachedLines = normalized
     this.cachedKey = key
     return this.cachedLines
   }
@@ -320,6 +343,33 @@ export class SupersonicMarkdownScrollPane implements Component {
       scrollLabel,
     }
   }
+}
+
+export type MarkdownScrollPaneKey = 'board_detail' | 'docs_reader' | 'docs_snapshot'
+
+const sharedMarkdownScrollPanes = new Map<MarkdownScrollPaneKey, SupersonicMarkdownScrollPane>()
+
+/**
+ * Returns a persistent `SupersonicMarkdownScrollPane` keyed by logical pane so
+ * repeated frame renders update via `setContent(...)` + `renderViewport(...)`
+ * without reallocating `Markdown` or `ScrollView` instances per frame.
+ */
+export function getSharedMarkdownScrollPane(
+  key: MarkdownScrollPaneKey,
+  depth: ColorDepth = 'none',
+  hyperlink = false,
+  theme: TuiTheme = 'dark',
+): SupersonicMarkdownScrollPane {
+  let pane = sharedMarkdownScrollPanes.get(key)
+  if (!pane) {
+    pane = new SupersonicMarkdownScrollPane('', depth, hyperlink, theme)
+    sharedMarkdownScrollPanes.set(key, pane)
+  }
+  return pane
+}
+
+export function resetSharedMarkdownScrollPanes(): void {
+  sharedMarkdownScrollPanes.clear()
 }
 
 /**

@@ -26,7 +26,7 @@ import {
   type WorkerTargetInfo,
 } from './runner'
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
-import { SupersonicMarkdownScrollPane } from './tui-components'
+import { getSharedMarkdownScrollPane } from './tui-components'
 import {
   createTuiPalette,
   detectColorDepth,
@@ -513,7 +513,7 @@ export type CockpitAction =
   | { type: 'quit' }
   | { type: 'refresh' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }
-  | { type: 'load_document'; documentId: string }
+  | { type: 'load_document'; documentId: string; debounce?: boolean }
   | { type: 'search_docs'; query: string }
   | { type: 'launch'; task: BoardTaskSummary }
   | { type: 'open_link'; url: string; task: BoardTaskSummary }
@@ -887,7 +887,7 @@ function handleDocsKey(
             ...state,
             docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
           },
-          action: { type: 'load_document', documentId: docId },
+          action: { type: 'load_document', documentId: docId, debounce: true },
         }
       }
       return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
@@ -907,7 +907,7 @@ function handleDocsKey(
     if (docId && docId !== docs.activeDocumentId) {
       return {
         state: { ...state, docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true } },
-        action: { type: 'load_document', documentId: docId },
+        action: { type: 'load_document', documentId: docId, debounce: true },
       }
     }
     return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
@@ -3197,12 +3197,13 @@ function renderDetailLines(params: {
   let maxScrollOffset = 0
   if (bodyBudget > 0) {
     const markdownSource = buildTaskDetailMarkdown(task)
-    const pane = new SupersonicMarkdownScrollPane(
-      markdownSource,
+    const pane = getSharedMarkdownScrollPane(
+      'board_detail',
       palette.depth,
       hyperlink,
       palette.theme,
     )
+    pane.setContent(markdownSource, palette.depth, hyperlink, palette.theme)
     const viewport = pane.renderViewport(width, bodyBudget, state.detailScrollOffset)
     scrollLabel = viewport.scrollLabel
     maxScrollOffset = viewport.maxOffset
@@ -4852,8 +4853,14 @@ export function renderCockpitLines(
 function selectDocsIndex(
   state: CockpitState,
   targetIndex: number,
+  opts?: { debounce?: boolean },
 ): { state: CockpitState; action: CockpitAction } {
   const docs = state.docs
+  const loadAction = (documentId: string): CockpitAction =>
+    opts?.debounce
+      ? { type: 'load_document', documentId, debounce: true }
+      : { type: 'load_document', documentId }
+
   if (docs.searchResults !== null) {
     const count = docs.searchResults.length
     if (count === 0) {
@@ -4872,7 +4879,7 @@ function selectDocsIndex(
           ...state,
           docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
         },
-        action: { type: 'load_document', documentId: docId },
+        action: loadAction(docId),
       }
     }
     return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
@@ -4895,7 +4902,7 @@ function selectDocsIndex(
         ...state,
         docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
       },
-      action: { type: 'load_document', documentId: docId },
+      action: loadAction(docId),
     }
   }
   return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
@@ -4975,7 +4982,7 @@ export function handleCockpitMouse(
           state.docs.searchResults !== null
             ? state.docs.selectedSearchIndex
             : state.docs.selectedPageIndex
-        const moved = selectDocsIndex(state, currentIdx + listStep)
+        const moved = selectDocsIndex(state, currentIdx + listStep, { debounce: true })
         return { ...moved, handled: true }
       }
       case 'docs_reader': {

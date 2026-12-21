@@ -1,6 +1,6 @@
 import { PassThrough } from 'node:stream'
-import { describe, expect, it } from 'vitest'
-import { CURSOR_MARKER, isFocusable } from '@earendil-works/pi-tui'
+import { CURSOR_MARKER, Markdown, isFocusable } from '@earendil-works/pi-tui'
+import { describe, expect, it, vi } from 'vitest'
 import { formatOsc8Hyperlink } from './terminal'
 import {
   createInitialCockpitState,
@@ -17,8 +17,10 @@ import {
   TuiAltScreen,
   createSupersonicMarkdownDefaultStyle,
   createSupersonicMarkdownTheme,
+  getSharedMarkdownScrollPane,
   normalizePiTuiKey,
   renderMarkdownLines,
+  resetSharedMarkdownScrollPanes,
   type TuiMouseEvent,
 } from './tui-components'
 
@@ -128,6 +130,59 @@ describe('pi-tui Markdown & ScrollPane components', () => {
     const shortView = pane.renderViewport(50, 6, 0)
     expect(shortView.scrollLabel).toBe('')
     expect(shortView.totalLines).toBeLessThanOrEqual(6)
+  })
+
+  it('reuses persistent Markdown and ScrollView instances across repeated scroll renders and content updates', () => {
+    resetSharedMarkdownScrollPanes()
+    const renderSpy = vi.spyOn(Markdown.prototype, 'render')
+    const setTextSpy = vi.spyOn(Markdown.prototype, 'setText')
+
+    try {
+      const mdA = Array.from(
+        { length: 20 },
+        (_, idx) => `- Unique reuse line A-${String(idx + 1)}`,
+      ).join('\n')
+      const mdB = Array.from(
+        { length: 20 },
+        (_, idx) => `- Unique reuse line B-${String(idx + 1)}`,
+      ).join('\n')
+
+      const pane1 = getSharedMarkdownScrollPane('board_detail', 'truecolor', false)
+      const initialMd = pane1.getMarkdownComponent()
+      const initialScroll = pane1.getScrollView()
+
+      pane1.setContent(mdA, 'truecolor', false)
+      const frame0 = pane1.renderViewport(50, 6, 0)
+      expect(stripAnsi(frame0.lines[0] ?? '')).toContain('Unique reuse line A-1')
+      expect(renderSpy).toHaveBeenCalledTimes(1)
+
+      // Repeated 1-line scroll renders with identical content reuse the same pane and cached lines
+      for (const offset of [1, 2, 3, 4, 2]) {
+        const pane = getSharedMarkdownScrollPane('board_detail', 'truecolor', false)
+        expect(pane).toBe(pane1)
+        pane.setContent(mdA, 'truecolor', false)
+        const view = pane.renderViewport(50, 6, offset)
+        expect(view.clampedOffset).toBe(offset)
+        expect(pane.getMarkdownComponent()).toBe(initialMd)
+        expect(pane.getScrollView()).toBe(initialScroll)
+      }
+      expect(renderSpy).toHaveBeenCalledTimes(1)
+
+      // Switching Markdown content at the same color depth updates in place via setText without reallocating
+      const pane2 = getSharedMarkdownScrollPane('board_detail', 'truecolor', false)
+      expect(pane2).toBe(pane1)
+      pane2.setContent(mdB, 'truecolor', false)
+      const frameB = pane2.renderViewport(50, 6, 0)
+      expect(stripAnsi(frameB.lines[0] ?? '')).toContain('Unique reuse line B-1')
+      expect(pane2.getMarkdownComponent()).toBe(initialMd)
+      expect(pane2.getScrollView()).toBe(initialScroll)
+      expect(setTextSpy).toHaveBeenCalledWith(mdB.trim())
+      expect(renderSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      renderSpy.mockRestore()
+      setTextSpy.mockRestore()
+      resetSharedMarkdownScrollPanes()
+    }
   })
 })
 
