@@ -79,6 +79,7 @@ export {
   TaskDetailResponseSchema,
   sendMcpRequest,
   type BoardListItem,
+  type BoardListResult,
   type BoardMetadata,
   type BoardSnapshot,
   type BoardTaskSummary,

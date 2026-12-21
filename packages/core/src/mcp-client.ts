@@ -118,6 +118,7 @@ export type ListTasksResponse = z.infer<typeof ListTasksResponseSchema>
 export const ProjectSummarySchema = z.object({
   id: z.string(),
   name: z.string(),
+  archived: z.boolean().optional(),
 })
 
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>
@@ -126,9 +127,15 @@ export const BoardListItemSchema = z.object({
   id: z.string(),
   name: z.string(),
   key: z.string(),
+  archived: z.boolean().optional(),
 })
 
 export type BoardListItem = z.infer<typeof BoardListItemSchema>
+
+export interface BoardListResult {
+  boards: BoardListItem[]
+  archivedBoards: BoardListItem[]
+}
 
 export const TaskDetailResponseSchema = z.object({
   task: BoardTaskSummarySchema,
@@ -354,14 +361,37 @@ export class McpClient {
     return Array.isArray(parsed) ? parsed : parsed.projects
   }
 
-  async listBoards(projectId: string, signal?: AbortSignal): Promise<BoardListItem[]> {
+  async listBoardOptions(projectId: string, signal?: AbortSignal): Promise<BoardListResult> {
     const raw = await this.callTool('list_boards', { project_id: projectId }, signal)
     const schema = z.union([
       z.array(BoardListItemSchema),
-      z.object({ boards: z.array(BoardListItemSchema) }),
+      z.object({
+        boards: z.array(BoardListItemSchema),
+        archived_boards: z.array(BoardListItemSchema).optional(),
+      }),
     ])
     const parsed = schema.parse(raw)
-    return Array.isArray(parsed) ? parsed : parsed.boards
+    if (Array.isArray(parsed)) {
+      return {
+        boards: parsed.filter((board) => !board.archived),
+        archivedBoards: parsed.filter((board) => board.archived === true),
+      }
+    }
+    const active: BoardListItem[] = []
+    const archived: BoardListItem[] = [...(parsed.archived_boards ?? [])]
+    for (const board of parsed.boards) {
+      if (board.archived === true) {
+        archived.push(board)
+      } else {
+        active.push(board)
+      }
+    }
+    return { boards: active, archivedBoards: archived }
+  }
+
+  async listBoards(projectId: string, signal?: AbortSignal): Promise<BoardListItem[]> {
+    const result = await this.listBoardOptions(projectId, signal)
+    return result.boards
   }
 
   async openBoard(
