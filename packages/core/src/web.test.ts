@@ -114,6 +114,58 @@ describe('web URL builders and security invariants', () => {
     expect(() => validateSafeWebUrl('https://gosupersonic.sh/projects\nmalicious')).toThrow(
       /control characters/,
     )
+    expect(() => validateSafeWebUrl('https://gosupersonic.sh/projects\u009bmalicious')).toThrow(
+      /control characters/,
+    )
+  })
+
+  it('canonicalizes URLs to percent-encode raw spaces and quotes', () => {
+    expect(validateSafeWebUrl('https://gosupersonic.sh/projects/foo bar')).toBe(
+      'https://gosupersonic.sh/projects/foo%20bar',
+    )
+    expect(validateSafeWebUrl('https://gosupersonic.sh/projects/"&calc')).toBe(
+      'https://gosupersonic.sh/projects/%22&calc',
+    )
+    expect(validateSafeWebUrl('https://gosupersonic.sh/projects?q=a "b" c&x=1')).toBe(
+      'https://gosupersonic.sh/projects?q=a%20%22b%22%20c&x=1',
+    )
+  })
+
+  it('handles malformed percent-encoding in URL fragments without throwing URIError', () => {
+    expect(validateSafeWebUrl('https://gosupersonic.sh/projects#%ZZ=1')).toBe(
+      'https://gosupersonic.sh/projects#%ZZ=1',
+    )
+    expect(() =>
+      validateSafeWebUrl('https://gosupersonic.sh/projects#%ZZ=1&access_token=abc'),
+    ).toThrow(/sensitive credential/)
+    expect(() => validateSafeWebUrl('https://gosupersonic.sh/projects#access%5Ftoken=abc')).toThrow(
+      /sensitive credential/,
+    )
+  })
+
+  it('rejects base serverUrl values containing query strings or fragments and strips trailing slashes', () => {
+    expect(projectsWebUrl('https://custom.supersonic.test///')).toBe(
+      'https://custom.supersonic.test/projects',
+    )
+    expect(projectsWebUrl('https://custom.supersonic.test/subpath///')).toBe(
+      'https://custom.supersonic.test/subpath/projects',
+    )
+
+    expect(() => projectsWebUrl('https://gosupersonic.sh/?foo=bar')).toThrow(
+      /must not include a query string or fragment/,
+    )
+    expect(() => projectsWebUrl('https://gosupersonic.sh/#frag')).toThrow(
+      /must not include a query string or fragment/,
+    )
+    expect(() => projectsWebUrl('https://gosupersonic.sh/?')).toThrow(
+      /must not include a query string or fragment/,
+    )
+    expect(() => projectsWebUrl('https://gosupersonic.sh/#')).toThrow(
+      /must not include a query string or fragment/,
+    )
+    expect(() =>
+      buildWebAppUrl({ serverUrl: 'https://gosupersonic.sh/?foo=bar', projectId: PROJECT_ID }),
+    ).toThrow(/must not include a query string or fragment/)
   })
 })
 
@@ -179,7 +231,7 @@ describe('host terminal detection and web_opener command templates', () => {
     expect(() => resolveWebOpenerCommand('{url} --bad', url)).toThrow(/must not contain/)
   })
 
-  it('selects platform-appropriate system browser commands', () => {
+  it('selects platform-appropriate system browser commands and prevents Windows shell injection', () => {
     const url = `${SERVER}/projects`
     expect(systemBrowserCommandForPlatform(url, 'darwin')).toEqual({
       command: 'open',
@@ -190,9 +242,40 @@ describe('host terminal detection and web_opener command templates', () => {
       args: [url],
     })
     expect(systemBrowserCommandForPlatform(url, 'win32')).toEqual({
-      command: 'cmd',
-      args: ['/c', 'start', '', url],
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', url],
     })
+
+    // Windows opener uses shell-free rundll32.exe (never cmd.exe) and canonicalizes raw spaces/quotes
+    const adversarialCases: Array<{ input: string; expectedUrl: string }> = [
+      {
+        input: 'https://gosupersonic.sh/projects?a=1&b=2',
+        expectedUrl: 'https://gosupersonic.sh/projects?a=1&b=2',
+      },
+      {
+        input: 'https://gosupersonic.sh/projects?a=1|calc.exe',
+        expectedUrl: 'https://gosupersonic.sh/projects?a=1|calc.exe',
+      },
+      {
+        input: 'https://gosupersonic.sh/projects/"&calc.exe',
+        expectedUrl: 'https://gosupersonic.sh/projects/%22&calc.exe',
+      },
+      {
+        input: 'https://gosupersonic.sh/projects/foo bar',
+        expectedUrl: 'https://gosupersonic.sh/projects/foo%20bar',
+      },
+      {
+        input: 'https://gosupersonic.sh/projects?env=%COMSPEC%',
+        expectedUrl: 'https://gosupersonic.sh/projects?env=%COMSPEC%',
+      },
+    ]
+
+    for (const { input, expectedUrl } of adversarialCases) {
+      const spec = systemBrowserCommandForPlatform(input, 'win32')
+      expect(spec.command).toBe('rundll32.exe')
+      expect(spec.args).toEqual(['url.dll,FileProtocolHandler', expectedUrl])
+      expect(spec.args[1]).not.toMatch(/[\s"<>]/)
+    }
   })
 })
 

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { basename } from 'node:path'
-import { DEFAULT_SERVER_URL, normalizeServerUrl, type WebOpenerConfig } from './config'
+import { DEFAULT_SERVER_URL, type WebOpenerConfig } from './config'
 import {
   detectTerminalEnvironment,
   formatOsc8Hyperlink,
@@ -89,11 +89,19 @@ const DEFAULT_OPENER_TIMEOUT_MS = 10_000
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)
-    if (code < 0x20 || code === 0x7f) {
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
       return true
     }
   }
   return false
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
 }
 
 function hasCredentialFragment(hash: string): boolean {
@@ -106,7 +114,7 @@ function hasCredentialFragment(hash: string): boolean {
     if (eqIdx <= 0) {
       continue
     }
-    const key = decodeURIComponent(part.slice(0, eqIdx)).trim().toLowerCase()
+    const key = safeDecodeURIComponent(part.slice(0, eqIdx)).trim().toLowerCase()
     if (FORBIDDEN_CREDENTIAL_PARAMS.has(key)) {
       return true
     }
@@ -115,8 +123,8 @@ function hasCredentialFragment(hash: string): boolean {
 }
 
 /**
- * Validates that a URL is an http(s) web URL free of embedded userinfo,
- * control characters, or credential query/fragment parameters.
+ * Validates and canonicalizes an http(s) web URL, rejecting embedded userinfo,
+ * control characters, and sensitive credential query/fragment parameters.
  */
 export function validateSafeWebUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim()
@@ -153,13 +161,23 @@ export function validateSafeWebUrl(rawUrl: string): string {
     throw new Error('Refusing to open web URL containing sensitive credential fragment parameter.')
   }
 
-  return trimmed
+  return parsed.href
 }
 
 function normalizedWebBase(serverUrl?: string): string {
   const trimmed = serverUrl?.trim()
-  const base = normalizeServerUrl(trimmed || DEFAULT_SERVER_URL)
-  return validateSafeWebUrl(base)
+  const raw = trimmed || DEFAULT_SERVER_URL
+  const safeBase = validateSafeWebUrl(raw)
+  const parsed = new URL(safeBase)
+
+  if (parsed.search || parsed.hash || safeBase.includes('?') || safeBase.includes('#')) {
+    throw new Error(
+      `Invalid server URL "${raw}": base server URL must not include a query string or fragment.`,
+    )
+  }
+
+  const normalizedPathname = parsed.pathname.replace(/\/+$/, '')
+  return `${parsed.origin}${normalizedPathname}`
 }
 
 function requireNonEmptySegment(value: string, name: string): string {
@@ -445,7 +463,9 @@ export function systemBrowserCommandForPlatform(
     return { command: 'open', args: [safeUrl] }
   }
   if (platform === 'win32') {
-    return { command: 'cmd', args: ['/c', 'start', '', safeUrl] }
+    // Use shell-free rundll32.exe instead of `cmd /c start` so cmd.exe metacharacters
+    // (`&`, `|`, `<`, `>`, `^`, `(`, `)`, `!`, `"`, `%VAR%`) are never shell-interpreted.
+    return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', safeUrl] }
   }
   return { command: 'xdg-open', args: [safeUrl] }
 }
@@ -529,7 +549,7 @@ function describeFailure(label: string, result: WebOpenerCommandResult): string 
  * 4. Client-aware / system fallback:
  *    - Rex client (`rex open <url>`, verified against rex 1.1.0-preview.1)
  *    - SSH / headless (`canOpenLocalBrowser === false`) → OSC 8 hyperlink + plain copyable URL
- *    - Local desktop → system browser (`open` / `xdg-open` / `cmd /c start`) + always returns URL output
+ *    - Local desktop → system browser (`open` / `xdg-open` / `rundll32.exe url.dll,FileProtocolHandler`) + always returns URL output
  */
 export async function openWebUrl(
   url: string,
