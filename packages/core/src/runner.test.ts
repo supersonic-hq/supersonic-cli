@@ -1,12 +1,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
+import { McpClient } from './mcp-client'
 import {
   AutonomousQueueRunner,
   defaultAgentSpawner,
   extractLastStderrLine,
   redactStderrSecrets,
 } from './runner'
+import { FakeBoard } from './testing/fake-board'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import type { WorktreeProvider } from './worktree'
 
@@ -1572,5 +1574,327 @@ describe('AutonomousQueueRunner', () => {
     expect(logs.some((line) => line.includes('after handoff'))).toBe(false)
     expect(logs.some((line) => line.includes('task blocked by prerequisites'))).toBe(true)
     expect(statuses).toEqual([{ state: 'working' }, { state: 'idle', reason: 'task_blocked' }])
+  })
+})
+
+describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
+  it('completes developer -> handoff -> delayed exit -> reviewer -> changes requested -> delayed exit -> developer -> Done -> dependent unblocked', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-1',
+          key: 'ENG-1',
+          title: 'Core feature',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-2',
+          key: 'ENG-2',
+          title: 'Follow-up dependent task',
+          status: 'Ready',
+          role: 'developer',
+          prerequisites: ['t-1'],
+        },
+      ],
+    })
+    server.use(board.createHandler())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const dispatches: string[] = []
+    let devTurnsOnTask1 = 0
+    const controller = new AbortController()
+    let resolveAllDone!: () => void
+    const allDone = new Promise<void>((resolve) => {
+      resolveAllDone = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const role = spec.prompt.match(/- role:\s*(\S+)/)?.[1] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        dispatches.push(`${taskKey}:${role}`)
+
+        return {
+          waitForExit: async () => {
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            const leaseId = claimed.lease_id!
+
+            if (taskId === 't-1' && role === 'developer') {
+              devTurnsOnTask1 += 1
+              if (devTurnsOnTask1 === 1) {
+                // Hand off to reviewer: FakeBoard emits SSE task.claimable BEFORE worker exits
+                await workerClient.callTool('handoff', {
+                  project_id: board.projectId,
+                  board_id: board.boardId,
+                  task_id: taskId,
+                  lease_id: leaseId,
+                  run_id: runId,
+                  status: 'In review',
+                  role: 'reviewer',
+                  checkpoint: 'Ready for review',
+                })
+                await new Promise((r) => setTimeout(r, 15))
+                return { exitCode: 0 }
+              }
+              // Second developer turn: finish ENG-1 -> unblocks ENG-2
+              await workerClient.callTool('handoff', {
+                project_id: board.projectId,
+                board_id: board.boardId,
+                task_id: taskId,
+                lease_id: leaseId,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Addressed review feedback',
+              })
+              await new Promise((r) => setTimeout(r, 15))
+              return { exitCode: 0 }
+            }
+
+            if (taskId === 't-1' && role === 'reviewer') {
+              // Request changes: hand back to developer, delayed exit
+              await workerClient.callTool('handoff', {
+                project_id: board.projectId,
+                board_id: board.boardId,
+                task_id: taskId,
+                lease_id: leaseId,
+                run_id: runId,
+                status: 'Ready',
+                role: 'developer',
+                checkpoint: 'Changes requested',
+              })
+              await new Promise((r) => setTimeout(r, 15))
+              return { exitCode: 0 }
+            }
+
+            if (taskId === 't-2' && role === 'developer') {
+              await workerClient.callTool('handoff', {
+                project_id: board.projectId,
+                board_id: board.boardId,
+                task_id: taskId,
+                lease_id: leaseId,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Dependent completed',
+              })
+              resolveAllDone()
+              return { exitCode: 0 }
+            }
+
+            return { exitCode: 1 }
+          },
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await allDone
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(dispatches).toEqual([
+      'ENG-1:developer',
+      'ENG-1:reviewer',
+      'ENG-1:developer',
+      'ENG-2:developer',
+    ])
+    expect(board.getTask('t-1')?.status).toBe('Done')
+    expect(board.getTask('t-2')?.status).toBe('Done')
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+    expect(
+      board.toolCalls.some(
+        (call) => call.name === 'list_tasks' && call.args['claimable_only'] === true,
+      ),
+    ).toBe(true)
+  })
+
+  it('never dispatches blocked tasks during claimable_only drain', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-prereq',
+          key: 'ENG-10',
+          title: 'Waiting prerequisite',
+          status: 'Backlog',
+          role: 'developer',
+        },
+        {
+          id: 't-blocked',
+          key: 'ENG-11',
+          title: 'Blocked dependent',
+          status: 'Ready',
+          role: 'developer',
+          prerequisites: ['t-prereq'],
+        },
+      ],
+    })
+    server.use(board.createHandler())
+
+    const launched: string[] = []
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 2, worktree: true } },
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: (spec) => {
+        launched.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+
+    expect(await runner.drainAllRoles()).toBe(0)
+    await runner.waitForIdle()
+    expect(launched).toEqual([])
+    expect(
+      board.toolCalls.some(
+        (call) => call.name === 'list_tasks' && call.args['claimable_only'] === true,
+      ),
+    ).toBe(true)
+  })
+
+  it('trips per-(taskId, role) circuit breaker on repeated no-op exit 0 instead of spinning', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-noop',
+          key: 'ENG-20',
+          title: 'Task where worker exits without claiming',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(board.createHandler())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const logs: string[] = []
+    let launchCount = 0
+    let nowMs = 10_000
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      cooldownMs: 1_000,
+      circuitBreakerBackoffMs: 300_000,
+      worktreeProvider: wt,
+      now: () => nowMs,
+      spawner: () => {
+        launchCount += 1
+        return {
+          waitForExit: async () => ({ exitCode: 0 }),
+        }
+      },
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+    })
+
+    // First no-op exit: does not claim or advance cursor
+    expect(await runner.drainAllRoles()).toBe(1)
+    await runner.waitForIdle()
+    expect(launchCount).toBe(1)
+    expect(logs.some((line) => line.includes('after handoff'))).toBe(false)
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+
+    // Second no-op exit after cooldown: trips circuit breaker with TUI warning
+    nowMs += 5_000
+    expect(await runner.drainAllRoles()).toBe(1)
+    await runner.waitForIdle()
+    expect(launchCount).toBe(2)
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(1)
+    expect(logs.some((line) => line.includes('Warning: circuit breaker tripped'))).toBe(true)
+    expect(logs.some((line) => line.includes('after handoff'))).toBe(false)
+
+    // Third attempt while breaker is open: refused without spawning
+    nowMs += 5_000
+    expect(await runner.drainAllRoles()).toBe(0)
+    await runner.waitForIdle()
+    expect(launchCount).toBe(2)
+  })
+
+  it('handles concurrent claim race (task_locked) cleanly without pausing role or tripping circuit breaker', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-race',
+          key: 'ENG-30',
+          title: 'Contested task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(board.createHandler())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    let claimOutcome = ''
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          waitForExit: async () => {
+            // Simulate another worker winning the claim race first
+            board.claimTask(taskId, 'external-winner-run')
+            const res = await workerClient.claimTask(board.projectId, board.boardId, taskId, runId)
+            claimOutcome = res.outcome ?? ''
+            return { exitCode: 0 }
+          },
+        }
+      },
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    await runner.waitForIdle()
+
+    expect(claimOutcome).toBe('task_locked')
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-30'])
+    expect(logs.some((line) => line.includes('external-winner-run'))).toBe(true)
   })
 })

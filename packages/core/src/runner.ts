@@ -3,9 +3,36 @@ import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
-import { McpClient, type BoardSnapshot } from './mcp-client'
+import { McpClient } from './mcp-client'
+import {
+  DEFAULT_RUNNER_COOLDOWN_MS,
+  abortDispatch,
+  beginRoleDrain,
+  consumePendingRoleRedrain,
+  countRoleActiveSlots,
+  createInitialRunnerState,
+  finishRoleDrain,
+  getTrippedCircuitBreakers,
+  hasRoleCapacity,
+  isTaskClaimable,
+  markSlotOperatorStopped,
+  resolveSlotExit,
+  resumePausedRole,
+  tryBeginDispatch,
+  updateBoardStatuses,
+  updateSlotDetails,
+  type RunnerFsmConfig,
+  type RunnerPausedRole,
+  type RunnerSlot,
+  type RunnerState,
+  type SlotExitTaskObservation,
+  type TaskCircuitBreakerEntry,
+  type WorkerTargetInfo,
+} from './runner-state'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
+
+export type { RunnerPausedRole, RunnerSlot, TaskCircuitBreakerEntry, WorkerTargetInfo }
 
 const MAX_STDERR_TAIL_BYTES = 16_384
 const MAX_STDERR_LINE_LENGTH = 240
@@ -43,14 +70,6 @@ export function extractLastStderrLine(
     }
   }
   return undefined
-}
-
-export interface WorkerTargetInfo {
-  host: 'herdr' | 'rex' | 'standalone'
-  target: string
-  logPath?: string
-  sessionId?: string
-  pid?: number
 }
 
 export interface SpawnedAgentExit {
@@ -117,30 +136,6 @@ export function defaultAgentSpawner(spec: AgentLaunchSpec): SpawnedAgentHandle {
   }
 }
 
-export interface RunnerSlot {
-  role: string
-  agent: string
-  taskId: string
-  taskKey: string
-  runId: string
-  worktreePath: string
-  inPlace: boolean
-  startedAt: number
-  dispatchedStatus?: string
-  target?: WorkerTargetInfo
-}
-
-export interface RunnerPausedRole {
-  role: string
-  taskId: string
-  taskKey: string
-  runId: string
-  worktreePath: string
-  reason: 'blocked' | 'crash_without_handoff' | 'exit_without_handoff'
-  exitCode?: number | null
-  lastStderrLine?: string
-}
-
 export interface QueueRunnerOptions {
   endpoint: string
   token: string
@@ -150,6 +145,10 @@ export interface QueueRunnerOptions {
   homeDir?: string
   roles: Record<string, RoleRunnerConfig>
   cooldownMs?: number
+  circuitBreakerMaxNoProgress?: number
+  circuitBreakerMaxDispatchesInWindow?: number
+  circuitBreakerWindowMs?: number
+  circuitBreakerBackoffMs?: number
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>
   supersonicBin?: string
@@ -169,17 +168,10 @@ export class AutonomousQueueRunner {
   private readonly worktreeProvider: WorktreeProvider
   private readonly spawner: AgentSpawner
   private readonly now: () => number
-  private readonly cooldownMs: number
+  private readonly fsmConfig: RunnerFsmConfig
 
-  private readonly activeSlots = new Map<string, RunnerSlot>()
-  private readonly operatorStoppedTaskIds = new Set<string>()
-  private readonly drainingRoles = new Set<string>()
-  private readonly drainAgainRoles = new Set<string>()
-  private readonly lastLaunchByTaskRole = new Map<string, number>()
-  private readonly deferredClaimableRolesByTaskId = new Map<string, Set<string>>()
-  private readonly pausedRoles = new Map<string, RunnerPausedRole>()
+  private state: RunnerState = createInitialRunnerState()
   private readonly pendingCompletions = new Set<Promise<void>>()
-  private lastBoardStatuses: BoardSnapshot['board']['statuses'] = {}
   private runSignal?: AbortSignal
 
   constructor(options: QueueRunnerOptions) {
@@ -188,33 +180,51 @@ export class AutonomousQueueRunner {
     this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager()
     this.spawner = options.spawner ?? defaultAgentSpawner
     this.now = options.now ?? (() => Date.now())
-    this.cooldownMs = options.cooldownMs ?? 30_000
+    this.fsmConfig = {
+      roles: options.roles,
+      cooldownMs: options.cooldownMs ?? DEFAULT_RUNNER_COOLDOWN_MS,
+      ...(options.circuitBreakerMaxNoProgress !== undefined
+        ? { circuitBreakerMaxNoProgress: options.circuitBreakerMaxNoProgress }
+        : {}),
+      ...(options.circuitBreakerMaxDispatchesInWindow !== undefined
+        ? { circuitBreakerMaxDispatchesInWindow: options.circuitBreakerMaxDispatchesInWindow }
+        : {}),
+      ...(options.circuitBreakerWindowMs !== undefined
+        ? { circuitBreakerWindowMs: options.circuitBreakerWindowMs }
+        : {}),
+      ...(options.circuitBreakerBackoffMs !== undefined
+        ? { circuitBreakerBackoffMs: options.circuitBreakerBackoffMs }
+        : {}),
+    }
   }
 
   getActiveSlots(): RunnerSlot[] {
-    return [...this.activeSlots.values()]
+    return [...this.state.activeSlots.values()]
   }
 
   getPausedRoles(): RunnerPausedRole[] {
-    return [...this.pausedRoles.values()]
+    return [...this.state.pausedRoles.values()]
+  }
+
+  getTrippedCircuitBreakers(): TaskCircuitBreakerEntry[] {
+    return getTrippedCircuitBreakers(this.state, this.now())
   }
 
   markWorkerStopped(taskId: string): boolean {
-    if (!this.activeSlots.has(taskId)) {
-      return false
-    }
-    this.operatorStoppedTaskIds.add(taskId)
-    return true
+    const result = markSlotOperatorStopped(this.state, taskId)
+    this.state = result.state
+    return result.marked
   }
 
   resumeRole(role: string): boolean {
-    const resumed = this.pausedRoles.delete(role)
-    if (resumed) {
+    const result = resumePausedRole(this.state, role)
+    this.state = result.state
+    if (result.resumed) {
       this.log(`Resumed role "${role}".`)
       this.notifyStateChange()
       this.scheduleDrainRole(role)
     }
-    return resumed
+    return result.resumed
   }
 
   async waitForIdle(): Promise<void> {
@@ -223,22 +233,8 @@ export class AutonomousQueueRunner {
     }
   }
 
-  private cooldownKey(taskId: string, role: string): string {
-    return `${taskId}:${role}`
-  }
-
-  private countRoleUsage(role: string): number {
-    let active = 0
-    for (const slot of this.activeSlots.values()) {
-      if (slot.role === role) {
-        active += 1
-      }
-    }
-    return active
-  }
-
   private scheduleDrainRole(role: string): void {
-    if (!this.options.roles[role] || this.pausedRoles.has(role) || this.runSignal?.aborted) {
+    if (!this.options.roles[role] || this.state.pausedRoles.has(role) || this.runSignal?.aborted) {
       return
     }
     const task = this.drainRole(role)
@@ -254,40 +250,43 @@ export class AutonomousQueueRunner {
   }
 
   async drainRole(role: string): Promise<number> {
+    if (this.runSignal?.aborted) {
+      return 0
+    }
+
+    const start = beginRoleDrain(this.state, role, this.fsmConfig)
+    this.state = start.state
+    if (start.action !== 'start') {
+      return 0
+    }
+
     const roleConfig = this.options.roles[role]
-    if (!roleConfig || this.pausedRoles.has(role) || this.runSignal?.aborted) {
-      return 0
-    }
-
-    if (this.drainingRoles.has(role)) {
-      this.drainAgainRoles.add(role)
-      return 0
-    }
-
-    this.drainingRoles.add(role)
     let totalLaunched = 0
 
     try {
-      do {
-        this.drainAgainRoles.delete(role)
+      let keepDraining = true
+      while (keepDraining) {
+        const consumed = consumePendingRoleRedrain(this.state, role)
+        this.state = consumed.state
 
         if (
-          this.pausedRoles.has(role) ||
+          !roleConfig ||
+          this.state.pausedRoles.has(role) ||
           this.runSignal?.aborted ||
-          this.countRoleUsage(role) >= roleConfig.max_concurrency
+          countRoleActiveSlots(this.state, role) >= roleConfig.max_concurrency
         ) {
           break
         }
 
         totalLaunched += await this.drainClaimableTasks(role)
-      } while (
-        this.drainAgainRoles.has(role) &&
-        !this.pausedRoles.has(role) &&
-        !this.runSignal?.aborted
-      )
+
+        keepDraining =
+          this.state.pendingRedrainRoles.has(role) &&
+          !this.state.pausedRoles.has(role) &&
+          !this.runSignal?.aborted
+      }
     } finally {
-      this.drainAgainRoles.delete(role)
-      this.drainingRoles.delete(role)
+      this.state = finishRoleDrain(this.state, role)
     }
 
     return totalLaunched
@@ -302,53 +301,33 @@ export class AutonomousQueueRunner {
       return 0
     }
 
-    const rolesToCheck = roleFilter
-      ? [roleFilter].filter((r) => Boolean(this.options.roles[r]))
-      : Object.keys(this.options.roles)
-
-    const hasCapacity = rolesToCheck.some((role) => {
-      const cfg = this.options.roles[role]
-      if (!cfg || this.pausedRoles.has(role)) {
-        return false
-      }
-      return this.countRoleUsage(role) < cfg.max_concurrency
-    })
-    if (!hasCapacity) {
+    if (!hasRoleCapacity(this.state, this.fsmConfig, roleFilter)) {
       return 0
     }
 
     let snapshot
     try {
-      snapshot = await this.client.listTasks(
-        this.options.projectId,
-        this.options.boardId,
-        this.runSignal,
-      )
+      snapshot = await this.client.listTasks(this.options.projectId, this.options.boardId, {
+        claimableOnly: true,
+        ...(roleFilter ? { role: roleFilter } : {}),
+        ...(this.runSignal ? { signal: this.runSignal } : {}),
+      })
     } catch {
       return 0
     }
 
-    this.lastBoardStatuses = snapshot.board.statuses
+    this.state = updateBoardStatuses(this.state, snapshot.board.statuses)
 
     let launchedCount = 0
     for (const task of snapshot.tasks) {
       if (this.runSignal?.aborted) {
         break
       }
+      if (!isTaskClaimable(task, snapshot.board.statuses)) {
+        continue
+      }
       const statusMeta = snapshot.board.statuses[task.status]
-      if (statusMeta?.kind !== 'claimable') {
-        continue
-      }
-      if (task.leased || task.lease_run) {
-        continue
-      }
-      if (task.assignee_kind === 'human') {
-        continue
-      }
-      if (task.blockers.length > 0) {
-        continue
-      }
-      const role = task.role ?? statusMeta.role ?? undefined
+      const role = task.role ?? statusMeta?.role ?? undefined
       if (!role || (roleFilter && role !== roleFilter)) {
         continue
       }
@@ -363,6 +342,7 @@ export class AutonomousQueueRunner {
           taskKey: task.key,
           taskTitle: task.title,
           status: task.status,
+          ...(task.cursor !== undefined && task.cursor !== null ? { cursor: task.cursor } : {}),
           ...(task.checkpoint ? { checkpoint: task.checkpoint } : {}),
         })
         if (launched) {
@@ -399,6 +379,11 @@ export class AutonomousQueueRunner {
     const taskTitle = typeof payload['title'] === 'string' ? payload['title'] : taskKey
     const checkpoint = typeof payload['checkpoint'] === 'string' ? payload['checkpoint'] : undefined
     const status = typeof payload['status'] === 'string' ? payload['status'] : undefined
+    const rawTaskCursor = payload['task_cursor']
+    const cursor =
+      typeof rawTaskCursor === 'string' || typeof rawTaskCursor === 'number'
+        ? rawTaskCursor
+        : undefined
 
     return await this.dispatchClaimableTask({
       taskId,
@@ -406,6 +391,7 @@ export class AutonomousQueueRunner {
       taskKey,
       taskTitle,
       ...(status ? { status } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     })
   }
@@ -416,60 +402,46 @@ export class AutonomousQueueRunner {
     taskKey: string
     taskTitle: string
     status?: string
+    cursor?: number | string | null
     checkpoint?: string | null
   }): Promise<boolean> {
-    const { taskId, role, taskKey, taskTitle, status, checkpoint } = candidate
-    const roleConfig = this.options.roles[role]
-    if (!roleConfig) {
-      return false
-    }
+    const { taskId, role, taskKey, taskTitle, status, cursor, checkpoint } = candidate
+    const runId = randomUUID()
+    const currentTime = this.now()
 
-    if (this.pausedRoles.has(role)) {
-      this.log(`Role "${role}" is paused; skipping ${taskId} (no retry loop).`)
-      return false
-    }
+    const decision = tryBeginDispatch(
+      this.state,
+      {
+        taskId,
+        role,
+        taskKey,
+        runId,
+        repoRoot: this.options.repoRoot,
+        ...(status ? { status } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
+      },
+      this.fsmConfig,
+      currentTime,
+    )
+    this.state = decision.state
 
-    if (this.countRoleUsage(role) >= roleConfig.max_concurrency) {
-      return false
-    }
-
-    const activeSlot = this.activeSlots.get(taskId)
-    if (activeSlot) {
-      if (activeSlot.role !== role) {
-        let deferred = this.deferredClaimableRolesByTaskId.get(taskId)
-        if (!deferred) {
-          deferred = new Set<string>()
-          this.deferredClaimableRolesByTaskId.set(taskId, deferred)
-        }
-        deferred.add(role)
+    if (!decision.accepted) {
+      if (decision.warning) {
+        this.log(decision.warning)
+        this.notifyStateChange()
+      } else if (decision.log) {
+        this.log(decision.log)
       }
       return false
     }
 
-    const cooldownKey = this.cooldownKey(taskId, role)
-    const lastLaunch = this.lastLaunchByTaskRole.get(cooldownKey)
-    const currentTime = this.now()
-    if (lastLaunch !== undefined && currentTime - lastLaunch < this.cooldownMs) {
-      this.log(`Cooldown active for ${taskId} (${role}); skipping duplicate launch.`)
+    const roleConfig = this.options.roles[role]
+    if (!roleConfig) {
+      this.state = abortDispatch(this.state, taskId)
       return false
     }
 
-    this.lastLaunchByTaskRole.set(cooldownKey, currentTime)
-    const runId = randomUUID()
-
-    const slot: RunnerSlot = {
-      role,
-      agent: roleConfig.agent,
-      taskId,
-      taskKey,
-      runId,
-      worktreePath: this.options.repoRoot,
-      inPlace: !roleConfig.worktree,
-      startedAt: currentTime,
-      ...(status ? { dispatchedStatus: status } : {}),
-    }
-    this.activeSlots.set(taskId, slot)
-
+    let slot = decision.slot
     let spawned: SpawnedAgentHandle
     try {
       const worktree = await this.worktreeProvider.ensureWorktree({
@@ -480,8 +452,15 @@ export class AutonomousQueueRunner {
           ? { bootstrapCommand: this.options.worktreeBootstrap }
           : {}),
       })
-      slot.worktreePath = worktree.path
-      slot.inPlace = worktree.inPlace
+      this.state = updateSlotDetails(this.state, taskId, {
+        worktreePath: worktree.path,
+        inPlace: worktree.inPlace,
+      })
+      slot = this.state.activeSlots.get(taskId) ?? {
+        ...slot,
+        worktreePath: worktree.path,
+        inPlace: worktree.inPlace,
+      }
 
       const launchSpec = buildAgentLaunchSpec({
         agent: roleConfig.agent,
@@ -505,18 +484,20 @@ export class AutonomousQueueRunner {
       this.notifyStatus('working', { taskKey, role, runId })
       spawned = await this.spawner(launchSpec)
     } catch (err) {
-      this.activeSlots.delete(taskId)
-      this.deferredClaimableRolesByTaskId.delete(taskId)
+      this.state = abortDispatch(this.state, taskId)
       this.notifyStateChange()
       throw err
     }
 
     if (spawned.target) {
-      slot.target =
+      const target =
         spawned.pid !== undefined && spawned.target.pid === undefined
           ? { ...spawned.target, pid: spawned.pid }
           : spawned.target
+      this.state = updateSlotDetails(this.state, taskId, { target })
+      slot = this.state.activeSlots.get(taskId) ?? { ...slot, target }
     }
+
     this.log(
       `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
@@ -569,213 +550,141 @@ export class AutonomousQueueRunner {
   }
 
   private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
-    let shouldDrainNext = false
-    let handoffTargetRole: string | undefined
-    let leasedByOther = false
-    try {
-      const { exitCode, signal, stderr } = await handle.waitForExit()
-      if (signal === 'DETACHED') {
-        return
-      }
-      if (this.operatorStoppedTaskIds.delete(slot.taskId)) {
-        this.notifyStatus('idle', {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason: 'operator_stopped',
-        })
-        this.log(
-          `Stopped worker for ${slot.taskKey} (operator request); preserved worktree at ${slot.worktreePath}.`,
-        )
-        return
-      }
-      let taskStatus: string | undefined
-      let taskAssigneeKind: string | null | undefined
-      let taskBlockers: string[] = []
-      let detailBoardStatuses: BoardSnapshot['board']['statuses'] | undefined
-      let stillLeasedByUs = false
-      let otherLeaseRun: string | null = null
+    const { exitCode, signal, stderr } = await handle.waitForExit()
+    const currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
 
+    let observation: SlotExitTaskObservation | null = null
+    if (signal !== 'DETACHED' && !this.state.operatorStoppedTaskIds.has(slot.taskId)) {
       try {
         const detail = await this.client.readTask(
           this.options.projectId,
           this.options.boardId,
           slot.taskId,
         )
-        taskStatus = detail.task.status
-        handoffTargetRole = detail.task.role ?? undefined
-        taskAssigneeKind = detail.task.assignee_kind
-        taskBlockers = detail.task.blockers
-        if (detail.board?.statuses) {
-          detailBoardStatuses = detail.board.statuses
-          this.lastBoardStatuses = detail.board.statuses
-        }
-        stillLeasedByUs = detail.task.lease_run === slot.runId
-        if (!stillLeasedByUs) {
-          if (detail.task.lease_run && detail.task.lease_run !== slot.runId) {
-            leasedByOther = true
-            otherLeaseRun = detail.task.lease_run
-          } else if (detail.task.leased === true) {
-            leasedByOther = true
-          }
+        const observedCursor = detail.cursor ?? detail.task.cursor
+        observation = {
+          status: detail.task.status,
+          role: detail.task.role ?? null,
+          assigneeKind: detail.task.assignee_kind ?? null,
+          blockers: detail.task.blockers,
+          ...(detail.task.leased !== undefined ? { leased: detail.task.leased } : {}),
+          ...(detail.task.lease_run !== undefined ? { leaseRun: detail.task.lease_run } : {}),
+          ...(observedCursor !== undefined ? { cursor: observedCursor } : {}),
+          ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
         }
       } catch {
-        stillLeasedByUs = true
+        observation = null
       }
+    }
 
-      const isBlocked = taskStatus?.toLowerCase() === 'blocked'
-      const crashed = exitCode !== 0
+    const lastStderrLine = extractLastStderrLine(stderr)
+    const resolution = resolveSlotExit(
+      this.state,
+      {
+        slot: currentSlot,
+        exitCode,
+        ...(signal !== undefined ? { signal } : {}),
+        ...(lastStderrLine ? { lastStderrLine } : {}),
+        observation,
+      },
+      this.fsmConfig,
+      this.now(),
+    )
 
-      if (isBlocked || crashed || stillLeasedByUs) {
-        const reason: RunnerPausedRole['reason'] = isBlocked
-          ? 'blocked'
-          : crashed
-            ? 'crash_without_handoff'
-            : 'exit_without_handoff'
-        const lastStderrLine = extractLastStderrLine(stderr)
+    this.state = resolution.state
+    this.notifyStateChange()
 
-        this.pausedRoles.set(slot.role, {
-          role: slot.role,
-          taskId: slot.taskId,
-          taskKey: slot.taskKey,
-          runId: slot.runId,
-          worktreePath: slot.worktreePath,
-          reason,
-          ...(exitCode !== undefined ? { exitCode } : {}),
-          ...(lastStderrLine ? { lastStderrLine } : {}),
-        })
-        this.notifyStatus('blocked', {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason,
-        })
+    if (resolution.statusChange) {
+      this.notifyStatus(resolution.statusChange.state, resolution.statusChange.meta)
+    }
+
+    switch (resolution.outcome) {
+      case 'detached':
+        break
+      case 'operator_stopped':
+        this.log(
+          `Stopped worker for ${currentSlot.taskKey} (operator request); preserved worktree at ${currentSlot.worktreePath}.`,
+        )
+        break
+      case 'paused': {
+        const reason = resolution.pausedRole?.reason ?? 'exit_without_handoff'
         const exitDetail =
           reason === 'crash_without_handoff'
             ? `, exit=${exitCode === null ? (signal ?? 'unknown') : String(exitCode)}`
             : ''
         const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
         this.log(
-          `Paused role "${slot.role}" (${reason}${exitDetail}) for ${slot.taskKey}${stderrDetail}; preserved pane and worktree at ${slot.worktreePath}.`,
+          `Paused role "${currentSlot.role}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved pane and worktree at ${currentSlot.worktreePath}.`,
         )
-        return
+        break
       }
-
-      if (leasedByOther) {
-        shouldDrainNext = true
-        this.notifyStatus('idle', {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason: 'task_locked',
-        })
-        const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
+      case 'task_locked': {
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
           repoRoot: this.options.repoRoot,
-          inPlace: slot.inPlace,
+          inPlace: currentSlot.inPlace,
         })
         this.log(
-          `Task ${slot.taskKey} already claimed by another worker${otherLeaseRun ? ` (${otherLeaseRun})` : ''}; cleaned up slot without pausing "${slot.role}"${removal.removed ? ' and removed clean worktree' : ''}.`,
+          `Task ${currentSlot.taskKey} already claimed by another worker${resolution.otherLeaseRun ? ` (${resolution.otherLeaseRun})` : ''}; cleaned up slot without pausing "${currentSlot.role}"${removal.removed ? ' and removed clean worktree' : ''}.`,
         )
-        return
+        break
       }
-
-      const boardStatuses = detailBoardStatuses ?? this.lastBoardStatuses
-      const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
-      const effectiveRole = handoffTargetRole ?? statusMeta?.role ?? undefined
-      const isHumanAssigned = taskAssigneeKind === 'human'
-      const hasBlockers = taskBlockers.length > 0
-      const sameDispatchedStage =
-        slot.dispatchedStatus !== undefined && taskStatus === slot.dispatchedStatus
-      const stillInClaimableStage = statusMeta?.kind === 'claimable'
-      const remainedUnclaimed =
-        !isHumanAssigned &&
-        effectiveRole === slot.role &&
-        (sameDispatchedStage || stillInClaimableStage)
-
-      if (hasBlockers || remainedUnclaimed) {
-        this.notifyStatus('idle', {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason: hasBlockers ? 'task_blocked' : 'exit_without_claim',
-        })
-        const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
+      case 'task_blocked': {
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
           repoRoot: this.options.repoRoot,
-          inPlace: slot.inPlace,
+          inPlace: currentSlot.inPlace,
         })
         const worktreeNote = removal.removed
           ? 'removed clean worktree'
           : `preserved worktree (${removal.reason ?? 'preserved'})`
-        if (hasBlockers) {
-          this.log(
-            `Worker for ${slot.taskKey} exited without claiming (task blocked by prerequisites: ${taskBlockers.join(', ')}); ${worktreeNote}.`,
-          )
+        this.log(
+          `Worker for ${currentSlot.taskKey} exited without claiming (task blocked by prerequisites: ${(resolution.blockers ?? []).join(', ')}); ${worktreeNote}.`,
+        )
+        break
+      }
+      case 'no_progress': {
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: currentSlot.inPlace,
+        })
+        const worktreeNote = removal.removed
+          ? 'removed clean worktree'
+          : `preserved worktree (${removal.reason ?? 'preserved'})`
+        this.log(
+          `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${currentSlot.role}"); ${worktreeNote}.`,
+        )
+        break
+      }
+      case 'circuit_breaker_tripped': {
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: currentSlot.inPlace,
+        })
+        const worktreeNote = removal.removed
+          ? 'removed clean worktree'
+          : `preserved worktree (${removal.reason ?? 'preserved'})`
+        this.log(
+          `${resolution.warning ?? `Warning: circuit breaker tripped for ${currentSlot.taskKey} (${currentSlot.role}).`} (${worktreeNote}).`,
+        )
+        break
+      }
+      case 'handoff': {
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: currentSlot.inPlace,
+        })
+        if (removal.removed) {
+          this.log(`Removed clean worktree for ${currentSlot.taskKey} after handoff.`)
         } else {
           this.log(
-            `Worker for ${slot.taskKey} exited without claiming or handing off (still unclaimed in "${taskStatus ?? 'claimable'}" for "${slot.role}"); ${worktreeNote}.`,
+            `Preserved worktree for ${currentSlot.taskKey} (${removal.reason ?? 'preserved'}) after handoff.`,
           )
         }
-        return
+        break
       }
+    }
 
-      shouldDrainNext = true
-
-      this.notifyStatus('done', {
-        taskKey: slot.taskKey,
-        role: slot.role,
-        runId: slot.runId,
-      })
-
-      const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
-        repoRoot: this.options.repoRoot,
-        inPlace: slot.inPlace,
-      })
-      if (removal.removed) {
-        this.log(`Removed clean worktree for ${slot.taskKey} after handoff.`)
-      } else {
-        this.log(
-          `Preserved worktree for ${slot.taskKey} (${removal.reason ?? 'preserved'}) after handoff.`,
-        )
-      }
-    } finally {
-      this.operatorStoppedTaskIds.delete(slot.taskId)
-      const deferredRoles = this.deferredClaimableRolesByTaskId.get(slot.taskId)
-      this.deferredClaimableRolesByTaskId.delete(slot.taskId)
-      this.activeSlots.delete(slot.taskId)
-      this.notifyStateChange()
-      if (shouldDrainNext) {
-        if (!leasedByOther) {
-          if (handoffTargetRole && handoffTargetRole !== slot.role) {
-            this.lastLaunchByTaskRole.delete(this.cooldownKey(slot.taskId, handoffTargetRole))
-          }
-          if (deferredRoles) {
-            for (const deferredRole of deferredRoles) {
-              if (deferredRole !== slot.role) {
-                this.lastLaunchByTaskRole.delete(this.cooldownKey(slot.taskId, deferredRole))
-              }
-            }
-          }
-        }
-
-        const rolesToDrain = new Set<string>()
-        if (handoffTargetRole && this.options.roles[handoffTargetRole]) {
-          rolesToDrain.add(handoffTargetRole)
-        }
-        if (deferredRoles) {
-          for (const deferredRole of deferredRoles) {
-            if (this.options.roles[deferredRole]) {
-              rolesToDrain.add(deferredRole)
-            }
-          }
-        }
-        rolesToDrain.add(slot.role)
-        for (const role of Object.keys(this.options.roles)) {
-          rolesToDrain.add(role)
-        }
-        for (const role of rolesToDrain) {
-          this.scheduleDrainRole(role)
-        }
-      }
+    for (const role of resolution.rolesToDrain) {
+      this.scheduleDrainRole(role)
     }
   }
 

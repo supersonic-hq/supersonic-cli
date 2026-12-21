@@ -52,6 +52,8 @@ export const BoardTaskSummarySchema = z.object({
   assignee_account_id: z.string().nullable().optional(),
   leased: z.boolean().optional(),
   lease_run: z.string().nullable().optional(),
+  claimable: z.boolean().optional(),
+  cursor: z.union([z.number(), z.string()]).nullable().optional(),
   due_date: z.string().nullable().optional(),
   checkpoint: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
@@ -145,6 +147,7 @@ export const TaskDetailResponseSchema = z.object({
   task: BoardTaskSummarySchema,
   board: BoardSnapshotSchema.shape.board.optional(),
   prerequisites: z.array(z.string()).optional(),
+  cursor: z.union([z.number(), z.string()]).nullable().optional(),
 })
 
 export type TaskDetailResponse = z.infer<typeof TaskDetailResponseSchema>
@@ -311,6 +314,16 @@ export interface McpClientOptions {
   token?: string
 }
 
+export interface ListTasksOptions {
+  signal?: AbortSignal
+  claimableOnly?: boolean
+  role?: string
+  stage?: string
+  leased?: boolean
+  assigneeKind?: 'role' | 'human'
+  includeCompleted?: boolean
+}
+
 export class McpClient {
   readonly endpoint: string
   readonly token: string | undefined
@@ -403,13 +416,30 @@ export class McpClient {
   async listTasks(
     projectId: string,
     boardId: string,
-    signal?: AbortSignal,
+    signalOrOptions?: AbortSignal | ListTasksOptions,
   ): Promise<BoardSnapshot> {
-    const firstRaw = await this.callTool(
-      'list_tasks',
-      { project_id: projectId, board_id: boardId, format: 'full' },
-      signal,
-    )
+    const options: ListTasksOptions =
+      signalOrOptions === undefined
+        ? {}
+        : 'aborted' in signalOrOptions
+          ? { signal: signalOrOptions }
+          : signalOrOptions
+
+    const baseArgs: Record<string, unknown> = {
+      project_id: projectId,
+      board_id: boardId,
+      format: 'full',
+      ...(options.claimableOnly !== undefined ? { claimable_only: options.claimableOnly } : {}),
+      ...(options.role !== undefined ? { role: options.role } : {}),
+      ...(options.stage !== undefined ? { stage: options.stage } : {}),
+      ...(options.leased !== undefined ? { leased: options.leased } : {}),
+      ...(options.assigneeKind !== undefined ? { assignee_kind: options.assigneeKind } : {}),
+      ...(options.includeCompleted !== undefined
+        ? { include_completed: options.includeCompleted }
+        : {}),
+    }
+
+    const firstRaw = await this.callTool('list_tasks', baseArgs, options.signal)
     let page = ListTasksResponseSchema.parse(firstRaw)
     const board = page.board
     const tasks: BoardTaskSummary[] = [...page.items]
@@ -423,12 +453,10 @@ export class McpClient {
       const nextRaw = await this.callTool(
         'list_tasks',
         {
-          project_id: projectId,
-          board_id: boardId,
-          format: 'full',
+          ...baseArgs,
           cursor: page.next,
         },
-        signal,
+        options.signal,
       )
       page = ListTasksResponseSchema.parse(nextRaw)
       tasks.push(...page.items)
