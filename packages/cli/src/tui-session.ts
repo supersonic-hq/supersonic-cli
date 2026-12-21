@@ -10,6 +10,7 @@ import {
   StreamTerminal,
   TuiAltScreen,
   appendRunnerActivity,
+  buildDocsTreeNodes,
   createHostNativeSpawner,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -491,7 +492,222 @@ export async function runInteractiveTuiSession(
   }
 
   const triggerRefresh = () => {
+    if (state.activeView === 'docs') {
+      void refreshDocsPages({ reportStatus: true, reloadActiveDoc: true })
+      return
+    }
+    if (state.activeView === 'calendar') {
+      void refreshCalendarEvents({ reportStatus: true })
+      scheduleBoardRefresh()
+      return
+    }
     scheduleBoardRefresh({ reportStatus: true })
+  }
+
+  let latestDocRequestId = 0
+  const loadDocumentById = async (documentId: string, opts: { silent?: boolean } = {}) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    const reqId = ++latestDocRequestId
+    if (!opts.silent) {
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          activeDocumentId: documentId,
+          documentLoading: true,
+          documentError: null,
+        },
+      }
+      redraw()
+    }
+    try {
+      const doc = await client.readDocument(projectId, documentId, controller.signal)
+      if (controller.signal.aborted || reqId !== latestDocRequestId) {
+        return
+      }
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          activeDocument: doc,
+          activeDocumentId: doc.id,
+          documentLoading: false,
+          documentError: null,
+        },
+      }
+      redraw()
+    } catch (err: unknown) {
+      if (controller.signal.aborted || reqId !== latestDocRequestId) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          documentLoading: false,
+          documentError: `Failed to load document: ${msg}`,
+        },
+        statusMessage: `Doc load failed: ${msg}`,
+      }
+      redraw()
+    }
+  }
+
+  const refreshDocsPages = async (
+    opts: { reportStatus?: boolean; reloadActiveDoc?: boolean } = {},
+  ) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    if (!state.docs.loaded) {
+      state = { ...state, docs: { ...state.docs, loading: true, error: null } }
+      redraw()
+    }
+    try {
+      const pages = await client.listPages(projectId, controller.signal)
+      if (controller.signal.aborted) {
+        return
+      }
+      const nodes = buildDocsTreeNodes(pages, state.docs.collapsedIds)
+      const nextIdx = Math.max(
+        0,
+        Math.min(Math.max(0, nodes.length - 1), state.docs.selectedPageIndex),
+      )
+      const fallbackDocId = nodes[nextIdx]?.page.id ?? null
+      const targetDocId = state.docs.activeDocumentId ?? fallbackDocId
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          pages,
+          loaded: true,
+          loading: false,
+          error: null,
+          selectedPageIndex: nextIdx,
+          activeDocumentId: targetDocId,
+        },
+        ...(opts.reportStatus
+          ? {
+              statusMessage: `Documents refreshed (${String(pages.length)} ${pages.length === 1 ? 'page' : 'pages'}).`,
+            }
+          : {}),
+      }
+      redraw()
+      if (targetDocId && (opts.reloadActiveDoc || state.docs.activeDocument?.id !== targetDocId)) {
+        await loadDocumentById(targetDocId, {
+          silent: state.docs.activeDocument?.id === targetDocId,
+        })
+      }
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          loading: false,
+          error: `Failed to load pages: ${msg}`,
+        },
+        statusMessage: `Docs refresh failed: ${msg}`,
+      }
+      redraw()
+    }
+  }
+
+  const searchDocsByQuery = async (query: string) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    try {
+      const results = await client.searchLinks(projectId, query, 'document', controller.signal)
+      if (controller.signal.aborted) {
+        return
+      }
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          searchResults: results,
+          searchLoading: false,
+          searchError: null,
+          selectedSearchIndex: 0,
+        },
+        statusMessage: `Found ${String(results.length)} ${results.length === 1 ? 'document' : 'documents'} matching "${query}".`,
+      }
+      redraw()
+      const first = results[0]
+      if (first) {
+        await loadDocumentById(first.id)
+      }
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          searchResults: [],
+          searchLoading: false,
+          searchError: `Search failed: ${msg}`,
+        },
+        statusMessage: `Docs search failed: ${msg}`,
+      }
+      redraw()
+    }
+  }
+
+  const refreshCalendarEvents = async (opts: { reportStatus?: boolean } = {}) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    if (!state.calendar.loaded) {
+      state = { ...state, calendar: { ...state.calendar, loading: true, error: null } }
+      redraw()
+    }
+    try {
+      const events = await client.listEvents(projectId, controller.signal)
+      if (controller.signal.aborted) {
+        return
+      }
+      state = {
+        ...state,
+        calendar: {
+          ...state.calendar,
+          events,
+          loaded: true,
+          loading: false,
+          error: null,
+        },
+        ...(opts.reportStatus
+          ? {
+              statusMessage: `Calendar refreshed (${String(events.length)} ${events.length === 1 ? 'event' : 'events'}).`,
+            }
+          : {}),
+      }
+      redraw()
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        calendar: {
+          ...state.calendar,
+          loading: false,
+          error: `Failed to load calendar events: ${msg}`,
+        },
+        statusMessage: `Calendar refresh failed: ${msg}`,
+      }
+      redraw()
+    }
   }
 
   const startRunnerWithConfig = (latestConfig: SupersonicUserConfig) => {
@@ -730,6 +946,39 @@ export async function runInteractiveTuiSession(
     if (next.action.type === 'refresh') {
       redraw()
       triggerRefresh()
+      return
+    }
+
+    if (next.action.type === 'switch_view') {
+      redraw()
+      if (next.action.view === 'docs' && !state.docs.loaded && !state.docs.loading) {
+        void refreshDocsPages()
+      } else if (next.action.view === 'calendar') {
+        if (!state.calendar.loaded && !state.calendar.loading) {
+          void refreshCalendarEvents()
+        }
+        if (!state.docs.loaded && !state.docs.loading) {
+          void refreshDocsPages()
+        }
+      }
+      return
+    }
+
+    if (next.action.type === 'load_document') {
+      redraw()
+      void loadDocumentById(next.action.documentId)
+      return
+    }
+
+    if (next.action.type === 'search_docs') {
+      redraw()
+      void searchDocsByQuery(next.action.query)
+      return
+    }
+
+    if (next.action.type === 'open_url') {
+      openTaskUrl(next.action.url, next.action.label)
+      redraw()
       return
     }
 
@@ -985,11 +1234,26 @@ export async function runInteractiveTuiSession(
       triggerRunnerToggle(true)
     }
 
+    if (state.activeView === 'docs' && !state.docs.loaded) {
+      void refreshDocsPages()
+    } else if (state.activeView === 'calendar' && !state.calendar.loaded) {
+      void refreshCalendarEvents()
+      if (!state.docs.loaded) {
+        void refreshDocsPages()
+      }
+    }
+
     eventsTask = subscribeSep3415Events({
       ...options.eventStreamOptions,
       endpoint,
       token,
-      events: ['board.updated', 'task.claimable', 'task.human_gated'],
+      events: [
+        'board.updated',
+        'task.claimable',
+        'task.human_gated',
+        'document.updated',
+        'calendar.event_changed',
+      ],
       arguments: { project_id: projectId, board_id: boardId },
       signal: controller.signal,
       onOpen: ({ mode }) => {
@@ -1016,8 +1280,27 @@ export async function runInteractiveTuiSession(
       },
       onResync: () => {
         scheduleBoardRefresh()
+        if (state.docs.loaded) {
+          void refreshDocsPages({ reloadActiveDoc: true })
+        }
+        if (state.calendar.loaded) {
+          void refreshCalendarEvents()
+        }
       },
-      onEvent: () => {
+      onEvent: (ev) => {
+        if (ev.event === 'document.updated') {
+          if (state.docs.loaded || state.activeView === 'docs') {
+            void refreshDocsPages({ reloadActiveDoc: true })
+          }
+          return
+        }
+        if (ev.event === 'calendar.event_changed') {
+          if (state.calendar.loaded || state.activeView === 'calendar') {
+            void refreshCalendarEvents()
+          }
+          scheduleBoardRefresh()
+          return
+        }
         scheduleBoardRefresh()
       },
       onFallbackTick: () => {

@@ -1537,4 +1537,236 @@ describe('runInteractiveTuiSession', () => {
     input.write('q')
     await sessionPromise
   })
+
+  it('switches to 2 Docs & 3 Calendar, searches docs, opens web URLs, and auto-refreshes on document.updated and calendar.event_changed', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const encoder = new TextEncoder()
+    const streamCtrl: { current: ReadableStreamDefaultController<Uint8Array> | null } = {
+      current: null,
+    }
+    let docRevision = 1
+    let eventCount = 1
+    const openedUrls: string[] = []
+    let subscribedEvents: unknown = null
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          subscribedEvents = body.params?.['events']
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamCtrl.current = controller
+              controller.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-ws-0"}\n\n'))
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    controller.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+
+        if (body.method === 'tools/call') {
+          const name = body.params?.['name']
+          if (name === 'list_pages') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  items: [{ id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 }],
+                  next: null,
+                },
+              },
+            })
+          }
+          if (name === 'read_document') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  id: 'doc-1',
+                  title: 'Architecture',
+                  revision: docRevision,
+                  markdown: `# Architecture rev ${String(docRevision)}\n\nLive prose.`,
+                },
+              },
+            })
+          }
+          if (name === 'search_links') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  items: [
+                    {
+                      kind: 'document',
+                      id: 'doc-1',
+                      title: 'Architecture',
+                      path: '/documents/doc-1',
+                    },
+                  ],
+                  next: null,
+                },
+              },
+            })
+          }
+          if (name === 'list_events') {
+            const items = [
+              {
+                id: 'ev-1',
+                title: 'Release Sync',
+                starts_at: '2099-12-22T15:00:00Z',
+                ends_at: '2099-12-22T16:00:00Z',
+                document_id: 'doc-1',
+                task_ids: ['t-1'],
+              },
+              ...(eventCount > 1
+                ? [
+                    {
+                      id: 'ev-2',
+                      title: 'Post-Launch Retro',
+                      starts_at: '2099-12-23T15:00:00Z',
+                      ends_at: '2099-12-23T16:00:00Z',
+                      document_id: null,
+                      task_ids: [],
+                    },
+                  ]
+                : []),
+            ]
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { structuredContent: { items, next: null } },
+            })
+          }
+          if (name === 'list_tasks') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  board: sampleSnapshot.board,
+                  items: sampleSnapshot.tasks,
+                  next: null,
+                  total: sampleSnapshot.tasks.length,
+                },
+              },
+            })
+          }
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(130, 32)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: (url) => {
+        openedUrls.push(url)
+      },
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 25))
+    expect(subscribedEvents).toEqual([
+      'board.updated',
+      'task.claimable',
+      'task.human_gated',
+      'document.updated',
+      'calendar.event_changed',
+    ])
+
+    // Switch to 2 Docs -> loads pages & doc-1
+    input.write('2')
+    await new Promise((r) => setTimeout(r, 35))
+    expect(stripAnsi(output.allText())).toContain('Architecture rev 1')
+
+    // Emit document.updated -> auto-refreshes open doc to rev 2
+    docRevision = 2
+    streamCtrl.current?.enqueue(
+      encoder.encode(
+        `event: message\nid: cur-doc-2\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/events/event',
+          params: {
+            event: 'document.updated',
+            eventId: 'ev-doc-2',
+            occurredAt: '2026-12-21T10:00:00Z',
+            payload: { document_id: 'doc-1' },
+          },
+        })}\n\n`,
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 35))
+    expect(stripAnsi(output.allText())).toContain('Architecture rev 2')
+
+    // Open doc in web via 'o'
+    input.write('o')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(openedUrls).toContain(`${TEST_SERVER}/projects/p-1/documents/doc-1`)
+
+    // Switch to 3 Calendar -> loads events
+    input.write('3')
+    await new Promise((r) => setTimeout(r, 35))
+    expect(stripAnsi(output.allText())).toContain('Release Sync')
+
+    // Emit calendar.event_changed -> auto-refreshes events
+    eventCount = 2
+    streamCtrl.current?.enqueue(
+      encoder.encode(
+        `event: message\nid: cur-cal-2\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/events/event',
+          params: {
+            event: 'calendar.event_changed',
+            eventId: 'ev-cal-2',
+            occurredAt: '2026-12-21T10:01:00Z',
+            payload: { event_id: 'ev-2' },
+          },
+        })}\n\n`,
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 35))
+    expect(stripAnsi(output.allText())).toContain('Post-Launch Retro')
+
+    input.write('q')
+    await sessionPromise
+  })
 })

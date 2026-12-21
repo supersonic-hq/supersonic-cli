@@ -341,7 +341,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       snapshot: large,
     })
 
-    // Stage tabs include All + all stages + Workers
+    // Stage tabs include All + all stages (Workers is now top-level 4 Workers)
     const tabs = getCockpitTabs(large)
     expect(tabs.map((t) => t.label)).toEqual([
       'All',
@@ -351,7 +351,6 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       'In review',
       'Human review',
       'Done',
-      'Workers',
     ])
 
     // l moves RIGHT from All (0) -> Backlog (1) -> Ready (2)
@@ -368,24 +367,37 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     state = handleCockpitKey(state, '\u001b[C').state
     expect(state.selectedColumnIndex).toBe(2)
 
-    // 'a' toggles All (0) <-> last stage (Ready = 2); 'w' toggles Workers (last tab)
-    const workersIdx = tabs.length - 1
+    // 'a' toggles All (0) <-> last stage (Ready = 2); 'w' toggles top-level Workers view
     state = handleCockpitKey(state, 'a').state
     expect(state.selectedColumnIndex).toBe(0)
     expect(getVisibleTasks(state)).toHaveLength(25)
 
     state = handleCockpitKey(state, 'w').state
-    expect(state.selectedColumnIndex).toBe(workersIdx)
+    expect(state.activeView).toBe('workers')
     expect(isWorkersTabActive(state)).toBe(true)
 
-    // Tab wraps from Workers -> All (0); Shift+Tab wraps backward to Workers
+    // '1'..'4' switch top-level views directly
+    state = handleCockpitKey(state, '2').state
+    expect(state.activeView).toBe('docs')
+    state = handleCockpitKey(state, '3').state
+    expect(state.activeView).toBe('calendar')
+    state = handleCockpitKey(state, '4').state
+    expect(state.activeView).toBe('workers')
+
+    // 'w' toggles back to Board
+    state = handleCockpitKey(state, 'w').state
+    expect(state.activeView).toBe('board')
+
+    // Tab wraps across Board stages (0 -> 1 -> ... -> last -> 0); Shift+Tab wraps backward
+    const lastStageIdx = tabs.length - 1
+    state = handleCockpitKey(state, '\u001b[Z').state
+    expect(state.selectedColumnIndex).toBe(lastStageIdx)
     state = handleCockpitKey(state, '\t').state
     expect(state.selectedColumnIndex).toBe(0)
-    state = handleCockpitKey(state, '\u001b[Z').state
-    expect(state.selectedColumnIndex).toBe(workersIdx)
 
-    // 'w' toggles back to last stage (Ready = 2, 18 tasks)
-    state = handleCockpitKey(state, 'w').state
+    // Switch back to Ready (2, 18 tasks)
+    state = handleCockpitKey(state, 'l').state
+    state = handleCockpitKey(state, 'l').state
     expect(state.selectedColumnIndex).toBe(2)
     expect(getVisibleTasks(state)).toHaveLength(18)
 
@@ -1012,7 +1024,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         interactive: true,
       })
       const lines = assertFitsViewport(rendered, width, 16)
-      const tabLine = stripAnsi(lines[2] ?? '')
+      const tabLine = stripAnsi(lines[3] ?? '')
       expect(visibleLength(tabLine)).toBeLessThanOrEqual(width)
       expect(tabLine).toContain('‹ ')
       expect(tabLine).toContain(' ›')
@@ -1466,7 +1478,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(scrolledRender, 140, 24)
     const scrolledPlain = stripAnsi(scrolledRender)
     expect(scrolledPlain).toContain('▲')
-    expect(scrolledPlain).toContain('Requirement 15')
+    expect(scrolledPlain).toContain('Requirement 14')
 
     // Scroll up via K, Ctrl+U, PageUp
     state = handleCockpitKey(state, 'K', { pageSize: 10 }).state
@@ -1491,7 +1503,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     // NO_COLOR renders clean Markdown with zero ANSI escapes
     const noColor = renderCockpit(
-      { ...state, selectedColumnIndex: 0, selectedTaskIndex: 0, detailScrollOffset: 0 },
+      { ...state, selectedColumnIndex: 0, selectedTaskIndex: 0, detailScrollOffset: 1 },
       { width: 90, height: 28, color: 'none', hyperlink: false, interactive: true },
     )
     assertFitsViewport(noColor, 90, 28)

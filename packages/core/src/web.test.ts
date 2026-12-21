@@ -3,8 +3,10 @@ import {
   activityWebUrl,
   boardWebUrl,
   buildWebAppUrl,
+  calendarEventWebUrl,
   calendarWebUrl,
   defaultWebOpenerCommandRunner,
+  documentWebUrl,
   documentsWebUrl,
   isOrcaTerminal,
   isRexTerminal,
@@ -38,7 +40,13 @@ describe('web URL builders and security invariants', () => {
       `${SERVER}/projects/${PROJECT_ID}/tasks/${TASK_ID}`,
     )
     expect(documentsWebUrl(SERVER, PROJECT_ID)).toBe(`${SERVER}/projects/${PROJECT_ID}/documents`)
+    expect(documentWebUrl(SERVER, PROJECT_ID, 'doc-1')).toBe(
+      `${SERVER}/projects/${PROJECT_ID}/documents/doc-1`,
+    )
     expect(calendarWebUrl(SERVER, PROJECT_ID)).toBe(`${SERVER}/projects/${PROJECT_ID}/calendar`)
+    expect(calendarEventWebUrl(SERVER, PROJECT_ID, 'ev-1')).toBe(
+      `${SERVER}/projects/${PROJECT_ID}/calendar/ev-1`,
+    )
     expect(activityWebUrl(SERVER, PROJECT_ID)).toBe(`${SERVER}/projects/${PROJECT_ID}/activity`)
   })
 

@@ -345,6 +345,9 @@ export function normalizePiTuiKey(data: string): string | null {
   if (matchesKey(data, Key.enter)) {
     return '\r'
   }
+  if (matchesKey(data, Key.backspace)) {
+    return '\u007f'
+  }
   if (matchesKey(data, Key.shift('tab'))) {
     return '\u001b[Z'
   }

@@ -33,7 +33,13 @@ import {
 } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { TuiBoardSnapshotJsonSchema, runCli } from './cli'
+import { z } from 'zod'
+import {
+  TuiBoardSnapshotJsonSchema,
+  TuiCalendarSnapshotJsonSchema,
+  TuiDocsSnapshotJsonSchema,
+  runCli,
+} from './cli'
 
 const TEST_SERVER = 'https://cli.supersonic.test'
 const TEST_MCP = `${TEST_SERVER}/mcp`
@@ -2382,5 +2388,168 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
     expect(loadUpdateState(bgConfigDir).latest_version).toBe('0.15.0')
+  })
+
+  it('supports supersonic tui --view <docs|calendar|workers>, --doc <id>, and --once --json for docs and calendar', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_views_tok_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = body.params?.['name']
+        const parsedArgs = z.record(z.string(), z.unknown()).safeParse(body.params?.['arguments'])
+        const args = parsedArgs.success ? parsedArgs.data : {}
+        if (name === 'list_tasks') {
+          return {
+            structuredContent: {
+              board: {
+                id: boardId,
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-215',
+                  key: 'ENG-215',
+                  title: 'Docs & Calendar TUI',
+                  status: 'In progress',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  due_date: '2099-12-22',
+                },
+              ],
+              next: null,
+              total: 1,
+            },
+          }
+        }
+        if (name === 'list_pages') {
+          return {
+            structuredContent: {
+              items: [
+                { id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 },
+                { id: 'doc-2', title: 'ADR-001', parent_id: 'doc-1', position: 0 },
+              ],
+              next: null,
+            },
+          }
+        }
+        if (name === 'read_document') {
+          return {
+            structuredContent: {
+              id: String(args['document_id']),
+              title: 'ADR-001',
+              revision: 3,
+              markdown: '# ADR-001\n\nUse `@earendil-works/pi-tui`.',
+            },
+          }
+        }
+        if (name === 'list_events') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: 'ev-1',
+                  title: 'Release Sync',
+                  starts_at: '2099-12-22T15:00:00Z',
+                  ends_at: '2099-12-22T16:00:00Z',
+                  document_id: 'doc-1',
+                  task_ids: ['t-215'],
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    // 1. --view docs --doc doc-2 --once --json
+    const docsJsonRes = await runCli(
+      ['tui', '--view', 'docs', '--doc', 'doc-2', '--once', '--json'],
+      { configDir, cwd: workspaceDir, env: {} },
+    )
+    expect(docsJsonRes.exitCode).toBe(0)
+    const docsJson = TuiDocsSnapshotJsonSchema.parse(JSON.parse(docsJsonRes.stdout))
+    expect(docsJson.pages).toHaveLength(2)
+    expect(docsJson.pages[0]?.url).toBe(`${TEST_SERVER}/projects/${projectId}/documents/doc-1`)
+    expect(docsJson.document?.id).toBe('doc-2')
+    expect(docsJson.document?.revision).toBe(3)
+    expect(docsJson.document?.url).toBe(`${TEST_SERVER}/projects/${projectId}/documents/doc-2`)
+
+    // 2. --view docs --once (text snapshot)
+    const docsTextRes = await runCli(['tui', '--view', 'docs', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(docsTextRes.exitCode).toBe(0)
+    expect(docsTextRes.stdout).toContain('Architecture')
+    expect(docsTextRes.stdout).toContain('ADR-001')
+
+    // 3. --view calendar --once --json
+    const calJsonRes = await runCli(['tui', '--view', 'calendar', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(calJsonRes.exitCode).toBe(0)
+    const calJson = TuiCalendarSnapshotJsonSchema.parse(JSON.parse(calJsonRes.stdout))
+    expect(calJson.events).toHaveLength(1)
+    expect(calJson.events[0]?.url).toBe(`${TEST_SERVER}/projects/${projectId}/calendar/ev-1`)
+    expect(calJson.events[0]?.document_url).toBe(
+      `${TEST_SERVER}/projects/${projectId}/documents/doc-1`,
+    )
+    expect(calJson.deadlines).toHaveLength(1)
+    expect(calJson.deadlines[0]?.key).toBe('ENG-215')
+    expect(calJson.deadlines[0]?.due_date).toBe('2099-12-22')
+    expect(calJson.deadlines[0]?.url).toBe(`${TEST_SERVER}/projects/${projectId}/tasks/t-215`)
+
+    // 4. --view calendar --once (text snapshot)
+    const calTextRes = await runCli(['tui', '--view', 'calendar', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(calTextRes.exitCode).toBe(0)
+    expect(calTextRes.stdout).toContain('Release Sync')
+    expect(calTextRes.stdout).toContain('ENG-215')
+
+    // 5. --view invalid returns exitCode 1
+    const invalidRes = await runCli(['tui', '--view', 'bogus', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(invalidRes.exitCode).toBe(1)
+    expect(invalidRes.stderr).toContain('Invalid --view')
   })
 })
