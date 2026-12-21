@@ -1258,7 +1258,7 @@ do
     "passes repo_root as cwd for Docs"
   )
   assert_eq(
-    rec_local.block_labels[docs_res.block_id],
+    rec_local.splits[1].args.layout.block.label,
     "Supersonic Docs",
     "sets Supersonic Docs block label"
   )
@@ -1286,7 +1286,7 @@ do
     "runs supersonic tui --view calendar"
   )
   assert_eq(
-    rec_local.block_labels[cal_res.block_id],
+    rec_local.splits[2].args.layout.block.label,
     "Supersonic Calendar",
     "sets Supersonic Calendar block label"
   )
