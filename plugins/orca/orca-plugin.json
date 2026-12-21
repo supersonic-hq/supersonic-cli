@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "supersonic",
   "name": "Supersonic",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Supersonic task cockpit, Orca workspace launcher, and opt-in queue runner",
   "repository": "https://github.com/supersonic-hq/supersonic-plugins",
   "homepage": "https://gosupersonic.sh/docs/orca",
