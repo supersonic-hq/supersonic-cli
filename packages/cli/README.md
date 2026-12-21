@@ -39,6 +39,7 @@ supersonic setup herdr --dry-run
 ## Commands
 
 - `supersonic login` — Authenticate with Supersonic (OAuth browser loopback, RFC 8628 device flow, or `--api-key-stdin`).
+- `supersonic open [task-key-or-id]` (alias: `supersonic web`) — Open the Supersonic web app for the current workspace's board, project, task, documents (`--documents`), calendar (`--calendar`), activity (`--activity`), or projects directory (`--projects`). Supports `--external` and `--print-url`, and honors `web_opener` in `config.json`, Orca's embedded browser (`orca open-url`), Rex client open (`rex open`), SSH OSC 8 hyperlinks, and local system browsers.
 - `supersonic setup <herdr|orca|rex>` — Install bundled, pre-built plugin assets (`--dry-run`, `--force`).
 - `supersonic tui` — Open the live Supersonic task cockpit (`--once`, `--open-human-gates`).
 - `supersonic runner` — Run the opt-in autonomous queue runner (launches an interactive setup wizard on first run, `--configure`, `--init`, `--once`).

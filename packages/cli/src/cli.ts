@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -6,12 +7,15 @@ import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
   McpClient,
+  PROJECT_CONFIG_FILENAME,
   SUPERSONIC_VERSION,
+  buildWebAppUrl,
   createInitialCockpitState,
   detectAllMcpClients,
   detectColorDepth,
   detectTerminalEnvironment,
   emitOsc7501,
+  findProjectConfigPath,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
   getHumanGatedTasks,
@@ -22,6 +26,8 @@ import {
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
   mcpEndpointForServer,
+  openWebUrl,
+  parseSupersonicProjectConfig,
   redactCredential,
   renderCockpit,
   resolveConfigDir,
@@ -34,6 +40,8 @@ import {
   type BoardSnapshot,
   type StoredCredential,
   type SupersonicProjectConfig,
+  type WebAppView,
+  type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
 import {
@@ -113,6 +121,7 @@ export interface CliRuntimeContext {
   stdin?: Readable
   stdout?: Writable
   openBrowser?: (url: string) => void | Promise<void>
+  runOpenerCommand?: WebOpenerCommandRunner
   pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>
   spawner?: AgentSpawner
   worktreeProvider?: WorktreeProvider
@@ -129,6 +138,7 @@ Usage:
 
 Commands:
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
+  open     Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
   setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
   tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
@@ -138,6 +148,32 @@ Commands:
 Options:
   -h, --help     Show help
   -v, --version  Show version
+`
+
+const OPEN_HELP_TEXT = `Usage:
+  supersonic open [task-key-or-id] [options]
+  supersonic web [task-key-or-id] [options]
+
+Description:
+  Open the Supersonic web app for the current workspace's pinned board, project,
+  task, documents, calendar, or activity view. Prefers a configured web_opener or
+  Orca's embedded browser, then falls back to Rex client open, SSH OSC 8 hyperlink,
+  or the local system browser.
+
+Arguments:
+  task-key-or-id  Optional task key (e.g. ENG-205) or task UUID to open directly
+
+Options:
+  --documents     Open the project's documents library
+  --calendar      Open the project's calendar view
+  --activity      Open the project's activity feed
+  --projects      Open the projects directory (/projects)
+  --project ID    Override project ID
+  --board ID      Override board ID
+  --server URL    Override Supersonic server URL
+  --external      Bypass web_opener and embedded browser; use client/system browser
+  --print-url     Print the resolved URL without opening a browser (plain text when non-TTY)
+  -h, --help      Show help for open
 `
 
 const RUNNER_HELP_TEXT = `Usage:
@@ -216,7 +252,7 @@ export async function runCli(
   const env = ctx.env ?? process.env
   const platform = ctx.platform ?? process.platform
   const configDir = ctx.configDir ?? resolveConfigDir(env)
-  const openBrowser = ctx.openBrowser ?? defaultOpenBrowser
+  const loginOpenBrowser = ctx.openBrowser ?? defaultOpenBrowser
 
   try {
     if (command === 'login') {
@@ -224,10 +260,20 @@ export async function runCli(
         configDir,
         env,
         platform,
-        openBrowser,
+        openBrowser: loginOpenBrowser,
         ...(ctx.stdin ? { stdin: ctx.stdin } : {}),
         ...(ctx.stdout ? { stdout: ctx.stdout } : {}),
         ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'open' || command === 'web') {
+      return await runOpenCommand(rest, {
+        ...ctx,
+        cwd,
+        configDir,
+        env,
+        platform,
       })
     }
 
@@ -256,7 +302,6 @@ export async function runCli(
         configDir,
         env,
         platform,
-        openBrowser,
       })
     }
 
@@ -420,6 +465,300 @@ async function runLoginCommand(
   return {
     exitCode: 0,
     stdout: `${prefix}Signed in to ${cred.server_url} via OAuth browser flow (${cred.token_preview}).\n`,
+    stderr: '',
+  }
+}
+
+const UUID_SCHEMA = z.uuid()
+
+interface ParsedOpenArgs {
+  positionalTask?: string
+  view: WebAppView
+  projectId?: string
+  boardId?: string
+  serverUrl?: string
+  external: boolean
+  printUrl: boolean
+  help: boolean
+}
+
+function parseOpenCommandArgs(args: readonly string[]): ParsedOpenArgs {
+  let help = false
+  let external = false
+  let printUrl = false
+  let projectId: string | undefined
+  let boardId: string | undefined
+  let serverUrl: string | undefined
+  const viewFlags: Array<'documents' | 'calendar' | 'activity' | 'projects'> = []
+  const positional: string[] = []
+
+  const readValue = (
+    flag: string,
+    idx: number,
+    arg: string,
+  ): { value: string; advance: number } => {
+    if (arg.startsWith(`${flag}=`)) {
+      const value = arg.slice(flag.length + 1).trim()
+      if (!value) {
+        throw new Error(`Option ${flag} requires a value.`)
+      }
+      return { value, advance: 0 }
+    }
+    const next = args[idx + 1]
+    if (!next || next.startsWith('-')) {
+      throw new Error(`Option ${flag} requires a value.`)
+    }
+    return { value: next.trim(), advance: 1 }
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '-h' || arg === '--help') {
+      help = true
+      continue
+    }
+    if (arg === '--documents') {
+      viewFlags.push('documents')
+      continue
+    }
+    if (arg === '--calendar') {
+      viewFlags.push('calendar')
+      continue
+    }
+    if (arg === '--activity') {
+      viewFlags.push('activity')
+      continue
+    }
+    if (arg === '--projects') {
+      viewFlags.push('projects')
+      continue
+    }
+    if (arg === '--external') {
+      external = true
+      continue
+    }
+    if (arg === '--print-url') {
+      printUrl = true
+      continue
+    }
+    if (arg === '--project' || arg.startsWith('--project=')) {
+      const parsed = readValue('--project', i, arg)
+      projectId = parsed.value
+      i += parsed.advance
+      continue
+    }
+    if (arg === '--board' || arg.startsWith('--board=')) {
+      const parsed = readValue('--board', i, arg)
+      boardId = parsed.value
+      i += parsed.advance
+      continue
+    }
+    if (arg === '--server' || arg.startsWith('--server=')) {
+      const parsed = readValue('--server', i, arg)
+      serverUrl = parsed.value
+      i += parsed.advance
+      continue
+    }
+    if (arg.startsWith('-')) {
+      throw new Error(`Unknown option for open: ${arg}`)
+    }
+    positional.push(arg)
+  }
+
+  if (positional.length > 1) {
+    throw new Error(`Unexpected extra argument "${positional[1]!}" for open.`)
+  }
+
+  const uniqueViews = [...new Set(viewFlags)]
+  if (uniqueViews.length > 1) {
+    throw new Error(
+      `Conflicting view flags: ${uniqueViews.map((v) => `--${v}`).join(', ')}. Choose only one.`,
+    )
+  }
+
+  const positionalTask = positional[0]?.trim() || undefined
+  if (positionalTask && uniqueViews.length > 0) {
+    throw new Error(`Cannot combine task argument "${positionalTask}" with --${uniqueViews[0]!}.`)
+  }
+
+  const view: WebAppView = uniqueViews[0] ?? (positionalTask ? 'task' : 'default')
+
+  return {
+    ...(positionalTask ? { positionalTask } : {}),
+    view,
+    ...(projectId ? { projectId } : {}),
+    ...(boardId ? { boardId } : {}),
+    ...(serverUrl ? { serverUrl } : {}),
+    external,
+    printUrl,
+    help,
+  }
+}
+
+async function resolveTaskIdByKey(params: {
+  taskKey: string
+  projectId: string
+  boardId?: string
+  client: McpClient
+  signal?: AbortSignal
+}): Promise<{ id: string; key: string }> {
+  const normalizedTarget = params.taskKey.trim().toUpperCase()
+  const checkedBoardIds = new Set<string>()
+
+  const searchBoard = async (
+    candidateBoardId: string,
+  ): Promise<{ id: string; key: string } | null> => {
+    if (checkedBoardIds.has(candidateBoardId)) {
+      return null
+    }
+    checkedBoardIds.add(candidateBoardId)
+    const snapshot = await params.client.openBoard(
+      params.projectId,
+      candidateBoardId,
+      params.signal,
+    )
+    const matched = snapshot.tasks.find((task) => task.key.toUpperCase() === normalizedTarget)
+    return matched ? { id: matched.id, key: matched.key } : null
+  }
+
+  if (params.boardId) {
+    const found = await searchBoard(params.boardId)
+    if (found) {
+      return found
+    }
+  }
+
+  const boards = await params.client.listBoards(params.projectId, params.signal)
+  const keyPrefix = normalizedTarget.includes('-')
+    ? normalizedTarget.slice(0, normalizedTarget.lastIndexOf('-'))
+    : ''
+  const orderedBoards = [
+    ...boards.filter((board) => keyPrefix && board.key.toUpperCase() === keyPrefix),
+    ...boards.filter((board) => !keyPrefix || board.key.toUpperCase() !== keyPrefix),
+  ]
+
+  for (const board of orderedBoards) {
+    const found = await searchBoard(board.id)
+    if (found) {
+      return found
+    }
+  }
+
+  throw new Error(`Task "${params.taskKey}" not found in project ${params.projectId}.`)
+}
+
+async function runOpenCommand(
+  args: readonly string[],
+  ctx: CliRuntimeContext & {
+    cwd: string
+    configDir: string
+    env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
+  },
+): Promise<CliResult> {
+  const parsed = parseOpenCommandArgs(args)
+  if (parsed.help) {
+    return { exitCode: 0, stdout: OPEN_HELP_TEXT, stderr: '' }
+  }
+
+  const userConfig = loadUserConfig(ctx.configDir)
+  const cred = loadCredential(ctx.configDir)
+  const configPath = findProjectConfigPath(ctx.cwd)
+  const fileConfig = configPath
+    ? parseSupersonicProjectConfig(readFileSync(configPath, 'utf8'))
+    : undefined
+
+  const serverUrl =
+    parsed.serverUrl ??
+    fileConfig?.server_url ??
+    cred?.server_url ??
+    userConfig.server_url ??
+    DEFAULT_SERVER_URL
+
+  const projectId = parsed.projectId ?? fileConfig?.project_id
+  const boardId = parsed.boardId ?? (parsed.projectId ? undefined : fileConfig?.board_id)
+
+  if (parsed.projectId && !UUID_SCHEMA.safeParse(parsed.projectId).success) {
+    throw new Error(`Invalid --project value "${parsed.projectId}": expected a UUID.`)
+  }
+  if (parsed.boardId && !UUID_SCHEMA.safeParse(parsed.boardId).success) {
+    throw new Error(`Invalid --board value "${parsed.boardId}": expected a UUID.`)
+  }
+  if (parsed.boardId && !projectId && parsed.view !== 'projects') {
+    throw new Error(
+      `--board requires a resolved project. Pass --project <id> or run inside a workspace with ${PROJECT_CONFIG_FILENAME}.`,
+    )
+  }
+
+  let resolvedTaskId: string | undefined
+  let linkLabel: string | undefined
+
+  if (parsed.positionalTask) {
+    if (!projectId) {
+      throw new Error(
+        `No ${PROJECT_CONFIG_FILENAME} found from ${ctx.cwd}. Pass --project <id> or run inside a Supersonic workspace to open task "${parsed.positionalTask}".`,
+      )
+    }
+    if (UUID_SCHEMA.safeParse(parsed.positionalTask).success) {
+      resolvedTaskId = parsed.positionalTask
+    } else {
+      if (!cred) {
+        throw new Error(
+          `Not signed in. Run "supersonic login" to resolve task key "${parsed.positionalTask}", or pass the task UUID directly.`,
+        )
+      }
+      const client = new McpClient({
+        endpoint: mcpEndpointForServer(serverUrl),
+        token: cred.access_token,
+      })
+      const matched = await resolveTaskIdByKey({
+        taskKey: parsed.positionalTask,
+        projectId,
+        ...(boardId ? { boardId } : {}),
+        client,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+      resolvedTaskId = matched.id
+      linkLabel = matched.key
+    }
+  } else if (
+    parsed.view === 'documents' ||
+    parsed.view === 'calendar' ||
+    parsed.view === 'activity'
+  ) {
+    if (!projectId) {
+      throw new Error(
+        `No ${PROJECT_CONFIG_FILENAME} found from ${ctx.cwd}. Pass --project <id> or run inside a Supersonic workspace to open --${parsed.view}.`,
+      )
+    }
+  }
+
+  const targetUrl = buildWebAppUrl({
+    serverUrl,
+    view: parsed.view,
+    ...(projectId ? { projectId } : {}),
+    ...(boardId ? { boardId } : {}),
+    ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+  })
+
+  const targetOut = ctx.stdout as TtyWritable | undefined
+  const isStdoutTty = Boolean(targetOut?.isTTY)
+
+  const openResult = await openWebUrl(targetUrl, {
+    env: ctx.env,
+    platform: ctx.platform,
+    isTty: isStdoutTty,
+    ...(linkLabel ? { label: linkLabel } : {}),
+    ...(userConfig.web_opener ? { webOpener: userConfig.web_opener } : {}),
+    external: parsed.external,
+    printUrlOnly: parsed.printUrl,
+    ...(ctx.runOpenerCommand ? { runCommand: ctx.runOpenerCommand } : {}),
+    ...(ctx.openBrowser ? { openSystemBrowser: ctx.openBrowser } : {}),
+  })
+
+  return {
+    exitCode: 0,
+    stdout: `${openResult.output}\n`,
     stderr: '',
   }
 }
@@ -630,7 +969,6 @@ async function runTuiCommand(
     configDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
-    openBrowser: (url: string) => void | Promise<void>
   },
 ): Promise<CliResult> {
   const cred = loadCredential(ctx.configDir)
@@ -686,20 +1024,38 @@ async function runTuiCommand(
       return { exitCode: 0, stdout: 'No human-gated tasks found.\n', stderr: '' }
     }
 
-    const lines: string[] = []
-    if (environment.canOpenLocalBrowser) {
-      for (const item of humanGated) {
-        await ctx.openBrowser(item.deepLink)
-        lines.push(`Opened ${item.task.key}: ${item.deepLink}`)
-      }
-    } else {
-      lines.push(`Human-Gated Tasks (${String(humanGated.length)}):`)
-      for (const item of humanGated) {
+    const isStdoutTty = Boolean((ctx.stdout as TtyWritable | undefined)?.isTTY)
+    const external = hasFlag(args, '--external')
+    const openedLines: string[] = []
+    const fallbackLines: string[] = []
+
+    for (const item of humanGated) {
+      const openResult = await openWebUrl(item.deepLink, {
+        env: ctx.env,
+        platform: ctx.platform,
+        environment,
+        isTty: isStdoutTty,
+        label: item.task.title,
+        ...(userConfig.web_opener ? { webOpener: userConfig.web_opener } : {}),
+        external,
+        ...(ctx.runOpenerCommand ? { runCommand: ctx.runOpenerCommand } : {}),
+        ...(ctx.openBrowser ? { openSystemBrowser: ctx.openBrowser } : {}),
+      })
+
+      if (openResult.opened) {
+        openedLines.push(`Opened ${item.task.key}: ${openResult.url}`)
+      } else {
         const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
-        lines.push(
-          `  ! ${item.task.key} [${assignee}] ${formatTerminalLinkLine(item.deepLink, item.task.title)}`,
+        fallbackLines.push(
+          `  ! ${item.task.key} [${assignee}] ${formatTerminalLinkLine(openResult.url, item.task.title)}`,
         )
       }
+    }
+
+    const lines: string[] = [...openedLines]
+    if (fallbackLines.length > 0) {
+      lines.push(`Human-Gated Tasks (${String(fallbackLines.length)}):`)
+      lines.push(...fallbackLines)
     }
     return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
   }
@@ -735,11 +1091,13 @@ async function runTuiCommand(
     ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
     ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
     env: ctx.env,
+    platform: ctx.platform,
     environment,
     emitOscStatus,
     input,
     output,
-    openBrowser: ctx.openBrowser,
+    ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
+    ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),

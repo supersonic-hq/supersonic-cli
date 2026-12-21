@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
+import { taskWebUrl } from './web'
 import type { BoardSnapshot, BoardTaskSummary, McpClient } from './mcp-client'
 import { defaultAgentSpawner, type AgentSpawner } from './runner'
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
@@ -433,8 +434,7 @@ export function taskDeepLinkUrl(
   _boardId: string,
   taskId: string,
 ): string {
-  const base = normalizeServerUrl(serverUrl || DEFAULT_SERVER_URL)
-  return `${base}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`
+  return taskWebUrl(serverUrl || DEFAULT_SERVER_URL, projectId, taskId)
 }
 
 export function isHumanGatedTask(task: BoardTaskSummary, snapshot: BoardSnapshot): boolean {

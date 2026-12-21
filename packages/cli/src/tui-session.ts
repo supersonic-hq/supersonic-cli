@@ -12,6 +12,7 @@ import {
   handleCockpitKey,
   launchTaskFromCockpit,
   loadUserConfig,
+  openWebUrl,
   parseCockpitKeys,
   renderCockpit,
   subscribeSep3415Events,
@@ -20,7 +21,9 @@ import {
   type AgentSpawner,
   type CockpitState,
   type McpClient,
+  type OpenWebUrlResult,
   type TerminalEnvironment,
+  type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
 
@@ -71,11 +74,13 @@ export interface InteractiveTuiSessionOptions {
   homeDir?: string
   worktreeBootstrap?: string
   env: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
   environment: TerminalEnvironment
   emitOscStatus: boolean
   input: TtyReadable
   output: TtyWritable
-  openBrowser: (url: string) => void | Promise<void>
+  openBrowser?: (url: string) => void | Promise<void>
+  runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   spawnProcess?: BackgroundSpawnFn
@@ -136,11 +141,13 @@ export async function runInteractiveTuiSession(
     homeDir,
     worktreeBootstrap,
     env,
+    platform = process.platform,
     environment,
     emitOscStatus,
     input,
     output,
     openBrowser,
+    runOpenerCommand,
     worktreeProvider,
     spawner,
     signal,
@@ -484,17 +491,55 @@ export async function runInteractiveTuiSession(
           }
 
           if (next.action.type === 'open_link') {
-            if (environment.canOpenLocalBrowser) {
-              void openBrowser(next.action.url)
-            } else {
-              const linkText = useHyperlink
-                ? formatTerminalLinkLine(next.action.url, next.action.task.key)
-                : `${next.action.task.key} (${next.action.url})`
-              state = {
-                ...state,
-                statusMessage: `Open in browser: ${linkText}`,
+            const { url, task } = next.action
+            const latestConfig = loadUserConfig(configDir)
+            const formatOpenedStatus = (res: OpenWebUrlResult): string => {
+              if (!res.opened) {
+                const linkText = useHyperlink
+                  ? formatTerminalLinkLine(res.url, task.key)
+                  : `${task.key} (${res.url})`
+                return `Open in browser: ${linkText}`
               }
+              if (res.method === 'orca') {
+                return `Opened ${task.key} in Orca browser: ${res.url}`
+              }
+              if (res.method === 'rex') {
+                return `Opened ${task.key} via Rex: ${res.url}`
+              }
+              if (res.method === 'web_opener' && res.command) {
+                return `Opened ${task.key} via ${res.command}: ${res.url}`
+              }
+              return `Opened ${task.key}: ${res.url}`
             }
+
+            void openWebUrl(url, {
+              env,
+              platform,
+              environment,
+              isTty: useHyperlink,
+              label: task.key,
+              ...(latestConfig.web_opener ? { webOpener: latestConfig.web_opener } : {}),
+              ...(runOpenerCommand ? { runCommand: runOpenerCommand } : {}),
+              ...(openBrowser ? { openSystemBrowser: openBrowser } : {}),
+            })
+              .then((res) => {
+                if (controller.signal.aborted) {
+                  return
+                }
+                state = {
+                  ...state,
+                  statusMessage: formatOpenedStatus(res),
+                }
+                redraw()
+              })
+              .catch((err: unknown) => {
+                if (controller.signal.aborted) {
+                  return
+                }
+                const msg = err instanceof Error ? err.message : String(err)
+                state = { ...state, statusMessage: `Open failed: ${msg}` }
+                redraw()
+              })
           } else if (next.action.type === 'launch') {
             if (emitOscStatus) {
               lastOscSequence = emitOsc7501(output, 'working', {

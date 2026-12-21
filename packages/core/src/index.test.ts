@@ -7,8 +7,11 @@ import {
   OFFICIAL_MCP_CLIENTS,
   SEP_3415_EVENT_TYPES,
   SUPERSONIC_VERSION,
+  WebOpenerConfigSchema,
+  buildWebAppUrl,
   detectColorDepth,
   loginWithApiKey,
+  openWebUrl,
   renderCockpit,
   runMcpStdioBridge,
   sendMcpRequest,
@@ -25,6 +28,9 @@ describe('@supersonic/core entrypoint', () => {
     expect(typeof runMcpStdioBridge).toBe('function')
     expect(typeof renderCockpit).toBe('function')
     expect(typeof detectColorDepth).toBe('function')
+    expect(typeof buildWebAppUrl).toBe('function')
+    expect(typeof openWebUrl).toBe('function')
+    expect(WebOpenerConfigSchema.parse('herdr-web-browser {url}')).toBe('herdr-web-browser {url}')
     expect(typeof McpClient).toBe('function')
     expect(typeof GitWorktreeManager).toBe('function')
     expect(typeof AutonomousQueueRunner).toBe('function')

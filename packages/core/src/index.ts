@@ -8,6 +8,8 @@ export {
   RunnerUserConfigSchema,
   SupersonicProjectConfigSchema,
   SupersonicUserConfigSchema,
+  WebOpenerConfigSchema,
+  WebOpenerObjectSchema,
   findProjectConfigPath,
   loadUserConfig,
   mcpEndpointForServer,
@@ -23,6 +25,8 @@ export {
   type RunnerUserConfig,
   type SupersonicProjectConfig,
   type SupersonicUserConfig,
+  type WebOpenerConfig,
+  type WebOpenerObjectConfig,
 } from './config'
 
 export {
@@ -191,6 +195,33 @@ export {
   type TerminalEnvOptions,
   type TerminalEnvironment,
 } from './terminal'
+
+export {
+  activityWebUrl,
+  boardWebUrl,
+  buildWebAppUrl,
+  calendarWebUrl,
+  defaultWebOpenerCommandRunner,
+  documentsWebUrl,
+  isOrcaTerminal,
+  isRexTerminal,
+  openWebUrl,
+  parseCommandTemplate,
+  projectWebUrl,
+  projectsWebUrl,
+  resolveWebOpenerCommand,
+  systemBrowserCommandForPlatform,
+  taskWebUrl,
+  validateSafeWebUrl,
+  type BuildWebAppUrlOptions,
+  type OpenWebUrlMethod,
+  type OpenWebUrlOptions,
+  type OpenWebUrlResult,
+  type ResolvedCommandSpec,
+  type WebAppView,
+  type WebOpenerCommandResult,
+  type WebOpenerCommandRunner,
+} from './web'
 
 export {
   HERDR_MOD_PLACES,
