@@ -29,6 +29,7 @@ import {
   updateCockpitSnapshot,
   visibleLength,
   wrapText,
+  type CockpitState,
   type ColorDepth,
 } from './tui'
 import type { TuiMouseEvent } from './tui-components'
@@ -1603,11 +1604,11 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const attachStandalone = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, 'a')
     expect(attachStandalone.action.type).toBe('none')
     expect(attachStandalone.state.statusMessage).toBe(
-      'Live output is shown inline (press Enter); press K to stop.',
+      'Live output is shown inline (press Enter); press X to stop.',
     )
 
-    // Confirmed stop (`K`): prompts y/N, cancels on n/Esc, emits stop_worker on y
-    const promptStop = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'K')
+    // Confirmed stop (`X`): prompts y/N, cancels on n/Esc, emits stop_worker on y
+    const promptStop = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'X')
     expect(promptStop.action.type).toBe('none')
     expect(promptStop.state.confirmStopWorker?.taskKey).toBe('ENG-119')
     expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119 (herdr:vps/t7)? [y/N]')
@@ -1625,6 +1626,232 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     const afterEsc = handleCockpitKey(withLog, '\u001b').state
     expect(afterEsc.activeWorkerLog).toBeNull()
+  })
+
+  it('unifies Workers output and Activity Log scrolling (J/K/^D/^U/[/]/PgUp/PgDn/G) and adapts narrow j/k/arrows', () => {
+    const baseWorkersState: CockpitState = {
+      ...createInitialCockpitState({
+        snapshot: sampleSnapshot,
+        projectId: 'p-1',
+        boardId: 'b-1',
+        serverUrl: 'https://gosupersonic.sh',
+        initialView: 'workers',
+        runnerConfigured: true,
+      }),
+      runnerEnabled: true,
+      workers: [
+        {
+          taskId: 't-245-1',
+          taskKey: 'ENG-245',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-245-1',
+          worktreePath: '/repo/.supersonic/worktrees/eng-245',
+          state: 'working' as const,
+          host: 'standalone' as const,
+          target: '/repo/.supersonic/runs/eng-245.log',
+          startedAt: Date.now() - 30_000,
+        },
+        {
+          taskId: 't-245-2',
+          taskKey: 'ENG-246',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-245-2',
+          worktreePath: '/repo/.supersonic/worktrees/eng-246',
+          state: 'working' as const,
+          host: 'herdr' as const,
+          target: 'vps/t8',
+          startedAt: Date.now() - 15_000,
+        },
+      ],
+      runnerActivity: Array.from({ length: 30 }, (_, i) => ({
+        timestamp: `10:00:${String(i).padStart(2, '0')}`,
+        level: 'info' as const,
+        message: `Activity entry ${String(i + 1)}`,
+      })),
+    }
+
+    // 1. runnerActivity scrolling (no activeWorkerLog open): K/J (1 line), ^U/^D (half-page), [/]/PgUp/PgDn, G
+    let act = baseWorkersState
+    expect(act.activityLogScroll).toBe(0)
+    act = handleCockpitKey(act, 'K', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(1)
+    act = handleCockpitKey(act, 'J', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(0)
+
+    act = handleCockpitKey(act, '\u0015', { pageSize: 10, width: 140 }).state // Ctrl+U (+5)
+    expect(act.activityLogScroll).toBe(5)
+    act = handleCockpitKey(act, '\u0004', { pageSize: 10, width: 140 }).state // Ctrl+D (-5)
+    expect(act.activityLogScroll).toBe(0)
+
+    act = handleCockpitKey(act, '[', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(5)
+    act = handleCockpitKey(act, '\u001b[5~', { pageSize: 10, width: 140 }).state // PgUp (+5)
+    expect(act.activityLogScroll).toBe(10)
+    act = handleCockpitKey(act, ']', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(5)
+    act = handleCockpitKey(act, '\u001b[6~', { pageSize: 10, width: 140 }).state // PgDn (-5)
+    expect(act.activityLogScroll).toBe(0)
+
+    act = handleCockpitKey(act, '\u0015', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(5)
+    act = handleCockpitKey(act, 'G', { pageSize: 10, width: 140 }).state
+    expect(act.activityLogScroll).toBe(0)
+
+    // 2. activeWorkerLog scrolling + followBottom toggling across J/K/^D/^U/[/]/PgUp/PgDn/G
+    const withWorkerLog: CockpitState = {
+      ...baseWorkersState,
+      selectedWorkerIndex: 0,
+      activeWorkerLog: {
+        taskId: 't-245-1',
+        taskKey: 'ENG-245',
+        host: 'standalone' as const,
+        target: '/repo/.supersonic/runs/eng-245.log',
+        logPath: '/repo/.supersonic/runs/eng-245.log',
+        lines: Array.from({ length: 40 }, (_, i) => `worker log line ${String(i + 1)}`),
+        scroll: 0,
+        followBottom: true,
+        live: true,
+      },
+    }
+
+    let logState = withWorkerLog
+    logState = handleCockpitKey(logState, 'K', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.scroll).toBe(1)
+    expect(logState.activeWorkerLog?.followBottom).toBe(false)
+    logState = handleCockpitKey(logState, 'J', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.scroll).toBe(0)
+    expect(logState.activeWorkerLog?.followBottom).toBe(true)
+
+    logState = handleCockpitKey(logState, '\u0015', { pageSize: 10, width: 140 }).state // Ctrl+U
+    expect(logState.activeWorkerLog?.scroll).toBe(5)
+    expect(logState.activeWorkerLog?.followBottom).toBe(false)
+    logState = handleCockpitKey(logState, '\u0004', { pageSize: 10, width: 140 }).state // Ctrl+D
+    expect(logState.activeWorkerLog?.scroll).toBe(0)
+    expect(logState.activeWorkerLog?.followBottom).toBe(true)
+
+    logState = handleCockpitKey(logState, '[', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.scroll).toBe(5)
+    logState = handleCockpitKey(logState, '\u001b[5~', { pageSize: 10, width: 140 }).state // PgUp
+    expect(logState.activeWorkerLog?.scroll).toBe(10)
+    logState = handleCockpitKey(logState, ']', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.scroll).toBe(5)
+    logState = handleCockpitKey(logState, '\u001b[6~', { pageSize: 10, width: 140 }).state // PgDn
+    expect(logState.activeWorkerLog?.scroll).toBe(0)
+    expect(logState.activeWorkerLog?.followBottom).toBe(true)
+
+    logState = handleCockpitKey(logState, '\u0015', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.followBottom).toBe(false)
+    logState = handleCockpitKey(logState, 'G', { pageSize: 10, width: 140 }).state
+    expect(logState.activeWorkerLog?.scroll).toBe(0)
+    expect(logState.activeWorkerLog?.followBottom).toBe(true)
+
+    // 3. Narrow viewports (< 80 cols): j/k/↑/↓ and g/G scroll activeWorkerLog without mutating selectedWorkerIndex
+    let narrow = withWorkerLog
+    narrow = handleCockpitKey(narrow, 'k', { pageSize: 10, width: 60 }).state
+    expect(narrow.activeWorkerLog?.scroll).toBe(1)
+    expect(narrow.activeWorkerLog?.followBottom).toBe(false)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    narrow = handleCockpitKey(narrow, '\u001b[A', { pageSize: 10, width: 79 }).state // ↑
+    expect(narrow.activeWorkerLog?.scroll).toBe(2)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    narrow = handleCockpitKey(narrow, 'j', { pageSize: 10, width: 60 }).state
+    expect(narrow.activeWorkerLog?.scroll).toBe(1)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    narrow = handleCockpitKey(narrow, '\u001b[B', { pageSize: 10, width: 60 }).state // ↓
+    expect(narrow.activeWorkerLog?.scroll).toBe(0)
+    expect(narrow.activeWorkerLog?.followBottom).toBe(true)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    narrow = handleCockpitKey(narrow, 'g', { pageSize: 10, width: 60 }).state
+    expect(narrow.activeWorkerLog?.scroll).toBe(39)
+    expect(narrow.activeWorkerLog?.followBottom).toBe(false)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    narrow = handleCockpitKey(narrow, 'G', { pageSize: 10, width: 60 }).state
+    expect(narrow.activeWorkerLog?.scroll).toBe(0)
+    expect(narrow.activeWorkerLog?.followBottom).toBe(true)
+    expect(narrow.selectedWorkerIndex).toBe(0)
+
+    // 4. Wide/medium viewports (>= 80 cols): j/k/↑/↓ select workers while J/K/^D/^U scroll activeWorkerLog
+    let wide = withWorkerLog
+    wide = handleCockpitKey(wide, 'j', { pageSize: 10, width: 80 }).state
+    expect(wide.selectedWorkerIndex).toBe(1)
+    expect(wide.activeWorkerLog?.scroll).toBe(0)
+    wide = handleCockpitKey(wide, 'k', { pageSize: 10, width: 140 }).state
+    expect(wide.selectedWorkerIndex).toBe(0)
+    expect(wide.activeWorkerLog?.scroll).toBe(0)
+    wide = handleCockpitKey(wide, 'K', { pageSize: 10, width: 80 }).state
+    expect(wide.selectedWorkerIndex).toBe(0)
+    expect(wide.activeWorkerLog?.scroll).toBe(1)
+
+    // 5. Key hints bar & Help overlay reflect unified scrolling controls across 60, 90, 140 cols & NO_COLOR
+    const narrowHints = stripAnsi(
+      renderCockpit(withWorkerLog, { width: 60, height: 20, color: 'none', interactive: true }),
+    )
+    assertFitsViewport(
+      renderCockpit(withWorkerLog, { width: 60, height: 20, color: 'none', interactive: true }),
+      60,
+      20,
+    )
+    expect(narrowHints).toContain('jk/^D/^U scroll')
+    expect(narrowHints).toContain('X stop')
+
+    const mediumHints = stripAnsi(
+      renderCockpit(withWorkerLog, {
+        width: 90,
+        height: 28,
+        color: 'truecolor',
+        interactive: true,
+      }),
+    )
+    assertFitsViewport(
+      renderCockpit(withWorkerLog, {
+        width: 90,
+        height: 28,
+        color: 'truecolor',
+        interactive: true,
+      }),
+      90,
+      28,
+    )
+    expect(mediumHints).toContain('J/K/^D/^U scroll')
+    expect(mediumHints).toContain('X stop')
+
+    const wideListHints = stripAnsi(
+      renderCockpit(baseWorkersState, {
+        width: 140,
+        height: 40,
+        color: 'truecolor',
+        interactive: true,
+      }),
+    )
+    assertFitsViewport(
+      renderCockpit(baseWorkersState, {
+        width: 140,
+        height: 40,
+        color: 'truecolor',
+        interactive: true,
+      }),
+      140,
+      40,
+    )
+    expect(wideListHints).toContain('J/K/^D/^U scroll')
+    expect(wideListHints).toContain('X stop')
+
+    const helpRendered = stripAnsi(
+      renderCockpit(
+        { ...baseWorkersState, showHelp: true },
+        { width: 90, height: 28, color: 'none', interactive: true },
+      ),
+    )
+    expect(helpRendered).toContain('Scroll detail / log pane')
+    expect(helpRendered).toContain('Move / scroll narrow log')
+    expect(helpRendered).toContain('⏎/f, a, X')
   })
 
   it('renders styled Markdown in scrollable task detail pane, supports J/K/^D/^U/PgUp/PgDn, and resets scroll on task or stage switch', () => {

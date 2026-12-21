@@ -1242,7 +1242,7 @@ export async function runInteractiveTuiSession(
       }
       state = {
         ...state,
-        statusMessage: 'Live output is shown inline (press Enter); press K to stop.',
+        statusMessage: 'Live output is shown inline (press Enter); press X to stop.',
       }
       redraw()
       return
@@ -1439,7 +1439,7 @@ export async function runInteractiveTuiSession(
       return
     }
     const pageSize = Math.max(1, terminal.rows - 8)
-    const next = handleCockpitKey(state, key, { pageSize })
+    const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns })
     state = next.state
     if (!state.activeWorkerLog && workerOutputTimer !== null) {
       stopWorkerOutputPolling()
