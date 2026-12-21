@@ -310,7 +310,7 @@ function handleRpc(body) {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: '2025-03-26',
+        protocolVersion: '2025-11-25',
         serverInfo: { name: 'supersonic-mock-mcp', version: '0.1.0' },
         capabilities: {
           tools: {},

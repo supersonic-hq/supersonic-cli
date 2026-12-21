@@ -242,7 +242,7 @@ verify_cli() {
   # Verify MCP stdio bridge end-to-end against local mock /mcp server
   local mcp_resp
   mcp_resp="$(printf '%s\n%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"docker-verify","version":"0.1.0"}}}' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"docker-verify","version":"0.1.0"}}}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}' \
     | supersonic mcp)"
   [[ "${mcp_resp}" == *"supersonic-mock-mcp"* && "${mcp_resp}" == *"${PROJECT_ID}"* ]] || fail "supersonic mcp bridge failed:\n${mcp_resp}"

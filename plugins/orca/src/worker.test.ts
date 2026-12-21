@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   DEFAULT_SERVER_URL,
+  buildAgentLaunchSpec,
   saveCredential,
   type BoardSnapshot,
   type WebOpenerCommandRunner,
@@ -31,7 +32,36 @@ import {
   type SidebarState,
   type SwitchTabEvent,
 } from './protocol'
-import activate, { OrcaSupersonicWorker, deactivate } from './worker'
+import { validateOrcaPluginManifest } from './manifest-validator'
+import activate, {
+  ORCA_TERMINAL_COMMAND_MAX_LENGTH,
+  OrcaSupersonicWorker,
+  buildOrcaBridgeTerminalCommand,
+  deactivate,
+} from './worker'
+
+const ORCA_CAPABILITY_TO_HOST_METHODS: Readonly<Record<string, readonly string[]>> = {
+  'workspace:read': ['workspace.readContext', 'workspace.list', 'project.list'],
+  'workspace:write': ['workspace.open'],
+  'workspace:create': ['workspace.create'],
+  'agent:read': ['agents.list'],
+  'agent:launch': ['agent.launch'],
+  'terminal:send': ['terminal.create'],
+  'notifications:show': ['notifications.show'],
+}
+
+function deriveSupportedHostMethodsFromManifest(): Set<string> {
+  const pluginDir = resolve(import.meta.dirname, '..')
+  const raw = readFileSync(resolve(pluginDir, 'orca-plugin.json'), 'utf8')
+  const manifest = validateOrcaPluginManifest(raw, { pluginDir })
+  const methods = new Set<string>()
+  for (const capability of manifest.capabilities ?? []) {
+    for (const method of ORCA_CAPABILITY_TO_HOST_METHODS[capability.kind] ?? []) {
+      methods.add(method)
+    }
+  }
+  return methods
+}
 
 const missingOrcaRunner: WebOpenerCommandRunner = async () => ({
   exitCode: null,
@@ -159,17 +189,7 @@ function createFakeOrcaWorker(options?: {
   const settingsListeners = new Set<(change: { key: string }) => void>()
   const storageListeners = new Set<(change: { key: string }) => void>()
 
-  const supportedMethods = new Set([
-    'workspace.readContext',
-    'workspace.list',
-    'project.list',
-    'workspace.create',
-    'workspace.open',
-    'agent.launch',
-    'terminal.create',
-    'agents.list',
-    'notifications.show',
-  ])
+  const supportedMethods = deriveSupportedHostMethodsFromManifest()
   for (const disabled of options?.disabledHostMethods ?? []) {
     supportedMethods.delete(disabled)
   }
@@ -236,6 +256,13 @@ function createFakeOrcaWorker(options?: {
           isRecord(params) && typeof params['title'] === 'string' ? params['title'] : undefined
         const command =
           isRecord(params) && typeof params['command'] === 'string' ? params['command'] : undefined
+        if (command !== undefined && command.length > ORCA_TERMINAL_COMMAND_MAX_LENGTH) {
+          return Promise.reject(
+            new Error(
+              `terminal.create command length ${String(command.length)} exceeds max ${String(ORCA_TERMINAL_COMMAND_MAX_LENGTH)}`,
+            ),
+          )
+        }
         createdTerminals.push({
           workspaceId,
           ...(title !== undefined ? { title } : {}),
@@ -1923,6 +1950,72 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
       rmSync(emptyHome, { recursive: true, force: true })
+    }
+  })
+
+  it('guards buildOrcaBridgeTerminalCommand against Orca 4096-char terminal.create limit', () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'orca-cmd-limit-home-'))
+    const emptyRepo = mkdtempSync(join(tmpdir(), 'orca-cmd-limit-repo-'))
+    try {
+      // 1. Long latest_checkpoint is compacted while preserving core task context & claim_task instructions
+      const longCheckpointSpec = buildAgentLaunchSpec({
+        agent: 'claude-code',
+        homeDir: emptyHome,
+        workspaceDir: emptyRepo,
+        task: {
+          projectId: PROJECT_ID,
+          boardId: BOARD_ID,
+          taskId: 'task-165',
+          taskKey: 'ENG-165',
+          taskTitle: 'Fix Orca plugin integration',
+          role: 'developer',
+          runId: 'run-limit-1',
+          worktreePath: emptyRepo,
+          checkpoint: `Previous verification notes: ${'x'.repeat(5000)}`,
+        },
+      })
+      const compactCmd = buildOrcaBridgeTerminalCommand(longCheckpointSpec)
+      expect(compactCmd.length).toBeLessThanOrEqual(ORCA_TERMINAL_COMMAND_MAX_LENGTH)
+      expect(compactCmd).toContain('SUPERSONIC_MCP_BRIDGE_COMMAND=')
+      expect(compactCmd).toContain('--mcp-config')
+      expect(compactCmd).toContain('task-165')
+      expect(compactCmd).toContain('claim_task')
+      expect(compactCmd).toContain('[truncated; call read_task for full checkpoint]')
+
+      // 2. Excessively long title (even without checkpoint) still fits within 4096 chars
+      const longTitleSpec = buildAgentLaunchSpec({
+        agent: 'claude-code',
+        homeDir: emptyHome,
+        workspaceDir: emptyRepo,
+        task: {
+          projectId: PROJECT_ID,
+          boardId: BOARD_ID,
+          taskId: 'task-165',
+          taskKey: 'ENG-165',
+          taskTitle: `Fix ${"quote's ".repeat(600)}`,
+          role: 'developer',
+          runId: 'run-limit-2',
+          worktreePath: emptyRepo,
+        },
+      })
+      const truncatedTitleCmd = buildOrcaBridgeTerminalCommand(longTitleSpec)
+      expect(truncatedTitleCmd.length).toBeLessThanOrEqual(ORCA_TERMINAL_COMMAND_MAX_LENGTH)
+      expect(truncatedTitleCmd).toContain('[truncated; call read_task for full context]')
+
+      // 3. Oversized non-prompt env/args fail loudly with an actionable message
+      const oversizedEnvSpec = {
+        ...longCheckpointSpec,
+        env: {
+          ...longCheckpointSpec.env,
+          EXTRA_BLOB: 'z'.repeat(ORCA_TERMINAL_COMMAND_MAX_LENGTH + 100),
+        },
+      }
+      expect(() => buildOrcaBridgeTerminalCommand(oversizedEnvSpec)).toThrow(
+        /4096-character limit.*supersonic setup claude-code/,
+      )
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+      rmSync(emptyRepo, { recursive: true, force: true })
     }
   })
 })
