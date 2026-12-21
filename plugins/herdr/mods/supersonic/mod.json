@@ -1,18 +1,7 @@
 {
-  "place": "right",
-  "size": 320,
+  "place": "none",
   "title": "Supersonic",
-  "focusable": true,
   "palette": [
-    {
-      "title": "Supersonic: Toggle Panel",
-      "command": "mod.open",
-      "args": {
-        "name": "supersonic"
-      },
-      "group": "Supersonic",
-      "words": "panel sidebar mod open toggle supersonic"
-    },
     {
       "title": "Supersonic: Open TUI",
       "command": "terminal.open",
@@ -22,7 +11,7 @@
         "name": "Supersonic"
       },
       "group": "Supersonic",
-      "words": "board tasks tui cockpit workers runner"
+      "words": "board tasks tui cockpit workers runner supersonic"
     },
     {
       "title": "Supersonic: Open TUI Tab",
@@ -32,37 +21,18 @@
         "argv": ["supersonic", "tui"]
       },
       "group": "Supersonic",
-      "words": "board tasks tab tui cockpit workers"
-    },
-    {
-      "title": "Supersonic: Open Docs",
-      "command": "supersonic.open_docs",
-      "group": "Supersonic",
-      "words": "docs documents pages markdown wiki read supersonic"
-    },
-    {
-      "title": "Supersonic: Open Calendar",
-      "command": "supersonic.open_calendar",
-      "group": "Supersonic",
-      "words": "calendar schedule events deadlines due agenda supersonic"
+      "words": "board tasks tab tui cockpit workers supersonic"
     },
     {
       "title": "Supersonic: Open Web App",
-      "command": "supersonic.open_web",
+      "command": "terminal.open",
+      "args": {
+        "argv": ["supersonic", "open"],
+        "place": "right",
+        "name": "Supersonic Web"
+      },
       "group": "Supersonic",
-      "words": "web app browser board open link"
-    },
-    {
-      "title": "Supersonic: Refresh Status",
-      "command": "supersonic.refresh",
-      "group": "Supersonic",
-      "words": "status refresh board"
-    },
-    {
-      "title": "Supersonic: Jump to Blocked Agent",
-      "command": "supersonic.jump_blocked",
-      "group": "Supersonic",
-      "words": "blocked focus attention"
+      "words": "web app browser board open link supersonic"
     }
   ]
 }

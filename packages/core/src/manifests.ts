@@ -55,61 +55,6 @@ export const HerdrModJsonSchema = z
 
 export type HerdrModJson = z.infer<typeof HerdrModJsonSchema>
 
-/**
- * Real `herdr-core` (`hc`) agent template contract (`~/.config/herdr-core/templates/<name>.md`).
- */
-export const HerdrTemplateFrontmatterSchema = z
-  .object({
-    name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
-    description: z.string().min(1),
-    command: z.string().min(1),
-  })
-  .strict()
-
-export const HerdrTemplateSchema = HerdrTemplateFrontmatterSchema.extend({
-  body: z.string().min(1),
-})
-
-export type HerdrTemplateFrontmatter = z.infer<typeof HerdrTemplateFrontmatterSchema>
-export type HerdrTemplate = z.infer<typeof HerdrTemplateSchema>
-
-export function validateHerdrTemplate(rawMarkdown: string): HerdrTemplate {
-  const normalized = rawMarkdown.replace(/\r\n/g, '\n')
-  const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(normalized)
-  if (!match) {
-    throw new Error('Herdr template must start with YAML frontmatter delimited by --- lines.')
-  }
-
-  const frontmatterBlock = match[1] ?? ''
-  const body = (match[2] ?? '').trim()
-  const fields: Record<string, string> = {}
-
-  for (const rawLine of frontmatterBlock.split('\n')) {
-    const line = rawLine.trim()
-    if (!line || line.startsWith('#')) {
-      continue
-    }
-    const colonIdx = line.indexOf(':')
-    if (colonIdx === -1) {
-      throw new Error(`Invalid frontmatter line in Herdr template: "${line}"`)
-    }
-    const key = line.slice(0, colonIdx).trim()
-    let value = line.slice(colonIdx + 1).trim()
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1)
-    }
-    fields[key] = value
-  }
-
-  return HerdrTemplateSchema.parse({
-    ...fields,
-    body,
-  })
-}
-
 export interface HerdrModValidationResult {
   modDir: string
   hasMainJs: boolean
@@ -131,14 +76,17 @@ export function validateHerdrModDirectory(modDir: string): HerdrModValidationRes
 
   const hasMainJs = existsSync(join(modDir, 'main.js'))
   const hasLinkJs = existsSync(join(modDir, 'link.js'))
-  if (!hasMainJs && !hasLinkJs) {
-    throw new Error(`Invalid Herdr mod directory "${modDir}": expected main.js or link.js`)
-  }
-
   const modJsonPath = join(modDir, 'mod.json')
   const modJson = existsSync(modJsonPath)
     ? validateHerdrModJson(readFileSync(modJsonPath, 'utf8'))
     : undefined
+
+  const hasDeclarativePalette = Boolean(modJson?.palette && modJson.palette.length > 0)
+  if (!hasMainJs && !hasLinkJs && !hasDeclarativePalette) {
+    throw new Error(
+      `Invalid Herdr mod directory "${modDir}": expected main.js, link.js, or mod.json with palette entries`,
+    )
+  }
 
   return {
     modDir,

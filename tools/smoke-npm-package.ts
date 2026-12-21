@@ -30,18 +30,11 @@ const REQUIRED_TARBALL_FILES = [
   'README.md',
   'LICENSE',
   'dist/index.js',
-  'assets/herdr/mods/supersonic/main.js',
   'assets/herdr/mods/supersonic/mod.json',
-  'assets/herdr/templates/supersonic-dev.md',
-  'assets/herdr/templates/supersonic-reviewer.md',
   'assets/orca/orca-plugin.json',
   'assets/orca/worker/main.mjs',
   'assets/orca/dist/worker.mjs',
-  'assets/orca/dist/sidebar.js',
-  'assets/orca/sidebar.html',
-  'assets/orca/sidebar.css',
   'assets/rex/lua/supersonic.lua',
-  'assets/rex/lua/supersonic/osc.lua',
 ] as const
 
 function runChecked(

@@ -330,8 +330,14 @@ verify_herdr() {
   for mod_dir in "${mods_dir}"/*; do
     [[ -d "${mod_dir}" ]] || continue
     mod_count=$((mod_count + 1))
-    echo "  Running xvfb-run -a herdr-app check ${mod_dir}"
-    xvfb-run -a herdr-app check "${mod_dir}"
+    if [[ -f "${mod_dir}/main.js" || -f "${mod_dir}/link.js" ]]; then
+      echo "  Running xvfb-run -a herdr-app check ${mod_dir}"
+      xvfb-run -a herdr-app check "${mod_dir}"
+    else
+      echo "  Validating declarative Herdr mod.json at ${mod_dir}/mod.json"
+      jq -e '.place == "none" and (.palette | type == "array" and length >= 3)' "${mod_dir}/mod.json" >/dev/null \
+        || fail "Declarative Herdr mod.json invalid at ${mod_dir}/mod.json"
+    fi
   done
   [[ "${mod_count}" -gt 0 ]] || fail "No mod directories found under ${mods_dir}"
 
@@ -427,13 +433,8 @@ const standInOrca = {
   api: { major: 1, minor: 2 },
   grantedCapabilities: [
     'workspace:read',
-    'workspace:write',
-    'workspace:create',
-    'agent:read',
-    'agent:launch',
+    'terminal:send',
     'notifications:show',
-    'storage:own',
-    'settings:own',
   ],
   log: (message) => {
     logs.push(String(message))

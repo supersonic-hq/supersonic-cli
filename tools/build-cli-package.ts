@@ -26,28 +26,12 @@ interface AssetCopySpec {
 }
 
 const ASSET_FILES: readonly AssetCopySpec[] = [
-  // Herdr: GPUI mod + hc templates
-  {
-    src: 'plugins/herdr/mods/supersonic/main.js',
-    dest: 'herdr/mods/supersonic/main.js',
-  },
+  // Herdr: pure mod.json command-palette launcher
   {
     src: 'plugins/herdr/mods/supersonic/mod.json',
     dest: 'herdr/mods/supersonic/mod.json',
   },
-  {
-    src: 'plugins/herdr/mods/supersonic/jsconfig.json',
-    dest: 'herdr/mods/supersonic/jsconfig.json',
-  },
-  {
-    src: 'plugins/herdr/templates/supersonic-dev.md',
-    dest: 'herdr/templates/supersonic-dev.md',
-  },
-  {
-    src: 'plugins/herdr/templates/supersonic-reviewer.md',
-    dest: 'herdr/templates/supersonic-reviewer.md',
-  },
-  // Orca: pre-built v2 plugin bundle
+  // Orca: pre-built panel-free v2 launcher bundle
   {
     src: 'plugins/orca/orca-plugin.json',
     dest: 'orca/orca-plugin.json',
@@ -61,29 +45,13 @@ const ASSET_FILES: readonly AssetCopySpec[] = [
     dest: 'orca/dist/worker.mjs',
   },
   {
-    src: 'plugins/orca/dist/sidebar.js',
-    dest: 'orca/dist/sidebar.js',
-  },
-  {
-    src: 'plugins/orca/sidebar.html',
-    dest: 'orca/sidebar.html',
-  },
-  {
-    src: 'plugins/orca/sidebar.css',
-    dest: 'orca/sidebar.css',
-  },
-  {
     src: 'plugins/orca/README.md',
     dest: 'orca/README.md',
   },
-  // Rex: Lua 5.1 modules
+  // Rex: thin Lua 5.1 launcher module
   {
     src: 'plugins/rex/lua/supersonic.lua',
     dest: 'rex/lua/supersonic.lua',
-  },
-  {
-    src: 'plugins/rex/lua/supersonic/osc.lua',
-    dest: 'rex/lua/supersonic/osc.lua',
   },
 ]
 

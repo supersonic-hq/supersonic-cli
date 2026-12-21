@@ -1,11 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
-import {
-  validateHerdrModDirectory,
-  validateHerdrTemplate,
-  validateOrcaManifest,
-} from '../packages/core/src/manifests'
+import { join, resolve } from 'node:path'
+import { validateHerdrModDirectory, validateOrcaManifest } from '../packages/core/src/manifests'
 
 const root = process.cwd()
 const strict = process.argv.includes('--strict')
@@ -34,29 +30,17 @@ if (modEntries.length === 0) {
 const herdrAppProbe = spawnSync('herdr-app', ['--version'], { encoding: 'utf8' })
 for (const entry of modEntries) {
   const modPath = join(herdrModsDir, entry.name)
-  validateHerdrModDirectory(modPath)
-  if (herdrAppProbe.status === 0) {
+  const modResult = validateHerdrModDirectory(modPath)
+  if ((modResult.hasMainJs || modResult.hasLinkJs) && herdrAppProbe.status === 0) {
     const check = spawnSync('herdr-app', ['check', modPath], { encoding: 'utf8' })
     if (check.status !== 0) {
       throw new Error(`herdr-app check failed for ${modPath}:\n${check.stdout}\n${check.stderr}`)
     }
     validated.push(`herdr-mod:${entry.name} (herdr-app check passed)`)
+  } else if (!modResult.hasMainJs && !modResult.hasLinkJs) {
+    validated.push(`herdr-mod:${entry.name} (declarative mod.json)`)
   } else {
     validated.push(`herdr-mod:${entry.name}`)
-  }
-}
-const templatesDir = join(herdrDir, 'templates')
-if (existsSync(templatesDir)) {
-  const templateFiles = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
-  for (const file of templateFiles) {
-    const parsed = validateHerdrTemplate(readFileSync(join(templatesDir, file), 'utf8'))
-    const expectedName = basename(file, '.md')
-    if (parsed.name !== expectedName) {
-      throw new Error(
-        `Herdr template ${file} has name "${parsed.name}", expected "${expectedName}".`,
-      )
-    }
-    validated.push(`herdr-template:${parsed.name}`)
   }
 }
 

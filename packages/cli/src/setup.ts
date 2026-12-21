@@ -5,6 +5,8 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -81,9 +83,9 @@ export const SETUP_HELP_TEXT = `Usage:
   supersonic setup <herdr|orca|rex> [options]
 
 Targets:
-  herdr    Install the herdr-app GPUI mod and hc (herdr-core) templates
-  orca     Extract the pre-built Orca v2 plugin bundle to ~/.local/share/supersonic/plugins/orca
-  rex      Install the Rex Lua 5.1 modules to ~/.config/rex/plugins/supersonic/lua
+  herdr    Install the herdr-app command-palette mod (mod.json) and migrate keys.json
+  orca     Extract the pre-built Orca v2 launcher bundle to ~/.local/share/supersonic/plugins/orca
+  rex      Install the Rex Lua 5.1 launcher module to ~/.config/rex/plugins/supersonic/lua
 
 Options:
   --dry-run     Preview file changes and checks without modifying disk or running host CLIs
@@ -120,9 +122,20 @@ function resolveHerdrAppDir(configHome: string, env: NodeJS.ProcessEnv): string 
   return override ? resolve(override) : join(configHome, 'herdr-app')
 }
 
-export const HERDR_TOGGLE_PALETTE_TITLE = 'Supersonic: Toggle Panel'
-export const HERDR_TOGGLE_CLI_FALLBACK = 'herdr-app do mod.open --name supersonic'
-export const HERDR_TOGGLE_ACTION = 'mod.open:supersonic'
+export const HERDR_OPEN_TUI_PALETTE_TITLE = 'Supersonic: Open TUI'
+export const HERDR_LEGACY_TOGGLE_ACTION = 'mod.open:supersonic'
+export const HERDR_OPEN_TUI_ACTION = {
+  command: 'terminal.open',
+  args: {
+    argv: ['supersonic', 'tui'],
+    place: 'right',
+    name: 'Supersonic',
+  },
+} as const
+
+export const ORCA_STALE_FILES = ['sidebar.html', 'sidebar.css', 'dist/sidebar.js'] as const
+export const HERDR_STALE_MOD_FILES = ['main.js', 'jsconfig.json', 'gpui-kit.d.ts'] as const
+export const REX_STALE_LUA_FILES = ['supersonic/osc.lua'] as const
 
 export function defaultHerdrToggleChord(platform: NodeJS.Platform = process.platform): string {
   return platform === 'darwin' ? 'cmd-shift-s' : 'ctrl-shift-s'
@@ -132,6 +145,13 @@ type HerdrKeysPlan =
   | {
       status: 'add'
       keysPath: string
+      chord: string
+      nextContent: string
+    }
+  | {
+      status: 'migrate'
+      keysPath: string
+      section: string
       chord: string
       nextContent: string
     }
@@ -163,9 +183,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isSupersonicModOpenAction(action: unknown): boolean {
+function isLegacySupersonicModOpenAction(action: unknown): boolean {
   if (typeof action === 'string') {
-    return action.trim() === HERDR_TOGGLE_ACTION
+    return action.trim() === HERDR_LEGACY_TOGGLE_ACTION
   }
   if (!isPlainRecord(action)) {
     return false
@@ -175,17 +195,30 @@ function isSupersonicModOpenAction(action: unknown): boolean {
   return command === 'mod.open' && isPlainRecord(args) && args['name'] === 'supersonic'
 }
 
-function formatKeyAction(action: unknown): string {
-  if (typeof action === 'string') {
-    return JSON.stringify(action)
+function isSupersonicOpenTuiAction(action: unknown): boolean {
+  if (!isPlainRecord(action)) {
+    return false
   }
+  if (action['command'] !== 'terminal.open') {
+    return false
+  }
+  const args = action['args']
+  if (!isPlainRecord(args)) {
+    return false
+  }
+  const argv = args['argv']
+  return Array.isArray(argv) && argv[0] === 'supersonic' && argv[1] === 'tui'
+}
+
+function formatKeyAction(action: unknown): string {
   return JSON.stringify(action)
 }
 
 /**
- * Plan a non-destructive merge of the Supersonic toggle shortcut into an existing Herdr
- * `keys.json`. Per Herdr's `AGENTS.md`, `keys.json` is the complete keymap (any file present
- * replaces Herdr's built-in defaults), so a missing file is never created here.
+ * Plan a non-destructive merge or migration of the Supersonic Open TUI shortcut into an
+ * existing Herdr `keys.json`. Migrates legacy `mod.open:supersonic` bindings in-place to
+ * `terminal.open` (`supersonic tui`). Per Herdr's `AGENTS.md`, `keys.json` is the complete
+ * keymap, so a missing file is never created here.
  */
 function planHerdrKeysUpdate(keysPath: string, chord: string): HerdrKeysPlan {
   if (!existsSync(keysPath)) {
@@ -218,7 +251,32 @@ function planHerdrKeysUpdate(keysPath: string, chord: string): HerdrKeysPlan {
       continue
     }
     for (const [existingChord, existingAction] of Object.entries(sectionValue)) {
-      if (isSupersonicModOpenAction(existingAction)) {
+      if (isLegacySupersonicModOpenAction(existingAction)) {
+        const updatedSection: Record<string, unknown> = {
+          ...sectionValue,
+          [existingChord]: HERDR_OPEN_TUI_ACTION,
+        }
+        const updated: Record<string, unknown> = {
+          ...parsed,
+          [sectionName]: updatedSection,
+        }
+        return {
+          status: 'migrate',
+          keysPath,
+          section: sectionName,
+          chord: existingChord,
+          nextContent: `${JSON.stringify(updated, null, 2)}\n`,
+        }
+      }
+    }
+  }
+
+  for (const [sectionName, sectionValue] of Object.entries(parsed)) {
+    if (!isPlainRecord(sectionValue)) {
+      continue
+    }
+    for (const [existingChord, existingAction] of Object.entries(sectionValue)) {
+      if (isSupersonicOpenTuiAction(existingAction)) {
         return {
           status: 'already_bound',
           keysPath,
@@ -249,7 +307,7 @@ function planHerdrKeysUpdate(keysPath: string, chord: string): HerdrKeysPlan {
     }
   }
 
-  globalSection[chord] = HERDR_TOGGLE_ACTION
+  globalSection[chord] = HERDR_OPEN_TUI_ACTION
   const updated: Record<string, unknown> = {
     ...parsed,
     global: globalSection,
@@ -266,7 +324,10 @@ function planHerdrKeysUpdate(keysPath: string, chord: string): HerdrKeysPlan {
 function formatHerdrKeysAction(plan: HerdrKeysPlan, dryRun: boolean): string {
   const prefix = dryRun ? '[dry-run] ' : ''
   if (plan.status === 'add') {
-    return `  ${prefix}${dryRun ? 'update' : 'updated'}: ${plan.keysPath} (bound global "${plan.chord}" -> "${HERDR_TOGGLE_ACTION}")`
+    return `  ${prefix}${dryRun ? 'update' : 'updated'}: ${plan.keysPath} (bound global "${plan.chord}" -> terminal.open supersonic tui)`
+  }
+  if (plan.status === 'migrate') {
+    return `  ${prefix}${dryRun ? 'migrate' : 'migrated'}: ${plan.keysPath} (${plan.section} "${plan.chord}" from "${HERDR_LEGACY_TOGGLE_ACTION}" -> terminal.open supersonic tui)`
   }
   if (plan.status === 'already_bound') {
     return `  ${prefix}unchanged: ${plan.keysPath} (already bound: ${plan.section} "${plan.chord}")`
@@ -283,8 +344,13 @@ function formatHerdrKeysAction(plan: HerdrKeysPlan, dryRun: boolean): string {
 function formatHerdrShortcutSummary(plan: HerdrKeysPlan, dryRun: boolean): string {
   if (plan.status === 'add') {
     return dryRun
-      ? `${plan.chord} (would bind "${HERDR_TOGGLE_ACTION}" in keys.json)`
-      : `${plan.chord} (${HERDR_TOGGLE_ACTION})`
+      ? `${plan.chord} (would bind terminal.open supersonic tui in keys.json)`
+      : `${plan.chord} (terminal.open: supersonic tui)`
+  }
+  if (plan.status === 'migrate') {
+    return dryRun
+      ? `${plan.chord} (would migrate legacy ${HERDR_LEGACY_TOGGLE_ACTION} -> terminal.open supersonic tui)`
+      : `${plan.chord} (migrated from ${HERDR_LEGACY_TOGGLE_ACTION} -> terminal.open: supersonic tui)`
   }
   if (plan.status === 'already_bound') {
     return `${plan.chord} (already bound in ${plan.section})`
@@ -296,6 +362,21 @@ function formatHerdrShortcutSummary(plan: HerdrKeysPlan, dryRun: boolean): strin
     return `not bound (launch Herdr once to create keys.json, then re-run "supersonic setup herdr")`
   }
   return `not bound (${plan.reason})`
+}
+
+function planStalePrunes(baseDir: string, relativePaths: readonly string[]): string[] {
+  const stale: string[] = []
+  for (const rel of relativePaths) {
+    const absPath = join(baseDir, rel)
+    if (existsSync(absPath)) {
+      stale.push(absPath)
+    }
+  }
+  return stale
+}
+
+function formatPruneActions(prunes: readonly string[], dryRun: boolean): string[] {
+  return prunes.map((filePath) => `  ${dryRun ? '[dry-run] prune' : 'pruned'}: ${filePath}`)
 }
 
 function collectFilesRecursive(rootDir: string): string[] {
@@ -409,7 +490,6 @@ export function formatRexInitBlock(luaDestDir: string): string {
     'local supersonic = require("supersonic")',
     'supersonic.setup({',
     '  supersonic_bin = "supersonic",',
-    '  cockpit_placement = "split",',
     '})',
     REX_INIT_END_MARKER,
   ].join('\n')
@@ -546,7 +626,6 @@ function formatRexInitSnippet(luaDestDir: string, initLuaPath: string): string {
     '  local supersonic = require("supersonic")',
     '  supersonic.setup({',
     '    supersonic_bin = "supersonic",',
-    '    cockpit_placement = "split",',
     '  })',
     '',
     'Or run "supersonic setup rex --write-init" to safely append a marker-delimited block.',
@@ -556,16 +635,9 @@ function formatRexInitSnippet(luaDestDir: string, initLuaPath: string): string {
 function formatRexKeybindingsSummary(): string[] {
   return [
     'Default Rex keybindings (customize or set to false in supersonic.setup):',
-    '  ctrl+alt+s  supersonic_cockpit          Open supersonic tui cockpit',
-    '  ctrl+alt+o  supersonic_cockpit (layer)  Open cockpit in a floating layer',
-    '  ctrl+alt+d  supersonic_docs             Open read-only Docs view (supersonic tui --view docs)',
-    '  ctrl+alt+c  supersonic_calendar         Open read-only Calendar view (supersonic tui --view calendar)',
-    '  ctrl+alt+l  supersonic_quick_launch     Launch a task in a Git worktree',
-    '  ctrl+alt+r  supersonic_toggle_runner    Toggle autonomous queue runner',
-    '  ctrl+alt+h  supersonic_open_human_gates Open human-gated tasks in browser',
-    '  ctrl+alt+w  supersonic_open_web         Open active workspace in Supersonic web app',
-    '  ctrl+alt+b  supersonic_jump_blocked     Focus a blocked agent block',
-    '  ctrl+alt+i  supersonic_status           Check local/remote supersonic status',
+    '  ctrl+alt+s  supersonic_tui        Open Supersonic TUI (split, refocuses existing)',
+    '  ctrl+alt+o  supersonic_tui_layer  Open Supersonic TUI in a floating layer',
+    '  ctrl+alt+w  supersonic_open_web   Open active workspace in Supersonic web app',
   ]
 }
 
@@ -591,6 +663,8 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   }
 
   const plan: PlannedCopy[] = []
+  const prunes: string[] = []
+  const emptyDirsToPrune: string[] = []
   const checks: HostCheck[] = []
   const nextSteps: string[] = []
   let herdrKeysPlan: HerdrKeysPlan | undefined
@@ -599,33 +673,26 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
 
   if (options.target === 'herdr') {
     const modSrc = join(assetsRoot, 'herdr', 'mods', 'supersonic')
-    const templatesSrc = join(assetsRoot, 'herdr', 'templates')
     const herdrAppDir = resolveHerdrAppDir(configHome, env)
     const modDest = join(herdrAppDir, 'mods', 'supersonic')
-    const templatesDest = join(configHome, 'herdr-core', 'templates')
     const keysPath = join(herdrAppDir, 'keys.json')
     const toggleChord = defaultHerdrToggleChord(platform)
 
     plan.push(...planDirectoryCopies(modSrc, modDest, force))
-    plan.push(...planDirectoryCopies(templatesSrc, templatesDest, force))
+    prunes.push(...planStalePrunes(modDest, HERDR_STALE_MOD_FILES))
     herdrKeysPlan = planHerdrKeysUpdate(keysPath, toggleChord)
 
-    checks.push(
-      {
-        kind: 'single',
-        bin: 'herdr-app',
-        args: ['check', modDest],
-        label: `herdr-app check ${modDest}`,
-      },
-      { kind: 'single', bin: 'hc', args: ['templates'], label: 'hc templates' },
-    )
+    checks.push({
+      kind: 'single',
+      bin: 'herdr-app',
+      args: ['--version'],
+      label: 'herdr-app --version',
+    })
 
     nextSteps.push(
       `Herdr mod directory:       ${modDest}`,
-      `Herdr templates directory: ${templatesDest}`,
-      `Panel shortcut:            ${formatHerdrShortcutSummary(herdrKeysPlan, dryRun)}`,
-      `Command palette:           ${HERDR_TOGGLE_PALETTE_TITLE}`,
-      `CLI toggle fallback:       ${HERDR_TOGGLE_CLI_FALLBACK}`,
+      `Open TUI shortcut:         ${formatHerdrShortcutSummary(herdrKeysPlan, dryRun)}`,
+      `Command palette:           ${HERDR_OPEN_TUI_PALETTE_TITLE}`,
       'Next steps:',
       '  1. Authenticate once:      supersonic login',
       '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
@@ -636,6 +703,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     orcaLoadDest = orcaDest
 
     plan.push(...planDirectoryCopies(orcaSrc, orcaDest, force))
+    prunes.push(...planStalePrunes(orcaDest, ORCA_STALE_FILES))
 
     checks.push(
       {
@@ -657,9 +725,9 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       'Load in Orca:',
       `  - CLI: orca plugin dev load ${orcaDest} (or re-run "supersonic setup orca --load")`,
       `  - UI:  Settings → Plugins → Development folders… → select ${orcaDest}`,
-      'Remote / SSH workspaces:',
-      '  - Set "Project ID override" (and optional "Board ID override") in Orca Settings → Plugins → Supersonic',
-      '  - Sign in on remote/SSH hosts with: supersonic login --device',
+      'Commands:',
+      '  - Supersonic: Open TUI     (refocuses or opens a Supersonic terminal running "supersonic tui")',
+      '  - Supersonic: Open Web App (opens project/board via "orca open-url")',
       'Next steps:',
       '  1. Authenticate once:      supersonic login (or "supersonic login --device" over SSH)',
       '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
@@ -670,6 +738,8 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     const initLuaPath = resolveRexInitPath(configHome, env)
 
     plan.push(...planDirectoryCopies(rexSrc, rexDest, force))
+    prunes.push(...planStalePrunes(rexDest, REX_STALE_LUA_FILES))
+    emptyDirsToPrune.push(join(rexDest, 'supersonic'))
     rexInitPlan = planRexInitUpdate(initLuaPath, rexDest, writeInit, force)
 
     checks.push({
@@ -727,9 +797,8 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       '',
       'Next steps:',
       '  1. Authenticate once:      supersonic login (use "supersonic login --device" over SSH / remote rex-server)',
-      '  2. Check diagnostics:      supersonic status (or press ctrl+alt+i / "Supersonic: Check Status" in Rex)',
-      '  3. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
-      '  4. Manage boards & gates:  https://gosupersonic.sh',
+      '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
+      '  3. Manage boards & gates:  https://gosupersonic.sh',
     )
   }
 
@@ -762,6 +831,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       ? `Dry run: supersonic setup ${options.target}`
       : `Setting up Supersonic plugin for ${options.target}:`,
     ...formatPlannedActions(plan, dryRun),
+    ...formatPruneActions(prunes, dryRun),
     ...(herdrKeysPlan ? [formatHerdrKeysAction(herdrKeysPlan, dryRun)] : []),
     ...(rexInitActionLine ? [rexInitActionLine] : []),
   ]
@@ -788,7 +858,23 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     }
   }
 
-  if (herdrKeysPlan?.status === 'add') {
+  for (const stalePath of prunes) {
+    rmSync(stalePath, { force: true })
+  }
+
+  for (const dirPath of emptyDirsToPrune) {
+    if (existsSync(dirPath)) {
+      try {
+        if (readdirSync(dirPath).length === 0) {
+          rmdirSync(dirPath)
+        }
+      } catch {
+        // Leave non-empty or inaccessible directories untouched.
+      }
+    }
+  }
+
+  if (herdrKeysPlan?.status === 'add' || herdrKeysPlan?.status === 'migrate') {
     writeFileSync(herdrKeysPlan.keysPath, herdrKeysPlan.nextContent, 'utf8')
   }
 

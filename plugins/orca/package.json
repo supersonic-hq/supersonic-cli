@@ -4,10 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build src/worker.ts --target=node --format=esm --outfile=dist/worker.mjs && bun build src/sidebar-entry.ts --target=browser --format=esm --outfile=dist/sidebar.js"
+    "build": "bun build src/worker.ts --target=node --format=esm --outfile=dist/worker.mjs"
   },
   "dependencies": {
-    "@supersonic/core": "workspace:*",
-    "zod": "^4.6.7"
+    "@supersonic/core": "workspace:*"
   }
 }
