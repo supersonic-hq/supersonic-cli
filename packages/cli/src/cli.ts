@@ -120,7 +120,7 @@ Usage:
 
 Commands:
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
-  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--write-init])
+  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
   tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
   runner   Run the opt-in autonomous queue runner (--once)
@@ -902,7 +902,7 @@ async function runSetupCommand(
 
   const positional: string[] = []
   for (const arg of args) {
-    if (arg === '--dry-run' || arg === '--force' || arg === '--write-init') {
+    if (arg === '--dry-run' || arg === '--force' || arg === '--load' || arg === '--write-init') {
       continue
     }
     if (arg.startsWith('-')) {
@@ -941,6 +941,7 @@ async function runSetupCommand(
     dryRun: hasFlag(args, '--dry-run'),
     force: hasFlag(args, '--force'),
     writeInit,
+    load: hasFlag(args, '--load'),
     env: opts.env,
     platform: opts.platform,
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),

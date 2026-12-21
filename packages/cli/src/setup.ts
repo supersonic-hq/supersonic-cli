@@ -38,6 +38,7 @@ export interface SetupOptions {
   dryRun?: boolean
   force?: boolean
   writeInit?: boolean
+  load?: boolean
   homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
@@ -87,6 +88,7 @@ Targets:
 Options:
   --dry-run     Preview file changes and checks without modifying disk or running host CLIs
   --force       Overwrite existing modified files (and modified Rex init.lua marker blocks)
+  --load        (orca only) Run "orca plugin dev load <dest>" when orca CLI is on PATH and checks pass
   --write-init  (rex only) Safely append or update a marker-delimited block in ~/.config/rex/init.lua
   -h, --help    Show help for setup
 `
@@ -568,6 +570,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const dryRun = options.dryRun === true
   const force = options.force === true
   const writeInit = options.writeInit === true
+  const load = options.load === true
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const homeDir = options.homeDir ?? homedir()
@@ -576,11 +579,20 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const assetsRoot = resolveAssetsDir(options.assetsDir)
   const runCommand = options.runCommand ?? defaultSetupCommandRunner
 
+  if (load && options.target !== 'orca') {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Option "--load" is only supported for "supersonic setup orca".\n${SETUP_HELP_TEXT}`,
+    }
+  }
+
   const plan: PlannedCopy[] = []
   const checks: HostCheck[] = []
   const nextSteps: string[] = []
   let herdrKeysPlan: HerdrKeysPlan | undefined
   let rexInitPlan: RexInitPlan | undefined
+  let orcaLoadDest: string | undefined
 
   if (options.target === 'herdr') {
     const modSrc = join(assetsRoot, 'herdr', 'mods', 'supersonic')
@@ -618,6 +630,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   } else if (options.target === 'orca') {
     const orcaSrc = join(assetsRoot, 'orca')
     const orcaDest = join(dataHome, 'supersonic', 'plugins', 'orca')
+    orcaLoadDest = orcaDest
 
     plan.push(...planDirectoryCopies(orcaSrc, orcaDest, force))
 
@@ -639,10 +652,13 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     nextSteps.push(
       `Orca plugin bundle: ${orcaDest}`,
       'Load in Orca:',
-      `  - CLI: orca plugin dev load ${orcaDest}`,
+      `  - CLI: orca plugin dev load ${orcaDest} (or re-run "supersonic setup orca --load")`,
       `  - UI:  Settings → Plugins → Development folders… → select ${orcaDest}`,
+      'Remote / SSH workspaces:',
+      '  - Set "Project ID override" (and optional "Board ID override") in Orca Settings → Plugins → Supersonic',
+      '  - Sign in on remote/SSH hosts with: supersonic login --device',
       'Next steps:',
-      '  1. Authenticate once:      supersonic login',
+      '  1. Authenticate once:      supersonic login (or "supersonic login --device" over SSH)',
       '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
     )
   } else {
@@ -754,6 +770,10 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
         outLines.push(`  - ${check.kind === 'single' ? check.label : check.dryRunLabel}`)
       }
     }
+    if (load && orcaLoadDest) {
+      outLines.push('Load (skipped in --dry-run):')
+      outLines.push(`  - orca plugin dev load ${orcaLoadDest}`)
+    }
     outLines.push('', ...nextSteps)
     return { exitCode: 0, stdout: `${outLines.join('\n')}\n`, stderr: '' }
   }
@@ -780,6 +800,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   }
 
   const checkFailures: string[] = []
+  let orcaCliMissing = false
   if (checks.length > 0) {
     outLines.push('Host checks:')
     for (const check of checks) {
@@ -788,6 +809,9 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
         if (res.ok) {
           outLines.push(`  - ${check.label}: ok`)
         } else if (res.notFound) {
+          if (check.bin === 'orca') {
+            orcaCliMissing = true
+          }
           outLines.push(`  - ${check.label}: skipped (${check.bin} not found on PATH)`)
         } else {
           const detail = (res.stderr || res.stdout).trim()
@@ -815,6 +839,36 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
         if (!matched) {
           outLines.push(`  - ${check.missingLabel}`)
         }
+      }
+    }
+  }
+
+  if (load && orcaLoadDest) {
+    const loadLabel = `orca plugin dev load ${orcaLoadDest}`
+    if (checkFailures.length > 0) {
+      outLines.push(`  - ${loadLabel}: skipped (host checks failed)`)
+    } else if (orcaCliMissing) {
+      outLines.push(`  - ${loadLabel}: skipped (orca not found on PATH)`)
+    } else {
+      const res = await runCommand('orca', ['plugin', 'dev', 'load', orcaLoadDest])
+      const combinedDetail = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n')
+      if (res.ok) {
+        outLines.push(`  - ${loadLabel}: ok`)
+      } else if (res.notFound) {
+        outLines.push(`  - ${loadLabel}: skipped (orca not found on PATH)`)
+      } else if (res.exitCode === 3 || /approval_required|--approve/i.test(combinedDetail)) {
+        outLines.push(
+          `  - ${loadLabel}: approval required (review capabilities and approve explicitly via Orca CLI or Orca Settings → Plugins)`,
+        )
+        if (combinedDetail) {
+          for (const line of combinedDetail.split('\n')) {
+            outLines.push(`      ${line}`)
+          }
+        }
+      } else {
+        const detail = (res.stderr || res.stdout).trim()
+        outLines.push(`  - ${loadLabel}: failed (exit ${String(res.exitCode)})`)
+        checkFailures.push(`${loadLabel} failed: ${detail || `exit ${String(res.exitCode)}`}`)
       }
     }
   }

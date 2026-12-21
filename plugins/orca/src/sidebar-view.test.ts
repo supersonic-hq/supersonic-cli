@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ActionResult, SidebarState } from './protocol'
+import type { ActionResult, FocusHumanGatesEvent, SidebarState } from './protocol'
 import {
   createInitialSidebarUiState,
   createLoadingSidebarState,
@@ -159,6 +159,48 @@ describe('Orca sidebar view', () => {
     })
     expect(emptyHtml).toContain('No Supersonic board connected')
     expect(emptyHtml).toContain('No .supersonic.json found.')
+    expect(emptyHtml).toContain('Project ID override')
+    expect(emptyHtml).toContain('supersonic login')
+  })
+
+  it('renders actionable onboarding states for missing auth, revoked sessions, and remote/SSH unpinned workspaces', () => {
+    const missingAuthHtml = renderSidebarMarkup({
+      ...createLoadingSidebarState(),
+      loading: false,
+      connectionMode: 'error',
+      errorMessage:
+        'Not signed in to Supersonic (MCP HTTP 401). Run "supersonic login" locally or "supersonic login --device" over SSH, then retry.',
+    })
+    expect(missingAuthHtml).toContain('data-onboarding-state="auth"')
+    expect(missingAuthHtml).toContain('Sign in to Supersonic')
+    expect(missingAuthHtml).toContain('supersonic login')
+    expect(missingAuthHtml).toContain('supersonic login --device')
+    expect(missingAuthHtml).toContain('Retry connection')
+
+    const revokedHtml = renderSidebarMarkup({
+      ...createLoadingSidebarState(),
+      loading: false,
+      connectionMode: 'revoked',
+      errorMessage: 'Access revoked (token_revoked). Run supersonic login to re-authenticate.',
+    })
+    expect(revokedHtml).toContain('data-onboarding-state="auth"')
+    expect(revokedHtml).toContain('Re-authenticate with Supersonic')
+    expect(revokedHtml).toContain('supersonic login --device')
+
+    const remoteUnpinnedHtml = renderSidebarMarkup({
+      ...createLoadingSidebarState(),
+      loading: false,
+      connectionMode: 'error',
+      focusedWorkspaceHostId: 'ssh:linux-box',
+      errorMessage:
+        'Focused workspace "/srv/app" is on remote host "ssh:linux-box". Set "Project ID override" in Orca Settings -> Plugins -> Supersonic.',
+    })
+    expect(remoteUnpinnedHtml).toContain('data-onboarding-state="remote-unpinned"')
+    expect(remoteUnpinnedHtml).toContain('Pin project for remote workspace')
+    expect(remoteUnpinnedHtml).toContain('ssh:linux-box')
+    expect(remoteUnpinnedHtml).toContain('Project ID override')
+    expect(remoteUnpinnedHtml).toContain('Board ID override')
+    expect(remoteUnpinnedHtml).toContain('supersonic login --device')
   })
 
   it('renders live board, human-gated links, workspace bindings, blocked alerts, and queue runner toggle', () => {
@@ -190,6 +232,7 @@ describe('Orca sidebar view', () => {
   it('mounts panel, calls real panel requests and shell.openExternal, and applies pushed worker events', async () => {
     let stateListener: ((state: SidebarState) => void) | undefined
     let resultListener: ((result: ActionResult) => void) | undefined
+    let focusHumanGatesListener: ((event: FocusHumanGatesEvent) => void) | undefined
     let clickHandler: ((event: SidebarClickEvent) => void) | undefined
 
     const fakeRoot: SidebarRootElement = {
@@ -230,6 +273,12 @@ describe('Orca sidebar view', () => {
         resultListener = listener
         return () => {
           resultListener = undefined
+        }
+      },
+      onFocusHumanGates: (listener) => {
+        focusHumanGatesListener = listener
+        return () => {
+          focusHumanGatesListener = undefined
         }
       },
     }
@@ -273,6 +322,11 @@ describe('Orca sidebar view', () => {
     stateListener?.(fixtureState)
     resultListener?.({ ok: true, message: 'Launched ENG-165' })
     expect(fakeRoot.innerHTML).toContain('Launched ENG-165')
+
+    focusHumanGatesListener?.({ count: 1, taskKeys: ['ENG-170'] })
+    expect(fakeRoot.innerHTML).toContain('gate-section is-highlighted')
+    expect(fakeRoot.innerHTML).toContain('ENG-170')
+    expect(fakeRoot.innerHTML).toContain('click Review')
 
     mounted.destroy()
   })

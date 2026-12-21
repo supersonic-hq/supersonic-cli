@@ -15,6 +15,12 @@ describe('validateOrcaPluginManifest (against upstream orca-plugin.v2.schema.jso
     expect(manifest.id).toBe('supersonic')
     expect(manifest.main).toBe('worker/main.mjs')
     expect(manifest.contributes?.panels?.[0]?.entry).toBe('sidebar.html')
+    expect(manifest.contributes?.commands?.map((command) => command.id)).toEqual([
+      'supersonic.refreshBoard',
+      'supersonic.toggleRunner',
+      'supersonic.jumpBlocked',
+      'supersonic.openHumanGates',
+    ])
   })
 
   it('rejects the old invented schemaVersion / permissions / sidebar / worker manifest format', () => {

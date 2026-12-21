@@ -14,8 +14,10 @@ import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   parseActionResult,
+  parseFocusHumanGatesEvent,
   parseSidebarState,
   type ActionResult,
+  type FocusHumanGatesEvent,
   type SidebarState,
 } from './protocol'
 import activate, { OrcaSupersonicWorker, deactivate } from './worker'
@@ -77,6 +79,7 @@ interface FakeOrcaWorkerHarness {
   orca: OrcaWorkerApi
   postedStates: SidebarState[]
   postedResults: ActionResult[]
+  postedHumanGateFocusEvents: FocusHumanGatesEvent[]
   launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }>
   openedWorkspaces: string[]
   notifications: Array<{ title: string; body?: string }>
@@ -102,6 +105,7 @@ function createFakeOrcaWorker(options?: {
 
   const postedStates: SidebarState[] = []
   const postedResults: ActionResult[] = []
+  const postedHumanGateFocusEvents: FocusHumanGatesEvent[] = []
   const launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }> = []
   const openedWorkspaces: string[] = []
   const notifications: Array<{ title: string; body?: string }> = []
@@ -276,6 +280,11 @@ function createFakeOrcaWorker(options?: {
           if (parsed) {
             postedResults.push(parsed)
           }
+        } else if (event === 'supersonic.focusHumanGates') {
+          const parsed = parseFocusHumanGatesEvent(payload)
+          if (parsed) {
+            postedHumanGateFocusEvents.push(parsed)
+          }
         }
       },
     },
@@ -339,6 +348,7 @@ function createFakeOrcaWorker(options?: {
     orca,
     postedStates,
     postedResults,
+    postedHumanGateFocusEvents,
     launchedAgents,
     openedWorkspaces,
     notifications,
@@ -860,6 +870,199 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(state.errorMessage).toBeNull()
     })
     expect(streamProjectIds).toContain(PROJECT_ID)
+
+    await worker.stop()
+  })
+
+  it('executes supersonic.jumpBlocked to focus blocked/waiting/failed workspaces and notifies cleanly when none are blocked', async () => {
+    server.use(
+      createMcpHandler((req) => {
+        if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: baseSnapshot.tasks,
+            next: null,
+            total: baseSnapshot.tasks.length,
+          }
+        }
+        return {}
+      }),
+    )
+
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-jump',
+      startEventLoop: false,
+    })
+    await worker.start()
+
+    // 1. No blocked agents -> desktop notification and clean message
+    const noneBlocked = await harness.runCommand('supersonic.jumpBlocked')
+    expect(noneBlocked).toBe('No blocked or failed Supersonic agents.')
+    expect(harness.openedWorkspaces).toEqual([])
+    expect(harness.notifications).toEqual([
+      { title: 'Supersonic', body: 'No blocked or failed Supersonic agents.' },
+    ])
+
+    // 2. Blocked workspace binding -> opens its workspace via workspace.open
+    harness.emitEvent('workspace.created', {
+      workspaceId: 'ws-blocked-165',
+      kind: 'worktree',
+      path: '/repo/.worktrees/supersonic-eng-165',
+      branch: 'supersonic/eng-165',
+    })
+    harness.emitEvent('agent.status.changed', {
+      workspaceId: 'ws-blocked-165',
+      paneKey: 'pane-b1',
+      terminalId: 'term-b1',
+      state: 'blocked',
+      receivedAt: Date.now(),
+    })
+
+    const jumpedBlocked = await harness.runCommand('supersonic.jumpBlocked')
+    expect(jumpedBlocked).toContain('Opened workspace for ENG-165 (blocked)')
+    expect(harness.openedWorkspaces).toEqual(['ws-blocked-165'])
+
+    // 3. Failed agent (state: 'done', outcome: 'failure') -> still jumpable via paused role / alert
+    harness.emitEvent('workspace.removed', {
+      workspaceId: 'ws-blocked-165',
+      kind: 'worktree',
+      path: '/repo/.worktrees/supersonic-eng-165',
+    })
+    await harness.requestPanel('supersonic.resumeRole', { role: 'developer' })
+    for (const alert of worker.getState().alerts) {
+      await harness.requestPanel('supersonic.dismissAlert', { alertId: alert.id })
+    }
+
+    harness.emitEvent('agent.status.changed', {
+      workspaceId: 'ws-failed-165',
+      paneKey: 'pane-f1',
+      terminalId: 'term-f1',
+      title: 'ENG-165',
+      state: 'done',
+      mainAgent: {
+        state: 'done',
+        outcome: 'failure',
+        stateStartedAt: Date.now(),
+      },
+      receivedAt: Date.now(),
+    })
+
+    const jumpedFailed = await harness.runCommand('supersonic.jumpBlocked')
+    expect(jumpedFailed).toContain('Opened workspace for ENG-165 (crash_without_handoff)')
+    expect(harness.openedWorkspaces).toEqual(['ws-blocked-165', 'ws-failed-165'])
+
+    await worker.stop()
+  })
+
+  it('executes supersonic.openHumanGates to highlight open panels and notify pending gates (and handles empty queue)', async () => {
+    let tasksToReturn = baseSnapshot.tasks
+    server.use(
+      createMcpHandler((req) => {
+        if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: tasksToReturn,
+            next: null,
+            total: tasksToReturn.length,
+          }
+        }
+        return {}
+      }),
+    )
+
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-gates',
+      startEventLoop: false,
+    })
+    await worker.start()
+
+    // With pending human-gated task ENG-170 -> posts focusHumanGates event + desktop notification
+    const gatesMsg = await harness.runCommand('supersonic.openHumanGates')
+    expect(gatesMsg).toContain('1 human-gated task')
+    expect(gatesMsg).toContain('ENG-170 (@victor)')
+    expect(gatesMsg).toContain('click Review')
+    expect(harness.postedHumanGateFocusEvents).toEqual([{ count: 1, taskKeys: ['ENG-170'] }])
+    expect(harness.notifications.at(-1)?.title).toBe('Supersonic: 1 human-gated task')
+    expect(harness.notifications.at(-1)?.body).toContain('ENG-170 (@victor)')
+
+    // When no human-gated tasks remain -> clean notification without posting focus event
+    tasksToReturn = baseSnapshot.tasks.filter((task) => task.key !== 'ENG-170')
+    await worker.refreshBoard()
+    const emptyMsg = await harness.runCommand('supersonic.openHumanGates')
+    expect(emptyMsg).toBe('No pending human-gated tasks.')
+    expect(harness.postedHumanGateFocusEvents).toHaveLength(1)
+    expect(harness.notifications.at(-1)).toEqual({
+      title: 'Supersonic: Human Gates',
+      body: 'No pending human-gated tasks.',
+    })
+
+    await worker.stop()
+  })
+
+  it('formats 401 auth errors with actionable supersonic login guidance and recovers on refreshBoard', async () => {
+    let rejectAuth = true
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        if (rejectAuth) {
+          return HttpResponse.json({ error: 'unauthorized' }, { status: 401 })
+        }
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              board: baseSnapshot.board,
+              project: { id: PROJECT_ID, name: 'Supersonic' },
+              items: baseSnapshot.tasks,
+              next: null,
+              total: baseSnapshot.tasks.length,
+            },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      startEventLoop: false,
+    })
+    await worker.start()
+
+    expect(worker.getState().connectionMode).toBe('error')
+    expect(worker.getState().errorMessage).toContain('supersonic login')
+    expect(worker.getState().errorMessage).toContain('supersonic login --device')
+
+    rejectAuth = false
+    const recovered = await worker.refreshBoard()
+    expect(recovered?.board.key).toBe('ENG')
+    expect(worker.getState().errorMessage).toBeNull()
 
     await worker.stop()
   })

@@ -84,6 +84,8 @@ describe('Orca sidebar browser entrypoint (real window.orca frame API)', () => {
     await client.getState()
     await client.launchTask({ taskId: 'task-1', agent: 'claude', inPlace: false })
     const opened = await client.openExternal('https://gosupersonic.sh/projects/p')
+    const unsubFocus = client.onFocusHumanGates?.(() => undefined)
+    unsubFocus?.()
 
     expect(requests.map((r) => r.name)).toEqual(['supersonic.getState', 'supersonic.launchTask'])
     expect(opened).toEqual({ opened: true })

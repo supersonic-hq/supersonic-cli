@@ -31,6 +31,14 @@
       {
         "id": "supersonic.toggleRunner",
         "title": "Supersonic: Toggle Queue Runner"
+      },
+      {
+        "id": "supersonic.jumpBlocked",
+        "title": "Supersonic: Jump to Blocked Agent"
+      },
+      {
+        "id": "supersonic.openHumanGates",
+        "title": "Supersonic: Open Human Gates"
       }
     ],
     "events": [

@@ -1,7 +1,9 @@
 import {
   parseActionResult,
+  parseFocusHumanGatesEvent,
   parseSidebarState,
   type ActionResult,
+  type FocusHumanGatesEvent,
   type OrcaAlert,
   type SidebarBoardSnapshot,
   type SidebarState,
@@ -44,6 +46,7 @@ export interface SidebarPanelClient {
   openExternal(url: string): Promise<{ opened: boolean; reason?: string }>
   onStateChanged(listener: (state: SidebarState) => void): () => void
   onActionResult(listener: (result: ActionResult) => void): () => void
+  onFocusHumanGates?(listener: (event: FocusHumanGatesEvent) => void): () => void
   onThemeChanged?(listener: (colorScheme: 'light' | 'dark') => void): () => void
 }
 
@@ -78,6 +81,7 @@ export interface SidebarUiState {
   selectedStage: string
   expandedTaskId: string | null
   launchingTaskIds: Set<string>
+  highlightHumanGates: boolean
   toastMessage: string | null
   toastOk: boolean
 }
@@ -87,6 +91,7 @@ export function createInitialSidebarUiState(): SidebarUiState {
     selectedStage: 'ALL',
     expandedTaskId: null,
     launchingTaskIds: new Set<string>(),
+    highlightHumanGates: false,
     toastMessage: null,
     toastOk: true,
   }
@@ -142,6 +147,9 @@ const ICONS = {
     '<svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   chevron:
     '<svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 6.5L8 9l2.5-2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  key: '<svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5.5" cy="8" r="2.6" stroke="currentColor" stroke-width="1.5"/><path d="M8.1 8H14M11.6 8v2.2M13.6 8v1.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  globe:
+    '<svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M2.8 8h10.4M8 2.5c1.7 1.6 2.5 3.5 2.5 5.5S9.7 11.9 8 13.5C6.3 11.9 5.5 10 5.5 8S6.3 4.1 8 2.5Z" stroke="currentColor" stroke-width="1.5"/></svg>',
 } as const
 
 function connectionLabel(mode: SidebarState['connectionMode']): { label: string; tone: string } {
@@ -238,7 +246,7 @@ function renderRunnerBar(state: SidebarState): string {
     </section>`
 }
 
-function renderHumanGatedSection(state: SidebarState): string {
+function renderHumanGatedSection(state: SidebarState, ui: SidebarUiState): string {
   if (state.humanGated.length === 0) {
     return ''
   }
@@ -268,7 +276,7 @@ function renderHumanGatedSection(state: SidebarState): string {
     .join('')
 
   return `
-    <section class="panel-section gate-section" aria-label="Human-gated tasks">
+    <section class="panel-section gate-section ${ui.highlightHumanGates ? 'is-highlighted' : ''}" aria-label="Human-gated tasks">
       <div class="section-header">
         <h2 class="section-title">${ICONS.shield}<span>Human-gated</span></h2>
         <span class="count-badge count-badge-warning">${String(state.humanGated.length)}</span>
@@ -394,6 +402,98 @@ function renderTaskRow(
     </li>`
 }
 
+type DisconnectedKind = 'auth' | 'remote-unpinned' | 'unpinned'
+
+function classifyDisconnectedState(state: SidebarState): DisconnectedKind {
+  const err = state.errorMessage ?? ''
+  if (
+    state.connectionMode === 'revoked' ||
+    /\b401\b|\b403\b|not signed in|sign in|supersonic login|unauthoriz|unauthenticat|access revoked|credential/i.test(
+      err,
+    )
+  ) {
+    return 'auth'
+  }
+  const hasRemoteHost =
+    state.focusedWorkspaceHostId !== null && state.focusedWorkspaceHostId !== 'local'
+  if (hasRemoteHost || /remote host|ssh:|runtime:|cannot read remote/i.test(err)) {
+    return 'remote-unpinned'
+  }
+  return 'unpinned'
+}
+
+function renderDisconnectedState(state: SidebarState): string {
+  const kind = classifyDisconnectedState(state)
+  const detailMarkup = state.errorMessage
+    ? `<p class="onboarding-detail">${escapeHtml(state.errorMessage)}</p>`
+    : ''
+
+  if (kind === 'auth') {
+    const revoked = state.connectionMode === 'revoked'
+    return `
+      <section class="empty-state onboarding-card" data-onboarding-state="auth" role="status">
+        <div class="onboarding-head">
+          <span class="onboarding-icon onboarding-icon-warning">${ICONS.key}</span>
+          <h2 class="empty-title">${revoked ? 'Re-authenticate with Supersonic' : 'Sign in to Supersonic'}</h2>
+        </div>
+        <p class="empty-copy">${
+          revoked
+            ? 'Your Supersonic session was revoked or expired. Sign in again so the Orca worker can reconnect.'
+            : 'No active Supersonic CLI credentials were found. Sign in once to connect this sidebar and your MCP agents.'
+        }</p>
+        <ol class="onboarding-steps">
+          <li>Local machine: <code class="inline-cmd">supersonic login</code></li>
+          <li>Remote or SSH shell: <code class="inline-cmd">supersonic login --device</code></li>
+        </ol>
+        ${detailMarkup}
+        <div class="onboarding-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="refresh-board">${ICONS.refresh}<span>Retry connection</span></button>
+        </div>
+      </section>`
+  }
+
+  if (kind === 'remote-unpinned') {
+    const hostBadge =
+      state.focusedWorkspaceHostId && state.focusedWorkspaceHostId !== 'local'
+        ? `<span class="pill pill-neutral mono">${escapeHtml(state.focusedWorkspaceHostId)}</span>`
+        : ''
+    return `
+      <section class="empty-state onboarding-card" data-onboarding-state="remote-unpinned" role="status">
+        <div class="onboarding-head">
+          <span class="onboarding-icon onboarding-icon-info">${ICONS.globe}</span>
+          <h2 class="empty-title">Pin project for remote workspace</h2>
+          ${hostBadge}
+        </div>
+        <p class="empty-copy">Orca runs this plugin worker on your desktop machine, so it cannot read a remote <code class="inline-cmd">.supersonic.json</code> over local disk.</p>
+        <ol class="onboarding-steps">
+          <li>Open <strong>Orca Settings → Plugins → Supersonic</strong> and set <strong>Project ID override</strong> (and optional <strong>Board ID override</strong>).</li>
+          <li>Sign in on the remote host with <code class="inline-cmd">supersonic login --device</code> so launched agents authenticate.</li>
+        </ol>
+        ${detailMarkup}
+        <div class="onboarding-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="refresh-board">${ICONS.refresh}<span>Retry connection</span></button>
+        </div>
+      </section>`
+  }
+
+  return `
+    <section class="empty-state onboarding-card" data-onboarding-state="unpinned" role="status">
+      <div class="onboarding-head">
+        <span class="onboarding-icon">${ICONS.brand}</span>
+        <h2 class="empty-title">No Supersonic board connected</h2>
+      </div>
+      <p class="empty-copy">Connect this Orca workspace to a Supersonic project to browse tasks and launch agents.</p>
+      <ol class="onboarding-steps">
+        <li>Add <code class="inline-cmd">.supersonic.json</code> at your repo root, or set <strong>Project ID override</strong> / <strong>Board ID override</strong> in <strong>Orca Settings → Plugins → Supersonic</strong>.</li>
+        <li>Sign in once with <code class="inline-cmd">supersonic login</code> (or <code class="inline-cmd">supersonic login --device</code> over SSH).</li>
+      </ol>
+      ${detailMarkup}
+      <div class="onboarding-actions">
+        <button type="button" class="btn btn-subtle btn-sm" data-action="refresh-board">${ICONS.refresh}<span>Retry connection</span></button>
+      </div>
+    </section>`
+}
+
 function renderBoardSection(state: SidebarState, ui: SidebarUiState): string {
   if (state.loading) {
     return `
@@ -406,12 +506,7 @@ function renderBoardSection(state: SidebarState, ui: SidebarUiState): string {
   }
 
   if (!state.snapshot) {
-    return `
-      <section class="empty-state" role="status">
-        <h2 class="empty-title">No Supersonic board connected</h2>
-        <p class="empty-copy">${escapeHtml(state.errorMessage ?? 'Add .supersonic.json to this workspace (or set Project ID in Orca plugin Settings) and run supersonic login.')}</p>
-        <button type="button" class="btn btn-subtle btn-sm" data-action="refresh-board">${ICONS.refresh}<span>Retry connection</span></button>
-      </section>`
+    return renderDisconnectedState(state)
   }
 
   const stages = state.snapshot.board.stage_order
@@ -489,7 +584,7 @@ export function renderSidebarMarkup(
       ${errorBanner}
       ${renderRunnerBar(state)}
       ${renderAlerts(state.alerts)}
-      ${renderHumanGatedSection(state)}
+      ${renderHumanGatedSection(state, ui)}
       ${renderWorkspaceBindings(state.workspaceBindings)}
       ${renderBoardSection(state, ui)}
       ${toastMarkup}
@@ -535,6 +630,23 @@ export function mountSidebarPanel(
     render()
   }
 
+  const applyFocusHumanGates = (raw: unknown) => {
+    const parsed = parseFocusHumanGatesEvent(raw)
+    if (!parsed) {
+      return
+    }
+    ui.highlightHumanGates = parsed.count > 0
+    if (parsed.count > 0) {
+      const label = parsed.count === 1 ? 'task' : 'tasks'
+      ui.toastMessage = `${String(parsed.count)} human-gated ${label} (${parsed.taskKeys.slice(0, 3).join(', ')}) — click Review to open in browser.`
+      ui.toastOk = true
+    } else {
+      ui.toastMessage = 'No pending human-gated tasks.'
+      ui.toastOk = true
+    }
+    render()
+  }
+
   const reportError = (err: unknown) => {
     ui.toastMessage = err instanceof Error ? err.message : String(err)
     ui.toastOk = false
@@ -552,6 +664,7 @@ export function mountSidebarPanel(
     }
     const action = button.dataset['action']
     if (action === 'refresh-board') {
+      ui.highlightHumanGates = false
       void client.refreshBoard().then(applyState, reportError)
       return
     }
@@ -577,6 +690,7 @@ export function mountSidebarPanel(
     if (action === 'open-link') {
       const url = button.dataset['url']
       if (!url) return
+      ui.highlightHumanGates = false
       void client.openExternal(url).then((res) => {
         applyResult({
           ok: res.opened,
@@ -614,6 +728,7 @@ export function mountSidebarPanel(
   root.addEventListener('click', onClick)
   const unsubState = client.onStateChanged(applyState)
   const unsubResult = client.onActionResult(applyResult)
+  const unsubFocusHumanGates = client.onFocusHumanGates?.(applyFocusHumanGates)
   const unsubTheme = client.onThemeChanged?.(() => render())
 
   render()
@@ -629,6 +744,7 @@ export function mountSidebarPanel(
       root.removeEventListener('click', onClick)
       unsubState()
       unsubResult()
+      unsubFocusHumanGates?.()
       unsubTheme?.()
     },
   }
