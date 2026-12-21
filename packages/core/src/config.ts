@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
+import corePackage from '../package.json' with { type: 'json' }
 
-export const SUPERSONIC_VERSION = '0.1.2'
+const SemverVersionSchema = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+
+export const SUPERSONIC_VERSION: string = SemverVersionSchema.parse(corePackage.version)
 export const DEFAULT_SERVER_URL = 'https://gosupersonic.sh'
 export const DEFAULT_MCP_ENDPOINT = `${DEFAULT_SERVER_URL}/mcp`
 export const PROJECT_CONFIG_FILENAME = '.supersonic.json'

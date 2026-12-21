@@ -3,7 +3,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { saveCredential, saveUserConfig } from '@supersonic/core'
+import { saveCredential, saveUserConfig, SUPERSONIC_VERSION } from '@supersonic/core'
 import {
   createMcpHandler,
   createTestServer,
@@ -46,7 +46,8 @@ describe('runCli', () => {
   it('prints help text for --help and empty args', async () => {
     const result = await runCli([])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toContain('supersonic 0.1.2')
+    expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+    expect(result.stdout).toContain(`supersonic ${SUPERSONIC_VERSION}`)
     expect(result.stdout).toContain('login')
     expect(result.stdout).toContain('mcp')
     expect(result.stdout).toContain('tui')
@@ -56,7 +57,7 @@ describe('runCli', () => {
   it('prints version for --version', async () => {
     const result = await runCli(['--version'])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toBe('0.1.2\n')
+    expect(result.stdout).toBe(`${SUPERSONIC_VERSION}\n`)
   })
 
   it('returns exitCode 1 for unknown commands', async () => {

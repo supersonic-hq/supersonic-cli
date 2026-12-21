@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -11,12 +15,141 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Prepare release
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release_sha: ${{ steps.plan.outputs.release_sha }}
+    steps:
+      - name: Resolve tag for manual tag push or workflow_dispatch
+        id: manual
+        if: github.event_name != 'workflow_run'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tested main commit
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js
+        if: github.event_name == 'workflow_run'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+
+      - name: Setup Bun
+        if: github.event_name == 'workflow_run'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies for release planner
+        if: github.event_name == 'workflow_run'
+        run: bun install --frozen-lockfile
+
+      - name: Plan, bump, tag, and push release
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_SHOULD_RELEASE: ${{ steps.manual.outputs.should_release }}
+          MANUAL_TAG: ${{ steps.manual.outputs.tag }}
+          MANUAL_SHA: ${{ steps.manual.outputs.release_sha }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "workflow_run" ]; then
+            echo "should_release=${MANUAL_SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+            echo "tag=${MANUAL_TAG}" >> "$GITHUB_OUTPUT"
+            echo "release_sha=${MANUAL_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch origin main --tags --force
+          ORIGIN_MAIN_SHA="$(git rev-parse origin/main)"
+          if [ "$ORIGIN_MAIN_SHA" != "$TESTED_SHA" ]; then
+            echo "origin/main (${ORIGIN_MAIN_SHA}) moved ahead of tested commit (${TESTED_SHA}); skipping superseded run."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PLAN_JSON="$(bun run tools/release-version.ts plan --json)"
+          echo "Release plan: ${PLAN_JSON}"
+
+          SHOULD_RELEASE="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.shouldRelease ? 'true' : 'false')" "$PLAN_JSON")"
+          if [ "$SHOULD_RELEASE" != "true" ]; then
+            REASON="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.reason ?? 'unknown')" "$PLAN_JSON")"
+            echo "Skipping release: ${REASON}"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NEXT_VERSION="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.nextVersion)" "$PLAN_JSON")"
+          NEXT_TAG="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.nextTag)" "$PLAN_JSON")"
+
+          bun run tools/release-version.ts sync "$NEXT_VERSION"
+          bun install --lockfile-only
+          bun install --frozen-lockfile
+
+          git config user.name "supersonic-release-bot"
+          git config user.email "release-bot@gosupersonic.sh"
+
+          git add \
+            packages/cli/package.json \
+            packages/core/package.json \
+            plugins/orca/orca-plugin.json \
+            plugins/orca/package.json \
+            plugins/herdr/package.json \
+            plugins/rex/package.json \
+            bun.lock
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${NEXT_TAG} [skip ci]"
+            RELEASE_SHA="$(git rev-parse HEAD)"
+            git tag -a "$NEXT_TAG" -m "Release ${NEXT_TAG}" "$RELEASE_SHA"
+            git push --atomic origin "HEAD:refs/heads/main" "refs/tags/${NEXT_TAG}"
+          else
+            RELEASE_SHA="$(git rev-parse HEAD)"
+            git tag -a "$NEXT_TAG" -m "Release ${NEXT_TAG}" "$RELEASE_SHA"
+            git push origin "refs/tags/${NEXT_TAG}"
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+
   build-binaries:
     name: Build standalone binary (${{ matrix.artifact }})
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -32,6 +165,8 @@ jobs:
             artifact: supersonic-linux-arm64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.release_sha }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -45,8 +180,16 @@ jobs:
             --outfile "dist/${{ matrix.artifact }}"
       - name: Smoke test native Linux x64 binary
         if: matrix.target == 'bun-linux-x64'
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          "./dist/${{ matrix.artifact }}" --version
+          ACTUAL_VERSION="$("./dist/${{ matrix.artifact }}" --version)"
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          echo "Compiled Linux x64 binary version: ${ACTUAL_VERSION}"
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "Version mismatch: binary printed ${ACTUAL_VERSION}, expected ${EXPECTED_VERSION}" >&2
+            exit 1
+          fi
           "./dist/${{ matrix.artifact }}" --help
       - uses: actions/upload-artifact@v4
         with:
@@ -56,10 +199,13 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-binaries
+    needs: [prepare-release, build-binaries]
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.release_sha }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -70,20 +216,22 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare-release.outputs.release_sha }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-assets/* --clobber
           else
             gh release create "$RELEASE_TAG" release-assets/* \
-              --target "${GITHUB_SHA}" \
+              --target "$RELEASE_SHA" \
               --title "Supersonic CLI & Plugins $RELEASE_TAG" \
               --generate-notes
           fi
 
   mirror-plugins:
     name: Mirror thin plugin repo (${{ matrix.repo }})
-    needs: publish-release
+    needs: [prepare-release, publish-release]
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     env:
       MIRROR_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
@@ -103,6 +251,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: env.MIRROR_TOKEN != ''
+        with:
+          ref: ${{ needs.prepare-release.outputs.release_sha }}
       - uses: oven-sh/setup-bun@v2
         if: env.MIRROR_TOKEN != '' && matrix.source == 'plugins/orca'
         with:
@@ -116,7 +266,7 @@ jobs:
         if: env.MIRROR_TOKEN != ''
         env:
           GH_TOKEN: ${{ secrets.PLUGIN_MIRROR_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
           SOURCE_DIR: ${{ matrix.source }}
           TARGET_REPO: ${{ matrix.repo }}
           TARGET_TOPIC: ${{ matrix.topic }}
@@ -174,13 +324,16 @@ jobs:
 
   publish-npm:
     name: Publish @supersonic-hq/cli to npm
-    needs: publish-release
+    needs: [prepare-release, publish-release]
+    if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.release_sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 26.13.1
@@ -190,7 +343,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Verify release tag matches @supersonic-hq/cli version
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           EXPECTED_VERSION="${RELEASE_TAG#v}"
           PKG_VERSION="$(node -p "require('./packages/cli/package.json').version")"
@@ -202,4 +355,13 @@ jobs:
         run: bun run smoke:npm
       - name: Publish @supersonic-hq/cli to npm
         working-directory: packages/cli
-        run: npm publish --provenance --access public
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          PUBLISHED="$(npm view "@supersonic-hq/cli@${EXPECTED_VERSION}" version 2>/dev/null || true)"
+          if [ "$PUBLISHED" = "$EXPECTED_VERSION" ]; then
+            echo "@supersonic-hq/cli@${EXPECTED_VERSION} is already published on npm; skipping publish."
+            exit 0
+          fi
+          npm publish --provenance --access public

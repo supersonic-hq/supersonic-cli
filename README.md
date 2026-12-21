@@ -86,3 +86,13 @@ bun run verify:docker:rex
 # Direct script usage (supports --platform, --rebuild, --skip-build)
 ./scripts/verify-plugins-docker.sh [all|herdr|orca|rex|cli]
 ```
+
+## Automated Releases
+
+Merges to `main` are released automatically by [`.github/workflows/release.yml`](./.github/workflows/release.yml) once the `CI` workflow succeeds:
+
+1. `prepare-release` computes the next semver version from conventional commits since the latest `v*` tag (`BREAKING CHANGE` / `!:` → major, `feat:` → minor, `fix:` / other releasable changes → patch, never lower than `packages/cli/package.json`), skips docs-only or `chore(release):` / `[skip ci]` commits, checks tag and npm idempotency, syncs all workspace/plugin manifests via `bun run tools/release-version.ts sync <version>`, and pushes `chore(release): vX.Y.Z [skip ci]` + tag `vX.Y.Z` to `main`.
+2. Downstream jobs run in the same workflow on the bumped `release_sha`: `build-binaries` → `publish-release` → `mirror-plugins` + `publish-npm` (using npm OIDC Trusted Publishing bound to `.github/workflows/release.yml`).
+3. Manual `v*` tag pushes and `workflow_dispatch` runs continue to work directly.
+
+> **Branch protection / rulesets note:** `main` currently has no branch protection or repository rulesets enabled, so `github-actions[bot]` can push the release bump commit and tag with `GITHUB_TOKEN`. If a branch protection rule or repository ruleset is added to `main` later, grant `github-actions[bot]` (or a dedicated release GitHub App) bypass permission for pushing release commits and `v*` tags.

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_MCP_ENDPOINT,
   DEFAULT_SERVER_URL,
+  SUPERSONIC_VERSION,
   findProjectConfigPath,
   loadUserConfig,
   mcpEndpointForServer,
@@ -14,6 +15,7 @@ import {
   resolveProjectContext,
   saveUserConfig,
 } from './config'
+import corePackage from '../package.json' with { type: 'json' }
 
 const tempDirs: string[] = []
 
@@ -33,6 +35,11 @@ afterEach(() => {
 })
 
 describe('parseSupersonicProjectConfig', () => {
+  it('derives SUPERSONIC_VERSION from package.json as valid semver', () => {
+    expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+    expect(SUPERSONIC_VERSION).toBe(corePackage.version)
+  })
+
   it('parses valid .supersonic.json payloads', () => {
     const parsed = parseSupersonicProjectConfig(
       JSON.stringify({
