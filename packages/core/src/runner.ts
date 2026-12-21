@@ -50,6 +50,7 @@ export interface WorkerTargetInfo {
   target: string
   logPath?: string
   sessionId?: string
+  pid?: number
 }
 
 export interface SpawnedAgentExit {
@@ -170,6 +171,7 @@ export class AutonomousQueueRunner {
   private readonly cooldownMs: number
 
   private readonly activeSlots = new Map<string, RunnerSlot>()
+  private readonly operatorStoppedTaskIds = new Set<string>()
   private readonly drainingRoles = new Set<string>()
   private readonly drainAgainRoles = new Set<string>()
   private readonly lastLaunchByTaskId = new Map<string, number>()
@@ -192,6 +194,14 @@ export class AutonomousQueueRunner {
 
   getPausedRoles(): RunnerPausedRole[] {
     return [...this.pausedRoles.values()]
+  }
+
+  markWorkerStopped(taskId: string): boolean {
+    if (!this.activeSlots.has(taskId)) {
+      return false
+    }
+    this.operatorStoppedTaskIds.add(taskId)
+    return true
   }
 
   resumeRole(role: string): boolean {
@@ -474,7 +484,10 @@ export class AutonomousQueueRunner {
     }
 
     if (spawned.target) {
-      slot.target = spawned.target
+      slot.target =
+        spawned.pid !== undefined && spawned.target.pid === undefined
+          ? { ...spawned.target, pid: spawned.pid }
+          : spawned.target
     }
     this.log(
       `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
@@ -532,6 +545,18 @@ export class AutonomousQueueRunner {
     try {
       const { exitCode, signal, stderr } = await handle.waitForExit()
       if (signal === 'DETACHED') {
+        return
+      }
+      if (this.operatorStoppedTaskIds.delete(slot.taskId)) {
+        this.notifyStatus('idle', {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: 'operator_stopped',
+        })
+        this.log(
+          `Stopped worker for ${slot.taskKey} (operator request); preserved worktree at ${slot.worktreePath}.`,
+        )
         return
       }
       let taskStatus: string | undefined
@@ -634,6 +659,7 @@ export class AutonomousQueueRunner {
         )
       }
     } finally {
+      this.operatorStoppedTaskIds.delete(slot.taskId)
       this.activeSlots.delete(slot.taskId)
       this.notifyStateChange()
       if (shouldDrainNext && !this.pausedRoles.has(slot.role)) {

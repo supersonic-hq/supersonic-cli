@@ -32,6 +32,7 @@ import {
   runInteractiveTuiSession,
   type BackgroundChildProcess,
   type BackgroundSpawnFn,
+  type InteractiveAttachFn,
   type TtyWritable,
 } from './tui-session'
 
@@ -1914,6 +1915,217 @@ describe('runInteractiveTuiSession', () => {
     input.write('\u001b[<0;2;1m')
     await new Promise((r) => setTimeout(r, 25))
     expect(stripAnsi(output.chunks.at(-1) ?? '')).not.toContain('Keyboard Shortcuts')
+
+    input.write('q')
+    await sessionPromise
+  })
+
+  it('opens live inline worker output via hc read --lines 200 on Enter, auto-refreshes, attaches via a with TUI suspend/resume, and stops via K with y/N confirmation across hosts', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    let openBoardCalls = 0
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          openBoardCalls += 1
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(sampleSnapshot) }],
+            },
+          })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    let readCount = 0
+    const hostCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const killedPids: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
+    const attachCalls: Array<{ command: string; args: readonly string[]; stdio: string }> = []
+
+    const attachFn: InteractiveAttachFn = (command, args, opts) => {
+      attachCalls.push({ command, args, stdio: opts.stdio })
+      const child = new EventEmitter() as EventEmitter & BackgroundChildProcess
+      setTimeout(() => {
+        child.emit('exit', 0, null)
+      }, 10)
+      return child
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(140, 40)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const baseState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+    const initialState = {
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-herdr',
+          taskKey: 'ENG-228',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-herdr-1',
+          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-228'),
+          state: 'working' as const,
+          host: 'herdr' as const,
+          target: 'mac-mini/t7',
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-rex',
+          taskKey: 'ENG-229',
+          role: 'reviewer',
+          agent: 'codex',
+          runId: 'run-rex-1',
+          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-229'),
+          state: 'working' as const,
+          host: 'rex' as const,
+          target: 'blk-42',
+          sessionId: 'sess-1',
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-standalone',
+          taskKey: 'ENG-230',
+          role: 'developer',
+          agent: 'opencode',
+          runId: 'run-standalone-1',
+          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-230'),
+          state: 'working' as const,
+          host: 'standalone' as const,
+          target: join(repoDir, '.supersonic', 'runs', 'ENG-230.log'),
+          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-230.log'),
+          pid: 55555,
+          startedAt: Date.now(),
+        },
+      ],
+    }
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      attachProcess: attachFn,
+      workerOutputRefreshMs: 50,
+      hostExecutor: async (bin, args) => {
+        hostCalls.push({ bin, args })
+        if (bin === 'hc' && args[0] === 'read') {
+          readCount += 1
+          return {
+            stdout:
+              readCount === 1
+                ? 'Initial worker line 1\n'
+                : 'Initial worker line 1\nLive refreshed line 2\n',
+            stderr: '',
+          }
+        }
+        return { stdout: '{}', stderr: '' }
+      },
+      killProcess: (pid, sig) => {
+        killedPids.push({ pid, signal: sig })
+      },
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1. Press Enter on Herdr worker -> opens live inline output via `hc read --lines 200` and auto-refreshes
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 90))
+    expect(
+      hostCalls.some(
+        (c) =>
+          c.bin === 'hc' &&
+          c.args[0] === 'read' &&
+          c.args[2] === '200' &&
+          c.args[3] === 'mac-mini/t7',
+      ),
+    ).toBe(true)
+    expect(hostCalls.some((c) => c.bin === 'herdr-app')).toBe(false)
+    expect(stripAnsi(output.allText())).toContain('Worker Output · ENG-228')
+    expect(stripAnsi(output.allText())).toContain('Live refreshed line 2')
+
+    // Esc closes live output viewer
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 2. Press 'a' on Herdr worker -> suspends TuiAltScreen, prints Ctrl+\ banner, spawns `hc attach`, restores TUI & refreshes board
+    const chunksBeforeAttach = output.chunks.length
+    const openBoardBeforeAttach = openBoardCalls
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(attachCalls).toEqual([
+      { command: 'hc', args: ['attach', 'mac-mini/t7'], stdio: 'inherit' },
+    ])
+    const attachStream = output.chunks.slice(chunksBeforeAttach).join('')
+    expect(attachStream).toContain(LEAVE_ALT_SCREEN)
+    expect(attachStream).toContain('Attaching to hc:mac-mini/t7 (ENG-228)')
+    expect(attachStream).toContain('Ctrl+\\')
+    expect(attachStream).toContain(ENTER_ALT_SCREEN)
+    expect(openBoardCalls).toBeGreaterThan(openBoardBeforeAttach)
+
+    // 3. Press 'K' then 'n' -> cancels stop without calling hc kill
+    input.write('K')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228 (herdr:mac-mini/t7)? [y/N]')
+    input.write('n')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill')).toBe(false)
+
+    // 4. Press 'K' then 'y' -> calls `hc kill mac-mini/t7`
+    input.write('K')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('y')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(
+      hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill' && c.args[1] === 'mac-mini/t7'),
+    ).toBe(true)
+
+    // 5. After Herdr worker is removed, index 0 is now Rex -> 'a' calls `session.focus_block`, 'K' + 'y' calls `block.close`
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'session.focus_block')).toBe(true)
+
+    input.write('K')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('y')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'block.close')).toBe(true)
+
+    // 6. After Rex worker is removed, index 0 is now standalone -> 'K' + 'y' sends SIGTERM to PID 55555
+    input.write('K')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('y')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(killedPids).toEqual([{ pid: 55555, signal: 'SIGTERM' }])
 
     input.write('q')
     await sessionPromise

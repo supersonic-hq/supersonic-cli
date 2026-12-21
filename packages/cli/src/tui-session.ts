@@ -25,9 +25,10 @@ import {
   loadUpdateState,
   loadUserConfig,
   openWebUrl,
-  readWorkerLogTail,
+  readWorkerOutput,
   renderCockpitFrame,
   resolvePassiveUpdateNotice,
+  stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
@@ -41,6 +42,7 @@ import {
   type InstallChannel,
   type McpClient,
   type OpenWebUrlResult,
+  type ProcessKillFn,
   type SubscribeEventsOptions,
   type SupersonicUserConfig,
   type Terminal,
@@ -92,6 +94,12 @@ export type BackgroundSpawnFn = (
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: 'ignore' },
 ) => BackgroundChildProcess
 
+export type InteractiveAttachFn = (
+  command: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; stdio: 'inherit' },
+) => BackgroundChildProcess
+
 export interface InteractiveTuiSessionOptions {
   initialState: CockpitState
   client: McpClient
@@ -115,7 +123,10 @@ export interface InteractiveTuiSessionOptions {
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   spawnProcess?: BackgroundSpawnFn
+  attachProcess?: InteractiveAttachFn
   hostExecutor?: HostCommandExecutor
+  killProcess?: ProcessKillFn
+  workerOutputRefreshMs?: number
   isBinaryInstalled?: BinaryInstalledChecker
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
@@ -287,11 +298,17 @@ export async function runInteractiveTuiSession(
   let activeRunner: AutonomousQueueRunner | null = null
   let activeRunnerAbort: AbortController | null = null
   let activeRunnerTask: Promise<void> | null = null
-  const manualWorkers = new Map<string, CockpitWorkerItem>()
+  const manualWorkers = new Map<string, CockpitWorkerItem>(
+    options.initialState.workers.map((w) => [w.taskId, w]),
+  )
+  const operatorStoppedManualTaskIds = new Set<string>()
   let refreshInFlight = false
   let refreshDirty = false
   let refreshReportStatus = false
   let wizardInProgress = false
+  let attachInProgress = false
+  let workerOutputTimer: ReturnType<typeof setInterval> | null = null
+  let workerOutputRefreshInFlight = false
   let tuiRunning = false
   let cleanedUp = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
@@ -379,6 +396,7 @@ export async function runInteractiveTuiSession(
         target: slot.target?.target ?? slot.worktreePath,
         ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
         ...(slot.target?.sessionId ? { sessionId: slot.target.sessionId } : {}),
+        ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
         startedAt: slot.startedAt,
       }),
     )
@@ -396,9 +414,14 @@ export async function runInteractiveTuiSession(
 
     let activeWorkerLog = state.activeWorkerLog ?? null
     if (activeWorkerLog) {
+      const isLive = mergedWorkers.some(
+        (w) =>
+          (activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
+          w.taskKey === activeWorkerLog?.taskKey,
+      )
       activeWorkerLog = {
         ...activeWorkerLog,
-        lines: readWorkerLogTail(activeWorkerLog.logPath),
+        live: isLive,
       }
     }
 
@@ -435,11 +458,171 @@ export async function runInteractiveTuiSession(
   }
 
   const redraw = (force = false) => {
-    if (cleanedUp || wizardInProgress || !tuiRunning) {
+    if (cleanedUp || wizardInProgress || attachInProgress || !tuiRunning) {
       return
     }
     tui.renderNow(force)
     syncOsc7501()
+  }
+
+  const stopWorkerOutputPolling = () => {
+    if (workerOutputTimer !== null) {
+      clearInterval(workerOutputTimer)
+      workerOutputTimer = null
+    }
+  }
+
+  const refreshActiveWorkerOutput = async () => {
+    const view = state.activeWorkerLog
+    if (
+      !view ||
+      workerOutputRefreshInFlight ||
+      cleanedUp ||
+      controller.signal.aborted ||
+      attachInProgress ||
+      wizardInProgress
+    ) {
+      return
+    }
+    workerOutputRefreshInFlight = true
+    const targetKey = view.taskKey
+    const targetId = view.taskId
+    const host = view.host ?? 'standalone'
+    const target = view.target ?? view.logPath
+
+    try {
+      const result = await readWorkerOutput(
+        {
+          host,
+          target,
+          ...(view.logPath ? { logPath: view.logPath } : {}),
+          ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+        },
+        {
+          maxLines: 200,
+          env,
+          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+        },
+      )
+      if (controller.signal.aborted || cleanedUp) {
+        return
+      }
+      const current = state.activeWorkerLog
+      if (
+        !current ||
+        current.taskKey !== targetKey ||
+        (targetId !== undefined && current.taskId !== targetId)
+      ) {
+        return
+      }
+      const isLive = state.workers.some(
+        (w) =>
+          (current.taskId ? w.taskId === current.taskId : false) || w.taskKey === current.taskKey,
+      )
+      const followBottom = current.followBottom ?? current.scroll === 0
+      let nextScroll = 0
+      if (!followBottom && result.lines.length > 0) {
+        const added = Math.max(0, result.lines.length - current.lines.length)
+        const maxScroll = Math.max(0, result.lines.length - 1)
+        nextScroll = Math.max(1, Math.min(maxScroll, current.scroll + added))
+      }
+      state = {
+        ...state,
+        activeWorkerLog: {
+          ...current,
+          lines: result.lines,
+          scroll: nextScroll,
+          followBottom,
+          live: isLive,
+          loading: false,
+          error: result.error ?? null,
+        },
+      }
+      redraw()
+    } finally {
+      workerOutputRefreshInFlight = false
+    }
+  }
+
+  const startWorkerOutputPolling = () => {
+    stopWorkerOutputPolling()
+    const intervalMs = Math.max(50, options.workerOutputRefreshMs ?? 1_000)
+    workerOutputTimer = setInterval(() => {
+      if (!state.activeWorkerLog || cleanedUp || controller.signal.aborted) {
+        stopWorkerOutputPolling()
+        return
+      }
+      if (attachInProgress || wizardInProgress) {
+        return
+      }
+      void refreshActiveWorkerOutput()
+    }, intervalMs)
+    if (typeof workerOutputTimer.unref === 'function') {
+      workerOutputTimer.unref()
+    }
+  }
+
+  const attachToHerdrWorker = async (worker: CockpitWorkerItem) => {
+    if (attachInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
+      return
+    }
+    attachInProgress = true
+    if (tuiRunning) {
+      tuiRunning = false
+      tui.stop({ preserveScreen: true })
+    }
+
+    const hcBin = env['HC_BIN']?.trim() || 'hc'
+    const attachFn: InteractiveAttachFn = options.attachProcess ?? spawn
+    let attachError: string | null = null
+
+    try {
+      output.write(
+        `Attaching to hc:${worker.target} (${worker.taskKey}) — press Ctrl+\\ to return to Supersonic TUI\n`,
+      )
+      await new Promise<void>((resolveAttach) => {
+        const child = attachFn(hcBin, ['attach', worker.target], {
+          env: { ...env },
+          stdio: 'inherit',
+        })
+        child.once('exit', () => {
+          resolveAttach()
+        })
+        child.once('error', (err) => {
+          attachError = err instanceof Error ? err.message : String(err)
+          resolveAttach()
+        })
+      })
+    } catch (err) {
+      attachError = err instanceof Error ? err.message : String(err)
+    } finally {
+      attachInProgress = false
+      if (!cleanedUp && !controller.signal.aborted) {
+        viewComponent.invalidate()
+        tui.start()
+        tui.setFocus(viewComponent)
+        tuiRunning = true
+      }
+    }
+
+    if (cleanedUp || controller.signal.aborted) {
+      return
+    }
+
+    const statusMsg = attachError
+      ? `Attach failed (${worker.taskKey}): ${attachError}`
+      : `Returned from hc:${worker.target} (${worker.taskKey}).`
+    state = appendRunnerActivity(
+      { ...state, statusMessage: statusMsg },
+      statusMsg,
+      attachError ? 'warn' : 'info',
+    )
+    syncWorkersState()
+    redraw(true)
+    scheduleBoardRefresh()
+    if (state.activeWorkerLog) {
+      void refreshActiveWorkerOutput()
+    }
   }
 
   const stopActiveRunner = () => {
@@ -993,49 +1176,142 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'focus_worker') {
       const worker = action.worker
-      void focusWorkerTarget(
+      state = {
+        ...state,
+        activeWorkerLog: {
+          taskId: worker.taskId,
+          taskKey: worker.taskKey,
+          host: worker.host,
+          target: worker.target,
+          logPath: worker.logPath ?? worker.target,
+          ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+          lines: [],
+          scroll: 0,
+          followBottom: true,
+          live: worker.state === 'working',
+          loading: true,
+          error: null,
+        },
+        statusMessage: `Viewing output for ${worker.taskKey} (${worker.host}:${worker.target}).`,
+      }
+      redraw()
+      void refreshActiveWorkerOutput()
+      startWorkerOutputPolling()
+      return
+    }
+
+    if (action.type === 'attach_worker') {
+      const worker = action.worker
+      if (worker.host === 'herdr') {
+        void attachToHerdrWorker(worker)
+        return
+      }
+      if (worker.host === 'rex') {
+        void focusWorkerTarget(
+          {
+            host: 'rex',
+            target: worker.target,
+            ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+          },
+          {
+            env,
+            ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+          },
+        )
+          .then((res) => {
+            if (controller.signal.aborted) {
+              return
+            }
+            state = appendRunnerActivity(
+              { ...state, statusMessage: res.message },
+              res.message,
+              res.focused ? 'info' : 'warn',
+            )
+            redraw()
+          })
+          .catch((err: unknown) => {
+            if (controller.signal.aborted) {
+              return
+            }
+            const msg = err instanceof Error ? err.message : String(err)
+            state = { ...state, statusMessage: `Rex focus failed: ${msg}` }
+            redraw()
+          })
+        redraw()
+        return
+      }
+      state = {
+        ...state,
+        statusMessage: 'Live output is shown inline (press Enter); press K to stop.',
+      }
+      redraw()
+      return
+    }
+
+    if (action.type === 'stop_worker') {
+      const worker = action.worker
+      activeRunner?.markWorkerStopped(worker.taskId)
+      if (manualWorkers.has(worker.taskId)) {
+        operatorStoppedManualTaskIds.add(worker.taskId)
+      }
+      void stopWorkerTarget(
         {
           host: worker.host,
           target: worker.target,
           ...(worker.logPath ? { logPath: worker.logPath } : {}),
           ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+          ...(worker.pid !== undefined ? { pid: worker.pid } : {}),
         },
         {
           env,
           ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+          ...(options.killProcess ? { killProcess: options.killProcess } : {}),
         },
       )
         .then((res) => {
           if (controller.signal.aborted) {
             return
           }
-          if (res.action === 'tail_log' && res.logPath) {
-            const lines = readWorkerLogTail(res.logPath)
-            state = {
-              ...state,
-              activeWorkerLog: {
-                taskKey: worker.taskKey,
-                logPath: res.logPath,
-                lines,
-                scroll: 0,
-              },
-              statusMessage: res.message,
+          if (res.stopped) {
+            manualWorkers.delete(worker.taskId)
+            if (
+              state.activeWorkerLog &&
+              (state.activeWorkerLog.taskId === worker.taskId ||
+                state.activeWorkerLog.taskKey === worker.taskKey)
+            ) {
+              state = {
+                ...state,
+                activeWorkerLog: {
+                  ...state.activeWorkerLog,
+                  live: false,
+                },
+              }
             }
           } else {
-            state = appendRunnerActivity(
-              { ...state, statusMessage: res.message },
-              res.message,
-              res.focused ? 'info' : 'warn',
-            )
+            operatorStoppedManualTaskIds.delete(worker.taskId)
           }
+          const logMsg = res.stopped
+            ? `Stopped worker ${worker.taskKey} (${worker.host}:${worker.target}): ${res.message}`
+            : res.message
+          state = appendRunnerActivity(
+            { ...state, statusMessage: res.message },
+            logMsg,
+            res.stopped ? 'info' : 'warn',
+          )
+          syncWorkersState()
           redraw()
         })
         .catch((err: unknown) => {
+          operatorStoppedManualTaskIds.delete(worker.taskId)
           if (controller.signal.aborted) {
             return
           }
           const msg = err instanceof Error ? err.message : String(err)
-          state = { ...state, statusMessage: `Focus failed: ${msg}` }
+          state = appendRunnerActivity(
+            { ...state, statusMessage: `Stop failed: ${msg}` },
+            `Failed to stop worker ${worker.taskKey}: ${msg}`,
+            'warn',
+          )
           redraw()
         })
       redraw()
@@ -1095,6 +1371,7 @@ export async function runInteractiveTuiSession(
           if (controller.signal.aborted) {
             return
           }
+          const workerPid = res.target?.pid ?? res.handle?.pid
           const workerEntry: CockpitWorkerItem = {
             taskId: taskToLaunch.id,
             taskKey: taskToLaunch.key,
@@ -1107,6 +1384,7 @@ export async function runInteractiveTuiSession(
             target: res.target?.target ?? res.worktreePath,
             ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
             ...(res.target?.sessionId ? { sessionId: res.target.sessionId } : {}),
+            ...(workerPid !== undefined ? { pid: workerPid } : {}),
             startedAt: Date.now(),
           }
           manualWorkers.set(taskToLaunch.id, workerEntry)
@@ -1116,13 +1394,16 @@ export async function runInteractiveTuiSession(
               if (exitSig === 'DETACHED') {
                 return
               }
+              const wasOperatorStopped = operatorStoppedManualTaskIds.delete(taskToLaunch.id)
               manualWorkers.delete(taskToLaunch.id)
               if (!controller.signal.aborted) {
-                state = appendRunnerActivity(
-                  state,
-                  `Worker finished for ${taskToLaunch.key}.`,
-                  'info',
-                )
+                if (!wasOperatorStopped) {
+                  state = appendRunnerActivity(
+                    state,
+                    `Worker finished for ${taskToLaunch.key}.`,
+                    'info',
+                  )
+                }
                 syncWorkersState()
                 redraw()
               }
@@ -1154,12 +1435,15 @@ export async function runInteractiveTuiSession(
   }
 
   const handleKey = (key: string) => {
-    if (wizardInProgress || cleanedUp) {
+    if (wizardInProgress || attachInProgress || cleanedUp) {
       return
     }
     const pageSize = Math.max(1, terminal.rows - 8)
     const next = handleCockpitKey(state, key, { pageSize })
     state = next.state
+    if (!state.activeWorkerLog && workerOutputTimer !== null) {
+      stopWorkerOutputPolling()
+    }
     applyCockpitAction(next.action)
   }
 
@@ -1167,7 +1451,7 @@ export async function runInteractiveTuiSession(
     event: TuiMouseEvent,
     hitMap: CockpitLayoutHitMap | null,
   ): TuiMouseEventResult | undefined => {
-    if (wizardInProgress || cleanedUp || !hitMap) {
+    if (wizardInProgress || attachInProgress || cleanedUp || !hitMap) {
       return undefined
     }
     const next = handleCockpitMouse(state, event, hitMap)
@@ -1175,6 +1459,9 @@ export async function runInteractiveTuiSession(
       return undefined
     }
     state = next.state
+    if (!state.activeWorkerLog && workerOutputTimer !== null) {
+      stopWorkerOutputPolling()
+    }
     applyCockpitAction(next.action)
     return { handled: true }
   }
@@ -1213,6 +1500,7 @@ export async function runInteractiveTuiSession(
       return
     }
     cleanedUp = true
+    stopWorkerOutputPolling()
     remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     stopActiveRunner()
     controller.abort()

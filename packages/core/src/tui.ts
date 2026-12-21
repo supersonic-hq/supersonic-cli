@@ -70,6 +70,7 @@ export interface CockpitWorkerItem {
   target: string
   logPath?: string
   sessionId?: string
+  pid?: number
   startedAt: number
 }
 
@@ -89,10 +90,18 @@ export interface CockpitRunnerActivityEntry {
 }
 
 export interface CockpitWorkerLogView {
+  taskId?: string
   taskKey: string
+  host?: 'herdr' | 'rex' | 'standalone'
+  target?: string
   logPath: string
+  sessionId?: string
   lines: string[]
   scroll: number
+  followBottom?: boolean
+  live?: boolean
+  loading?: boolean
+  error?: string | null
 }
 
 export interface CockpitState {
@@ -123,6 +132,7 @@ export interface CockpitState {
   selectedWorkerIndex: number
   activityLogScroll: number
   activeWorkerLog?: CockpitWorkerLogView | null
+  confirmStopWorker?: CockpitWorkerItem | null
 }
 
 export type ColorDepth = 'none' | 'ansi16' | 'ansi256' | 'truecolor'
@@ -727,6 +737,7 @@ export function createInitialCockpitState(params: {
     selectedWorkerIndex: 0,
     activityLogScroll: 0,
     activeWorkerLog: null,
+    confirmStopWorker: null,
   }
 }
 
@@ -743,6 +754,8 @@ export type CockpitAction =
   | { type: 'toggle_runner'; enabled: boolean }
   | { type: 'configure_runner' }
   | { type: 'focus_worker'; worker: CockpitWorkerItem }
+  | { type: 'attach_worker'; worker: CockpitWorkerItem }
+  | { type: 'stop_worker'; worker: CockpitWorkerItem }
   | { type: 'resume_role'; role: string }
 
 export interface HandleCockpitKeyOptions {
@@ -777,6 +790,7 @@ function clampActivityScroll(state: CockpitState, delta: number): CockpitState {
       activeWorkerLog: {
         ...state.activeWorkerLog,
         scroll: nextScroll,
+        followBottom: nextScroll === 0,
       },
     }
   }
@@ -1362,6 +1376,29 @@ export function handleCockpitKey(
     return { state, action: { type: 'quit' } }
   }
 
+  // Inline y/N confirmation prompt for stopping a selected worker
+  if (state.confirmStopWorker && !state.showHelp) {
+    const targetWorker = state.confirmStopWorker
+    if (key === 'y' || key === 'Y') {
+      return {
+        state: {
+          ...state,
+          confirmStopWorker: null,
+          statusMessage: `Stopping worker ${targetWorker.taskKey} (${targetWorker.host}:${targetWorker.target})…`,
+        },
+        action: { type: 'stop_worker', worker: targetWorker },
+      }
+    }
+    return {
+      state: {
+        ...state,
+        confirmStopWorker: null,
+        statusMessage: 'Cancelled worker stop.',
+      },
+      action: { type: 'none' },
+    }
+  }
+
   // When Docs search input is focused, route all keys directly to Docs input handler
   if (state.activeView === 'docs' && state.docs.searchActive && !state.showHelp) {
     return handleDocsKey(state, key, pageSize)
@@ -1390,7 +1427,7 @@ export function handleCockpitKey(
     }
     if (onWorkersTab && state.activeWorkerLog) {
       return {
-        state: { ...state, activeWorkerLog: null, statusMessage: 'Closed worker log.' },
+        state: { ...state, activeWorkerLog: null, statusMessage: 'Closed worker output.' },
         action: { type: 'none' },
       }
     }
@@ -1602,6 +1639,20 @@ export function handleCockpitKey(
     }
 
     if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+      if (state.activeWorkerLog) {
+        return {
+          state: {
+            ...state,
+            activeWorkerLog: {
+              ...state.activeWorkerLog,
+              scroll: 0,
+              followBottom: true,
+            },
+            statusMessage: `Following live output (${state.activeWorkerLog.taskKey}).`,
+          },
+          action: { type: 'none' },
+        }
+      }
       const total = state.workers.length + state.pausedRoles.length
       return {
         state: clampWorkerSelection(state, Math.max(0, total - 1)),
@@ -1628,7 +1679,10 @@ export function handleCockpitKey(
       if (idx < state.workers.length) {
         const worker = state.workers[idx]!
         return {
-          state: { ...state, statusMessage: `Opening ${worker.taskKey} (${worker.host})…` },
+          state: {
+            ...state,
+            statusMessage: `Viewing output for ${worker.taskKey} (${worker.host}:${worker.target})…`,
+          },
           action: { type: 'focus_worker', worker },
         }
       }
@@ -1642,6 +1696,55 @@ export function handleCockpitKey(
       }
       return {
         state: { ...state, statusMessage: 'No active worker selected.' },
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'a') {
+      const idx = Math.max(0, state.selectedWorkerIndex)
+      const worker = idx < state.workers.length ? state.workers[idx] : undefined
+      if (!worker) {
+        return {
+          state: { ...state, statusMessage: 'No active worker selected.' },
+          action: { type: 'none' },
+        }
+      }
+      if (worker.host === 'standalone') {
+        return {
+          state: {
+            ...state,
+            statusMessage: 'Live output is shown inline (press Enter); press K to stop.',
+          },
+          action: { type: 'none' },
+        }
+      }
+      return {
+        state: {
+          ...state,
+          statusMessage:
+            worker.host === 'herdr'
+              ? `Attaching to hc:${worker.target} (${worker.taskKey})…`
+              : `Focusing Rex block ${worker.target} (${worker.taskKey})…`,
+        },
+        action: { type: 'attach_worker', worker },
+      }
+    }
+
+    if (key === 'K') {
+      const idx = Math.max(0, state.selectedWorkerIndex)
+      const worker = idx < state.workers.length ? state.workers[idx] : undefined
+      if (!worker) {
+        return {
+          state: { ...state, statusMessage: 'No active worker selected.' },
+          action: { type: 'none' },
+        }
+      }
+      return {
+        state: {
+          ...state,
+          confirmStopWorker: worker,
+          statusMessage: `Stop worker ${worker.taskKey} (${worker.host}:${worker.target})? [y/N]`,
+        },
         action: { type: 'none' },
       }
     }
@@ -3063,7 +3166,8 @@ const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['o', 'Open doc/event/task in web'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['u / f', 'Resume role / focus worker'],
+  ['⏎/f, a, K', 'Worker output / attach / stop'],
+  ['u / G', 'Resume role / output bottom'],
   ['? / Esc / q', 'Help / back or close / quit'],
 ]
 
@@ -3189,6 +3293,7 @@ function renderStatusToast(
       lower.includes('error') ||
       lower.includes('revoked')
     const isWarn =
+      Boolean(state.confirmStopWorker) ||
       state.connectionMode === 'reconnecting' ||
       lower.includes('reconnecting') ||
       lower.includes('unconfigured') ||
@@ -3445,13 +3550,27 @@ function renderActivityLogPane(params: {
     const start = Math.max(0, end - height)
     const visible = view.lines.slice(start, end)
 
-    if (visible.length === 0) {
+    if (view.error) {
+      const wrapped = wrapText(`Output unavailable: ${view.error}`, Math.max(1, width - 2), height)
+      for (const wLine of wrapped) {
+        lines.push(padRightVisible(`  ${palette.coral(wLine)}`, width))
+      }
+    } else if (view.loading && visible.length === 0) {
       lines.push(
         padRightVisible(
-          `  ${palette.slate(truncateText('Waiting for worker log output… (Esc to close)', width - 2))}`,
+          `  ${palette.slate(truncateText('Loading live worker output… (Esc back)', width - 2))}`,
           width,
         ),
       )
+    } else if (visible.length === 0) {
+      const emptyHint =
+        view.host === 'rex'
+          ? 'No inline log for Rex block. Press a to focus block (Esc back).'
+          : 'Waiting for worker output… (Esc back)'
+      const wrapped = wrapText(emptyHint, Math.max(1, width - 2), height)
+      for (const wLine of wrapped) {
+        lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
+      }
     } else {
       for (const rawLine of visible) {
         lines.push(padRightVisible(palette.paper(truncateText(rawLine, width)), width))
@@ -3460,8 +3579,31 @@ function renderActivityLogPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    const meta = scroll > 0 ? `-${String(scroll)} · Esc close` : 'live · Esc close'
-    return { title: `Log · ${view.taskKey}`, meta, lines, maxScrollOffset: maxScroll }
+    const host = view.host ?? 'standalone'
+    const rawTarget = view.target ?? view.logPath
+    const marker = '.supersonic/runs/'
+    const markerIdx = rawTarget.indexOf(marker)
+    const displayTarget =
+      host === 'standalone' && markerIdx >= 0 ? rawTarget.slice(markerIdx) : rawTarget
+    const liveBadge = view.live === false ? 'EXITED' : 'LIVE'
+    const isFollowing = (view.followBottom ?? scroll === 0) && scroll === 0
+    const meta = !isFollowing
+      ? width >= 62
+        ? 'paused · ↓ bottom (G)'
+        : 'paused · G ↓'
+      : width >= 44
+        ? 'Esc back'
+        : 'Esc'
+    const fullTitle = `Worker Output · ${view.taskKey} (${host}:${displayTarget}) · ${liveBadge}`
+    const compactTitle = `Worker Output · ${view.taskKey} · ${liveBadge}`
+    const title =
+      visibleLength(fullTitle) + visibleLength(meta) + 8 <= width ? fullTitle : compactTitle
+    return {
+      title,
+      meta,
+      lines,
+      maxScrollOffset: maxScroll,
+    }
   }
 
   const entries = state.runnerActivity
@@ -3552,7 +3694,7 @@ function renderWorkersLeftColumn(params: {
   // Active workers header + rows
   const workerMeta =
     workers.length > 0
-      ? `${String(workers.length)} active${width >= 48 ? ' · ⏎/f focus' : ''}`
+      ? `${String(workers.length)} active${width >= 56 ? ' · ⏎/f output · a attach · K stop' : width >= 42 ? ' · ⏎/f output' : ''}`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
@@ -3694,7 +3836,28 @@ function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes }
   }
 
-  // Medium (90x28) & Narrow (60x20): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
+  // Phone / narrow layout (< 80 cols): when viewing worker output, take over main viewport (like Docs reader)
+  if (width < 80 && state.activeWorkerLog) {
+    const logPane = renderActivityLogPane({
+      state,
+      width,
+      height: Math.max(1, remaining - 1),
+      palette,
+    })
+    lines.push(renderRule(width, palette, logPane.title, logPane.meta))
+    lines.push(...logPane.lines)
+    while (lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+    panes.push({
+      kind: 'workers_log',
+      rect: { x: 0, y: contentOriginY, width, height: remaining },
+      maxScrollOffset: logPane.maxScrollOffset,
+    })
+    return { lines: lines.slice(0, height), panes }
+  }
+
+  // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
   const minLogHeight = remaining >= 6 ? 3 : 2
   const topDesired = Math.max(
     2,
@@ -3762,6 +3925,7 @@ function renderKeyHintsBar(
   palette: AnsiPalette,
   activeView: CockpitWorkspaceView = 'board',
   showDetail = false,
+  hasActiveWorkerOutput = false,
 ): string {
   const onWorkersTab = activeView === 'workers'
   const pairs: ReadonlyArray<readonly [string, string]> =
@@ -3830,38 +3994,58 @@ function renderKeyHintsBar(
                 ['q', 'quit'],
               ]
         : onWorkersTab
-          ? width >= 110
-            ? [
-                ['1-4', 'view'],
-                ['↑/↓', 'select'],
-                ['⏎/f', 'focus/log'],
-                ['u', 'resume'],
-                ['[/]', 'scroll log'],
-                ['R', 'runner'],
-                ['C', 'config'],
-                ['w', 'board'],
-                ['?', 'help'],
-                ['q', 'quit'],
-              ]
-            : width >= 82
+          ? hasActiveWorkerOutput
+            ? width >= 82
               ? [
-                  ['↑↓', 'select'],
-                  ['⏎/f', 'focus/log'],
+                  ['Esc', 'back'],
+                  ['[/]', 'scroll'],
+                  ['PgUp/Dn', 'page'],
+                  ['G', 'bottom'],
+                  ['a', 'attach'],
+                  ['K', 'stop'],
+                  ['?', 'help'],
+                  ['q', 'quit'],
+                ]
+              : [
+                  ['Esc', 'back'],
+                  ['[/]', 'scroll'],
+                  ['G', 'bottom'],
+                  ['a', 'attach'],
+                  ['K', 'stop'],
+                ]
+            : width >= 110
+              ? [
+                  ['1-4', 'view'],
+                  ['↑/↓', 'select'],
+                  ['⏎/f', 'output'],
+                  ['a', 'attach'],
+                  ['K', 'stop'],
                   ['u', 'resume'],
-                  ['[/]', 'log'],
+                  ['[/]', 'scroll'],
                   ['R', 'runner'],
                   ['C', 'config'],
                   ['?', 'help'],
                   ['q', 'quit'],
                 ]
-              : [
-                  ['⏎/f', 'focus'],
-                  ['u', 'resume'],
-                  ['R', 'run'],
-                  ['C', 'cfg'],
-                  ['?', 'help'],
-                  ['q', 'quit'],
-                ]
+              : width >= 82
+                ? [
+                    ['↑↓', 'select'],
+                    ['⏎/f', 'output'],
+                    ['a', 'attach'],
+                    ['K', 'stop'],
+                    ['u', 'resume'],
+                    ['R', 'runner'],
+                    ['?', 'help'],
+                    ['q', 'quit'],
+                  ]
+                : [
+                    ['⏎/f', 'output'],
+                    ['a', 'attach'],
+                    ['K', 'stop'],
+                    ['u', 'resume'],
+                    ['?', 'help'],
+                    ['q', 'quit'],
+                  ]
           : showDetail
             ? width >= 114
               ? [
@@ -4204,7 +4388,15 @@ function renderInteractiveCockpitFrame(
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   if (showSeparateHints) {
-    lines.push(renderKeyHintsBar(safeWidth, palette, state.activeView, state.showDetail))
+    lines.push(
+      renderKeyHintsBar(
+        safeWidth,
+        palette,
+        state.activeView,
+        state.showDetail,
+        Boolean(state.activeWorkerLog),
+      ),
+    )
   }
 
   return {
@@ -4586,7 +4778,11 @@ export function handleCockpitMouse(
           return {
             state: {
               ...state,
-              activeWorkerLog: { ...state.activeWorkerLog, scroll: nextScroll },
+              activeWorkerLog: {
+                ...state.activeWorkerLog,
+                scroll: nextScroll,
+                followBottom: nextScroll === 0,
+              },
             },
             action: { type: 'none' },
             handled: true,

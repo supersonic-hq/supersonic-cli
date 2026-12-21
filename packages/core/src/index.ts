@@ -175,6 +175,7 @@ export {
 
 export {
   buildEnvWrappedArgv,
+  buildHerdrWorkerName,
   buildStandaloneLogPath,
   createHostNativeSpawner,
   defaultHostCommandExecutor,
@@ -182,13 +183,20 @@ export {
   focusWorkerTarget,
   hasHerdrRuntimeEnv,
   readWorkerLogTail,
+  readWorkerOutput,
+  stopWorkerTarget,
   type FocusWorkerOptions,
   type FocusWorkerResult,
   type HostCommandExecutor,
   type HostCommandResult,
   type HostNativeSpawnerOptions,
+  type ProcessKillFn,
+  type ReadWorkerOutputOptions,
+  type ReadWorkerOutputResult,
   type StandaloneChildProcess,
   type StandaloneSpawnFn,
+  type StopWorkerOptions,
+  type StopWorkerResult,
   type WorkerHostKind,
 } from './host-spawner'
 

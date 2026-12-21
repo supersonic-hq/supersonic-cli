@@ -6,11 +6,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import {
   buildEnvWrappedArgv,
+  buildHerdrWorkerName,
   buildStandaloneLogPath,
   createHostNativeSpawner,
   detectWorkerHost,
   focusWorkerTarget,
   readWorkerLogTail,
+  readWorkerOutput,
+  stopWorkerTarget,
   type HostCommandExecutor,
   type StandaloneChildProcess,
   type StandaloneSpawnFn,
@@ -118,6 +121,9 @@ describe('host-spawner', () => {
 
     const runCall = calls[0]!
     expect(runCall.bin).toBe('hc')
+    expect(runCall.args).toContain('--name')
+    const nameIdx = runCall.args.indexOf('--name')
+    expect(runCall.args[nameIdx + 1]).toBe('eng-212-run1')
     expect(runCall.args).toContain('run')
     expect(runCall.args).toContain('--bg')
     expect(runCall.args).toContain('--keep')
@@ -221,6 +227,7 @@ describe('host-spawner', () => {
       host: 'standalone',
       target: expectedLogPath,
       logPath: expectedLogPath,
+      pid: 4242,
     })
     expect(unrefCalled).toBe(true)
     expect(capturedDetached).toBe(true)
@@ -231,7 +238,7 @@ describe('host-spawner', () => {
     expect(exit).toEqual({ exitCode: 0, signal: null })
   })
 
-  it('focuses Herdr panes (with pane.focus fallback), Rex blocks, and tails standalone logs', async () => {
+  it('never invokes herdr-app focus; returns read_output for Herdr, focuses Rex blocks, and tails standalone logs', async () => {
     const dir = makeTempDir()
     const logPath = join(dir, 'worker.log')
     writeFileSync(logPath, 'line 1\nline 2\nline 3\n')
@@ -257,18 +264,16 @@ describe('host-spawner', () => {
       {
         executor: async (_bin, args) => {
           herdrCalls.push(args)
-          if (args[1] === 'agent.focus') {
-            throw new Error('not an agent pane')
-          }
           return { stdout: '{}', stderr: '' }
         },
       },
     )
-    expect(herdrFocus.focused).toBe(true)
-    expect(herdrCalls).toEqual([
-      ['do', 'agent.focus', '--terminal', 't7'],
-      ['do', 'pane.focus', '--terminal', 't7'],
-    ])
+    expect(herdrFocus).toEqual({
+      focused: false,
+      action: 'read_output',
+      message: 'Viewing live output: hc:t7',
+    })
+    expect(herdrCalls).toEqual([])
 
     const rexCalls: Array<readonly string[]> = []
     const rexFocus = await focusWorkerTarget(
@@ -282,5 +287,136 @@ describe('host-spawner', () => {
     )
     expect(rexFocus.focused).toBe(true)
     expect(rexCalls[0]?.slice(0, 3)).toEqual(['api', 'call', 'session.focus_block'])
+  })
+
+  it('builds valid unique Herdr --name values within 1-32 [a-z0-9-_] bounds', () => {
+    expect(buildHerdrWorkerName('ENG-227', '1323-abcd-ef00')).toBe('eng-227-1323')
+    expect(buildHerdrWorkerName('  My Task / #99! ', 'ab12cd34')).toBe('my-task-99-ab12')
+    expect(buildHerdrWorkerName('', '9876')).toBe('worker-9876')
+    expect(buildHerdrWorkerName('ENG-228', '')).toBe('eng-228')
+
+    const longName = buildHerdrWorkerName(
+      'VERY-LONG-PROJECT-KEY-EXCEEDING-THIRTY-TWO-CHARS-12345',
+      'f00d-1234',
+    )
+    expect(longName.length).toBeLessThanOrEqual(32)
+    expect(longName.length).toBeGreaterThanOrEqual(1)
+    expect(longName).toMatch(/^[a-z0-9-_]{1,32}$/)
+    expect(longName.endsWith('-f00d')).toBe(true)
+  })
+
+  it('reads worker output host-agnostically via hc read --lines 200, standalone log tail, and Rex fallback', async () => {
+    const dir = makeTempDir()
+    const logPath = join(dir, 'standalone.log')
+    writeFileSync(logPath, 'boot\nstep 1\nstep 2\n')
+
+    const herdrCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const herdrOut = await readWorkerOutput(
+      { host: 'herdr', target: 'mac-mini/t7' },
+      {
+        executor: async (bin, args) => {
+          herdrCalls.push({ bin, args })
+          return { stdout: 'line A\nline B\n', stderr: '' }
+        },
+      },
+    )
+    expect(herdrCalls).toEqual([{ bin: 'hc', args: ['read', '--lines', '200', 'mac-mini/t7'] }])
+    expect(herdrOut).toEqual({ lines: ['line A', 'line B'], source: 'herdr' })
+
+    const herdrErr = await readWorkerOutput(
+      { host: 'herdr', target: 't9' },
+      {
+        executor: async () => {
+          throw new Error('terminal not found')
+        },
+      },
+    )
+    expect(herdrErr.lines).toEqual([])
+    expect(herdrErr.source).toBe('herdr')
+    expect(herdrErr.error).toContain('terminal not found')
+
+    const standaloneOut = await readWorkerOutput({
+      host: 'standalone',
+      target: logPath,
+      logPath,
+    })
+    expect(standaloneOut).toEqual({ lines: ['boot', 'step 1', 'step 2'], source: 'log' })
+
+    const rexWithLog = await readWorkerOutput({
+      host: 'rex',
+      target: 'blk-1',
+      logPath,
+    })
+    expect(rexWithLog).toEqual({ lines: ['boot', 'step 1', 'step 2'], source: 'rex' })
+
+    const rexNoLog = await readWorkerOutput({ host: 'rex', target: 'blk-2' })
+    expect(rexNoLog).toEqual({ lines: [], source: 'rex' })
+  })
+
+  it('stops workers across Herdr (hc kill), Rex (block.close), and standalone (SIGTERM)', async () => {
+    const herdrCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const herdrStop = await stopWorkerTarget(
+      { host: 'herdr', target: 'vps/t4' },
+      {
+        executor: async (bin, args) => {
+          herdrCalls.push({ bin, args })
+          return { stdout: '', stderr: '' }
+        },
+      },
+    )
+    expect(herdrStop.stopped).toBe(true)
+    expect(herdrCalls).toEqual([{ bin: 'hc', args: ['kill', 'vps/t4'] }])
+
+    const rexCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const rexStop = await stopWorkerTarget(
+      { host: 'rex', target: 'blk-99', sessionId: 'sess-7' },
+      {
+        executor: async (bin, args) => {
+          rexCalls.push({ bin, args })
+          return { stdout: '{}', stderr: '' }
+        },
+      },
+    )
+    expect(rexStop.stopped).toBe(true)
+    expect(rexCalls).toEqual([
+      {
+        bin: 'rex',
+        args: [
+          'api',
+          'call',
+          'block.close',
+          JSON.stringify({ block_id: 'blk-99', session_id: 'sess-7' }),
+        ],
+      },
+    ])
+
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
+    const standaloneStop = await stopWorkerTarget(
+      { host: 'standalone', target: '/tmp/w.log', pid: 12345 },
+      {
+        killProcess: (pid, signal) => {
+          killed.push({ pid, signal })
+        },
+      },
+    )
+    expect(standaloneStop.stopped).toBe(true)
+    expect(killed).toEqual([{ pid: 12345, signal: 'SIGTERM' }])
+
+    const alreadyExited = await stopWorkerTarget(
+      { host: 'standalone', target: '/tmp/w.log', pid: 99999 },
+      {
+        killProcess: () => {
+          const err = new Error('No such process') as NodeJS.ErrnoException
+          err.code = 'ESRCH'
+          throw err
+        },
+      },
+    )
+    expect(alreadyExited.stopped).toBe(true)
+    expect(alreadyExited.message).toContain('already exited')
+
+    const missingPid = await stopWorkerTarget({ host: 'standalone', target: '/tmp/w.log' })
+    expect(missingPid.stopped).toBe(false)
+    expect(missingPid.message).toContain('PID is unavailable')
   })
 })
