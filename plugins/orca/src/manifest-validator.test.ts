@@ -38,6 +38,8 @@ describe('validateOrcaPluginManifest (against upstream orca-plugin.v2.schema.jso
       'supersonic.jumpBlocked',
       'supersonic.openHumanGates',
       'supersonic.openWeb',
+      'supersonic.openDocs',
+      'supersonic.openCalendar',
     ])
     expect(manifest.contributes?.settings?.map((setting) => setting.key)).toEqual([
       'serverUrl',

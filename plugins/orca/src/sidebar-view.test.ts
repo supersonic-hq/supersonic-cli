@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ActionResult, FocusHumanGatesEvent, OpenWebResult, SidebarState } from './protocol'
+import type {
+  ActionResult,
+  DocumentUpdatedEvent,
+  FocusHumanGatesEvent,
+  OpenWebResult,
+  ReadDocumentResult,
+  SidebarState,
+  SwitchTabEvent,
+} from './protocol'
 import {
+  buildSidebarCalendarAgenda,
+  buildSidebarDocsTree,
   createInitialSidebarUiState,
   createLoadingSidebarState,
   escapeHtml,
@@ -8,6 +18,7 @@ import {
   renderSidebarMarkup,
   resolveWebAppUrl,
   type SidebarClickEvent,
+  type SidebarInputEvent,
   type SidebarPanelClient,
   type SidebarRootElement,
 } from './sidebar-view'
@@ -17,6 +28,59 @@ function makeClickEvent(dataset: Record<string, string>): SidebarClickEvent {
     target: {
       closest: () => ({ dataset }),
     },
+    preventDefault: vi.fn(),
+  }
+}
+
+function makeInputEvent(value: string, dataset: Record<string, string>): SidebarInputEvent {
+  return {
+    target: {
+      value,
+      dataset,
+    },
+  }
+}
+
+function createFakeSidebarRoot(): {
+  root: SidebarRootElement
+  click: (event: SidebarClickEvent) => void
+  input: (event: SidebarInputEvent) => void
+} {
+  let clickHandler: ((event: SidebarClickEvent) => void) | undefined
+  let inputHandler: ((event: SidebarInputEvent) => void) | undefined
+
+  function addEventListener(
+    ...args:
+      | ['click', (event: SidebarClickEvent) => void]
+      | ['input', (event: SidebarInputEvent) => void]
+  ): void {
+    if (args[0] === 'click') {
+      clickHandler = args[1]
+    } else {
+      inputHandler = args[1]
+    }
+  }
+
+  function removeEventListener(type: 'click', listener: (event: SidebarClickEvent) => void): void
+  function removeEventListener(type: 'input', listener: (event: SidebarInputEvent) => void): void
+  function removeEventListener(type: 'click' | 'input'): void {
+    if (type === 'click') {
+      clickHandler = undefined
+    } else {
+      inputHandler = undefined
+    }
+  }
+
+  const root: SidebarRootElement = {
+    innerHTML: '',
+    addEventListener,
+    removeEventListener,
+  }
+
+  return {
+    root,
+    click: (event) => clickHandler?.(event),
+    input: (event) => inputHandler?.(event),
   }
 }
 
@@ -55,6 +119,7 @@ const fixtureState: SidebarState = {
         assignee_account_id: null,
         leased: false,
         lease_run: null,
+        due_date: '2026-12-22',
         checkpoint: 'Use real orca/worker APIs.',
         description: null,
       },
@@ -69,6 +134,7 @@ const fixtureState: SidebarState = {
         assignee_account_id: null,
         leased: false,
         lease_run: null,
+        due_date: '2026-12-18',
         checkpoint: null,
         description: null,
       },
@@ -87,6 +153,7 @@ const fixtureState: SidebarState = {
         assignee_account_id: null,
         leased: false,
         lease_run: null,
+        due_date: '2026-12-18',
         checkpoint: null,
         description: null,
       },
@@ -137,6 +204,45 @@ const fixtureState: SidebarState = {
       timestamp: '2026-12-20T15:00:00.000Z',
     },
   ],
+  docs: {
+    pages: [
+      { id: 'doc-root', title: 'Architecture', parent_id: null, position: 0 },
+      { id: 'doc-child', title: 'Orca Plugin Spec', parent_id: 'doc-root', position: 0 },
+      {
+        id: 'doc-archived',
+        title: 'Archived Draft',
+        parent_id: null,
+        position: 1,
+        archive_root_id: 'doc-archived',
+      },
+    ],
+    loaded: true,
+    loading: false,
+    error: null,
+  },
+  calendar: {
+    events: [
+      {
+        id: 'ev-upcoming',
+        title: 'Release Sync',
+        starts_at: '2026-12-21T14:00:00Z',
+        ends_at: '2026-12-21T15:00:00Z',
+        document_id: 'doc-child',
+        task_ids: ['task-165'],
+      },
+      {
+        id: 'ev-past',
+        title: 'Sprint Kickoff',
+        starts_at: '2026-12-15T09:00:00Z',
+        ends_at: '2026-12-15T10:00:00Z',
+        document_id: null,
+        task_ids: [],
+      },
+    ],
+    loaded: true,
+    loading: false,
+    error: null,
+  },
   errorMessage: null,
   lastUpdatedAt: '2026-12-20T15:00:00.000Z',
 }
@@ -266,20 +372,24 @@ describe('Orca sidebar view', () => {
     let stateListener: ((state: SidebarState) => void) | undefined
     let resultListener: ((result: ActionResult) => void) | undefined
     let focusHumanGatesListener: ((event: FocusHumanGatesEvent) => void) | undefined
-    let clickHandler: ((event: SidebarClickEvent) => void) | undefined
-
-    const fakeRoot: SidebarRootElement = {
-      innerHTML: '',
-      addEventListener: (_type, listener) => {
-        clickHandler = listener
-      },
-      removeEventListener: () => {
-        clickHandler = undefined
-      },
-    }
+    const fake = createFakeSidebarRoot()
+    const fakeRoot = fake.root
+    const clickHandler = fake.click
 
     const getState = vi.fn(async () => fixtureState)
     const refreshBoard = vi.fn(async () => fixtureState)
+    const getDocs = vi.fn(async () => fixtureState)
+    const readDocument = vi.fn(async (): Promise<ReadDocumentResult> => ({
+      ok: true,
+      document: {
+        id: 'doc-child',
+        title: 'Orca Plugin Spec',
+        revision: 4,
+        markdown: '# Spec\n\n- [x] Read-only Docs',
+      },
+      message: null,
+    }))
+    const getCalendar = vi.fn(async () => fixtureState)
     const launchTask = vi.fn(async () => ({ ok: true, message: 'Launched ENG-165' }))
     const toggleRunner = vi.fn(async () => ({ ok: true, message: 'Paused runner' }))
     const resumeRole = vi.fn(async () => ({ ok: true, message: 'Resumed developer' }))
@@ -298,6 +408,9 @@ describe('Orca sidebar view', () => {
     const client: SidebarPanelClient = {
       getState,
       refreshBoard,
+      getDocs,
+      readDocument,
+      getCalendar,
       launchTask,
       toggleRunner,
       resumeRole,
@@ -386,16 +499,9 @@ describe('Orca sidebar view', () => {
   })
 
   it('falls back to shell.openExternal when embedded openWeb fails or openWebIn is external, and blocks rejected URLs', async () => {
-    let clickHandler: ((event: SidebarClickEvent) => void) | undefined
-    const fakeRoot: SidebarRootElement = {
-      innerHTML: '',
-      addEventListener: (_type, listener) => {
-        clickHandler = listener
-      },
-      removeEventListener: () => {
-        clickHandler = undefined
-      },
-    }
+    const fake = createFakeSidebarRoot()
+    const fakeRoot = fake.root
+    const clickHandler = fake.click
 
     const openWeb = vi.fn(async (input: { url: string | null }): Promise<OpenWebResult> => ({
       ok: false,
@@ -410,6 +516,9 @@ describe('Orca sidebar view', () => {
     const client: SidebarPanelClient = {
       getState: vi.fn(async () => fixtureState),
       refreshBoard: vi.fn(async () => fixtureState),
+      getDocs: vi.fn(async () => fixtureState),
+      readDocument: vi.fn(async () => ({ ok: false, document: null, message: 'unused' })),
+      getCalendar: vi.fn(async () => fixtureState),
       launchTask: vi.fn(async () => ({ ok: true, message: 'ok' })),
       toggleRunner: vi.fn(async () => ({ ok: true, message: 'ok' })),
       resumeRole: vi.fn(async () => ({ ok: true, message: 'ok' })),
@@ -471,6 +580,231 @@ describe('Orca sidebar view', () => {
       )
     })
     expect(openWeb).not.toHaveBeenCalled()
+
+    mounted.destroy()
+  })
+
+  it('builds nested Docs tree with collapse and filter, and day-grouped Calendar agenda with past toggle', () => {
+    const fullTree = buildSidebarDocsTree(fixtureState.docs.pages)
+    expect(fullTree.map((n) => [n.page.id, n.depth, n.hasChildren])).toEqual([
+      ['doc-root', 0, true],
+      ['doc-child', 1, false],
+    ])
+
+    const collapsed = buildSidebarDocsTree(fixtureState.docs.pages, new Set(['doc-root']))
+    expect(collapsed.map((n) => n.page.id)).toEqual(['doc-root'])
+
+    // Filter keeps ancestor context even when collapsed
+    const filtered = buildSidebarDocsTree(fixtureState.docs.pages, new Set(['doc-root']), 'orca')
+    expect(filtered.map((n) => n.page.id)).toEqual(['doc-root', 'doc-child'])
+
+    const upcomingAgenda = buildSidebarCalendarAgenda({
+      events: fixtureState.calendar.events,
+      tasks: fixtureState.snapshot!.tasks,
+      showPast: false,
+      nowIso: '2026-12-21T10:00:00Z',
+    })
+    expect(upcomingAgenda.groups.map((g) => g.dateKey)).toEqual(['2026-12-21', '2026-12-22'])
+    expect(upcomingAgenda.groups[0]?.isToday).toBe(true)
+    expect(upcomingAgenda.hiddenPastCount).toBe(2)
+
+    const withPastAgenda = buildSidebarCalendarAgenda({
+      events: fixtureState.calendar.events,
+      tasks: fixtureState.snapshot!.tasks,
+      showPast: true,
+      nowIso: '2026-12-21T10:00:00Z',
+    })
+    expect(withPastAgenda.groups.map((g) => g.dateKey)).toEqual([
+      '2026-12-21',
+      '2026-12-22',
+      '2026-12-18',
+      '2026-12-15',
+    ])
+    expect(withPastAgenda.hiddenPastCount).toBe(0)
+  })
+
+  it('renders Board | Docs | Calendar tabs with XSS-safe Markdown reader, empty/loading/error states, and cross-tab jumps', async () => {
+    let switchTabListener: ((event: SwitchTabEvent) => void) | undefined
+    let docUpdatedListener: ((event: DocumentUpdatedEvent) => void) | undefined
+    const fake = createFakeSidebarRoot()
+    const fakeRoot = fake.root
+    const clickHandler = fake.click
+    const inputHandler = fake.input
+
+    const unloadedState: SidebarState = {
+      ...fixtureState,
+      docs: { pages: [], loaded: false, loading: false, error: null },
+      calendar: { events: [], loaded: false, loading: false, error: null },
+    }
+
+    const getDocs = vi.fn(async () => ({
+      ...unloadedState,
+      docs: fixtureState.docs,
+    }))
+    const getCalendar = vi.fn(async () => fixtureState)
+    const readDocument = vi.fn(
+      async ({ documentId }: { documentId: string }): Promise<ReadDocumentResult> => ({
+        ok: true,
+        document: {
+          id: documentId,
+          title: 'Orca Plugin Spec',
+          revision: 7,
+          markdown:
+            '## Security\n\n<script>alert("xss")</script>\n\n- [x] Verified [Orca Docs](https://gosupersonic.sh/docs/orca)\n- [ ] Unsafe [Bad](javascript:alert(1))',
+        },
+        message: null,
+      }),
+    )
+    const openWeb = vi.fn(async (input: { url: string | null }): Promise<OpenWebResult> => ({
+      ok: true,
+      opened: true,
+      method: 'orca',
+      url: input.url ?? 'https://gosupersonic.sh/projects',
+      message: `Opened: ${input.url ?? ''}`,
+      fallbackReason: null,
+    }))
+
+    const client: SidebarPanelClient = {
+      getState: vi.fn(async () => unloadedState),
+      refreshBoard: vi.fn(async () => fixtureState),
+      getDocs,
+      readDocument,
+      getCalendar,
+      launchTask: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      toggleRunner: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      resumeRole: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      openWorkspace: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      openWeb,
+      dismissAlert: vi.fn(async () => fixtureState),
+      openExternal: vi.fn(async () => ({ opened: true })),
+      onStateChanged: () => () => undefined,
+      onActionResult: () => () => undefined,
+      onSwitchTab: (listener) => {
+        switchTabListener = listener
+        return () => {
+          switchTabListener = undefined
+        }
+      },
+      onDocumentUpdated: (listener) => {
+        docUpdatedListener = listener
+        return () => {
+          docUpdatedListener = undefined
+        }
+      },
+    }
+
+    const mounted = mountSidebarPanel(fakeRoot, client, unloadedState)
+    await Promise.resolve()
+
+    // Segmented tabs rendered
+    expect(fakeRoot.innerHTML).toContain('data-action="select-tab"')
+    expect(fakeRoot.innerHTML).toContain('data-tab="docs"')
+    expect(fakeRoot.innerHTML).toContain('data-tab="calendar"')
+
+    // Switch to Docs tab -> triggers getDocs
+    clickHandler?.(makeClickEvent({ action: 'select-tab', tab: 'docs' }))
+    await vi.waitFor(() => {
+      expect(getDocs).toHaveBeenCalledTimes(1)
+    })
+    expect(fakeRoot.innerHTML).toContain('Architecture')
+    expect(fakeRoot.innerHTML).toContain('Orca Plugin Spec')
+    expect(fakeRoot.innerHTML).not.toContain('Archived Draft')
+
+    // Quick filter input
+    inputHandler?.(makeInputEvent('Orca', { role: 'docs-filter' }))
+    expect(fakeRoot.innerHTML).toContain('Orca Plugin Spec')
+
+    // Open document -> Read mode with XSS sanitization + rev badge + Open in Web
+    clickHandler?.(makeClickEvent({ action: 'open-doc', documentId: 'doc-child' }))
+    await vi.waitFor(() => {
+      expect(readDocument).toHaveBeenCalledWith({ documentId: 'doc-child' })
+    })
+    expect(fakeRoot.innerHTML).toContain('rev 7')
+    expect(fakeRoot.innerHTML).toContain('data-action="docs-back"')
+    expect(fakeRoot.innerHTML).toContain(
+      'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/documents/doc-child',
+    )
+    expect(fakeRoot.innerHTML).not.toContain('<script>')
+    expect(fakeRoot.innerHTML).not.toContain('javascript:')
+    expect(fakeRoot.innerHTML).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;')
+    expect(fakeRoot.innerHTML).toContain('data-url="https://gosupersonic.sh/docs/orca"')
+
+    // Live document.updated event refreshes the open document
+    docUpdatedListener?.({ documentId: 'doc-child' })
+    await vi.waitFor(() => {
+      expect(readDocument).toHaveBeenCalledTimes(2)
+    })
+
+    // Back returns to tree
+    clickHandler?.(makeClickEvent({ action: 'docs-back' }))
+    expect(fakeRoot.innerHTML).toContain('role="tree"')
+
+    // Command-driven switch to Calendar tab
+    switchTabListener?.({ tab: 'calendar', documentId: null })
+    await vi.waitFor(() => {
+      expect(getCalendar).toHaveBeenCalledTimes(1)
+    })
+
+    // Render Calendar tab with deterministic nowIso to verify Event vs DUE & past toggle
+    const calUi = createInitialSidebarUiState()
+    calUi.activeTab = 'calendar'
+    calUi.calendarNowIso = '2026-12-21T10:00:00Z'
+    const calHtml = renderSidebarMarkup(fixtureState, calUi)
+    expect(calHtml).toContain('Release Sync')
+    expect(calHtml).toContain('Event')
+    expect(calHtml).toContain('DUE')
+    expect(calHtml).toContain('ENG-165')
+    expect(calHtml).toContain('Show past (2)')
+    expect(calHtml).not.toContain('Sprint Kickoff')
+
+    calUi.calendarShowPast = true
+    const calPastHtml = renderSidebarMarkup(fixtureState, calUi)
+    expect(calPastHtml).toContain('Sprint Kickoff')
+    expect(calPastHtml).toContain('OVERDUE')
+    expect(calPastHtml).toContain('ENG-170')
+
+    // Cross-tab jump from Calendar event -> linked doc opens Docs reader
+    clickHandler?.(makeClickEvent({ action: 'jump-doc', documentId: 'doc-child' }))
+    await vi.waitFor(() => {
+      expect(readDocument).toHaveBeenCalledTimes(3)
+    })
+    expect(fakeRoot.innerHTML).toContain('docs-reader')
+
+    // Cross-tab jump from Calendar -> linked task switches to Board & expands task
+    clickHandler?.(makeClickEvent({ action: 'jump-task', taskId: 'task-165' }))
+    expect(fakeRoot.innerHTML).toContain('Board queue')
+    expect(fakeRoot.innerHTML).toContain('Use real orca/worker APIs.')
+
+    // Empty and error states for Docs and Calendar
+    const emptyDocsUi = createInitialSidebarUiState()
+    emptyDocsUi.activeTab = 'docs'
+    const emptyDocsHtml = renderSidebarMarkup(
+      { ...fixtureState, docs: { pages: [], loaded: true, loading: false, error: null } },
+      emptyDocsUi,
+    )
+    expect(emptyDocsHtml).toContain('No documents yet')
+
+    const errorDocsHtml = renderSidebarMarkup(
+      {
+        ...fixtureState,
+        docs: { pages: [], loaded: false, loading: false, error: 'MCP HTTP 500' },
+      },
+      emptyDocsUi,
+    )
+    expect(errorDocsHtml).toContain('Could not load documents')
+    expect(errorDocsHtml).toContain('MCP HTTP 500')
+
+    const emptyCalUi = createInitialSidebarUiState()
+    emptyCalUi.activeTab = 'calendar'
+    const emptyCalHtml = renderSidebarMarkup(
+      {
+        ...fixtureState,
+        snapshot: { ...fixtureState.snapshot!, tasks: [] },
+        calendar: { events: [], loaded: true, loading: false, error: null },
+      },
+      emptyCalUi,
+    )
+    expect(emptyCalHtml).toContain('No upcoming events or deadlines')
 
     mounted.destroy()
   })

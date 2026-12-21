@@ -19,12 +19,17 @@ import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   parseActionResult,
+  parseDocumentUpdatedEvent,
   parseFocusHumanGatesEvent,
   parseOpenWebResult,
+  parseReadDocumentResult,
   parseSidebarState,
+  parseSwitchTabEvent,
   type ActionResult,
+  type DocumentUpdatedEvent,
   type FocusHumanGatesEvent,
   type SidebarState,
+  type SwitchTabEvent,
 } from './protocol'
 import activate, { OrcaSupersonicWorker, deactivate } from './worker'
 
@@ -91,6 +96,8 @@ interface FakeOrcaWorkerHarness {
   postedStates: SidebarState[]
   postedResults: ActionResult[]
   postedHumanGateFocusEvents: FocusHumanGatesEvent[]
+  postedSwitchTabEvents: SwitchTabEvent[]
+  postedDocumentUpdatedEvents: DocumentUpdatedEvent[]
   launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }>
   openedWorkspaces: string[]
   notifications: Array<{ title: string; body?: string }>
@@ -117,6 +124,8 @@ function createFakeOrcaWorker(options?: {
   const postedStates: SidebarState[] = []
   const postedResults: ActionResult[] = []
   const postedHumanGateFocusEvents: FocusHumanGatesEvent[] = []
+  const postedSwitchTabEvents: SwitchTabEvent[] = []
+  const postedDocumentUpdatedEvents: DocumentUpdatedEvent[] = []
   const launchedAgents: Array<{ workspaceId: string; agent: string; prompt?: string }> = []
   const openedWorkspaces: string[] = []
   const notifications: Array<{ title: string; body?: string }> = []
@@ -296,6 +305,16 @@ function createFakeOrcaWorker(options?: {
           if (parsed) {
             postedHumanGateFocusEvents.push(parsed)
           }
+        } else if (event === 'supersonic.switchTab') {
+          const parsed = parseSwitchTabEvent(payload)
+          if (parsed) {
+            postedSwitchTabEvents.push(parsed)
+          }
+        } else if (event === 'supersonic.documentUpdated') {
+          const parsed = parseDocumentUpdatedEvent(payload)
+          if (parsed) {
+            postedDocumentUpdatedEvents.push(parsed)
+          }
         }
       },
     },
@@ -360,6 +379,8 @@ function createFakeOrcaWorker(options?: {
     postedStates,
     postedResults,
     postedHumanGateFocusEvents,
+    postedSwitchTabEvents,
+    postedDocumentUpdatedEvents,
     launchedAgents,
     openedWorkspaces,
     notifications,
@@ -1421,5 +1442,231 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
 
     await worker.stop()
     await externalWorker.stop()
+  })
+
+  it('fetches Docs and Calendar via MCP, handles openDocs/openCalendar commands, and live-updates on SEP-3415 document.updated and calendar.event_changed', async () => {
+    let pageVersion = 1
+    let eventVersion = 1
+    let pollCount = 0
+
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id ?? 1,
+            error: { code: -32601, message: 'Method not found' },
+          })
+        }
+        if (body.method === 'events/poll') {
+          pollCount += 1
+          if (pollCount === 1) {
+            pageVersion = 2
+            eventVersion = 2
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                events: [
+                  {
+                    event: 'document.updated',
+                    eventId: 'ev-doc-1',
+                    occurredAt: '2026-12-21T10:15:00Z',
+                    payload: { document_id: 'doc-1' },
+                  },
+                  {
+                    event: 'calendar.event_changed',
+                    eventId: 'ev-cal-1',
+                    occurredAt: '2026-12-21T10:15:01Z',
+                    payload: { event_id: 'cal-2' },
+                  },
+                ],
+                cursor: 'cur-2',
+                hasMore: false,
+                nextPollMs: 50,
+              },
+            })
+          }
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id ?? 1,
+            result: { events: [], cursor: 'cur-2', hasMore: false, nextPollMs: 50 },
+          })
+        }
+        if (body.method === 'tools/call') {
+          const toolName = body.params?.['name']
+          if (toolName === 'list_tasks') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  board: baseSnapshot.board,
+                  items: [
+                    { ...baseSnapshot.tasks[0]!, due_date: '2026-12-24' },
+                    baseSnapshot.tasks[1]!,
+                  ],
+                  next: null,
+                },
+              },
+            })
+          }
+          if (toolName === 'list_pages') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  items:
+                    pageVersion === 1
+                      ? [{ id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 }]
+                      : [
+                          { id: 'doc-1', title: 'Architecture v2', parent_id: null, position: 0 },
+                          { id: 'doc-2', title: 'Runbook', parent_id: 'doc-1', position: 0 },
+                        ],
+                  next: null,
+                },
+              },
+            })
+          }
+          if (toolName === 'read_document') {
+            const docId = readArgString(body.params, 'document_id')
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  id: docId,
+                  title: pageVersion === 1 ? 'Architecture' : 'Architecture v2',
+                  revision: pageVersion,
+                  markdown: '# Architecture\n\nStrictly read-only.',
+                  parent_id: null,
+                },
+              },
+            })
+          }
+          if (toolName === 'list_events') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  items:
+                    eventVersion === 1
+                      ? [
+                          {
+                            id: 'cal-1',
+                            title: 'Design Review',
+                            starts_at: '2026-12-22T15:00:00Z',
+                            ends_at: '2026-12-22T16:00:00Z',
+                            document_id: 'doc-1',
+                            task_ids: ['task-165'],
+                          },
+                        ]
+                      : [
+                          {
+                            id: 'cal-1',
+                            title: 'Design Review',
+                            starts_at: '2026-12-22T15:00:00Z',
+                            ends_at: '2026-12-22T16:00:00Z',
+                            document_id: 'doc-1',
+                            task_ids: ['task-165'],
+                          },
+                          {
+                            id: 'cal-2',
+                            title: 'Ship Gate',
+                            starts_at: '2026-12-23T17:00:00Z',
+                            ends_at: '2026-12-23T17:30:00Z',
+                            document_id: null,
+                            task_ids: [],
+                          },
+                        ],
+                  next: null,
+                },
+              },
+            })
+          }
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id ?? 1, result: {} })
+      }),
+    )
+
+    const harness = createFakeOrcaWorker()
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      serverUrl: DEFAULT_SERVER_URL,
+      token: 'tok-live',
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+      startEventLoop: false,
+    })
+    await worker.start()
+
+    // Board task preserves due_date
+    expect(worker.getState().snapshot?.tasks[0]?.due_date).toBe('2026-12-24')
+
+    // Panel RPC: getDocs, readDocument, getCalendar
+    const docsState = parseSidebarState(await harness.requestPanel('supersonic.getDocs'))
+    expect(docsState?.docs.loaded).toBe(true)
+    expect(docsState?.docs.pages.map((p) => p.title)).toEqual(['Architecture'])
+
+    const docRes = parseReadDocumentResult(
+      await harness.requestPanel('supersonic.readDocument', { documentId: 'doc-1' }),
+    )
+    expect(docRes).toEqual({
+      ok: true,
+      document: {
+        id: 'doc-1',
+        title: 'Architecture',
+        revision: 1,
+        markdown: '# Architecture\n\nStrictly read-only.',
+        parent_id: null,
+      },
+      message: null,
+    })
+
+    const calState = parseSidebarState(await harness.requestPanel('supersonic.getCalendar'))
+    expect(calState?.calendar.loaded).toBe(true)
+    expect(calState?.calendar.events.map((e) => e.title)).toEqual(['Design Review'])
+
+    // Commands: supersonic.openDocs & supersonic.openCalendar
+    const openDocsMsg = await harness.runCommand('supersonic.openDocs')
+    expect(openDocsMsg).toContain('Opened Supersonic Docs')
+    const openCalMsg = await harness.runCommand('supersonic.openCalendar')
+    expect(openCalMsg).toContain('Opened Supersonic Calendar')
+    expect(harness.postedSwitchTabEvents).toEqual([
+      { tab: 'docs', documentId: null },
+      { tab: 'calendar', documentId: null },
+    ])
+
+    await worker.stop()
+
+    // Live SEP-3415 event loop updates Docs + Calendar automatically
+    const liveHarness = createFakeOrcaWorker()
+    const liveWorker = new OrcaSupersonicWorker(liveHarness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      serverUrl: DEFAULT_SERVER_URL,
+      token: 'tok-live',
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+      fallbackPollMs: 10,
+      maxFallbackPolls: 2,
+    })
+    await liveWorker.start()
+
+    await vi.waitFor(() => {
+      expect(liveWorker.getState().docs.pages.map((p) => p.title)).toEqual([
+        'Architecture v2',
+        'Runbook',
+      ])
+      expect(liveWorker.getState().calendar.events.map((e) => e.title)).toEqual([
+        'Design Review',
+        'Ship Gate',
+      ])
+    })
+    expect(liveHarness.postedDocumentUpdatedEvents).toContainEqual({ documentId: 'doc-1' })
+
+    await liveWorker.stop()
   })
 })

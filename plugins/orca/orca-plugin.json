@@ -43,6 +43,14 @@
       {
         "id": "supersonic.openWeb",
         "title": "Supersonic: Open Web App"
+      },
+      {
+        "id": "supersonic.openDocs",
+        "title": "Supersonic: Open Docs"
+      },
+      {
+        "id": "supersonic.openCalendar",
+        "title": "Supersonic: Open Calendar"
       }
     ],
     "events": [

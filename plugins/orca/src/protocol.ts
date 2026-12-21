@@ -11,11 +11,65 @@ export const SidebarTaskSummarySchema = z.object({
   assignee_account_id: z.string().nullable(),
   leased: z.boolean(),
   lease_run: z.string().nullable(),
+  due_date: z.string().nullable().default(null),
   checkpoint: z.string().nullable(),
   description: z.string().nullable(),
 })
 
 export type SidebarTaskSummary = z.infer<typeof SidebarTaskSummarySchema>
+
+export const SidebarTabSchema = z.enum(['board', 'docs', 'calendar'])
+
+export type SidebarTab = z.infer<typeof SidebarTabSchema>
+
+export const SidebarPageRecordSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  parent_id: z.string().nullable().default(null),
+  position: z.number().int(),
+  archive_root_id: z.string().nullable().optional(),
+})
+
+export type SidebarPageRecord = z.infer<typeof SidebarPageRecordSchema>
+
+export const SidebarDocumentSnapshotSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  revision: z.number().int().nonnegative(),
+  markdown: z.string(),
+  parent_id: z.string().nullable().optional(),
+})
+
+export type SidebarDocumentSnapshot = z.infer<typeof SidebarDocumentSnapshotSchema>
+
+export const SidebarCalendarEventSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  starts_at: z.string(),
+  ends_at: z.string(),
+  document_id: z.string().nullable().default(null),
+  task_ids: z.array(z.string()).default([]),
+})
+
+export type SidebarCalendarEvent = z.infer<typeof SidebarCalendarEventSchema>
+
+export const SidebarDocsSliceSchema = z.object({
+  pages: z.array(SidebarPageRecordSchema).default([]),
+  loaded: z.boolean().default(false),
+  loading: z.boolean().default(false),
+  error: z.string().nullable().default(null),
+})
+
+export type SidebarDocsSlice = z.infer<typeof SidebarDocsSliceSchema>
+
+export const SidebarCalendarSliceSchema = z.object({
+  events: z.array(SidebarCalendarEventSchema).default([]),
+  loaded: z.boolean().default(false),
+  loading: z.boolean().default(false),
+  error: z.string().nullable().default(null),
+})
+
+export type SidebarCalendarSlice = z.infer<typeof SidebarCalendarSliceSchema>
 
 export const SidebarBoardSnapshotSchema = z.object({
   board: z.object({
@@ -115,6 +169,18 @@ export const SidebarStateSchema = z.object({
     pausedRoles: z.array(PausedRoleSummarySchema),
   }),
   alerts: z.array(OrcaAlertSchema),
+  docs: SidebarDocsSliceSchema.default({
+    pages: [],
+    loaded: false,
+    loading: false,
+    error: null,
+  }),
+  calendar: SidebarCalendarSliceSchema.default({
+    events: [],
+    loaded: false,
+    loading: false,
+    error: null,
+  }),
   errorMessage: z.string().nullable(),
   lastUpdatedAt: z.string().nullable(),
 })
@@ -190,6 +256,33 @@ export const FocusHumanGatesEventSchema = z.object({
 
 export type FocusHumanGatesEvent = z.infer<typeof FocusHumanGatesEventSchema>
 
+export const ReadDocumentInputSchema = z.object({
+  documentId: z.string().min(1),
+})
+
+export type ReadDocumentInput = z.infer<typeof ReadDocumentInputSchema>
+
+export const ReadDocumentResultSchema = z.object({
+  ok: z.boolean(),
+  document: SidebarDocumentSnapshotSchema.nullable(),
+  message: z.string().nullable(),
+})
+
+export type ReadDocumentResult = z.infer<typeof ReadDocumentResultSchema>
+
+export const SwitchTabEventSchema = z.object({
+  tab: SidebarTabSchema,
+  documentId: z.string().nullable().optional(),
+})
+
+export type SwitchTabEvent = z.infer<typeof SwitchTabEventSchema>
+
+export const DocumentUpdatedEventSchema = z.object({
+  documentId: z.string().nullable(),
+})
+
+export type DocumentUpdatedEvent = z.infer<typeof DocumentUpdatedEventSchema>
+
 export function parseSidebarState(raw: unknown): SidebarState | null {
   const parsed = SidebarStateSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
@@ -210,11 +303,32 @@ export function parseOpenWebResult(raw: unknown): OpenWebResult | null {
   return parsed.success ? parsed.data : null
 }
 
+export function parseReadDocumentResult(raw: unknown): ReadDocumentResult | null {
+  const parsed = ReadDocumentResultSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
+export function parseSwitchTabEvent(raw: unknown): SwitchTabEvent | null {
+  const parsed = SwitchTabEventSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
+export function parseDocumentUpdatedEvent(raw: unknown): DocumentUpdatedEvent | null {
+  const parsed = DocumentUpdatedEventSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging requires interface
   interface PluginRequests {
     'supersonic.getState': { output: SidebarState }
     'supersonic.refreshBoard': { output: SidebarState }
+    'supersonic.getDocs': { output: SidebarState }
+    'supersonic.readDocument': {
+      input: { documentId: string }
+      output: ReadDocumentResult
+    }
+    'supersonic.getCalendar': { output: SidebarState }
     'supersonic.launchTask': {
       input: { taskId: string; agent: string | null; inPlace: boolean }
       output: ActionResult
@@ -246,5 +360,7 @@ declare module 'orca' {
     'supersonic.stateChanged': SidebarState
     'supersonic.actionResult': ActionResult
     'supersonic.focusHumanGates': FocusHumanGatesEvent
+    'supersonic.switchTab': SwitchTabEvent
+    'supersonic.documentUpdated': DocumentUpdatedEvent
   }
 }

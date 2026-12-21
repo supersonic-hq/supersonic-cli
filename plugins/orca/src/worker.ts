@@ -22,7 +22,9 @@ import {
   type AgentSpawner,
   type BoardSnapshot,
   type BoardTaskSummary,
+  type CalendarEvent,
   type CustomAgentTemplate,
+  type PageRecord,
   type RoleRunnerConfig,
   type SpawnedAgentHandle,
   type SupersonicProjectConfig,
@@ -46,6 +48,7 @@ import {
   OpenWebInSchema,
   OpenWebInputSchema,
   OpenWorkspaceInputSchema,
+  ReadDocumentInputSchema,
   ResumeRoleInputSchema,
   ToggleRunnerInputSchema,
   type ActionResult,
@@ -56,7 +59,10 @@ import {
   type OrcaAgentState,
   type OrcaAlert,
   type PausedRoleSummary,
+  type ReadDocumentResult,
   type SidebarBoardSnapshot,
+  type SidebarCalendarEvent,
+  type SidebarPageRecord,
   type SidebarState,
   type SidebarTaskSummary,
   type WorkspaceBinding,
@@ -100,8 +106,30 @@ function toSidebarTaskSummary(task: BoardTaskSummary): SidebarTaskSummary {
     assignee_account_id: task.assignee_account_id ?? null,
     leased: task.leased ?? false,
     lease_run: task.lease_run ?? null,
+    due_date: task.due_date ?? null,
     checkpoint: task.checkpoint ?? null,
     description: task.description ?? null,
+  }
+}
+
+function toSidebarPageRecord(page: PageRecord): SidebarPageRecord {
+  return {
+    id: page.id,
+    title: page.title,
+    parent_id: page.parent_id ?? null,
+    position: page.position,
+    ...(page.archive_root_id !== undefined ? { archive_root_id: page.archive_root_id } : {}),
+  }
+}
+
+function toSidebarCalendarEvent(event: CalendarEvent): SidebarCalendarEvent {
+  return {
+    id: event.id,
+    title: event.title,
+    starts_at: event.starts_at,
+    ends_at: event.ends_at,
+    document_id: event.document_id ?? null,
+    task_ids: [...event.task_ids],
   }
 }
 
@@ -188,6 +216,14 @@ export class OrcaSupersonicWorker {
   private readonly bindingsByWorkspaceId = new Map<string, WorkspaceBinding>()
   private readonly pausedRoles = new Map<string, PausedRoleSummary>()
   private alerts: OrcaAlert[] = []
+  private docsPages: PageRecord[] = []
+  private docsLoaded = false
+  private docsLoading = false
+  private docsError: string | null = null
+  private calendarEvents: CalendarEvent[] = []
+  private calendarLoaded = false
+  private calendarLoading = false
+  private calendarError: string | null = null
   private runnerEnabled = false
   private errorMessage: string | null = null
   private lastUpdatedAt: string | null = null
@@ -248,6 +284,18 @@ export class OrcaSupersonicWorker {
         pausedRoles: [...mergedPaused.values()],
       },
       alerts: [...this.alerts],
+      docs: {
+        pages: this.docsPages.map(toSidebarPageRecord),
+        loaded: this.docsLoaded,
+        loading: this.docsLoading,
+        error: this.docsError,
+      },
+      calendar: {
+        events: this.calendarEvents.map(toSidebarCalendarEvent),
+        loaded: this.calendarLoaded,
+        loading: this.calendarLoading,
+        error: this.calendarError,
+      },
       errorMessage: this.errorMessage,
       lastUpdatedAt: this.lastUpdatedAt,
     }
@@ -315,6 +363,12 @@ export class OrcaSupersonicWorker {
           prevToken !== this.token
         if (targetChanged) {
           this.runner = null
+          this.docsPages = []
+          this.docsLoaded = false
+          this.docsError = null
+          this.calendarEvents = []
+          this.calendarLoaded = false
+          this.calendarError = null
           if (this.runnerEnabled) {
             this.ensureRunnerInitialized()
           }
@@ -360,11 +414,116 @@ export class OrcaSupersonicWorker {
     }
   }
 
+  async refreshDocs(): Promise<PageRecord[] | null> {
+    if (!this.client || !this.projectId) {
+      await this.refreshBoard()
+    }
+    if (!this.client || !this.projectId) {
+      this.docsLoading = false
+      this.docsError = this.errorMessage ?? 'No Supersonic project connected.'
+      this.postState()
+      return null
+    }
+    this.docsLoading = true
+    this.docsError = null
+    this.postState()
+    try {
+      const pages = await this.client.listPages(this.projectId)
+      this.docsPages = pages
+      this.docsLoaded = true
+      this.docsLoading = false
+      this.docsError = null
+      this.lastUpdatedAt = this.now().toISOString()
+      this.postState()
+      return pages
+    } catch (err) {
+      this.docsLoading = false
+      this.docsError = formatConnectionError(err, Boolean(this.token))
+      this.postState()
+      return null
+    }
+  }
+
+  async readDocument(documentId: string): Promise<ReadDocumentResult> {
+    if (!this.client || !this.projectId) {
+      await this.refreshBoard()
+    }
+    if (!this.client || !this.projectId) {
+      return {
+        ok: false,
+        document: null,
+        message: this.errorMessage ?? 'No Supersonic project connected.',
+      }
+    }
+    try {
+      const doc = await this.client.readDocument(this.projectId, documentId)
+      return {
+        ok: true,
+        document: {
+          id: doc.id,
+          title: doc.title,
+          revision: doc.revision,
+          markdown: doc.markdown,
+          ...(doc.parent_id !== undefined ? { parent_id: doc.parent_id } : {}),
+        },
+        message: null,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        document: null,
+        message: formatConnectionError(err, Boolean(this.token)),
+      }
+    }
+  }
+
+  async refreshCalendar(): Promise<CalendarEvent[] | null> {
+    if (!this.client || !this.projectId) {
+      await this.refreshBoard()
+    }
+    if (!this.client || !this.projectId) {
+      this.calendarLoading = false
+      this.calendarError = this.errorMessage ?? 'No Supersonic project connected.'
+      this.postState()
+      return null
+    }
+    this.calendarLoading = true
+    this.calendarError = null
+    this.postState()
+    try {
+      const events = await this.client.listEvents(this.projectId)
+      this.calendarEvents = events
+      this.calendarLoaded = true
+      this.calendarLoading = false
+      this.calendarError = null
+      this.lastUpdatedAt = this.now().toISOString()
+      this.postState()
+      return events
+    } catch (err) {
+      this.calendarLoading = false
+      this.calendarError = formatConnectionError(err, Boolean(this.token))
+      this.postState()
+      return null
+    }
+  }
+
   private registerHandlers(): void {
     this.disposables.push(
       this.orca.panels.handle('supersonic.getState', () => this.getState()),
       this.orca.panels.handle('supersonic.refreshBoard', async () => {
         await this.refreshBoard()
+        return this.getState()
+      }),
+      this.orca.panels.handle('supersonic.getDocs', async () => {
+        await this.refreshDocs()
+        return this.getState()
+      }),
+      this.orca.panels.handle('supersonic.readDocument', async (rawInput) => {
+        const input = ReadDocumentInputSchema.parse(rawInput)
+        return this.readDocument(input.documentId)
+      }),
+      this.orca.panels.handle('supersonic.getCalendar', async () => {
+        await this.refreshCalendar()
         return this.getState()
       }),
       this.orca.panels.handle('supersonic.launchTask', async (rawInput) => {
@@ -414,6 +573,20 @@ export class OrcaSupersonicWorker {
       this.orca.commands.register('supersonic.openWeb', async () => {
         const result = await this.openWebUrl(null, 'command')
         return result.message
+      }),
+      this.orca.commands.register('supersonic.openDocs', async () => {
+        this.orca.panels.post('supersonic.switchTab', { tab: 'docs', documentId: null })
+        const pages = await this.refreshDocs()
+        return pages
+          ? `Opened Supersonic Docs (${String(pages.length)} ${pages.length === 1 ? 'page' : 'pages'}).`
+          : (this.docsError ?? 'Opened Supersonic Docs.')
+      }),
+      this.orca.commands.register('supersonic.openCalendar', async () => {
+        this.orca.panels.post('supersonic.switchTab', { tab: 'calendar', documentId: null })
+        const events = await this.refreshCalendar()
+        return events
+          ? `Opened Supersonic Calendar (${String(events.length)} ${events.length === 1 ? 'event' : 'events'}).`
+          : (this.calendarError ?? 'Opened Supersonic Calendar.')
       }),
       this.orca.events.on('workspace.created', (payload) => {
         this.handleWorkspaceCreated(payload)
@@ -473,6 +646,12 @@ export class OrcaSupersonicWorker {
       if (targetChanged || this.connectionMode === 'revoked') {
         if (targetChanged) {
           this.runner = null
+          this.docsPages = []
+          this.docsLoaded = false
+          this.docsError = null
+          this.calendarEvents = []
+          this.calendarLoaded = false
+          this.calendarError = null
           if (this.runnerEnabled) {
             this.ensureRunnerInitialized()
           }
@@ -1405,7 +1584,13 @@ export class OrcaSupersonicWorker {
     await subscribeSep3415Events({
       endpoint: this.endpoint,
       ...(this.token ? { token: this.token } : {}),
-      events: ['task.claimable', 'task.human_gated', 'board.updated'],
+      events: [
+        'task.claimable',
+        'task.human_gated',
+        'board.updated',
+        'document.updated',
+        'calendar.event_changed',
+      ],
       arguments: {
         project_id: this.projectId,
         board_id: this.boardId,
@@ -1437,6 +1622,17 @@ export class OrcaSupersonicWorker {
   }
 
   private async handleSep3415Event(event: WorkspaceEvent): Promise<void> {
+    if (event.event === 'document.updated') {
+      await this.refreshDocs()
+      const rawDocId = event.payload['document_id']
+      const documentId = typeof rawDocId === 'string' && rawDocId.trim() ? rawDocId : null
+      this.orca.panels.post('supersonic.documentUpdated', { documentId })
+      return
+    }
+    if (event.event === 'calendar.event_changed') {
+      await this.refreshCalendar()
+      return
+    }
     await this.refreshBoard()
     if (event.event === 'task.claimable' && this.runnerEnabled && this.runner) {
       await this.runner.handleClaimableEvent(event)

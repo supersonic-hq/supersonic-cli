@@ -17,6 +17,9 @@ export function createOrcaFrameClient(frame: OrcaFrameApi): SidebarPanelClient {
   return {
     getState: () => frame.plugin.request('supersonic.getState'),
     refreshBoard: () => frame.plugin.request('supersonic.refreshBoard'),
+    getDocs: () => frame.plugin.request('supersonic.getDocs'),
+    readDocument: (input) => frame.plugin.request('supersonic.readDocument', input),
+    getCalendar: () => frame.plugin.request('supersonic.getCalendar'),
     launchTask: (input) => frame.plugin.request('supersonic.launchTask', input),
     toggleRunner: (input) => frame.plugin.request('supersonic.toggleRunner', input),
     resumeRole: (input) => frame.plugin.request('supersonic.resumeRole', input),
@@ -44,6 +47,14 @@ export function createOrcaFrameClient(frame: OrcaFrameApi): SidebarPanelClient {
       const sub = frame.plugin.on('supersonic.focusHumanGates', listener)
       return () => sub.dispose()
     },
+    onSwitchTab: (listener) => {
+      const sub = frame.plugin.on('supersonic.switchTab', listener)
+      return () => sub.dispose()
+    },
+    onDocumentUpdated: (listener) => {
+      const sub = frame.plugin.on('supersonic.documentUpdated', listener)
+      return () => sub.dispose()
+    },
     onThemeChanged: (listener) => {
       const sub = frame.on('theme', ({ colorScheme }) => listener(colorScheme))
       return () => sub.dispose()
@@ -59,6 +70,10 @@ export function resolveSidebarClient(win: OrcaPanelWindow): SidebarPanelClient {
   return {
     getState: () => Promise.resolve(fallbackState),
     refreshBoard: () => Promise.resolve(fallbackState),
+    getDocs: () => Promise.resolve(fallbackState),
+    readDocument: () =>
+      Promise.resolve({ ok: false, document: null, message: 'Orca frame API unavailable.' }),
+    getCalendar: () => Promise.resolve(fallbackState),
     launchTask: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
     toggleRunner: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
     resumeRole: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
