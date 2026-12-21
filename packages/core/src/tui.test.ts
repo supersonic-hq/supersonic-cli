@@ -1,15 +1,26 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { McpClient, type BoardSnapshot } from './mcp-client'
+import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
+import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
+  getCockpitTabs,
   getHumanGatedTasks,
+  getSelectedTask,
+  getVisibleTasks,
   handleCockpitKey,
   launchTaskFromCockpit,
+  parseCockpitKeys,
   renderCockpit,
+  shouldUseColor,
+  stripAnsi,
   taskDeepLinkUrl,
+  truncateText,
+  updateCockpitSnapshot,
+  visibleLength,
+  wrapText,
 } from './tui'
 import type { WorktreeProvider } from './worktree'
 
@@ -44,11 +55,12 @@ const sampleSnapshot: BoardSnapshot = {
     {
       id: 't-1',
       key: 'ENG-1',
-      title: 'Implement TUI cockpit',
+      title: 'Implement TUI cockpit with responsive ANSI panels and keyboard navigation',
       status: 'Ready',
       role: 'developer',
       assignee_kind: 'role',
       checkpoint: 'Ready for dev',
+      description: 'Full description explaining keyboard input, raw mode, and layout rules.',
     },
     {
       id: 't-2',
@@ -62,7 +74,166 @@ const sampleSnapshot: BoardSnapshot = {
   ],
 }
 
+function makeLargeBoardSnapshot(): BoardSnapshot {
+  const tasks: BoardTaskSummary[] = []
+  for (let i = 1; i <= 25; i++) {
+    tasks.push({
+      id: `t-${String(i)}`,
+      key: `ENG-${String(100 + i)}`,
+      title: `Task ${String(i)}: Implement supercalifragilistic responsive terminal rendering without mid-word wrapping on narrow splits`,
+      status: i <= 18 ? 'Ready' : i <= 22 ? 'In progress' : 'Human review',
+      role: i <= 22 ? 'developer' : null,
+      assignee_kind: i <= 22 ? 'role' : 'human',
+      ...(i > 22 ? { assignee_handle: 'victor' } : {}),
+      leased: i === 19 || i === 20,
+      ...(i === 19 ? { lease_run: 'run-12345678-abcd' } : {}),
+      checkpoint: `Checkpoint excerpt for task ${String(i)} describing completed checks and remaining polish.`,
+      description: `Detailed specification for task ${String(i)} covering layout breakpoints, scrolling, and terminal restoration.`,
+    })
+  }
+  return {
+    board: {
+      id: 'b-large',
+      name: 'Platform Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Backlog', 'Ready', 'In progress', 'In review', 'Human review', 'Done'],
+      statuses: {
+        Backlog: { kind: 'waiting', role: null },
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        'In review': { kind: 'claimable', role: 'reviewer' },
+        'Human review': { kind: 'human', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    },
+    tasks,
+  }
+}
+
+function assertBalancedEscapes(input: string): void {
+  let i = 0
+  const len = input.length
+  let osc8Open = false
+
+  while (i < len) {
+    if (input.charCodeAt(i) === 0x1b) {
+      expect(i + 1).toBeLessThan(len)
+      const next = input.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        // CSI must terminate with 0x40..0x7e
+        let j = i + 2
+        let terminated = false
+        while (j < len) {
+          const c = input.charCodeAt(j)
+          j += 1
+          if (c >= 0x40 && c <= 0x7e) {
+            terminated = true
+            break
+          }
+        }
+        expect(terminated).toBe(true)
+        i = j
+        continue
+      }
+      if (next === 0x5d) {
+        // OSC must terminate with BEL (\u0007) or ST (\u001b\\)
+        let j = i + 2
+        let terminatorLen = 0
+        while (j < len) {
+          const c = input.charCodeAt(j)
+          if (c === 0x07) {
+            terminatorLen = 1
+            j += 1
+            break
+          }
+          if (c === 0x1b && j + 1 < len && input.charCodeAt(j + 1) === 0x5c) {
+            terminatorLen = 2
+            j += 2
+            break
+          }
+          j += 1
+        }
+        expect(terminatorLen).toBeGreaterThan(0)
+        const seq = input.slice(i, j)
+        if (seq.startsWith('\u001b]8;')) {
+          const payload = seq.slice(4, seq.length - terminatorLen)
+          const semiIdx = payload.indexOf(';')
+          const uri = semiIdx === -1 ? '' : payload.slice(semiIdx + 1)
+          osc8Open = uri.length > 0
+        }
+        i = j
+        continue
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  expect(osc8Open).toBe(false)
+}
+
+function assertFitsViewport(rendered: string, width: number, height: number): string[] {
+  expect(rendered.endsWith('\n')).toBe(false)
+  const lines = rendered.split('\n')
+  expect(lines.length).toBe(height)
+  for (const line of lines) {
+    assertBalancedEscapes(line)
+    expect(visibleLength(line)).toBeLessThanOrEqual(width)
+  }
+  return lines
+}
+
 describe('TUI cockpit state, rendering, and keybindings', () => {
+  it('parses single-byte keys, multi-byte ANSI sequences, and batched key chunks cleanly', () => {
+    expect(parseCockpitKeys('j')).toEqual(['j'])
+    expect(parseCockpitKeys('\u001b[A\u001b[B\u001b[C\u001b[D')).toEqual([
+      '\u001b[A',
+      '\u001b[B',
+      '\u001b[C',
+      '\u001b[D',
+    ])
+    expect(parseCockpitKeys('\u001b[Z\u001b[5~\u001b[6~\u001b[H\u001b[F')).toEqual([
+      '\u001b[Z',
+      '\u001b[5~',
+      '\u001b[6~',
+      '\u001b[H',
+      '\u001b[F',
+    ])
+    expect(parseCockpitKeys('\u001bOA\u001bOB\u001bOC\u001bOD')).toEqual([
+      '\u001bOA',
+      '\u001bOB',
+      '\u001bOC',
+      '\u001bOD',
+    ])
+    expect(parseCockpitKeys('\r\n\t\u0003\u001b')).toEqual(['\r', '\t', '\u0003', '\u001b'])
+    expect(parseCockpitKeys('hljk?q')).toEqual(['h', 'l', 'j', 'k', '?', 'q'])
+  })
+
+  it('strips ANSI SGR and OSC 8 sequences accurately and truncates/wraps without overflow', () => {
+    const styled =
+      '\u001b[1;36mENG-1\u001b[0m \u001b]8;;https://gosupersonic.sh\u001b\\link\u001b]8;;\u001b\\'
+    expect(stripAnsi(styled)).toBe('ENG-1 link')
+    expect(visibleLength(styled)).toBe(10)
+
+    expect(truncateText('Short title', 20)).toBe('Short title')
+    expect(truncateText('A very long task title that needs truncation', 15)).toBe('A very long ta…')
+    expect(visibleLength(truncateText('Line1\nLine2\tLine3', 10))).toBeLessThanOrEqual(10)
+
+    const wrapped = wrapText('One two three four five six seven eight nine ten', 12, 2)
+    expect(wrapped).toHaveLength(2)
+    expect(wrapped[1]?.endsWith('…')).toBe(true)
+    for (const line of wrapped) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(12)
+    }
+
+    expect(shouldUseColor({ env: {}, isTTY: true })).toBe(true)
+    expect(shouldUseColor({ env: { NO_COLOR: '1' }, isTTY: true })).toBe(false)
+    expect(shouldUseColor({ env: { TERM: 'dumb' }, isTTY: true })).toBe(false)
+    expect(shouldUseColor({ env: {}, isTTY: false })).toBe(false)
+  })
+
   it('renders board columns, human-gated attention list with deep-links, and task detail view', () => {
     let state = createInitialCockpitState({
       serverUrl: 'https://gosupersonic.sh',
@@ -84,6 +255,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(state.showDetail).toBe(true)
 
     const output = renderCockpit(state)
+    expect(output).not.toContain('\u001b[')
     expect(output).toContain('Human-Gated Attention (1):')
     expect(output).toContain('ENG-2 [@victor] Approve release key')
     expect(output).toContain('https://gosupersonic.sh/projects/p-1/tasks/t-2')
@@ -137,31 +309,409 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(deriveCockpitOsc7501State(idleState)).toEqual({ state: 'idle' })
   })
 
-  it('handles runner toggle, launch, open link, navigation, and quit keys', () => {
-    const initial = createInitialCockpitState({
+  it('handles every advertised keybinding with zero key collisions', () => {
+    const large = makeLargeBoardSnapshot()
+    let state = createInitialCockpitState({
       projectId: 'p-1',
-      boardId: 'b-1',
-      snapshot: sampleSnapshot,
+      boardId: 'b-large',
+      snapshot: large,
     })
 
-    const toggled = handleCockpitKey(initial, 'r')
-    expect(toggled.action).toEqual({ type: 'toggle_runner', enabled: true })
-    expect(toggled.state.runnerEnabled).toBe(true)
+    // Stage tabs include all stages + All
+    const tabs = getCockpitTabs(large)
+    expect(tabs.map((t) => t.label)).toEqual([
+      'Backlog',
+      'Ready',
+      'In progress',
+      'In review',
+      'Human review',
+      'Done',
+      'All',
+    ])
 
-    const launchRes = handleCockpitKey(toggled.state, 'l')
+    // l moves RIGHT to Ready (zero collision with launch!)
+    const afterL = handleCockpitKey(state, 'l')
+    expect(afterL.action).toEqual({ type: 'none' })
+    expect(afterL.state.selectedColumnIndex).toBe(1)
+    state = afterL.state
+
+    // h moves LEFT back to Backlog, arrow right moves back to Ready
+    state = handleCockpitKey(state, 'h').state
+    expect(state.selectedColumnIndex).toBe(0)
+    state = handleCockpitKey(state, '\u001b[C').state
+    expect(state.selectedColumnIndex).toBe(1)
+
+    // Tab cycles forward and wraps from All -> Backlog; Shift+Tab wraps backward
+    const allIdx = tabs.length - 1
+    state = handleCockpitKey(state, 'a').state
+    expect(state.selectedColumnIndex).toBe(allIdx)
+    expect(getVisibleTasks(state)).toHaveLength(25)
+
+    state = handleCockpitKey(state, '\t').state
+    expect(state.selectedColumnIndex).toBe(0)
+
+    state = handleCockpitKey(state, '\u001b[Z').state
+    expect(state.selectedColumnIndex).toBe(allIdx)
+
+    // 'a' toggles back to last stage (Backlog=0 -> switch to Ready=1 first)
+    state = handleCockpitKey(state, '\t').state // 0
+    state = handleCockpitKey(state, '\u001b[C').state // 1 (Ready, 18 tasks)
+    expect(getVisibleTasks(state)).toHaveLength(18)
+
+    // j / k / arrows / PageDown / PageUp / End / Home
+    state = handleCockpitKey(state, 'j').state
+    expect(state.selectedTaskIndex).toBe(1)
+    state = handleCockpitKey(state, '\u001b[B').state
+    expect(state.selectedTaskIndex).toBe(2)
+    state = handleCockpitKey(state, 'k').state
+    expect(state.selectedTaskIndex).toBe(1)
+    state = handleCockpitKey(state, '\u001b[A').state
+    expect(state.selectedTaskIndex).toBe(0)
+
+    state = handleCockpitKey(state, '\u001b[6~', { pageSize: 5 }).state
+    expect(state.selectedTaskIndex).toBe(5)
+    state = handleCockpitKey(state, '\u001b[5~', { pageSize: 5 }).state
+    expect(state.selectedTaskIndex).toBe(0)
+    state = handleCockpitKey(state, '\u001b[F').state
+    expect(state.selectedTaskIndex).toBe(17)
+    state = handleCockpitKey(state, '\u001b[H').state
+    expect(state.selectedTaskIndex).toBe(0)
+
+    // Enter toggles detail, Esc closes detail
+    state = handleCockpitKey(state, '\r').state
+    expect(state.showDetail).toBe(true)
+    state = handleCockpitKey(state, '\u001b').state
+    expect(state.showDetail).toBe(false)
+
+    // '?' toggles help overlay; while help is open, navigation/launch are ignored until Esc/?
+    state = handleCockpitKey(state, '?').state
+    expect(state.showHelp).toBe(true)
+    expect(handleCockpitKey(state, 'x').action).toEqual({ type: 'none' })
+    state = handleCockpitKey(state, '\u001b').state
+    expect(state.showHelp).toBe(false)
+
+    // 'x' launches non-human-gated task
+    const launchRes = handleCockpitKey(state, 'x')
     expect(launchRes.action.type).toBe('launch')
+    if (launchRes.action.type === 'launch') {
+      expect(launchRes.action.task.key).toBe('ENG-101')
+    }
 
-    const openRes = handleCockpitKey(toggled.state, 'o')
+    // 'o' opens link
+    const openRes = handleCockpitKey(state, 'o')
     expect(openRes.action.type).toBe('open_link')
 
-    // Move to Human review column -> 'l' opens web deep-link instead of claiming
-    const col1 = handleCockpitKey(toggled.state, '\u001b[C').state
-    const col2 = handleCockpitKey(col1, '\u001b[C').state
-    const humanLaunch = handleCockpitKey(col2, 'l')
+    // 'r' refreshes board immediately (never toggles runner)
+    const refreshRes = handleCockpitKey(state, 'r')
+    expect(refreshRes.action).toEqual({ type: 'refresh' })
+    expect(refreshRes.state.runnerEnabled).toBe(false)
+
+    // 'R' does NOT fake Runner: ON when runnerConfigured is false
+    const unconfiguredRunner = handleCockpitKey(state, 'R')
+    expect(unconfiguredRunner.state.runnerEnabled).toBe(false)
+    expect(unconfiguredRunner.state.statusMessage).toContain('config.json')
+    expect(unconfiguredRunner.action).toEqual({ type: 'toggle_runner', enabled: true })
+
+    // 'R' toggles real runner when runnerConfigured is true
+    const configuredState = { ...state, runnerConfigured: true }
+    const startRunner = handleCockpitKey(configuredState, 'R')
+    expect(startRunner.state.runnerEnabled).toBe(true)
+    expect(startRunner.action).toEqual({ type: 'toggle_runner', enabled: true })
+    const stopRunner = handleCockpitKey(startRunner.state, 'R')
+    expect(stopRunner.state.runnerEnabled).toBe(false)
+    expect(stopRunner.action).toEqual({ type: 'toggle_runner', enabled: false })
+
+    // Move to Human review -> 'x' opens web deep-link instead of claiming
+    const humanTabIdx = tabs.findIndex((t) => t.label === 'Human review')
+    const humanState = { ...state, selectedColumnIndex: humanTabIdx, selectedTaskIndex: 0 }
+    const humanLaunch = handleCockpitKey(humanState, 'x')
     expect(humanLaunch.action.type).toBe('open_link')
 
-    const quitRes = handleCockpitKey(col2, 'q')
-    expect(quitRes.action).toEqual({ type: 'quit' })
+    // 'q' and Ctrl+C quit cleanly
+    expect(handleCockpitKey(state, 'q').action).toEqual({ type: 'quit' })
+    expect(handleCockpitKey(state, '\u0003').action).toEqual({ type: 'quit' })
+  })
+
+  it('adapts responsively to 60x20 narrow, 90x28 medium, and 140x40 wide viewports with zero line overflow', () => {
+    const large = makeLargeBoardSnapshot()
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-large',
+      snapshot: large,
+    })
+    // Select Ready stage (index 1, 18 tasks), scroll down to task 12, and open detail
+    state = handleCockpitKey(state, 'l').state
+    for (let i = 0; i < 11; i++) {
+      state = handleCockpitKey(state, 'j').state
+    }
+    state = { ...state, connectionMode: 'stream', showDetail: true }
+
+    // 1. Narrow split: 60x20 (bottom drawer, windowed tabs, zero overflow)
+    const narrow = renderCockpit(state, {
+      width: 60,
+      height: 20,
+      color: true,
+      hyperlink: true,
+      interactive: true,
+    })
+    const narrowLines = assertFitsViewport(narrow, 60, 20)
+    expect(narrow).toContain('\u001b[')
+    expect(stripAnsi(narrow)).toContain('ENG-112')
+    expect(stripAnsi(narrow)).toContain('Detail · ENG-112')
+    expect(stripAnsi(narrow)).toContain('…')
+    // Narrow uses bottom drawer, not side-by-side '│' split
+    expect(narrowLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(false)
+
+    // 2. Medium viewport: 90x28 (bottom drawer, full badges, zero overflow)
+    const medium = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: true,
+      hyperlink: true,
+      interactive: true,
+    })
+    const mediumLines = assertFitsViewport(medium, 90, 28)
+    expect(stripAnsi(medium)).toContain('Supersonic Cockpit')
+    expect(stripAnsi(medium)).toContain('● stream')
+    expect(stripAnsi(medium)).toContain('Detail · ENG-112')
+    expect(mediumLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(false)
+
+    // 3. Wide viewport: 140x40 (right split detail panel with vertical divider, zero overflow)
+    const wide = renderCockpit(state, {
+      width: 140,
+      height: 40,
+      color: true,
+      hyperlink: true,
+      interactive: true,
+    })
+    const wideLines = assertFitsViewport(wide, 140, 40)
+    expect(wideLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(true)
+    expect(stripAnsi(wide)).toContain('Detail · ENG-112')
+    expect(stripAnsi(wide)).toContain('Checkpoint:')
+    expect(stripAnsi(wide)).toContain('Description:')
+    expect(wide).toContain('\u001b]8;;https://gosupersonic.sh/projects/p-1/tasks/t-12\u001b\\')
+
+    // 4. NO_COLOR / color: false produces zero SGR ANSI escape sequences
+    const noColor = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: false,
+      hyperlink: false,
+      interactive: true,
+    })
+    assertFitsViewport(noColor, 90, 28)
+    expect(noColor).not.toContain('\u001b')
+    expect(noColor).toContain('> ENG-112')
+
+    // 5. Scrolling indicators appear when task list exceeds viewport
+    const scrollState = { ...state, showDetail: false }
+    const scrolled = renderCockpit(scrollState, {
+      width: 60,
+      height: 16,
+      color: false,
+      interactive: true,
+    })
+    assertFitsViewport(scrolled, 60, 16)
+    expect(scrolled).toContain('12/18')
+    expect(scrolled).toContain('▲')
+    expect(scrolled).toContain('▼')
+
+    // 6. Help overlay fits cleanly at all three sizes
+    const helpState = { ...state, showHelp: true }
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+      [140, 40],
+    ] as const) {
+      const helpRendered = renderCockpit(helpState, {
+        width: w,
+        height: h,
+        color: true,
+        interactive: true,
+      })
+      assertFitsViewport(helpRendered, w, h)
+      expect(stripAnsi(helpRendered)).toContain('Keyboard Shortcuts')
+    }
+
+    // 7. Snapshot mode (--once) still ends with a trailing newline, while interactive frames never do
+    const snapshot = renderCockpit(state)
+    expect(snapshot.endsWith('\n')).toBe(true)
+  })
+
+  it('truncates OSC 8 hyperlinks and SGR-styled text without ever leaving unterminated escape sequences', () => {
+    const projectUuid = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const taskUuid = '7597ec86-0251-40f3-9e70-6d48c950d5ee'
+    const url = taskDeepLinkUrl('https://gosupersonic.sh', projectUuid, 'b-1', taskUuid)
+    const sshStatus = `Open in browser: ${formatTerminalLinkLine(url, 'ENG-199')}`
+
+    // Verify direct truncateText at 60, 90, and tight widths (mid-OSC-8 label and right before OSC-8)
+    for (const width of [90, 60, 24, 20, 18, 10, 1]) {
+      const truncated = truncateText(sshStatus, width)
+      assertBalancedEscapes(truncated)
+      expect(visibleLength(truncated)).toBeLessThanOrEqual(width)
+    }
+
+    // At 60 and 90 cols, the clickable ENG-199 OSC 8 link survives intact while the trailing URL truncates
+    for (const width of [60, 90]) {
+      const truncated = truncateText(sshStatus, width)
+      expect(truncated).toContain(`\u001b]8;;${url}\u001b\\ENG-199\u001b]8;;\u001b\\`)
+      expect(stripAnsi(truncated)).toContain('Open in browser: ENG-199 (https://')
+      expect(stripAnsi(truncated).endsWith('…')).toBe(true)
+    }
+
+    // Truncation inside a long BEL-terminated OSC 8 label closes cleanly with \u001b]8;;\u0007
+    const belLink = `Link: \u001b]8;;${url}\u0007${url}\u001b]8;;\u0007`
+    const truncatedBel = truncateText(belLink, 40)
+    assertBalancedEscapes(truncatedBel)
+    expect(visibleLength(truncatedBel)).toBeLessThanOrEqual(40)
+    expect(truncatedBel).toContain('\u001b]8;;\u0007')
+
+    // SGR-styled text resets cleanly on truncation
+    const styled = '\u001b[1;36mSuper long cyan status message that must truncate\u001b[0m'
+    const truncatedStyled = truncateText(styled, 16)
+    assertBalancedEscapes(truncatedStyled)
+    expect(visibleLength(truncatedStyled)).toBeLessThanOrEqual(16)
+    expect(truncatedStyled.endsWith('\u001b[0m')).toBe(true)
+
+    // Interactive cockpit frames at 60x20 and 90x28 with real UUID SSH statusMessage stay balanced
+    const state = {
+      ...createInitialCockpitState({
+        serverUrl: 'https://gosupersonic.sh',
+        projectId: projectUuid,
+        boardId: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        snapshot: sampleSnapshot,
+      }),
+      statusMessage: sshStatus,
+    }
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+    ] as const) {
+      const rendered = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: true,
+        hyperlink: true,
+        interactive: true,
+      })
+      assertFitsViewport(rendered, w, h)
+      expect(rendered).toContain(`\u001b]8;;${url}\u001b\\ENG-199\u001b]8;;\u001b\\`)
+    }
+
+    // Truncating raw formatOsc8Hyperlink(url, url) directly also stays balanced
+    const rawOsc = formatOsc8Hyperlink(url, url)
+    const truncatedRawOsc = truncateText(rawOsc, 35)
+    assertBalancedEscapes(truncatedRawOsc)
+    expect(visibleLength(truncatedRawOsc)).toBeLessThanOrEqual(35)
+  })
+
+  it('guards renderTabStrip against indicator overflow when activeTab.width + initialInd > width', () => {
+    const longStageSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-overflow',
+        name: 'Board',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: [
+          'Backlog',
+          'Very Long Active Stage Name', // plain active tab = "[Very Long Active Stage Name (1)]" (33 cols)
+          'Done',
+        ],
+        statuses: {
+          Backlog: { kind: 'waiting', role: null },
+          'Very Long Active Stage Name': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-1',
+          key: 'ENG-1',
+          title: 'Active task',
+          status: 'Very Long Active Stage Name',
+          role: 'developer',
+          assignee_kind: 'role',
+        },
+      ],
+    }
+
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-overflow',
+      snapshot: longStageSnapshot,
+    })
+
+    // Active tab width is 33; at width 34..36, activeTab.width <= width,
+    // yet activeTab.width + 4 ("‹ " + " ›") = 37 > width!
+    for (const width of [30, 33, 34, 35, 36, 37]) {
+      const middleActiveState = { ...baseState, selectedColumnIndex: 1 }
+      const rendered = renderCockpit(middleActiveState, {
+        width,
+        height: 16,
+        color: true,
+        interactive: true,
+      })
+      const lines = assertFitsViewport(rendered, width, 16)
+      const tabLine = stripAnsi(lines[2] ?? '')
+      expect(visibleLength(tabLine)).toBeLessThanOrEqual(width)
+      expect(tabLine).toContain('‹ ')
+      expect(tabLine).toContain(' ›')
+    }
+
+    // Also test first tab active with long name (only right indicator " ›")
+    const firstLongSnapshot: BoardSnapshot = {
+      ...longStageSnapshot,
+      board: {
+        ...longStageSnapshot.board,
+        stage_order: ['Very Long First Stage Name Now', 'Done'],
+        statuses: {
+          'Very Long First Stage Name Now': { kind: 'claimable', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+    }
+    const firstState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-overflow',
+      snapshot: firstLongSnapshot,
+    })
+    // "[Very Long First Stage Name Now (0)]" = 36 cols; width 37 needs "+2" = 38 > 37
+    const firstRendered = renderCockpit(firstState, {
+      width: 37,
+      height: 16,
+      color: true,
+      interactive: true,
+    })
+    assertFitsViewport(firstRendered, 37, 16)
+  })
+
+  it('preserves selected task identity across board snapshot refreshes and clamps when removed', () => {
+    const large = makeLargeBoardSnapshot()
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-large',
+      snapshot: large,
+    })
+    state = handleCockpitKey(state, 'l').state // Ready
+    state = handleCockpitKey(state, 'j').state // ENG-102 (t-2)
+    expect(getSelectedTask(state)?.id).toBe('t-2')
+
+    // Refresh drops t-1, so t-2 moves to index 0 -> selection follows t-2!
+    const shifted = updateCockpitSnapshot(state, {
+      ...large,
+      tasks: large.tasks.filter((t) => t.id !== 't-1'),
+    })
+    expect(getSelectedTask(shifted)?.id).toBe('t-2')
+    expect(shifted.selectedTaskIndex).toBe(0)
+
+    // Refresh removes all Ready tasks -> clamps safely to 0 with undefined selected task
+    const emptied = updateCockpitSnapshot(shifted, {
+      ...large,
+      tasks: large.tasks.filter((t) => t.status !== 'Ready'),
+    })
+    expect(emptied.selectedTaskIndex).toBe(0)
+    expect(getSelectedTask(emptied)).toBeUndefined()
   })
 
   it('claims task via MSW and launches agent in isolated worktree from cockpit', async () => {
