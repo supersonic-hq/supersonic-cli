@@ -65,6 +65,8 @@ supersonic.setup({
   keybindings = {
     cockpit = "ctrl+alt+s",
     cockpit_overlay = "ctrl+alt+o",
+    docs = "ctrl+alt+d",
+    calendar = "ctrl+alt+c",
     quick_launch = "ctrl+alt+l",
     toggle_runner = "ctrl+alt+r",
     open_human_gates = "ctrl+alt+h",
@@ -85,6 +87,8 @@ All actions are registered via `rex.action` (visible in Rex's command palette an
 | ----------------------------- | ------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the unified `supersonic tui` app (pass `{ run = true }` for `--run`)                |
 | `supersonic_cockpit` (layer)  | `ctrl+alt+o`       | `rex.session.new_layer` + `rex.layout.block`                              | Open `supersonic tui` in a floating layer (`{ placement = "layer" }`)                    |
+| `supersonic_docs`             | `ctrl+alt+d`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the read-only Docs view (`supersonic tui --view docs`, optional `{ doc = "<id>" }`) |
+| `supersonic_calendar`         | `ctrl+alt+c`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the read-only Calendar view (`supersonic tui --view calendar`)                      |
 | `supersonic_quick_launch`     | `ctrl+alt+l`       | `rex.session.new_split` / `new_layer` + `rex.layout.block`                | Launch a task into a CLI-managed Git worktree (or interactive picker)                    |
 | `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the unified TUI with runner ON (`supersonic tui --run`)                    |
 | `supersonic_open_human_gates` | `ctrl+alt+h`       | `rex.exec` / `rex.log` (OSC 8 fallback)                                   | Open human-gated tasks in the browser via unified opener (no shell approval credentials) |

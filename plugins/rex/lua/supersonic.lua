@@ -21,6 +21,8 @@ local osc = require("supersonic.osc")
 ---@class SupersonicKeybindings
 ---@field cockpit? string | false
 ---@field cockpit_overlay? string | false
+---@field docs? string | false
+---@field calendar? string | false
 ---@field quick_launch? string | false
 ---@field toggle_runner? string | false
 ---@field open_human_gates? string | false
@@ -232,6 +234,8 @@ local TERMINAL_CREATOR = "com.superlogical.terminal"
 M.DEFAULT_KEYBINDINGS = {
   cockpit = "ctrl+alt+s",
   cockpit_overlay = "ctrl+alt+o",
+  docs = "ctrl+alt+d",
+  calendar = "ctrl+alt+c",
   quick_launch = "ctrl+alt+l",
   toggle_runner = "ctrl+alt+r",
   open_human_gates = "ctrl+alt+h",
@@ -2304,6 +2308,8 @@ local function merge_config(raw_opts)
     keybindings = {
       cockpit = M.DEFAULT_KEYBINDINGS.cockpit,
       cockpit_overlay = M.DEFAULT_KEYBINDINGS.cockpit_overlay,
+      docs = M.DEFAULT_KEYBINDINGS.docs,
+      calendar = M.DEFAULT_KEYBINDINGS.calendar,
       quick_launch = M.DEFAULT_KEYBINDINGS.quick_launch,
       toggle_runner = M.DEFAULT_KEYBINDINGS.toggle_runner,
       open_human_gates = M.DEFAULT_KEYBINDINGS.open_human_gates,
@@ -2459,6 +2465,41 @@ function M.setup(opts, api)
   end
 
   -- 1. Open unified `supersonic tui` app in split / layer / window
+  ---@param ctx? rex.Ctx
+  ---@param args? table
+  ---@param extra_args string[]
+  ---@param label string
+  ---@return { block_id: string }?
+  local function open_tui_block(ctx, args, extra_args, label)
+    local placement = (args and non_empty(args.placement))
+      or state.config.cockpit_placement
+      or "split"
+    ---@cast placement SupersonicPlacement
+    local remote_ctx = M.get_remote_context({
+      server = (args and non_empty(args.server)) or (ctx and ctx.server) or nil,
+      session_id = ctx and ctx.session_id or nil,
+    })
+    local bin = M.resolve_supersonic_bin(remote_ctx)
+    local cwd = remote_ctx.cwd or (state.config.repo_root ~= "." and state.config.repo_root or nil)
+    local cmd = { bin, "tui" }
+    for _, flag in ipairs(extra_args) do
+      cmd[#cmd + 1] = flag
+    end
+    local block_id, _, _, err = spawn_terminal_block({
+      command = cmd,
+      label = label,
+      cwd = cwd,
+      placement = placement,
+      server = remote_ctx.server,
+      session_id = remote_ctx.session_id,
+    })
+    if err then
+      log_msg("error", "Failed to open " .. label .. ": " .. err)
+      return nil
+    end
+    return { block_id = block_id }
+  end
+
   host.action({
     name = "supersonic_cockpit",
     title = "Supersonic: Open TUI",
@@ -2471,34 +2512,50 @@ function M.setup(opts, api)
       run = "boolean?",
     },
     run = function(ctx, args)
-      local placement = (args and non_empty(args.placement))
-        or state.config.cockpit_placement
-        or "split"
-      ---@cast placement SupersonicPlacement
-      local remote_ctx = M.get_remote_context({
-        server = (args and non_empty(args.server)) or (ctx and ctx.server) or nil,
-        session_id = ctx and ctx.session_id or nil,
-      })
-      local bin = M.resolve_supersonic_bin(remote_ctx)
-      local cwd = remote_ctx.cwd
-        or (state.config.repo_root ~= "." and state.config.repo_root or nil)
-      local cmd = { bin, "tui" }
+      local extra = {}
       if args and args.run == true then
-        cmd[#cmd + 1] = "--run"
+        extra[#extra + 1] = "--run"
       end
-      local block_id, _, _, err = spawn_terminal_block({
-        command = cmd,
-        label = "Supersonic TUI",
-        cwd = cwd,
-        placement = placement,
-        server = remote_ctx.server,
-        session_id = remote_ctx.session_id,
-      })
-      if err then
-        log_msg("error", "Failed to open Supersonic TUI: " .. err)
-        return nil
+      return open_tui_block(ctx, args, extra, "Supersonic TUI")
+    end,
+  })
+
+  -- 1b. Open read-only Docs view (`supersonic tui --view docs`)
+  host.action({
+    name = "supersonic_docs",
+    title = "Supersonic: Open Docs",
+    description = "Open the read-only Supersonic Docs view in a split, floating layer, or window",
+    category = "Supersonic",
+    keywords = "supersonic tui docs documents pages markdown",
+    args = {
+      placement = "string?",
+      server = "string?",
+      doc = "string?",
+    },
+    run = function(ctx, args)
+      local extra = { "--view", "docs" }
+      local doc_id = args and non_empty(args.doc)
+      if doc_id then
+        extra[#extra + 1] = "--doc"
+        extra[#extra + 1] = doc_id
       end
-      return { block_id = block_id }
+      return open_tui_block(ctx, args, extra, "Supersonic Docs")
+    end,
+  })
+
+  -- 1c. Open read-only Calendar view (`supersonic tui --view calendar`)
+  host.action({
+    name = "supersonic_calendar",
+    title = "Supersonic: Open Calendar",
+    description = "Open the read-only Supersonic Calendar view in a split, layer, or window",
+    category = "Supersonic",
+    keywords = "supersonic tui calendar events schedule deadlines",
+    args = {
+      placement = "string?",
+      server = "string?",
+    },
+    run = function(ctx, args)
+      return open_tui_block(ctx, args, { "--view", "calendar" }, "Supersonic Calendar")
     end,
   })
 
@@ -2732,6 +2789,12 @@ function M.setup(opts, api)
     end
     if type(kb.cockpit_overlay) == "string" then
       host.bind(qualify_key(kb.cockpit_overlay), "supersonic_cockpit", { placement = "layer" })
+    end
+    if type(kb.docs) == "string" then
+      host.bind(qualify_key(kb.docs), "supersonic_docs")
+    end
+    if type(kb.calendar) == "string" then
+      host.bind(qualify_key(kb.calendar), "supersonic_calendar")
     end
     if type(kb.quick_launch) == "string" then
       host.bind(qualify_key(kb.quick_launch), "supersonic_quick_launch")
