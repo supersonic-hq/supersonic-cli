@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ActionResult, FocusHumanGatesEvent, SidebarState } from './protocol'
+import type { ActionResult, FocusHumanGatesEvent, OpenWebResult, SidebarState } from './protocol'
 import {
   createInitialSidebarUiState,
   createLoadingSidebarState,
   escapeHtml,
   mountSidebarPanel,
   renderSidebarMarkup,
+  resolveWebAppUrl,
   type SidebarClickEvent,
   type SidebarPanelClient,
   type SidebarRootElement,
@@ -25,6 +26,7 @@ const fixtureState: SidebarState = {
   serverUrl: 'https://gosupersonic.sh',
   projectId: '11111111-1111-4111-8111-111111111111',
   boardId: '22222222-2222-4222-8222-222222222222',
+  openWebIn: 'embedded',
   focusedWorkspaceId: 'ws-main',
   focusedWorkspaceHostId: 'local',
   snapshot: {
@@ -203,13 +205,44 @@ describe('Orca sidebar view', () => {
     expect(remoteUnpinnedHtml).toContain('supersonic login --device')
   })
 
-  it('renders live board, human-gated links, workspace bindings, blocked alerts, and queue runner toggle', () => {
+  it('resolves Open Web header URLs along board -> project -> projects fallback chain', () => {
+    expect(
+      resolveWebAppUrl({
+        serverUrl: 'https://gosupersonic.sh/',
+        projectId: '11111111-1111-4111-8111-111111111111',
+        boardId: '22222222-2222-4222-8222-222222222222',
+      }),
+    ).toBe(
+      'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+    )
+    expect(
+      resolveWebAppUrl({
+        serverUrl: 'https://gosupersonic.sh',
+        projectId: '11111111-1111-4111-8111-111111111111',
+        boardId: '',
+      }),
+    ).toBe('https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111')
+    expect(
+      resolveWebAppUrl({
+        serverUrl: 'https://gosupersonic.sh',
+        projectId: '',
+        boardId: '',
+      }),
+    ).toBe('https://gosupersonic.sh/projects')
+  })
+
+  it('renders live board, Open Web header button, human-gated links, workspace bindings, blocked alerts, and queue runner toggle', () => {
     const ui = createInitialSidebarUiState()
     ui.expandedTaskId = 'task-165'
     const html = renderSidebarMarkup(fixtureState, ui)
 
     expect(html).toContain('Engineering')
     expect(html).toContain('Live · Stream')
+    expect(html).toContain('data-action="open-web"')
+    expect(html).toContain('Open Web')
+    expect(html).toContain(
+      'data-url="https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222"',
+    )
     expect(html).toContain('Human-gated')
     expect(html).toContain('@victor')
     expect(html).toContain('data-action="open-link"')
@@ -251,6 +284,14 @@ describe('Orca sidebar view', () => {
     const toggleRunner = vi.fn(async () => ({ ok: true, message: 'Paused runner' }))
     const resumeRole = vi.fn(async () => ({ ok: true, message: 'Resumed developer' }))
     const openWorkspace = vi.fn(async () => ({ ok: true, message: 'Opened ws-165' }))
+    const openWeb = vi.fn(async (input: { url: string | null }): Promise<OpenWebResult> => ({
+      ok: true,
+      opened: true,
+      method: 'orca',
+      url: input.url ?? 'https://gosupersonic.sh/projects',
+      message: `Opened in Orca browser: ${input.url ?? 'https://gosupersonic.sh/projects'}`,
+      fallbackReason: null,
+    }))
     const dismissAlert = vi.fn(async () => ({ ...fixtureState, alerts: [] }))
     const openExternal = vi.fn(async () => ({ opened: true }))
 
@@ -261,6 +302,7 @@ describe('Orca sidebar view', () => {
       toggleRunner,
       resumeRole,
       openWorkspace,
+      openWeb,
       dismissAlert,
       openExternal,
       onStateChanged: (listener) => {
@@ -292,6 +334,12 @@ describe('Orca sidebar view', () => {
     clickHandler?.(makeClickEvent({ action: 'launch-task', taskId: 'task-165' }))
     clickHandler?.(
       makeClickEvent({
+        action: 'open-web',
+        url: 'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+      }),
+    )
+    clickHandler?.(
+      makeClickEvent({
         action: 'open-link',
         taskId: 'task-170',
         url: 'https://gosupersonic.sh/projects/p/tasks/task-170',
@@ -312,7 +360,13 @@ describe('Orca sidebar view', () => {
       agent: null,
       inPlace: false,
     })
-    expect(openExternal).toHaveBeenCalledWith('https://gosupersonic.sh/projects/p/tasks/task-170')
+    expect(openWeb).toHaveBeenCalledWith({
+      url: 'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+    })
+    expect(openWeb).toHaveBeenCalledWith({
+      url: 'https://gosupersonic.sh/projects/p/tasks/task-170',
+    })
+    expect(openExternal).not.toHaveBeenCalled()
     expect(toggleRunner).toHaveBeenCalledWith({ enabled: false })
     expect(resumeRole).toHaveBeenCalledWith({ role: 'developer' })
     expect(openWorkspace).toHaveBeenCalledWith({ workspaceId: 'ws-165' })
@@ -327,6 +381,96 @@ describe('Orca sidebar view', () => {
     expect(fakeRoot.innerHTML).toContain('gate-section is-highlighted')
     expect(fakeRoot.innerHTML).toContain('ENG-170')
     expect(fakeRoot.innerHTML).toContain('click Review')
+
+    mounted.destroy()
+  })
+
+  it('falls back to shell.openExternal when embedded openWeb fails or openWebIn is external, and blocks rejected URLs', async () => {
+    let clickHandler: ((event: SidebarClickEvent) => void) | undefined
+    const fakeRoot: SidebarRootElement = {
+      innerHTML: '',
+      addEventListener: (_type, listener) => {
+        clickHandler = listener
+      },
+      removeEventListener: () => {
+        clickHandler = undefined
+      },
+    }
+
+    const openWeb = vi.fn(async (input: { url: string | null }): Promise<OpenWebResult> => ({
+      ok: false,
+      opened: false,
+      method: 'external_required',
+      url: input.url ?? 'https://gosupersonic.sh/projects',
+      message: 'Orca browser unavailable',
+      fallbackReason: 'orca open-url failed: ENOENT',
+    }))
+    const openExternal = vi.fn(async () => ({ opened: true }))
+
+    const client: SidebarPanelClient = {
+      getState: vi.fn(async () => fixtureState),
+      refreshBoard: vi.fn(async () => fixtureState),
+      launchTask: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      toggleRunner: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      resumeRole: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      openWorkspace: vi.fn(async () => ({ ok: true, message: 'ok' })),
+      openWeb,
+      dismissAlert: vi.fn(async () => fixtureState),
+      openExternal,
+      onStateChanged: () => () => undefined,
+      onActionResult: () => () => undefined,
+    }
+
+    const mounted = mountSidebarPanel(fakeRoot, client, fixtureState)
+    await Promise.resolve()
+
+    // 1. Embedded fails -> falls back cleanly to shell.openExternal
+    clickHandler?.(
+      makeClickEvent({
+        action: 'open-link',
+        url: 'https://gosupersonic.sh/projects/p/tasks/task-170',
+      }),
+    )
+    await vi.waitFor(() => {
+      expect(openExternal).toHaveBeenCalledWith('https://gosupersonic.sh/projects/p/tasks/task-170')
+    })
+    expect(fakeRoot.innerHTML).toContain('Opened in system browser:')
+
+    // 2. Rejected unsafe URL -> never falls back to openExternal
+    openWeb.mockResolvedValueOnce({
+      ok: false,
+      opened: false,
+      method: 'rejected',
+      url: '',
+      message: 'Refusing to open web URL containing sensitive credential query parameter "token".',
+      fallbackReason: 'rejected',
+    })
+    clickHandler?.(
+      makeClickEvent({
+        action: 'open-link',
+        url: 'https://gosupersonic.sh/projects?token=secret',
+      }),
+    )
+    await vi.waitFor(() => {
+      expect(fakeRoot.innerHTML).toContain('Refusing to open web URL')
+    })
+    expect(openExternal).toHaveBeenCalledTimes(1)
+
+    // 3. openWebIn === 'external' -> calls shell.openExternal directly without worker hop (preserves user activation)
+    mounted.updateState({ ...fixtureState, openWebIn: 'external' })
+    openWeb.mockClear()
+    clickHandler?.(
+      makeClickEvent({
+        action: 'open-web',
+        url: 'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+      }),
+    )
+    await vi.waitFor(() => {
+      expect(openExternal).toHaveBeenCalledWith(
+        'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+      )
+    })
+    expect(openWeb).not.toHaveBeenCalled()
 
     mounted.destroy()
   })

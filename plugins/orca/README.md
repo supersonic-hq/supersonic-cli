@@ -46,19 +46,29 @@ Load `~/.local/share/supersonic/plugins/orca` in Orca:
 
 ## Command Palette Actions
 
-The plugin registers four command-palette actions in `orca-plugin.json`:
+The plugin registers five command-palette actions in `orca-plugin.json`:
 
 - `supersonic.refreshBoard` (**Supersonic: Refresh Board**) — refreshes the active board snapshot and reconnects if credentials or settings were updated.
 - `supersonic.toggleRunner` (**Supersonic: Toggle Queue Runner**) — enables or pauses the opt-in autonomous queue runner (persisted in `orca.storage`).
 - `supersonic.jumpBlocked` (**Supersonic: Jump to Blocked Agent**) — opens/focuses the Orca workspace of the first blocked, waiting, or failed Supersonic agent via `workspace.open` (or shows a desktop notification when none need attention).
-- `supersonic.openHumanGates` (**Supersonic: Open Human Gates**) — highlights pending human-gated tasks in the Supersonic sidebar and posts a desktop notification listing them so you can click **Review** to open the browser deep-link with Orca user activation.
+- `supersonic.openHumanGates` (**Supersonic: Open Human Gates**) — highlights pending human-gated tasks in the Supersonic sidebar and posts a desktop notification listing them so you can click **Review** to open the task deep-link.
+- `supersonic.openWeb` (**Supersonic: Open Web App**) — opens the active Supersonic board (falling back to `/projects/<project_id>` → `/projects`) using your `openWebIn` setting (default: Orca's native embedded Chromium browser via `orca open-url --url <url> [--worktree <selector>]`, or a custom `web_opener` in `~/.config/supersonic/config.json`, falling back to a desktop notification when embedded opening is unavailable or `openWebIn` is set to `external`).
+
+## Open Web & Embedded Browser Setting (`openWebIn`)
+
+The sidebar header includes an **Open Web** button, and both **Open Web** and task / human-gate **Review** / **Open web** buttons share the `openWebIn` setting under **Orca Settings → Plugins → Supersonic**:
+
+- **`embedded` (default — "Orca embedded browser"):** asks the trusted worker to open the validated URL in a custom `web_opener` (when configured in `~/.config/supersonic/config.json`) or Orca's native embedded Chromium browser (`orca open-url --url <url> [--worktree <selector>]`). If `orca open-url` is unavailable or fails, panel clicks automatically fall back to `window.orca.shell.openExternal(url)` while preserving user activation.
+- **`external` ("System browser"):** opens panel links directly in your default system browser via `window.orca.shell.openExternal(url)`.
+
+Authentication stays strictly inside Orca's embedded browser or your system browser session: zero credentials are ever embedded in URLs, and the sidebar never embeds `gosupersonic.sh` inside an `<iframe>` (`X-Frame-Options: SAMEORIGIN`, `SameSite=Strict`).
 
 ## Architecture
 
 - **Manifest (`orca-plugin.json`, `manifestVersion: 2`):** Uses `execution: "trusted-worker"`, `pluginApi: 1`, `engines: { "orca": ">=1.4.259" }`, `main: "worker/main.mjs"`, a sandboxed HTML sidebar panel (`contributes.panels`, `entry: "sidebar.html"`, `ui: "html"`), command palette commands (`contributes.commands`), declared plugin settings (`contributes.settings`), real event subscriptions (`workspace.created`, `workspace.removed`, `workspace.changed`, `agent.status.changed`), and explicit capability declarations (`workspace:read`, `workspace:write`, `workspace:create`, `agent:read`, `agent:launch`, `notifications:show`, `storage:own`, `settings:own`). Omits the deprecated `publisher` field and uses id `"supersonic"`.
 - **Trusted worker (`worker/main.mjs` -> `dist/worker.mjs`):** Exports `export default async function activate(orca)` and `export async function deactivate()` typed against Orca's official `orca/worker` and `orca/host` `.d.ts` definitions. Handles panel requests with `orca.panels.handle(...)`, pushes live updates with `orca.panels.post(...)`, reads settings with `orca.settings`, persists queue-runner state with `orca.storage`, and runs all Supersonic `/mcp` and SEP-3415 (`events/stream` + `events/poll`) traffic outside the panel frame.
 - **Native Orca workspaces & agents:** Lists and opens workspaces via `workspace.list`, `workspace.readContext`, `project.list`, and `workspace.open`; creates per-task Git worktree workspaces (local or SSH) via `workspace.create`; launches coding agents via `agent.launch`; and reacts to `workspace.created`, `workspace.removed`, `workspace.changed`, and `agent.status.changed` (pausing affected roles and preserving workspaces when an agent becomes `blocked`, `waiting`, or fails).
-- **Human-gate security boundary:** Human-gated tasks open in your default browser directly from a panel click via `window.orca.shell.openExternal(url)` (with user activation) rather than storing static human-approval credentials in agent environments.
+- **Human-gate security boundary:** Human-gated tasks open in Orca's native embedded Chromium browser (`orca open-url`) or your system browser (`window.orca.shell.openExternal(url)` with user activation) without embedding `gosupersonic.sh` in an `<iframe>` or storing static human-approval credentials in agent environments.
 
 ## SSH & Remote Workspaces
 
@@ -67,7 +77,7 @@ Orca runs trusted-worker code on the desktop machine even when a workspace lives
 - **Project configuration on remote hosts:** Because the desktop worker cannot read remote `.supersonic.json` files via local `fs`, set **Project ID override** (and optional **Board ID override**) under **Orca Settings → Plugins → Supersonic**.
 - **Remote agent authentication:** Sign in on the remote SSH host with `supersonic login --device` (or a revocable API key).
 - **Native remote worktrees and launches:** `workspace.create` and `agent.launch` run through Orca's host API using the remote project's `projectId` and `hostId`.
-- **Local browser approvals:** Clicking **Review** or **Open web** on a human-gated task invokes `window.orca.shell.openExternal(url)` on your desktop while remote agents execute on the SSH host.
+- **Local browser approvals:** Clicking **Open Web**, **Review**, or **Open web** opens Supersonic in Orca's embedded browser (`orca open-url`) or falls back cleanly to `window.orca.shell.openExternal(url)` on your desktop while remote agents execute on the SSH host.
 
 ## Build from Source (Development)
 

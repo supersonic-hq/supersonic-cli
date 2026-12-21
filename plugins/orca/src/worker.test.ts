@@ -1,7 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_SERVER_URL, saveCredential, type BoardSnapshot } from '@supersonic/core'
+import {
+  DEFAULT_SERVER_URL,
+  saveCredential,
+  type BoardSnapshot,
+  type WebOpenerCommandRunner,
+} from '@supersonic/core'
 import {
   DEFAULT_MCP_ENDPOINT,
   McpJsonRpcBodySchema,
@@ -15,12 +20,18 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import {
   parseActionResult,
   parseFocusHumanGatesEvent,
+  parseOpenWebResult,
   parseSidebarState,
   type ActionResult,
   type FocusHumanGatesEvent,
   type SidebarState,
 } from './protocol'
 import activate, { OrcaSupersonicWorker, deactivate } from './worker'
+
+const missingOrcaRunner: WebOpenerCommandRunner = async () => ({
+  exitCode: null,
+  error: 'spawn orca ENOENT',
+})
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const BOARD_ID = '22222222-2222-4222-8222-222222222222'
@@ -1213,5 +1224,202 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     } finally {
       rmSync(configDir, { recursive: true, force: true })
     }
+  })
+
+  it('opens web URLs via orca open-url --url <url> [--worktree <selector>] in embedded mode, retries without --worktree on non-zero exit, and supports custom web_opener', async () => {
+    const calls: Array<{ command: string; args: readonly string[] }> = []
+    let failWorktreeFlag = false
+
+    const runCommand: WebOpenerCommandRunner = async (command, args) => {
+      calls.push({ command, args })
+      if (command === 'orca' && failWorktreeFlag && args.includes('--worktree')) {
+        return { exitCode: 1 }
+      }
+      return { exitCode: 0 }
+    }
+
+    server.use(
+      createMcpHandler((req) => {
+        if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: baseSnapshot.tasks,
+            next: null,
+            total: baseSnapshot.tasks.length,
+          }
+        }
+        return {}
+      }),
+    )
+
+    const harness = createFakeOrcaWorker({
+      focusedContext: {
+        workspaceId: 'ws-main',
+        branch: 'main',
+        displayName: 'supersonic',
+        terminals: [],
+      },
+      workspaces: [
+        {
+          id: 'ws-main',
+          kind: 'worktree',
+          name: 'main',
+          projectId: 'orca-proj-1',
+          path: '/tmp/supersonic',
+          branch: 'main',
+          hostId: 'local',
+        },
+      ],
+      initialSettings: {
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+        openWebIn: 'embedded',
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-open-web',
+      startEventLoop: false,
+      runCommand,
+    })
+    await worker.start()
+
+    // 1. Command palette supersonic.openWeb opens resolved board URL with verified --url and --worktree flags
+    const expectedBoardUrl = `https://gosupersonic.sh/projects/${PROJECT_ID}/boards/${BOARD_ID}`
+    const cmdMessage = await harness.runCommand('supersonic.openWeb')
+    expect(cmdMessage).toBe(`Opened in Orca browser: ${expectedBoardUrl}`)
+    expect(calls).toEqual([
+      {
+        command: 'orca',
+        args: ['open-url', '--url', expectedBoardUrl, '--worktree', 'ws-main'],
+      },
+    ])
+
+    // 2. Panel supersonic.openWeb with task URL retries cleanly without --worktree if --worktree fails
+    calls.length = 0
+    failWorktreeFlag = true
+    const taskUrl = `https://gosupersonic.sh/projects/${PROJECT_ID}/tasks/task-170`
+    const panelRes = parseOpenWebResult(
+      await harness.requestPanel('supersonic.openWeb', { url: taskUrl }),
+    )
+    expect(panelRes).toEqual({
+      ok: true,
+      opened: true,
+      method: 'orca',
+      url: taskUrl,
+      message: `Opened in Orca browser: ${taskUrl}`,
+      fallbackReason: null,
+    })
+    expect(calls).toEqual([
+      { command: 'orca', args: ['open-url', '--url', taskUrl, '--worktree', 'ws-main'] },
+      { command: 'orca', args: ['open-url', '--url', taskUrl] },
+    ])
+
+    // 3. Rejects URLs containing sensitive credential query parameters
+    const rejectedRes = parseOpenWebResult(
+      await harness.requestPanel('supersonic.openWeb', {
+        url: `${expectedBoardUrl}?access_token=secret`,
+      }),
+    )
+    expect(rejectedRes?.opened).toBe(false)
+    expect(rejectedRes?.method).toBe('rejected')
+    expect(rejectedRes?.message).toContain('sensitive credential query parameter')
+
+    await worker.stop()
+
+    // 4. Configured web_opener takes precedence in embedded mode (shell-free)
+    const openerCalls: Array<{ command: string; args: readonly string[] }> = []
+    const workerWithOpener = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok-open-web-custom',
+      startEventLoop: false,
+      webOpener: { command: 'my-browser', args: ['--new-tab', '{url}'] },
+      runCommand: async (command, args) => {
+        openerCalls.push({ command, args })
+        return { exitCode: 0 }
+      },
+    })
+    await workerWithOpener.start()
+    const openerRes = parseOpenWebResult(
+      await harness.requestPanel('supersonic.openWeb', { url: null }),
+    )
+    expect(openerRes).toEqual({
+      ok: true,
+      opened: true,
+      method: 'web_opener',
+      url: expectedBoardUrl,
+      message: `Opened via my-browser: ${expectedBoardUrl}`,
+      fallbackReason: null,
+    })
+    expect(openerCalls).toEqual([{ command: 'my-browser', args: ['--new-tab', expectedBoardUrl] }])
+    await workerWithOpener.stop()
+  })
+
+  it('falls back cleanly when orca open-url is unavailable or openWebIn is external, and falls back URL to /projects when unpinned', async () => {
+    const harness = createFakeOrcaWorker({
+      initialSettings: {
+        serverUrl: 'https://supersonic.internal',
+        openWebIn: 'embedded',
+      },
+    })
+
+    const worker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      startEventLoop: false,
+      runCommand: missingOrcaRunner,
+    })
+    await worker.start()
+
+    // Unpinned workspace falls back to /projects on configured serverUrl
+    const fallbackPanelRes = parseOpenWebResult(
+      await harness.requestPanel('supersonic.openWeb', { url: null }),
+    )
+    expect(fallbackPanelRes).toMatchObject({
+      ok: false,
+      opened: false,
+      method: 'external_required',
+      url: 'https://supersonic.internal/projects',
+    })
+    expect(fallbackPanelRes?.fallbackReason).toContain('spawn orca ENOENT')
+
+    // Command palette fallback posts desktop notification with URL
+    const cmdFallbackMsg = await harness.runCommand('supersonic.openWeb')
+    expect(cmdFallbackMsg).toContain('https://supersonic.internal/projects')
+    expect(harness.notifications.at(-1)?.title).toBe('Supersonic: Open Web App')
+    expect(harness.notifications.at(-1)?.body).toContain('https://supersonic.internal/projects')
+
+    // Switching openWebIn setting to 'external' propagates into SidebarState and skips spawning orca
+    const spyRunner = vi.fn<WebOpenerCommandRunner>(async () => ({ exitCode: 0 }))
+    const externalWorker = new OrcaSupersonicWorker(harness.orca, {
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      startEventLoop: false,
+      runCommand: spyRunner,
+    })
+    await externalWorker.start()
+    harness.triggerSettingsChange('openWebIn', 'external')
+    await vi.waitFor(() => {
+      expect(externalWorker.getState().openWebIn).toBe('external')
+    })
+
+    const externalPanelRes = parseOpenWebResult(
+      await harness.requestPanel('supersonic.openWeb', { url: null }),
+    )
+    expect(externalPanelRes).toMatchObject({
+      ok: false,
+      opened: false,
+      method: 'external_required',
+      url: 'https://supersonic.internal/projects',
+      fallbackReason: 'openWebIn setting is external',
+    })
+    expect(spyRunner).not.toHaveBeenCalled()
+
+    const externalCmdMsg = await harness.runCommand('supersonic.openWeb')
+    expect(externalCmdMsg).toContain('https://supersonic.internal/projects')
+    expect(harness.notifications.at(-1)?.title).toBe('Supersonic: Open Web App')
+
+    await worker.stop()
+    await externalWorker.stop()
   })
 })

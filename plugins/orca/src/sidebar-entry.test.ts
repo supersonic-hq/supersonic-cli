@@ -32,6 +32,16 @@ function createFakeOrcaFrame(): {
     if (name === 'supersonic.getState' || name === 'supersonic.refreshBoard') {
       return Promise.resolve(createLoadingSidebarState())
     }
+    if (name === 'supersonic.openWeb') {
+      return Promise.resolve({
+        ok: true,
+        opened: true,
+        method: 'orca',
+        url: 'https://gosupersonic.sh/projects',
+        message: 'Opened in Orca browser: https://gosupersonic.sh/projects',
+        fallbackReason: null,
+      })
+    }
     return Promise.resolve({ ok: true, message: 'ok' })
   }
 
@@ -83,11 +93,17 @@ describe('Orca sidebar browser entrypoint (real window.orca frame API)', () => {
 
     await client.getState()
     await client.launchTask({ taskId: 'task-1', agent: 'claude', inPlace: false })
+    const webRes = await client.openWeb({ url: 'https://gosupersonic.sh/projects' })
     const opened = await client.openExternal('https://gosupersonic.sh/projects/p')
     const unsubFocus = client.onFocusHumanGates?.(() => undefined)
     unsubFocus?.()
 
-    expect(requests.map((r) => r.name)).toEqual(['supersonic.getState', 'supersonic.launchTask'])
+    expect(requests.map((r) => r.name)).toEqual([
+      'supersonic.getState',
+      'supersonic.launchTask',
+      'supersonic.openWeb',
+    ])
+    expect(webRes.opened).toBe(true)
     expect(opened).toEqual({ opened: true })
     expect(openedUrls).toEqual(['https://gosupersonic.sh/projects/p'])
   })
@@ -111,6 +127,12 @@ describe('Orca sidebar browser entrypoint (real window.orca frame API)', () => {
     mounted.destroy()
 
     const fallback = resolveSidebarClient({})
+    expect(await fallback.openWeb({ url: 'https://gosupersonic.sh/projects' })).toMatchObject({
+      ok: false,
+      opened: false,
+      method: 'external_required',
+      url: 'https://gosupersonic.sh/projects',
+    })
     expect(await fallback.openExternal('https://gosupersonic.sh')).toEqual({
       opened: false,
       reason: 'consent-unavailable',

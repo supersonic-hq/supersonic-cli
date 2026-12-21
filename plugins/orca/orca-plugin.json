@@ -39,6 +39,10 @@
       {
         "id": "supersonic.openHumanGates",
         "title": "Supersonic: Open Human Gates"
+      },
+      {
+        "id": "supersonic.openWeb",
+        "title": "Supersonic: Open Web App"
       }
     ],
     "events": [
@@ -86,6 +90,15 @@
         "enum": ["claude", "codex", "antigravity", "pi", "opencode"],
         "enumLabels": ["Claude Code", "Codex", "Antigravity", "Pi", "OpenCode"],
         "default": "claude"
+      },
+      {
+        "key": "openWebIn",
+        "title": "Open web links in",
+        "description": "Choose whether Open Web and human-gate links prefer Orca's embedded browser (via orca open-url) or open directly in your system browser.",
+        "type": "string",
+        "enum": ["embedded", "external"],
+        "enumLabels": ["Orca embedded browser", "System browser"],
+        "default": "embedded"
       }
     ]
   },
