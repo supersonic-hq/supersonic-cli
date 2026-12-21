@@ -5,6 +5,7 @@ import {
   McpClient,
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
+  buildEnvWrappedArgv,
   buildWebAppUrl,
   defaultWebOpenerCommandRunner,
   isHumanGatedTask,
@@ -92,6 +93,89 @@ export interface OrcaWorkerOptions {
   readonly maxFallbackPolls?: number
   readonly now?: () => Date
   readonly startEventLoop?: boolean
+}
+
+export const ORCA_TERMINAL_COMMAND_MAX_LENGTH = 4096
+
+const TRUNCATED_CHECKPOINT_MARKER = '[truncated; call read_task for full checkpoint]'
+const TRUNCATED_PROMPT_SUFFIX = '\n... [truncated; call read_task for full context]'
+
+function shellQuoteArg(arg: string): string {
+  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg)) {
+    return arg
+  }
+  return `'${arg.replaceAll("'", "'\\''")}'`
+}
+
+function renderOrcaTerminalCommand(
+  env: Record<string, string>,
+  command: string,
+  args: readonly string[],
+): string {
+  const argv = buildEnvWrappedArgv(env, command, [...args])
+  return argv.map(shellQuoteArg).join(' ')
+}
+
+function stripCheckpointFromPrompt(prompt: string): string {
+  const checkpointPrefix = '\n- latest_checkpoint: '
+  const start = prompt.indexOf(checkpointPrefix)
+  if (start === -1) {
+    return prompt
+  }
+  const instructionsBoundary = prompt.indexOf('\n\nFirst, claim this task', start)
+  if (instructionsBoundary !== -1) {
+    return `${prompt.slice(0, start)}${checkpointPrefix}${TRUNCATED_CHECKPOINT_MARKER}${prompt.slice(instructionsBoundary)}`
+  }
+  const lineEnd = prompt.indexOf('\n', start + checkpointPrefix.length)
+  if (lineEnd !== -1) {
+    return `${prompt.slice(0, start)}${checkpointPrefix}${TRUNCATED_CHECKPOINT_MARKER}${prompt.slice(lineEnd)}`
+  }
+  return `${prompt.slice(0, start)}${checkpointPrefix}${TRUNCATED_CHECKPOINT_MARKER}`
+}
+
+export function buildOrcaBridgeTerminalCommand(spec: AgentLaunchSpec): string {
+  const fullCommand = renderOrcaTerminalCommand(spec.env, spec.command, spec.args)
+  if (fullCommand.length <= ORCA_TERMINAL_COMMAND_MAX_LENGTH) {
+    return fullCommand
+  }
+
+  const promptArgIndex = spec.args.indexOf(spec.prompt)
+  if (promptArgIndex !== -1) {
+    const compactPrompt = stripCheckpointFromPrompt(spec.prompt)
+    if (compactPrompt !== spec.prompt) {
+      const compactArgs = [...spec.args]
+      compactArgs[promptArgIndex] = compactPrompt
+      const compactCommand = renderOrcaTerminalCommand(spec.env, spec.command, compactArgs)
+      if (compactCommand.length <= ORCA_TERMINAL_COMMAND_MAX_LENGTH) {
+        return compactCommand
+      }
+    }
+
+    const basePrompt = compactPrompt
+    let low = 0
+    let high = basePrompt.length
+    let bestCommand: string | null = null
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const candidatePrompt = `${basePrompt.slice(0, mid)}${TRUNCATED_PROMPT_SUFFIX}`
+      const candidateArgs = [...spec.args]
+      candidateArgs[promptArgIndex] = candidatePrompt
+      const candidateCommand = renderOrcaTerminalCommand(spec.env, spec.command, candidateArgs)
+      if (candidateCommand.length <= ORCA_TERMINAL_COMMAND_MAX_LENGTH) {
+        bestCommand = candidateCommand
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    if (bestCommand !== null) {
+      return bestCommand
+    }
+  }
+
+  throw new Error(
+    `Orca terminal.create command exceeds ${String(ORCA_TERMINAL_COMMAND_MAX_LENGTH)}-character limit (${String(fullCommand.length)} chars). Configure Supersonic MCP natively for "${spec.agent}" (for example: supersonic setup ${spec.agent}) to launch via agent.launch instead.`,
+  )
 }
 
 function toSidebarTaskSummary(task: BoardTaskSummary): SidebarTaskSummary {
@@ -388,7 +472,7 @@ export class OrcaSupersonicWorker {
       return null
     }
     try {
-      const next = await this.client.openBoard(this.projectId, this.boardId)
+      const next = await this.client.listTasks(this.projectId, this.boardId)
       this.snapshot = next
       this.loading = false
       this.errorMessage = null
@@ -1165,6 +1249,9 @@ export class OrcaSupersonicWorker {
     }
     if (enabled) {
       this.ensureRunnerInitialized()
+      if (this.runner) {
+        await this.runner.drainAllRoles()
+      }
     }
     this.postState()
     const result: ActionResult = {
@@ -1525,12 +1612,6 @@ export class OrcaSupersonicWorker {
 
   private createOrcaAgentSpawner(fallbackTaskKey?: string): AgentSpawner {
     return async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
-      if (!this.orca.host.has('agent.launch')) {
-        throw new Error(
-          'This version of Orca does not expose host method "agent.launch" (requires Orca >= 1.4.248).',
-        )
-      }
-
       const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? fallbackTaskKey ?? 'TASK'
       const runId = spec.env['SUPERSONIC_RUN_ID'] ?? randomUUID()
       const workspaceId = await this.workspaceProvider.resolveWorkspaceId(spec.cwd)
@@ -1538,12 +1619,33 @@ export class OrcaSupersonicWorker {
         throw new Error(`Could not resolve an Orca workspace ID for path "${spec.cwd}".`)
       }
 
-      const orcaAgent = mapCoreAgentToOrcaAgent(spec.agent)
-      const { terminalId } = await this.orca.host.call('agent.launch', {
-        workspaceId,
-        agent: orcaAgent,
-        prompt: spec.prompt,
-      })
+      let terminalId: string
+      if (spec.autoWiredBridge) {
+        if (!this.orca.host.has('terminal.create')) {
+          throw new Error(
+            `Agent "${spec.agent}" has no native Supersonic MCP config detected and Orca does not expose "terminal.create" to pass bridge args/env. Configure Supersonic MCP natively (for example: supersonic setup ${spec.agent}) or enable terminal.create in Orca.`,
+          )
+        }
+        const created = await this.orca.host.call('terminal.create', {
+          workspaceId,
+          title: `${taskKey} · ${spec.agent}`,
+          command: buildOrcaBridgeTerminalCommand(spec),
+        })
+        terminalId = created.terminalId
+      } else {
+        if (!this.orca.host.has('agent.launch')) {
+          throw new Error(
+            'This version of Orca does not expose host method "agent.launch" (requires Orca >= 1.4.248).',
+          )
+        }
+        const orcaAgent = mapCoreAgentToOrcaAgent(spec.agent)
+        const launched = await this.orca.host.call('agent.launch', {
+          workspaceId,
+          agent: orcaAgent,
+          prompt: spec.prompt,
+        })
+        terminalId = launched.terminalId
+      }
 
       const existing = this.bindingsByWorkspaceId.get(workspaceId)
       const matchedTask = this.snapshot?.tasks.find(
@@ -1602,8 +1704,14 @@ export class OrcaSupersonicWorker {
         ? { maxFallbackPolls: this.options.maxFallbackPolls }
         : {}),
       signal,
-      onOpen: ({ mode }) => {
+      onOpen: async ({ mode }) => {
         this.connectionMode = mode
+        if (this.runnerEnabled) {
+          this.ensureRunnerInitialized()
+          if (this.runner) {
+            await this.runner.drainAllRoles()
+          }
+        }
         this.postState()
       },
       onEvent: async (ev) => {

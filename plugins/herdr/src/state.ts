@@ -333,7 +333,7 @@ export async function executeHerdrAction(
     if (!ctx.client || !ctx.projectId || !ctx.boardId) {
       throw new Error('Opening human gates requires client, projectId, and boardId.')
     }
-    const snapshot = await ctx.client.openBoard(ctx.projectId, ctx.boardId)
+    const snapshot = await ctx.client.listTasks(ctx.projectId, ctx.boardId)
     const state = createInitialCockpitState({
       ...(ctx.serverUrl ? { serverUrl: ctx.serverUrl } : {}),
       projectId: ctx.projectId,

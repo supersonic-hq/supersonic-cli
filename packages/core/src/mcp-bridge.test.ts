@@ -33,7 +33,7 @@ describe('runMcpStdioBridge', () => {
           seenToolArgs = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
           return { content: [{ type: 'text', text: '{"ok":true}' }] }
         }
-        return { protocolVersion: '2025-03-26' }
+        return { protocolVersion: '2025-11-25' }
       }),
     )
 
@@ -69,7 +69,7 @@ describe('runMcpStdioBridge', () => {
     const lines = chunks.join('').trim().split('\n')
     expect(lines).toHaveLength(3)
     expect(seenAuth).toBe('Bearer sup_secret_token_xyz')
-    expect(seenRunHeader).toBe('run-bridge-123')
+    expect(seenRunHeader).toBeNull()
     expect(seenToolArgs).toEqual({ task_id: 't-1', run_id: 'run-bridge-123' })
 
     const parsedError = z

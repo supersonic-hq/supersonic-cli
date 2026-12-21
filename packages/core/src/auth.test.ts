@@ -50,11 +50,15 @@ describe('auth credential storage & API key login', () => {
   it('validates API key via /mcp initialize, stores with 0600 permissions, and redacts token', async () => {
     const configDir = makeConfigDir()
     let seenAuth: string | null = null
+    let seenProtocolVersion: unknown
 
     server.use(
-      createMcpHandler((_body, request) => {
+      createMcpHandler((body, request) => {
         seenAuth = request.headers.get('authorization')
-        return { protocolVersion: '2025-03-26', capabilities: {} }
+        if (body.method === 'initialize') {
+          seenProtocolVersion = body.params?.['protocolVersion']
+        }
+        return { protocolVersion: '2025-11-25', capabilities: {} }
       }, `${TEST_SERVER}/mcp`),
     )
 
@@ -65,6 +69,7 @@ describe('auth credential storage & API key login', () => {
     })
 
     expect(seenAuth).toBe('Bearer sup_key_1234567890abcdef')
+    expect(seenProtocolVersion).toBe('2025-11-25')
     expect(result.kind).toBe('api_key')
     expect(result.token_preview).toBe('sup_…cdef')
     expect(result.token_preview).not.toContain('1234567890')

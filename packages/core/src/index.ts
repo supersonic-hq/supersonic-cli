@@ -71,6 +71,7 @@ export {
   ListEventsResponseSchema,
   ListPagesResponseSchema,
   ListTasksResponseSchema,
+  MCP_PROTOCOL_VERSION,
   McpClient,
   McpRpcError,
   PageRecordSchema,

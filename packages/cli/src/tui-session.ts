@@ -652,7 +652,7 @@ export async function runInteractiveTuiSession(
           const shouldReportStatus = refreshReportStatus
           refreshReportStatus = false
           try {
-            const updated = await client.openBoard(projectId, boardId, controller.signal)
+            const updated = await client.listTasks(projectId, boardId, controller.signal)
             if (controller.signal.aborted) {
               return
             }

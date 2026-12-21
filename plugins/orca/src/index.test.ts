@@ -35,6 +35,7 @@ describe('Orca plugin adapter', () => {
         'workspace:create',
         'agent:read',
         'agent:launch',
+        'terminal:send',
         'notifications:show',
         'storage:own',
         'settings:own',
