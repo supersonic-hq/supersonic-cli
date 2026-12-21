@@ -14,7 +14,7 @@ import {
 
 describe('@supersonic/core entrypoint', () => {
   it('exports all shared CLI/engine primitives', () => {
-    expect(SUPERSONIC_VERSION).toBe('0.1.1')
+    expect(SUPERSONIC_VERSION).toBe('0.1.2')
     expect(OFFICIAL_MCP_CLIENTS).toHaveLength(5)
     expect(SEP_3415_EVENT_TYPES).toHaveLength(5)
     expect(typeof sendMcpRequest).toBe('function')

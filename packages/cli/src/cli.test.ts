@@ -46,7 +46,7 @@ describe('runCli', () => {
   it('prints help text for --help and empty args', async () => {
     const result = await runCli([])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toContain('supersonic 0.1.1')
+    expect(result.stdout).toContain('supersonic 0.1.2')
     expect(result.stdout).toContain('login')
     expect(result.stdout).toContain('mcp')
     expect(result.stdout).toContain('tui')
@@ -56,7 +56,7 @@ describe('runCli', () => {
   it('prints version for --version', async () => {
     const result = await runCli(['--version'])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toBe('0.1.1\n')
+    expect(result.stdout).toBe('0.1.2\n')
   })
 
   it('returns exitCode 1 for unknown commands', async () => {
@@ -83,7 +83,7 @@ describe('runCli', () => {
         if (body.method === 'initialize') {
           return { protocolVersion: '2025-03-26', capabilities: {} }
         }
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
               {
@@ -97,7 +97,11 @@ describe('runCli', () => {
                     stage_order: ['Ready'],
                     statuses: { Ready: { kind: 'claimable', role: null } },
                   },
-                  tasks: [
+                  project: {
+                    id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+                    name: 'Supersonic',
+                  },
+                  items: [
                     {
                       id: 't-1',
                       key: 'ENG-1',
@@ -107,6 +111,8 @@ describe('runCli', () => {
                       assignee_kind: 'role',
                     },
                   ],
+                  next: null,
+                  total: 1,
                 }),
               },
             ],
@@ -398,6 +404,86 @@ describe('runCli', () => {
     expect(badPortRes.stderr).toContain('Invalid --callback-port')
   })
 
+  it('prints authorize URL and --device hint to stdout before awaiting callback during local loopback login', async () => {
+    const configDir = makeTempDir()
+    const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+      const probe = createServer()
+      probe.once('error', rejectPort)
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address()
+        if (!addr || typeof addr === 'string') {
+          rejectPort(new Error('no port'))
+          return
+        }
+        const port = addr.port
+        probe.close(() => {
+          resolvePort(port)
+        })
+      })
+    })
+
+    server.use(
+      http.get(`http://127.0.0.1:${String(freePort)}/callback`, () => passthrough()),
+      http.get(`${TEST_SERVER}/.well-known/oauth-authorization-server`, () =>
+        HttpResponse.json({
+          issuer: TEST_SERVER,
+          registration_endpoint: `${TEST_SERVER}/api/mcp/register`,
+          authorization_endpoint: `${TEST_SERVER}/authorize`,
+          token_endpoint: `${TEST_SERVER}/oauth/token`,
+          scopes_supported: ['mcp'],
+        }),
+      ),
+      http.post(`${TEST_SERVER}/api/mcp/register`, () =>
+        HttpResponse.json({ client_id: 'cli-local-loopback' }, { status: 201 }),
+      ),
+      http.post(`${TEST_SERVER}/oauth/token`, () =>
+        HttpResponse.json({
+          access_token: 'oauth_tok_local_loopback_9999',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'mcp',
+        }),
+      ),
+    )
+
+    const liveOut = new PassThrough()
+    const liveChunks: string[] = []
+    liveOut.on('data', (chunk: Buffer) => {
+      liveChunks.push(chunk.toString('utf8'))
+    })
+
+    const openedUrls: string[] = []
+    let outputBeforeOpenBrowser = ''
+    const res = await runCli(
+      ['login', '--server', TEST_SERVER, '--callback-port', String(freePort)],
+      {
+        configDir,
+        env: {},
+        platform: 'darwin',
+        stdout: liveOut,
+        openBrowser: async (url) => {
+          outputBeforeOpenBrowser = liveChunks.join('')
+          openedUrls.push(url)
+          const parsed = new URL(url)
+          const redirectUri = parsed.searchParams.get('redirect_uri')!
+          const state = parsed.searchParams.get('state')!
+          await fetch(`${redirectUri}?code=local-loop-code&state=${encodeURIComponent(state)}`)
+        },
+      },
+    )
+
+    expect(res.exitCode).toBe(0)
+    expect(openedUrls).toHaveLength(1)
+    const authorizeUrl = openedUrls[0]!
+    expect(outputBeforeOpenBrowser).toContain(
+      `Opening browser for Supersonic sign-in: ${authorizeUrl}`,
+    )
+    expect(outputBeforeOpenBrowser).toContain('supersonic login --device')
+    expect(outputBeforeOpenBrowser).not.toContain('Signed in to')
+    expect(res.stdout).toContain('via OAuth browser flow')
+    expect(res.stdout).not.toContain(authorizeUrl)
+  })
+
   it('handles --open-human-gates with OSC 8 hyperlinks over SSH and browser launch locally', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
@@ -422,7 +508,7 @@ describe('runCli', () => {
 
     server.use(
       createMcpHandler((body) => {
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
               {
@@ -436,7 +522,11 @@ describe('runCli', () => {
                     stage_order: ['Human review'],
                     statuses: { 'Human review': { kind: 'human', role: null } },
                   },
-                  tasks: [
+                  project: {
+                    id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+                    name: 'Supersonic',
+                  },
+                  items: [
                     {
                       id: 't-gate-1',
                       key: 'ENG-99',
@@ -447,6 +537,8 @@ describe('runCli', () => {
                       assignee_handle: 'victor',
                     },
                   ],
+                  next: null,
+                  total: 1,
                 }),
               },
             ],
@@ -533,7 +625,7 @@ describe('runCli', () => {
             result: { events: [], cursor: 'c-1', hasMore: false },
           })
         }
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return HttpResponse.json({
             jsonrpc: '2.0',
             id: body.id,
@@ -550,7 +642,11 @@ describe('runCli', () => {
                       stage_order: ['Human review'],
                       statuses: { 'Human review': { kind: 'human', role: null } },
                     },
-                    tasks: [
+                    project: {
+                      id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+                      name: 'Supersonic',
+                    },
+                    items: [
                       {
                         id: 't-gate-2',
                         key: 'ENG-100',
@@ -560,6 +656,8 @@ describe('runCli', () => {
                         assignee_kind: 'human',
                       },
                     ],
+                    next: null,
+                    total: 1,
                   }),
                 },
               ],

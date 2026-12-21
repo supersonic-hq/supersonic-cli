@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 
-export const SUPERSONIC_VERSION = '0.1.1'
+export const SUPERSONIC_VERSION = '0.1.2'
 export const DEFAULT_SERVER_URL = 'https://gosupersonic.sh'
 export const DEFAULT_MCP_ENDPOINT = `${DEFAULT_SERVER_URL}/mcp`
 export const PROJECT_CONFIG_FILENAME = '.supersonic.json'

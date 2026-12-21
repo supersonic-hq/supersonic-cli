@@ -407,8 +407,14 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
         createMcpHandler((req) => {
           if (req.method === 'tools/call') {
             const toolName = req.params?.['name']
-            if (toolName === 'open_board') {
-              return baseSnapshot
+            if (toolName === 'list_tasks') {
+              return {
+                board: baseSnapshot.board,
+                project: { id: PROJECT_ID, name: 'Supersonic' },
+                items: baseSnapshot.tasks,
+                next: null,
+                total: baseSnapshot.tasks.length,
+              }
             }
             if (toolName === 'claim_task') {
               const taskId = readArgString(req.params, 'task_id')
@@ -539,8 +545,14 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
   it('tracks real workspace.created, workspace.removed, and agent.status.changed events with safe-by-default pause on blocked/waiting/failure', async () => {
     server.use(
       createMcpHandler((req) => {
-        if (req.method === 'tools/call' && req.params?.['name'] === 'open_board') {
-          return baseSnapshot
+        if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: baseSnapshot.tasks,
+            next: null,
+            total: baseSnapshot.tasks.length,
+          }
         }
         return {}
       }),
@@ -610,8 +622,14 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
   it('supports SSH/remote Orca workspaces when projectId is configured in Orca plugin Settings, and surfaces guidance when unset', async () => {
     server.use(
       createMcpHandler((req) => {
-        if (req.method === 'tools/call' && req.params?.['name'] === 'open_board') {
-          return baseSnapshot
+        if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: baseSnapshot.tasks,
+            next: null,
+            total: baseSnapshot.tasks.length,
+          }
         }
         if (req.method === 'tools/call' && req.params?.['name'] === 'claim_task') {
           return {
@@ -718,8 +736,18 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     server.use(
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: baseSnapshot })
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              board: baseSnapshot.board,
+              project: { id: PROJECT_ID, name: 'Supersonic' },
+              items: baseSnapshot.tasks,
+              next: null,
+              total: baseSnapshot.tasks.length,
+            },
+          })
         }
         if (body.method === 'events/stream') {
           const sse = [
@@ -727,7 +755,8 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
             'data: {"cursor":"cur-1"}',
             '',
             'event: message',
-            'data: {"jsonrpc":"2.0","method":"notifications/events/event","params":{"eventId":"ev-1","event":"board.updated","project_id":"11111111-1111-4111-8111-111111111111","payload":{}}}',
+            'id: cur-2',
+            'data: {"jsonrpc":"2.0","method":"notifications/events/event","params":{"eventId":"ev-1","event":"board.updated","occurredAt":"2026-12-21T05:00:00.000Z","cursor":"cur-2","payload":{"project_id":"11111111-1111-4111-8111-111111111111","board_id":"22222222-2222-4222-8222-222222222222","action":"task.updated","task_id":null}}}',
             '',
           ].join('\n')
           return new HttpResponse(sse, {
@@ -764,8 +793,18 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
             result: { boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }] },
           })
         }
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: baseSnapshot })
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              board: baseSnapshot.board,
+              project: { id: PROJECT_ID, name: 'Supersonic' },
+              items: baseSnapshot.tasks,
+              next: null,
+              total: baseSnapshot.tasks.length,
+            },
+          })
         }
         if (body.method === 'events/stream') {
           const projectId = readArgString(body.params, 'project_id')

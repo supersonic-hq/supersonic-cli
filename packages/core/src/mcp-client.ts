@@ -56,6 +56,27 @@ export const BoardTaskSummarySchema = z.object({
 
 export type BoardTaskSummary = z.infer<typeof BoardTaskSummarySchema>
 
+export const BoardMetadataSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  key: z.string(),
+  archived: z.boolean().optional(),
+  role_guidance: z.record(z.string(), z.string()).optional(),
+  roles: z.array(z.string()).default([]),
+  stage_order: z.array(z.string()).default([]),
+  statuses: z
+    .record(
+      z.string(),
+      z.object({
+        kind: z.string(),
+        role: z.string().nullable().optional(),
+      }),
+    )
+    .default({}),
+})
+
+export type BoardMetadata = z.infer<typeof BoardMetadataSchema>
+
 export const BoardSnapshotSchema = z.object({
   board: z.object({
     id: z.string(),
@@ -77,6 +98,21 @@ export const BoardSnapshotSchema = z.object({
 })
 
 export type BoardSnapshot = z.infer<typeof BoardSnapshotSchema>
+
+export const ListTasksResponseSchema = z.object({
+  board: BoardSnapshotSchema.shape.board,
+  project: z
+    .object({
+      id: z.string(),
+      name: z.string(),
+    })
+    .optional(),
+  items: z.array(BoardTaskSummarySchema).default([]),
+  next: z.string().nullable().optional(),
+  total: z.number().int().nonnegative().optional(),
+})
+
+export type ListTasksResponse = z.infer<typeof ListTasksResponseSchema>
 
 export const ProjectSummarySchema = z.object({
   id: z.string(),
@@ -100,6 +136,7 @@ export const TaskDetailResponseSchema = z.object({
 export type TaskDetailResponse = z.infer<typeof TaskDetailResponseSchema>
 
 export const ClaimTaskResponseSchema = z.object({
+  outcome: z.string().optional(),
   lease_id: z.string().optional(),
   run_id: z.string().optional(),
   expires_at: z.string().optional(),
@@ -261,12 +298,36 @@ export class McpClient {
     boardId: string,
     signal?: AbortSignal,
   ): Promise<BoardSnapshot> {
-    const raw = await this.callTool(
-      'open_board',
-      { project_id: projectId, board_id: boardId },
+    const firstRaw = await this.callTool(
+      'list_tasks',
+      { project_id: projectId, board_id: boardId, format: 'full' },
       signal,
     )
-    return BoardSnapshotSchema.parse(raw)
+    let page = ListTasksResponseSchema.parse(firstRaw)
+    const board = page.board
+    const tasks: BoardTaskSummary[] = [...page.items]
+    const seenCursors = new Set<string>()
+
+    while (page.next) {
+      if (seenCursors.has(page.next)) {
+        throw new Error('Pagination cursor loop detected in list_tasks')
+      }
+      seenCursors.add(page.next)
+      const nextRaw = await this.callTool(
+        'list_tasks',
+        {
+          project_id: projectId,
+          board_id: boardId,
+          format: 'full',
+          cursor: page.next,
+        },
+        signal,
+      )
+      page = ListTasksResponseSchema.parse(nextRaw)
+      tasks.push(...page.items)
+    }
+
+    return BoardSnapshotSchema.parse({ board, tasks })
   }
 
   async readTask(

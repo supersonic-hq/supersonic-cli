@@ -141,8 +141,21 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
           const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'])
-          if (name === 'open_board') {
-            return { content: [{ type: 'text', text: JSON.stringify(snapshot) }] }
+          if (name === 'list_tasks') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: snapshot.board,
+                    project: { id: 'p-1', name: 'Supersonic' },
+                    items: snapshot.tasks,
+                    next: null,
+                    total: snapshot.tasks.length,
+                  }),
+                },
+              ],
+            }
           }
           if (name === 'claim_task') {
             return {
@@ -150,9 +163,9 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
                 {
                   type: 'text',
                   text: JSON.stringify({
+                    outcome: 'claimed',
                     lease_id: 'lease-164',
-                    run_id: String(args['run_id']),
-                    task: snapshot.tasks[0],
+                    task: { ...snapshot.tasks[0], leased: true, lease_run: String(args['run_id']) },
                   }),
                 },
               ],
@@ -428,8 +441,21 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     const snapshot = makeSnapshot()
     server.use(
       createMcpHandler((body) => {
-        if (body.method === 'tools/call' && body.params?.['name'] === 'open_board') {
-          return { content: [{ type: 'text', text: JSON.stringify(snapshot) }] }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: snapshot.board,
+                  project: { id: 'p-1', name: 'Supersonic' },
+                  items: snapshot.tasks,
+                  next: null,
+                  total: snapshot.tasks.length,
+                }),
+              },
+            ],
+          }
         }
         return {}
       }),

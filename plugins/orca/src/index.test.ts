@@ -7,7 +7,7 @@ describe('Orca plugin adapter', () => {
   it('returns plugin metadata matching core version and exports default activate + deactivate', () => {
     expect(getOrcaPluginMetadata()).toEqual({
       id: 'supersonic',
-      version: '0.1.1',
+      version: '0.1.2',
     })
     expect(typeof activate).toBe('function')
     expect(typeof deactivate).toBe('function')
