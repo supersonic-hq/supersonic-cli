@@ -71,6 +71,7 @@ export interface QueueRunnerOptions {
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   now?: () => number
+  updateNotice?: string
   onLog?: (message: string) => void
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
 }
@@ -228,6 +229,9 @@ export class AutonomousQueueRunner {
   }
 
   async run(signal?: AbortSignal, maxFallbackPolls?: number): Promise<void> {
+    if (this.options.updateNotice) {
+      this.log(this.options.updateNotice)
+    }
     this.notifyStatus('idle')
     await subscribeSep3415Events({
       endpoint: this.options.endpoint,

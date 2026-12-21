@@ -1110,4 +1110,82 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(spawnedCmd).toBe('claude')
     expect(result.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-1')
   })
+
+  it('renders passive update badges without line overflow across 60/90/140 cols and NO_COLOR', () => {
+    const stagedState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      updateNotice: { kind: 'staged', version: '0.13.0' },
+    })
+    const availableState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      updateNotice: { kind: 'available', version: '0.13.0' },
+    })
+
+    for (const width of [60, 90, 140]) {
+      for (const depth of [
+        'truecolor',
+        'ansi256',
+        'none',
+      ] as const satisfies readonly ColorDepth[]) {
+        const stagedFrame = renderCockpit(stagedState, {
+          width,
+          height: 24,
+          color: depth,
+          interactive: true,
+        })
+        const stagedLines = stagedFrame.split('\n')
+        expect(stagedLines.length).toBeLessThanOrEqual(24)
+        for (const line of stagedLines) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(width)
+          if (depth === 'none') {
+            expect(line).toBe(stripAnsi(line))
+          }
+        }
+        expect(stripAnsi(stagedFrame)).toContain('↑ v0.13.0')
+        if (width >= 90) {
+          expect(stripAnsi(stagedFrame)).toContain('↑ v0.13.0 ready · restart')
+        }
+
+        const availFrame = renderCockpit(availableState, {
+          width,
+          height: 24,
+          color: depth,
+          interactive: true,
+        })
+        for (const line of availFrame.split('\n')) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(width)
+          if (depth === 'none') {
+            expect(line).toBe(stripAnsi(line))
+          }
+        }
+        expect(stripAnsi(availFrame)).toContain('↑ v0.13.0')
+        if (width >= 90) {
+          expect(stripAnsi(availFrame)).toContain('↑ v0.13.0 · supersonic update')
+        }
+      }
+    }
+
+    // Compact 3-row masthead (height 17) and snapshot (--once) mode
+    const compactFrame = renderCockpit(stagedState, {
+      width: 90,
+      height: 17,
+      color: 'truecolor',
+      interactive: true,
+    })
+    for (const line of compactFrame.split('\n')) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(90)
+    }
+    expect(stripAnsi(compactFrame)).toContain('↑ v0.13.0 ready · restart')
+
+    const snapshotFrame = renderCockpit(availableState, {
+      width: 90,
+      color: 'none',
+    })
+    expect(snapshotFrame).toBe(stripAnsi(snapshotFrame))
+    expect(snapshotFrame).toContain('↑ v0.13.0 · supersonic update')
+  })
 })

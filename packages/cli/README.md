@@ -45,6 +45,7 @@ supersonic setup herdr --dry-run
 - `supersonic runner` — Run the opt-in autonomous queue runner (launches an interactive setup wizard on first run, `--configure`, `--init`, `--once`).
 - `supersonic mcp` — Run the local MCP stdio bridge backed by stored credentials.
 - `supersonic status` — Show authentication, `.supersonic.json` resolution, and detected MCP clients.
+- `supersonic update` — Check for (`--check`) or install CLI updates (`--json` supported). Disable automatic 24h checks with `SUPERSONIC_NO_AUTO_UPDATE=1` or `"auto_update": false` in `~/.config/supersonic/config.json`.
 
 ## License
 

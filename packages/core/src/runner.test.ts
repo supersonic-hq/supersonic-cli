@@ -290,4 +290,35 @@ describe('AutonomousQueueRunner', () => {
     expect(wt.removedPaths).toHaveLength(0)
     expect(blockedStatuses).toEqual(['working', 'blocked'])
   })
+
+  it('emits passive one-line updateNotice at startup without interrupting or restarting runner', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const logs: string[] = []
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'events/poll') {
+          return { events: [], next_cursor: '1', has_more: false }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      updateNotice: 'Update ready: v0.13.0 staged — restart supersonic runner to apply.',
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+    })
+
+    await runner.run(undefined, 1)
+    expect(logs).toContain('Update ready: v0.13.0 staged — restart supersonic runner to apply.')
+  })
 })

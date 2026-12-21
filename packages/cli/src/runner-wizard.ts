@@ -587,6 +587,8 @@ export async function runRunnerSetupWizard(
     const nextConfig: SupersonicUserConfig = {
       ...(userConfig.server_url ? { server_url: userConfig.server_url } : {}),
       ...(nextDefaultAgent ? { default_agent: nextDefaultAgent } : {}),
+      ...(userConfig.web_opener ? { web_opener: userConfig.web_opener } : {}),
+      auto_update: userConfig.auto_update,
       custom_templates: userConfig.custom_templates,
       runner: {
         cooldown_ms: userConfig.runner.cooldown_ms,

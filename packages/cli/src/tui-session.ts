@@ -4,6 +4,7 @@ import type { EventEmitter } from 'node:events'
 import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
+  SUPERSONIC_VERSION,
   deriveCockpitOsc7501State,
   detectColorDepth,
   emitOsc7501,
@@ -11,15 +12,18 @@ import {
   formatTerminalLinkLine,
   handleCockpitKey,
   launchTaskFromCockpit,
+  loadUpdateState,
   loadUserConfig,
   openWebUrl,
   parseCockpitKeys,
   renderCockpit,
+  resolvePassiveUpdateNotice,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
   type AgentSpawner,
   type CockpitState,
+  type InstallChannel,
   type McpClient,
   type OpenWebUrlResult,
   type TerminalEnvironment,
@@ -87,6 +91,9 @@ export interface InteractiveTuiSessionOptions {
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
   onBeforeLoop?: () => void | Promise<void>
+  updateChannel?: InstallChannel
+  autoUpdateAllowed?: boolean
+  currentVersion?: string
 }
 
 export function createTuiBackgroundSpawner(spawnFn: BackgroundSpawnFn = spawn): AgentSpawner {
@@ -187,6 +194,28 @@ export async function runInteractiveTuiSession(
   let enteredAltScreen = false
   let enabledRawMode = false
   let cleanedUp = false
+
+  const refreshPassiveUpdateNotice = (current: CockpitState): CockpitState => {
+    if (!options.autoUpdateAllowed || !options.updateChannel) {
+      return current
+    }
+    const cached = loadUpdateState(configDir)
+    const nextNotice = resolvePassiveUpdateNotice({
+      state: cached,
+      currentVersion: options.currentVersion ?? SUPERSONIC_VERSION,
+      channel: options.updateChannel,
+    })
+    if (
+      current.updateNotice?.kind === nextNotice?.kind &&
+      current.updateNotice?.version === nextNotice?.version
+    ) {
+      return current
+    }
+    return {
+      ...current,
+      updateNotice: nextNotice,
+    }
+  }
 
   const redraw = () => {
     if (cleanedUp) {
@@ -429,7 +458,7 @@ export async function runInteractiveTuiSession(
         if (controller.signal.aborted) {
           return
         }
-        state = updateCockpitSnapshot(state, updated)
+        state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
         redraw()
       },
       onFallbackTick: async () => {
@@ -437,7 +466,7 @@ export async function runInteractiveTuiSession(
         if (controller.signal.aborted) {
           return
         }
-        state = updateCockpitSnapshot(state, updated)
+        state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
         redraw()
       },
       onRevoked: () => {

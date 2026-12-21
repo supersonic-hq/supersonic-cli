@@ -19,6 +19,11 @@ export interface CockpitTab {
   count: number
 }
 
+export interface CockpitUpdateNotice {
+  kind: 'staged' | 'available'
+  version: string
+}
+
 export interface CockpitState {
   serverUrl: string
   projectId: string
@@ -34,6 +39,7 @@ export interface CockpitState {
   runnerConfigured: boolean
   connectionMode: 'connecting' | 'stream' | 'poll' | 'revoked'
   statusMessage: string
+  updateNotice?: CockpitUpdateNotice | null
 }
 
 export type ColorDepth = 'none' | 'ansi16' | 'ansi256' | 'truecolor'
@@ -555,6 +561,7 @@ export function createInitialCockpitState(params: {
   boardId: string
   snapshot: BoardSnapshot
   runnerConfigured?: boolean
+  updateNotice?: CockpitUpdateNotice | null
 }): CockpitState {
   return {
     serverUrl: normalizeServerUrl(params.serverUrl ?? DEFAULT_SERVER_URL),
@@ -571,6 +578,7 @@ export function createInitialCockpitState(params: {
     runnerConfigured: params.runnerConfigured ?? false,
     connectionMode: 'connecting',
     statusMessage: 'Ready · Press ? for keyboard shortcuts',
+    ...(params.updateNotice !== undefined ? { updateNotice: params.updateNotice } : {}),
   }
 }
 
@@ -1274,15 +1282,61 @@ function joinBalancedMastheadRow(left: string, right: string, width: number): st
   return truncateText(left, width)
 }
 
+function formatUpdateBadge(
+  notice: CockpitUpdateNotice,
+  variant: 'full' | 'compact' | 'micro',
+  palette: AnsiPalette,
+): string {
+  const versionLabel = `v${notice.version}`
+  if (!palette.enabled) {
+    if (variant === 'full') {
+      return notice.kind === 'staged'
+        ? `↑ ${versionLabel} ready · restart`
+        : `↑ ${versionLabel} · supersonic update`
+    }
+    if (variant === 'compact') {
+      return notice.kind === 'staged' ? `↑ ${versionLabel} ready` : `↑ ${versionLabel} update`
+    }
+    return `↑ ${versionLabel}`
+  }
+
+  if (variant === 'full') {
+    return notice.kind === 'staged'
+      ? `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready · restart')}`
+      : `${palette.teal('↑')} ${palette.paper(versionLabel)} ${palette.slate('· supersonic update')}`
+  }
+  if (variant === 'compact') {
+    return notice.kind === 'staged'
+      ? `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready')}`
+      : `${palette.teal('↑')} ${palette.paper(versionLabel)} ${palette.slate('update')}`
+  }
+  return `${palette.teal('↑')} ${palette.paper(versionLabel)}`
+}
+
+function selectUpdateBadgeForBudget(
+  notice: CockpitUpdateNotice,
+  maxWidth: number,
+  palette: AnsiPalette,
+): string | null {
+  for (const variant of ['full', 'compact', 'micro'] as const) {
+    const candidate = formatUpdateBadge(notice, variant, palette)
+    if (visibleLength(candidate) <= maxWidth) {
+      return candidate
+    }
+  }
+  return null
+}
+
 function renderBrandMasthead(
   state: CockpitState,
   width: number,
   palette: AnsiPalette,
   layout: MastheadLayout,
-): string[] {
+): { lines: string[]; renderedUpdateBadge: boolean } {
   const board = state.snapshot.board
   const humanGatedCount = getHumanGatedTasks(state).length
   const taskCount = state.snapshot.tasks.length
+  const updateNotice = state.updateNotice ?? null
 
   if (layout === 'micro1') {
     // Ultra-narrow (< 52 cols), short split, or NO_COLOR narrow: 1-row pixel jet (or ASCII) + SUPERSONIC · ENG + status
@@ -1319,17 +1373,26 @@ function renderBrandMasthead(
       const lw = visibleLength(attempt.left)
       const rw = visibleLength(attempt.right)
       if (lw + 1 + rw <= width) {
-        return [`${attempt.left}${' '.repeat(width - lw - rw)}${attempt.right}`]
+        return {
+          lines: [`${attempt.left}${' '.repeat(width - lw - rw)}${attempt.right}`],
+          renderedUpdateBadge: false,
+        }
       }
     }
 
     const textBudget = Math.max(0, width - visibleLength(jet) - 1)
     if (textBudget === 0) {
-      return [visibleLength(jet) <= width ? jet : truncateText(jet, width)]
+      return {
+        lines: [visibleLength(jet) <= width ? jet : truncateText(jet, width)],
+        renderedUpdateBadge: false,
+      }
     }
-    return [
-      `${jet} ${truncateText(`${palette.boldPaper('SUPERSONIC')} · ${board.key}`, textBudget)}`,
-    ]
+    return {
+      lines: [
+        `${jet} ${truncateText(`${palette.boldPaper('SUPERSONIC')} · ${board.key}`, textBudget)}`,
+      ],
+      renderedUpdateBadge: false,
+    }
   }
 
   if (layout === 'narrow2') {
@@ -1363,7 +1426,10 @@ function renderBrandMasthead(
       row1 = joinBalancedMastheadRow(leftRow1Compact, rightRow1Compact, width)
     }
 
-    return [joinBalancedMastheadRow(leftRow0, rightRow0, width), row1]
+    return {
+      lines: [joinBalancedMastheadRow(leftRow0, rightRow0, width), row1],
+      renderedUpdateBadge: false,
+    }
   }
 
   // Wide & Medium (>= 80 cols):
@@ -1406,10 +1472,13 @@ function renderBrandMasthead(
     const asciiRow1 = '//===\\/ '
     const left0 = `${asciiRow0}  ${wordmark}`
     const left1 = `${asciiRow1}  ${subtitlePlain}`
-    return [
-      joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
-      joinBalancedMastheadRow(left1, rightStatusRow, width),
-    ]
+    return {
+      lines: [
+        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left1, rightStatusRow, width),
+      ],
+      renderedUpdateBadge: false,
+    }
   }
 
   const grid = layout === 'compact3' ? SUPERSONIC_JET_GRID_COMPACT : SUPERSONIC_JET_GRID_FULL
@@ -1418,22 +1487,50 @@ function renderBrandMasthead(
   if (layout === 'compact3') {
     const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
     const left1 = `${jetRows[1] ?? ''}  ${palette.slate(subtitlePlain)}`
-    return [
-      joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
-      joinBalancedMastheadRow(left1, rightStatusRow, width),
-      jetRows[2] ?? '',
-    ]
+    const jet2 = jetRows[2] ?? ''
+    let row2 = jet2
+    let renderedUpdateBadge = false
+    if (updateNotice) {
+      const budget = width - visibleLength(jet2) - 2
+      const badge = selectUpdateBadgeForBudget(updateNotice, budget, palette)
+      if (badge) {
+        row2 = joinBalancedMastheadRow(jet2, badge, width)
+        renderedUpdateBadge = true
+      }
+    }
+    return {
+      lines: [
+        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left1, rightStatusRow, width),
+        row2,
+      ],
+      renderedUpdateBadge,
+    }
   }
 
   // Full 4-row masthead: 15x8 pixel-art origami jet on the left with vertically centered wordmark & status on rows 1..2
   const left1 = `${jetRows[1] ?? ''}  ${wordmark}`
   const left2 = `${jetRows[2] ?? ''}  ${palette.slate(subtitlePlain)}`
-  return [
-    jetRows[0] ?? '',
-    joinBalancedMastheadRow(left1, buildRightTitleRow(left1), width),
-    joinBalancedMastheadRow(left2, rightStatusRow, width),
-    jetRows[3] ?? '',
-  ]
+  const jet3 = jetRows[3] ?? ''
+  let row3 = jet3
+  let renderedUpdateBadge = false
+  if (updateNotice) {
+    const budget = width - visibleLength(jet3) - 2
+    const badge = selectUpdateBadgeForBudget(updateNotice, budget, palette)
+    if (badge) {
+      row3 = joinBalancedMastheadRow(jet3, badge, width)
+      renderedUpdateBadge = true
+    }
+  }
+  return {
+    lines: [
+      jetRows[0] ?? '',
+      joinBalancedMastheadRow(left1, buildRightTitleRow(left1), width),
+      joinBalancedMastheadRow(left2, rightStatusRow, width),
+      row3,
+    ],
+    renderedUpdateBadge,
+  }
 }
 
 function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
@@ -2006,45 +2103,67 @@ function renderHelpOverlay(width: number, height: number, palette: AnsiPalette):
   return lines.slice(0, height)
 }
 
-function renderStatusToast(state: CockpitState, width: number, palette: AnsiPalette): string {
+function renderStatusToast(
+  state: CockpitState,
+  width: number,
+  palette: AnsiPalette,
+  footerUpdateNotice: CockpitUpdateNotice | null = null,
+): string {
   const msg = state.statusMessage
-  if (!palette.enabled) {
-    return truncateText(msg, width)
+
+  const badge =
+    footerUpdateNotice !== null
+      ? selectUpdateBadgeForBudget(footerUpdateNotice, Math.max(0, width - 16), palette)
+      : null
+  const badgeWidth = badge ? visibleLength(badge) : 0
+  const leftBudget = badge ? Math.max(8, width - badgeWidth - 2) : width
+
+  const formatLeft = (): string => {
+    if (!palette.enabled) {
+      return truncateText(msg, leftBudget)
+    }
+
+    const lower = stripAnsi(msg).toLowerCase()
+    const isError =
+      state.connectionMode === 'revoked' ||
+      lower.includes('failed') ||
+      lower.includes('error') ||
+      lower.includes('revoked')
+    const isWarn =
+      lower.includes('unconfigured') ||
+      lower.includes('human-gated') ||
+      lower.includes('no task') ||
+      lower.includes('refreshing') ||
+      lower.includes('stopping')
+    const isActive =
+      lower.includes('refreshed') ||
+      lower.includes('launched') ||
+      lower.includes('started') ||
+      lower.includes('opening') ||
+      lower.includes('open in browser')
+
+    const prefixWidth = 2
+    const bodyBudget = Math.max(1, leftBudget - prefixWidth)
+    const clipped = truncateText(msg, bodyBudget)
+
+    if (isError) {
+      return `${palette.boldCoral('✖')} ${palette.coral(clipped)}`
+    }
+    if (isWarn) {
+      return `${palette.boldAmber('▲')} ${palette.amber(clipped)}`
+    }
+    if (isActive) {
+      return `${palette.teal('●')} ${palette.paper(clipped)}`
+    }
+    return `${palette.slate('·')} ${palette.slate(clipped)}`
   }
 
-  const lower = stripAnsi(msg).toLowerCase()
-  const isError =
-    state.connectionMode === 'revoked' ||
-    lower.includes('failed') ||
-    lower.includes('error') ||
-    lower.includes('revoked')
-  const isWarn =
-    lower.includes('unconfigured') ||
-    lower.includes('human-gated') ||
-    lower.includes('no task') ||
-    lower.includes('refreshing') ||
-    lower.includes('stopping')
-  const isActive =
-    lower.includes('refreshed') ||
-    lower.includes('launched') ||
-    lower.includes('started') ||
-    lower.includes('opening') ||
-    lower.includes('open in browser')
-
-  const prefixWidth = 2
-  const bodyBudget = Math.max(1, width - prefixWidth)
-  const clipped = truncateText(msg, bodyBudget)
-
-  if (isError) {
-    return `${palette.boldCoral('✖')} ${palette.coral(clipped)}`
+  const left = formatLeft()
+  if (!badge) {
+    return left
   }
-  if (isWarn) {
-    return `${palette.boldAmber('▲')} ${palette.amber(clipped)}`
-  }
-  if (isActive) {
-    return `${palette.teal('●')} ${palette.paper(clipped)}`
-  }
-  return `${palette.slate('·')} ${palette.slate(clipped)}`
+  const gap = Math.max(1, width - visibleLength(left) - badgeWidth)
+  return `${left}${' '.repeat(gap)}${badge}`
 }
 
 function renderKeyHintsBar(width: number, palette: AnsiPalette): string {
@@ -2124,7 +2243,8 @@ function renderInteractiveCockpit(
 
   // Top chrome: brand masthead (4/3-row pixel jet on >=80x16, 2/1-row on narrow/short) + hairline rule + tab strip
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
-  lines.push(...renderBrandMasthead(state, safeWidth, palette, mastheadLayout))
+  const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
+  lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
 
@@ -2218,8 +2338,10 @@ function renderInteractiveCockpit(
   }
 
   // Footer
+  const footerUpdateNotice =
+    !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  lines.push(renderStatusToast(state, safeWidth, palette))
+  lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   if (showSeparateHints) {
     lines.push(renderKeyHintsBar(safeWidth, palette))
   }
@@ -2239,7 +2361,8 @@ function renderSnapshotCockpit(
   const formatLink = (url: string) => (hyperlink ? formatOsc8Hyperlink(url) : url)
 
   const mastheadLayout = selectMastheadLayout(safeWidth, undefined, palette.enabled)
-  lines.push(...renderBrandMasthead(state, safeWidth, palette, mastheadLayout))
+  const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
+  lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
   lines.push(renderRule(safeWidth, palette))
@@ -2301,8 +2424,10 @@ function renderSnapshotCockpit(
     }
   }
 
+  const footerUpdateNotice =
+    !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  lines.push(renderStatusToast(state, safeWidth, palette))
+  lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   lines.push(renderKeyHintsBar(safeWidth, palette))
   return `${lines.join('\n')}\n`
 }

@@ -7,24 +7,36 @@ import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
   McpClient,
+  NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
   SUPERSONIC_VERSION,
+  UpdateCommandJsonSchema,
+  acquireUpdateLock,
   buildWebAppUrl,
   createInitialCockpitState,
   detectAllMcpClients,
   detectColorDepth,
+  detectInstallChannel,
+  detectInstalledPlugins,
   detectTerminalEnvironment,
+  discoverLatestVersion,
   emitOsc7501,
   findProjectConfigPath,
+  formatCliUpdateNotice,
+  formatPluginRefreshReminder,
+  formatRunnerUpdateNotice,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
   getHumanGatedTasks,
   isHumanGatedTask,
+  isNewerVersion,
   loadCredential,
+  loadUpdateState,
   loadUserConfig,
   loginWithApiKey,
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
+  maybeScheduleAutoUpdate,
   mcpEndpointForServer,
   openWebUrl,
   parseSupersonicProjectConfig,
@@ -33,13 +45,23 @@ import {
   resolveConfigDir,
   resolveLoginMethod,
   resolveProjectContext,
+  runBackgroundUpdateWorker,
   runMcpStdioBridge,
+  saveUpdateState,
+  selfUpdateStandaloneBinary,
   taskDeepLinkUrl,
+  upgradeViaPackageManager,
   validateCallbackPort,
   type AgentSpawner,
+  type BackgroundUpdateSpawner,
   type BoardSnapshot,
+  type FetchLike,
+  type InstallChannel,
+  type PackageManagerCommandRunner,
+  type PassiveUpdateNotice,
   type StoredCredential,
   type SupersonicProjectConfig,
+  type UpdateCommandJson,
   type WebAppView,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
@@ -112,6 +134,24 @@ export interface CliResult {
   stderr: string
 }
 
+export interface CliUpdaterOverrides {
+  currentVersion?: string
+  execPath?: string
+  argv1?: string | undefined
+  isBunCompiled?: boolean
+  arch?: string
+  fetchImpl?: FetchLike
+  spawnBackground?: BackgroundUpdateSpawner
+  runPackageManagerCommand?: PackageManagerCommandRunner
+  now?: () => number
+  isPidAlive?: (pid: number) => boolean
+  pid?: number
+  checkTimeoutMs?: number
+  downloadTimeoutMs?: number
+  githubLatestUrl?: string
+  downloadBaseUrl?: string
+}
+
 export interface CliRuntimeContext {
   cwd?: string
   configDir?: string
@@ -129,6 +169,7 @@ export interface CliRuntimeContext {
   setupAssetsDir?: string
   setupRunCommand?: SetupCommandRunner
   isBinaryInstalled?: BinaryInstalledChecker
+  updater?: CliUpdaterOverrides
 }
 
 const HELP_TEXT = `supersonic ${SUPERSONIC_VERSION}
@@ -144,10 +185,26 @@ Commands:
   tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
   runner   Run the opt-in autonomous queue runner (interactive setup wizard on first run, --configure, --init, --once)
   status   Show authentication, project config, and detected MCP clients
+  update   Check for and install CLI updates (--check, --json)
 
 Options:
   -h, --help     Show help
   -v, --version  Show version
+`
+
+const UPDATE_HELP_TEXT = `Usage:
+  supersonic update [options]
+
+Description:
+  Check for and install updates to the Supersonic CLI (bypasses the 24h auto-update cache).
+  - Standalone compiled binaries download the latest GitHub Release binary, verify SHA-256
+    against SHA256SUMS.txt, and atomically replace the binary in place.
+  - Global npm/bun/pnpm installs execute the detected package manager upgrade command.
+
+Options:
+  --check     Check for a newer version without installing
+  --json      Output machine-readable JSON result
+  -h, --help  Show help for update
 `
 
 const OPEN_HELP_TEXT = `Usage:
@@ -255,36 +312,6 @@ export async function runCli(
   const loginOpenBrowser = ctx.openBrowser ?? defaultOpenBrowser
 
   try {
-    if (command === 'login') {
-      return await runLoginCommand(rest, {
-        configDir,
-        env,
-        platform,
-        openBrowser: loginOpenBrowser,
-        ...(ctx.stdin ? { stdin: ctx.stdin } : {}),
-        ...(ctx.stdout ? { stdout: ctx.stdout } : {}),
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      })
-    }
-
-    if (command === 'open' || command === 'web') {
-      return await runOpenCommand(rest, {
-        ...ctx,
-        cwd,
-        configDir,
-        env,
-        platform,
-      })
-    }
-
-    if (command === 'status') {
-      return await runStatusCommand(rest, {
-        cwd,
-        configDir,
-        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      })
-    }
-
     if (command === 'mcp') {
       return await runMcpCommand(rest, {
         configDir,
@@ -295,6 +322,92 @@ export async function runCli(
       })
     }
 
+    if (command === 'update') {
+      return await runUpdateCommand(rest, {
+        configDir,
+        env,
+        platform,
+        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        ...(ctx.updater ? { updater: ctx.updater } : {}),
+      })
+    }
+
+    const isStdoutTty = Boolean((ctx.stdout as TtyWritable | undefined)?.isTTY)
+    const userConfigForAutoUpdate = (() => {
+      try {
+        return loadUserConfig(configDir)
+      } catch {
+        return undefined
+      }
+    })()
+
+    const autoUpdate = maybeScheduleAutoUpdate({
+      command,
+      args: rest,
+      configDir,
+      env,
+      isStdoutTty,
+      ...(userConfigForAutoUpdate ? { userConfig: userConfigForAutoUpdate } : {}),
+      ...(ctx.updater?.currentVersion !== undefined
+        ? { currentVersion: ctx.updater.currentVersion }
+        : {}),
+      ...(ctx.updater?.execPath !== undefined ? { execPath: ctx.updater.execPath } : {}),
+      ...(ctx.updater && 'argv1' in ctx.updater ? { argv1: ctx.updater.argv1 } : {}),
+      ...(ctx.updater?.isBunCompiled !== undefined
+        ? { isBunCompiled: ctx.updater.isBunCompiled }
+        : {}),
+      ...(ctx.updater?.now ? { nowMs: ctx.updater.now() } : {}),
+      ...(ctx.updater?.spawnBackground ? { spawnBackground: ctx.updater.spawnBackground } : {}),
+    })
+
+    const currentVersion = ctx.updater?.currentVersion ?? SUPERSONIC_VERSION
+    const appendPassiveNotice = (res: CliResult): CliResult => {
+      if (!autoUpdate.notice || res.exitCode !== 0) {
+        return res
+      }
+      const line = `${formatCliUpdateNotice(autoUpdate.notice, currentVersion)}\n`
+      return {
+        ...res,
+        stderr: res.stderr ? `${res.stderr}${line}` : line,
+      }
+    }
+
+    if (command === 'login') {
+      return appendPassiveNotice(
+        await runLoginCommand(rest, {
+          configDir,
+          env,
+          platform,
+          openBrowser: loginOpenBrowser,
+          ...(ctx.stdin ? { stdin: ctx.stdin } : {}),
+          ...(ctx.stdout ? { stdout: ctx.stdout } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        }),
+      )
+    }
+
+    if (command === 'open' || command === 'web') {
+      return appendPassiveNotice(
+        await runOpenCommand(rest, {
+          ...ctx,
+          cwd,
+          configDir,
+          env,
+          platform,
+        }),
+      )
+    }
+
+    if (command === 'status') {
+      return appendPassiveNotice(
+        await runStatusCommand(rest, {
+          cwd,
+          configDir,
+          ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        }),
+      )
+    }
+
     if (command === 'tui') {
       return await runTuiCommand(rest, {
         ...ctx,
@@ -302,6 +415,10 @@ export async function runCli(
         configDir,
         env,
         platform,
+        updateNotice: autoUpdate.notice,
+        updateChannel: autoUpdate.channelInfo.channel,
+        autoUpdateAllowed: autoUpdate.allowed,
+        currentVersion,
       })
     }
 
@@ -312,17 +429,22 @@ export async function runCli(
         configDir,
         env,
         platform,
+        updateNotice: autoUpdate.notice
+          ? formatRunnerUpdateNotice(autoUpdate.notice, currentVersion)
+          : undefined,
       })
     }
 
     if (command === 'setup') {
-      return await runSetupCommand(rest, {
-        env,
-        platform,
-        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-        ...(ctx.setupAssetsDir ? { assetsDir: ctx.setupAssetsDir } : {}),
-        ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
-      })
+      return appendPassiveNotice(
+        await runSetupCommand(rest, {
+          env,
+          platform,
+          ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+          ...(ctx.setupAssetsDir ? { assetsDir: ctx.setupAssetsDir } : {}),
+          ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
+        }),
+      )
     }
 
     return {
@@ -969,6 +1091,10 @@ async function runTuiCommand(
     configDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
+    updateNotice?: PassiveUpdateNotice | null
+    updateChannel?: InstallChannel
+    autoUpdateAllowed?: boolean
+    currentVersion?: string
   },
 ): Promise<CliResult> {
   const cred = loadCredential(ctx.configDir)
@@ -1000,6 +1126,7 @@ async function runTuiCommand(
     boardId,
     snapshot,
     runnerConfigured,
+    ...(ctx.updateNotice ? { updateNotice: ctx.updateNotice } : {}),
   })
 
   if (hasFlag(args, '--json')) {
@@ -1101,6 +1228,9 @@ async function runTuiCommand(
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.updateChannel ? { updateChannel: ctx.updateChannel } : {}),
+    ...(ctx.autoUpdateAllowed !== undefined ? { autoUpdateAllowed: ctx.autoUpdateAllowed } : {}),
+    ...(ctx.currentVersion ? { currentVersion: ctx.currentVersion } : {}),
   })
 
   return { exitCode: 0, stdout: '', stderr: '' }
@@ -1113,6 +1243,7 @@ async function runRunnerCommand(
     configDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
+    updateNotice?: string | undefined
   },
 ): Promise<CliResult> {
   if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
@@ -1210,6 +1341,7 @@ async function runRunnerCommand(
     customTemplates: userConfig.custom_templates,
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
+    ...(ctx.updateNotice ? { updateNotice: ctx.updateNotice } : {}),
     onLog: (msg) => {
       logs.push(msg)
       if (streamLogsLive) {
@@ -1305,4 +1437,448 @@ async function runSetupCommand(
     ...(opts.assetsDir ? { assetsDir: opts.assetsDir } : {}),
     ...(opts.runCommand ? { runCommand: opts.runCommand } : {}),
   })
+}
+
+function formatUpdateJsonResult(payload: UpdateCommandJson, exitCode: number): CliResult {
+  const validated = UpdateCommandJsonSchema.parse(payload)
+  return {
+    exitCode,
+    stdout: `${JSON.stringify(validated, null, 2)}\n`,
+    stderr: '',
+  }
+}
+
+async function runUpdateCommand(
+  args: readonly string[],
+  opts: {
+    configDir: string
+    env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
+    homeDir?: string
+    updater?: CliUpdaterOverrides
+  },
+): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: UPDATE_HELP_TEXT, stderr: '' }
+  }
+
+  for (const arg of args) {
+    if (arg !== '--check' && arg !== '--json' && arg !== '--background') {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Unknown option for update: ${arg}\n${UPDATE_HELP_TEXT}`,
+      }
+    }
+  }
+
+  const updater = opts.updater ?? {}
+  const currentVersion = updater.currentVersion ?? SUPERSONIC_VERSION
+  const nowMs = updater.now ? updater.now() : Date.now()
+  const isBackground = hasFlag(args, '--background')
+
+  if (isBackground) {
+    let userConfig: { auto_update: boolean } | undefined
+    try {
+      userConfig = loadUserConfig(opts.configDir)
+    } catch {
+      userConfig = undefined
+    }
+    try {
+      await runBackgroundUpdateWorker({
+        configDir: opts.configDir,
+        env: opts.env,
+        platform: opts.platform,
+        ...(updater.arch !== undefined ? { arch: updater.arch } : {}),
+        ...(userConfig ? { userConfig } : {}),
+        currentVersion,
+        ...(updater.execPath !== undefined ? { execPath: updater.execPath } : {}),
+        ...('argv1' in updater ? { argv1: updater.argv1 } : {}),
+        ...(updater.isBunCompiled !== undefined ? { isBunCompiled: updater.isBunCompiled } : {}),
+        nowMs,
+        ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
+        ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
+        ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
+        ...(updater.githubLatestUrl ? { githubLatestUrl: updater.githubLatestUrl } : {}),
+        ...(updater.downloadBaseUrl ? { downloadBaseUrl: updater.downloadBaseUrl } : {}),
+        ...(updater.checkTimeoutMs !== undefined ? { checkTimeoutMs: updater.checkTimeoutMs } : {}),
+        ...(updater.downloadTimeoutMs !== undefined
+          ? { downloadTimeoutMs: updater.downloadTimeoutMs }
+          : {}),
+      })
+    } catch {
+      // Fail-open background worker: never emit output or crash
+    }
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+
+  const checkOnly = hasFlag(args, '--check')
+  const jsonOutput = hasFlag(args, '--json')
+
+  const channelInfo = detectInstallChannel({
+    ...(updater.execPath !== undefined ? { execPath: updater.execPath } : {}),
+    ...('argv1' in updater ? { argv1: updater.argv1 } : {}),
+    env: opts.env,
+    ...(updater.isBunCompiled !== undefined ? { isBunCompiled: updater.isBunCompiled } : {}),
+  })
+
+  const installedPlugins = detectInstalledPlugins({
+    env: opts.env,
+    ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+  })
+
+  let latestVersion: string | null = null
+  let latestTag: string | null = null
+
+  try {
+    const discovered = await discoverLatestVersion({
+      channel: channelInfo.channel,
+      env: opts.env,
+      ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
+      ...(updater.checkTimeoutMs !== undefined ? { timeoutMs: updater.checkTimeoutMs } : {}),
+      ...(updater.githubLatestUrl ? { githubLatestUrl: updater.githubLatestUrl } : {}),
+    })
+    latestVersion = discovered.version
+    latestTag = discovered.tag
+
+    const existingState = loadUpdateState(opts.configDir)
+    const nextState = {
+      ...existingState,
+      last_checked_at: new Date(nowMs).toISOString(),
+      latest_version: discovered.version,
+      channel: channelInfo.channel,
+    }
+    delete nextState.last_error
+    try {
+      saveUpdateState(nextState, opts.configDir, updater.pid)
+    } catch {
+      // Best-effort state cache write
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (jsonOutput) {
+      return formatUpdateJsonResult(
+        {
+          current_version: currentVersion,
+          latest_version: null,
+          update_available: false,
+          channel: channelInfo.channel,
+          package_manager: channelInfo.packageManager,
+          action: 'failed',
+          updated: false,
+          installed_plugins: installedPlugins,
+          error: msg,
+        },
+        1,
+      )
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Failed to check for updates: ${msg}\n`,
+    }
+  }
+
+  const updateAvailable = isNewerVersion(latestVersion, currentVersion)
+  const devHint =
+    channelInfo.channel === 'ephemeral'
+      ? `Running from an ephemeral npx/bunx cache. Install globally with "npm install -g ${NPM_PACKAGE_NAME}@latest" or run "npx ${NPM_PACKAGE_NAME}@latest".`
+      : 'Running from a local development checkout. Pull latest changes ("git pull") and rebuild ("bun run build:cli").'
+
+  if (checkOnly) {
+    if (jsonOutput) {
+      return formatUpdateJsonResult(
+        {
+          current_version: currentVersion,
+          latest_version: latestVersion,
+          update_available: updateAvailable,
+          channel: channelInfo.channel,
+          package_manager: channelInfo.packageManager,
+          action: updateAvailable ? 'check_only' : 'up_to_date',
+          updated: false,
+          installed_plugins: installedPlugins,
+          ...(channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral'
+            ? { hint: devHint }
+            : {}),
+        },
+        0,
+      )
+    }
+
+    if (!updateAvailable) {
+      return {
+        exitCode: 0,
+        stdout: `supersonic v${currentVersion} is already up to date (channel: ${channelInfo.channel}).\n`,
+        stderr: '',
+      }
+    }
+
+    const lines = [
+      `Update available: v${currentVersion} → v${latestVersion} (channel: ${channelInfo.channel}).`,
+      channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral'
+        ? devHint
+        : 'Run "supersonic update" to upgrade.',
+    ]
+    return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
+  if (channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral') {
+    if (jsonOutput) {
+      return formatUpdateJsonResult(
+        {
+          current_version: currentVersion,
+          latest_version: latestVersion,
+          update_available: updateAvailable,
+          channel: channelInfo.channel,
+          package_manager: null,
+          action: 'dev_skipped',
+          updated: false,
+          installed_plugins: installedPlugins,
+          hint: devHint,
+        },
+        0,
+      )
+    }
+    const statusLine = updateAvailable
+      ? `Latest version: v${latestVersion} (current: v${currentVersion}).`
+      : `supersonic v${currentVersion} is up to date.`
+    return {
+      exitCode: 0,
+      stdout: `${statusLine}\n${devHint}\n`,
+      stderr: '',
+    }
+  }
+
+  if (!updateAvailable) {
+    if (jsonOutput) {
+      return formatUpdateJsonResult(
+        {
+          current_version: currentVersion,
+          latest_version: latestVersion,
+          update_available: false,
+          channel: channelInfo.channel,
+          package_manager: channelInfo.packageManager,
+          action: 'up_to_date',
+          updated: false,
+          installed_plugins: installedPlugins,
+        },
+        0,
+      )
+    }
+    return {
+      exitCode: 0,
+      stdout: `supersonic v${currentVersion} is already up to date.\n`,
+      stderr: '',
+    }
+  }
+
+  const pluginReminder = formatPluginRefreshReminder(installedPlugins)
+
+  if (channelInfo.channel === 'standalone') {
+    const binaryPath = channelInfo.binaryPath
+    if (!binaryPath || !latestTag) {
+      const msg = 'Could not determine standalone binary path for self-update.'
+      if (jsonOutput) {
+        return formatUpdateJsonResult(
+          {
+            current_version: currentVersion,
+            latest_version: latestVersion,
+            update_available: true,
+            channel: channelInfo.channel,
+            package_manager: null,
+            action: 'failed',
+            updated: false,
+            installed_plugins: installedPlugins,
+            error: msg,
+          },
+          1,
+        )
+      }
+      return { exitCode: 1, stdout: '', stderr: `Error: ${msg}\n` }
+    }
+
+    const lock = acquireUpdateLock(opts.configDir, {
+      nowMs,
+      ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
+      ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
+    })
+    if (!lock) {
+      const msg = 'Another supersonic update is already in progress. Try again in a moment.'
+      if (jsonOutput) {
+        return formatUpdateJsonResult(
+          {
+            current_version: currentVersion,
+            latest_version: latestVersion,
+            update_available: true,
+            channel: channelInfo.channel,
+            package_manager: null,
+            action: 'failed',
+            updated: false,
+            installed_plugins: installedPlugins,
+            error: msg,
+          },
+          1,
+        )
+      }
+      return { exitCode: 1, stdout: '', stderr: `${msg}\n` }
+    }
+
+    try {
+      const swap = await selfUpdateStandaloneBinary({
+        binaryPath,
+        tag: latestTag,
+        platform: opts.platform,
+        ...(updater.arch !== undefined ? { arch: updater.arch } : {}),
+        ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
+        nowMs,
+        ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
+        ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
+        ...(updater.downloadBaseUrl ? { downloadBaseUrl: updater.downloadBaseUrl } : {}),
+        ...(updater.downloadTimeoutMs !== undefined
+          ? { timeoutMs: updater.downloadTimeoutMs }
+          : {}),
+      })
+
+      if (swap.status === 'updated') {
+        try {
+          saveUpdateState(
+            {
+              last_checked_at: new Date(nowMs).toISOString(),
+              latest_version: latestVersion,
+              staged_version: latestVersion,
+              channel: 'standalone',
+            },
+            opts.configDir,
+            updater.pid,
+          )
+        } catch {
+          // Best-effort cache write
+        }
+
+        if (jsonOutput) {
+          return formatUpdateJsonResult(
+            {
+              current_version: currentVersion,
+              latest_version: latestVersion,
+              update_available: true,
+              channel: 'standalone',
+              package_manager: null,
+              action: 'updated',
+              updated: true,
+              installed_plugins: installedPlugins,
+              ...(pluginReminder ? { hint: pluginReminder } : {}),
+            },
+            0,
+          )
+        }
+
+        const lines = [
+          `Updated supersonic: v${currentVersion} → v${latestVersion} (${swap.binaryPath})`,
+        ]
+        if (pluginReminder) {
+          lines.push(pluginReminder)
+        }
+        return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+      }
+
+      // Unwritable or unsupported_platform
+      if (jsonOutput) {
+        return formatUpdateJsonResult(
+          {
+            current_version: currentVersion,
+            latest_version: latestVersion,
+            update_available: true,
+            channel: 'standalone',
+            package_manager: null,
+            action: 'manual_required',
+            updated: false,
+            installed_plugins: installedPlugins,
+            hint: swap.hint,
+          },
+          1,
+        )
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `${swap.hint}\n`,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (jsonOutput) {
+        return formatUpdateJsonResult(
+          {
+            current_version: currentVersion,
+            latest_version: latestVersion,
+            update_available: true,
+            channel: 'standalone',
+            package_manager: null,
+            action: 'failed',
+            updated: false,
+            installed_plugins: installedPlugins,
+            error: msg,
+          },
+          1,
+        )
+      }
+      return { exitCode: 1, stdout: '', stderr: `Update failed: ${msg}\n` }
+    } finally {
+      lock.release()
+    }
+  }
+
+  // Package manager install (npm / bun / pnpm)
+  const pm = channelInfo.packageManager ?? 'npm'
+  const upgradeResult = await upgradeViaPackageManager(pm, updater.runPackageManagerCommand)
+
+  if (upgradeResult.ok) {
+    if (jsonOutput) {
+      return formatUpdateJsonResult(
+        {
+          current_version: currentVersion,
+          latest_version: latestVersion,
+          update_available: true,
+          channel: channelInfo.channel,
+          package_manager: pm,
+          action: 'updated',
+          updated: true,
+          installed_plugins: installedPlugins,
+          ...(pluginReminder ? { hint: pluginReminder } : {}),
+        },
+        0,
+      )
+    }
+
+    const lines = [`Updated supersonic via ${pm}: v${currentVersion} → v${latestVersion}`]
+    if (pluginReminder) {
+      lines.push(pluginReminder)
+    }
+    return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
+  const manualHint = `Run manually: ${upgradeResult.spec.displayCommand}`
+  if (jsonOutput) {
+    return formatUpdateJsonResult(
+      {
+        current_version: currentVersion,
+        latest_version: latestVersion,
+        update_available: true,
+        channel: channelInfo.channel,
+        package_manager: pm,
+        action: 'manual_required',
+        updated: false,
+        installed_plugins: installedPlugins,
+        hint: manualHint,
+        ...(upgradeResult.stderr.trim() ? { error: upgradeResult.stderr.trim() } : {}),
+      },
+      1,
+    )
+  }
+
+  const errLines = [
+    `Automatic ${pm} upgrade failed (exit ${String(upgradeResult.exitCode)}).`,
+    ...(upgradeResult.stderr.trim() ? [upgradeResult.stderr.trim()] : []),
+    manualHint,
+  ]
+  return { exitCode: 1, stdout: '', stderr: `${errLines.join('\n')}\n` }
 }
