@@ -1562,6 +1562,16 @@ describe('runCli', () => {
     const res1 = await p1
     const rendered1 = s1.chunks.join('')
 
+    const waitForTtyReady = async (tty: ReturnType<typeof makeMockTty>): Promise<void> => {
+      const deadline = Date.now() + 2_000
+      while (
+        Date.now() < deadline &&
+        (!tty.rawCalls.includes(true) || tty.ttyIn.listenerCount('error') === 0)
+      ) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    }
+
     // Bare `supersonic` in an interactive TTY launches the unified TUI directly
     const sBare = makeMockTty(90, 28)
     const pBare = runCli([], {
@@ -1571,7 +1581,7 @@ describe('runCli', () => {
       stdin: sBare.ttyIn,
       stdout: sBare.ttyOut,
     })
-    await new Promise((r) => setTimeout(r, 25))
+    await waitForTtyReady(sBare)
     sBare.ttyIn.write('q')
     const resBare = await pBare
     expect(resBare.exitCode).toBe(0)
@@ -1595,7 +1605,7 @@ describe('runCli', () => {
       stdin: s2.ttyIn,
       stdout: s2.ttyOut,
     })
-    await new Promise((r) => setTimeout(r, 25))
+    await waitForTtyReady(s2)
     s2.ttyIn.write('\u0003')
     const res2 = await p2
     expect(res2.exitCode).toBe(0)
@@ -1612,7 +1622,7 @@ describe('runCli', () => {
       stdin: s3.ttyIn,
       stdout: s3.ttyOut,
     })
-    await new Promise((r) => setTimeout(r, 25))
+    await waitForTtyReady(s3)
     s3.ttyIn.emit('error', new Error('tty disconnect'))
     const res3 = await p3
     expect(res3.exitCode).toBe(1)
