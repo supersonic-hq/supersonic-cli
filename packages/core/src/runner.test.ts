@@ -891,4 +891,376 @@ describe('AutonomousQueueRunner', () => {
     expect(result.exitCode).toBe(2)
     expect(extractLastStderrLine(result.stderr)).toBe('fatal boom')
   })
+
+  it('drains handoff target role on slot exit when task.claimable arrived while previous role was still exiting', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launched: Array<{ role: string; key: string }> = []
+    let nowMs = 1_000
+    let taskStatus = 'In progress'
+    let taskRole = 'developer'
+    let resolveDevExit: (() => void) | undefined
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'read_task') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: 't-228',
+                      key: 'ENG-228',
+                      title: 'Cross-role handoff task',
+                      status: taskStatus,
+                      role: taskRole,
+                      leased: false,
+                      lease_run: null,
+                    },
+                  }),
+                },
+              ],
+            }
+          }
+          if (name === 'list_tasks') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer', 'reviewer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-228',
+                  key: 'ENG-228',
+                  title: 'Cross-role handoff task',
+                  status: taskStatus,
+                  role: taskRole,
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                },
+              ],
+              next: null,
+              total: 1,
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      worktreeProvider: wt,
+      now: () => nowMs,
+      spawner: (spec) => {
+        const role = /^- role: (.+)$/m.exec(spec.prompt)?.[1] ?? ''
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        launched.push({ role, key })
+        if (role === 'developer') {
+          return {
+            waitForExit: () =>
+              new Promise((resolve) => {
+                resolveDevExit = () => resolve({ exitCode: 0 })
+              }),
+          }
+        }
+        return {
+          waitForExit: async () => {
+            taskStatus = 'Done'
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    // 1. Developer starts working on ENG-228
+    expect(await runner.handleClaimableEvent(claimableEvent('t-228', 'developer', 'ENG-228'))).toBe(
+      true,
+    )
+    expect(launched).toEqual([{ role: 'developer', key: 'ENG-228' }])
+
+    // 2. Developer calls handoff() to reviewer while its process is still shutting down;
+    //    SSE task.claimable for reviewer arrives immediately and is dropped by activeSlots.has(taskId)
+    taskStatus = 'In review'
+    taskRole = 'reviewer'
+    expect(await runner.handleClaimableEvent(claimableEvent('t-228', 'reviewer', 'ENG-228'))).toBe(
+      false,
+    )
+
+    // 3. Developer exits cleanly after cooldown window — reviewer must be drained automatically
+    nowMs += 35_000
+    resolveDevExit?.()
+    await runner.waitForIdle()
+
+    expect(launched).toEqual([
+      { role: 'developer', key: 'ENG-228' },
+      { role: 'reviewer', key: 'ENG-228' },
+    ])
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+  })
+
+  it('scopes launch cooldown per task+role and clears target cooldown on clean cross-role handoff (< cooldownMs)', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launched: Array<{ role: string; key: string; at: number }> = []
+    let nowMs = 1_000
+    let taskStatus = 'In progress'
+    let taskRole = 'developer'
+    let turn = 0
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'read_task') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: 't-fast',
+                      key: 'ENG-237',
+                      title: 'Fast handoff task',
+                      status: taskStatus,
+                      role: taskRole,
+                      leased: false,
+                      lease_run: null,
+                    },
+                  }),
+                },
+              ],
+            }
+          }
+          if (name === 'list_tasks') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer', 'reviewer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-fast',
+                  key: 'ENG-237',
+                  title: 'Fast handoff task',
+                  status: taskStatus,
+                  role: taskRole,
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                },
+              ],
+              next: null,
+              total: 1,
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      worktreeProvider: wt,
+      now: () => nowMs,
+      spawner: (spec) => {
+        turn += 1
+        const currentTurn = turn
+        const role = /^- role: (.+)$/m.exec(spec.prompt)?.[1] ?? ''
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        launched.push({ role, key, at: nowMs })
+        return {
+          waitForExit: async () => {
+            if (currentTurn === 1) {
+              // Fast developer -> reviewer handoff in 5s (< 30s cooldown)
+              nowMs += 5_000
+              taskStatus = 'In review'
+              taskRole = 'reviewer'
+            } else if (currentTurn === 2) {
+              // Fast reviewer -> developer handoff in 5s (only 10s since developer's first launch)
+              nowMs += 5_000
+              taskStatus = 'Ready'
+              taskRole = 'developer'
+            } else {
+              nowMs += 5_000
+              taskStatus = 'Done'
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    expect(
+      await runner.handleClaimableEvent(claimableEvent('t-fast', 'developer', 'ENG-237')),
+    ).toBe(true)
+    await runner.waitForIdle()
+
+    expect(launched).toEqual([
+      { role: 'developer', key: 'ENG-237', at: 1_000 },
+      { role: 'reviewer', key: 'ENG-237', at: 6_000 },
+      { role: 'developer', key: 'ENG-237', at: 11_000 },
+    ])
+
+    // Duplicate event for the same role inside cooldown is still throttled
+    nowMs += 2_000
+    expect(
+      await runner.handleClaimableEvent(claimableEvent('t-fast', 'developer', 'ENG-237')),
+    ).toBe(false)
+    expect(launched).toHaveLength(3)
+  })
+
+  it('drains newly unblocked dependent task in another configured role on slot exit', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launched: Array<{ role: string; key: string }> = []
+    let prereqDone = false
+    let depDone = false
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'read_task') {
+            const rawArgs = body.params?.['arguments']
+            const taskId =
+              typeof rawArgs === 'object' &&
+              rawArgs !== null &&
+              'task_id' in rawArgs &&
+              typeof rawArgs.task_id === 'string'
+                ? rawArgs.task_id
+                : ''
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: taskId,
+                      key: taskId === 't-pre' ? 'ENG-300' : 'ENG-301',
+                      title: 'Task',
+                      status: 'Done',
+                      role: taskId === 't-pre' ? 'developer' : 'reviewer',
+                      leased: false,
+                      lease_run: null,
+                    },
+                  }),
+                },
+              ],
+            }
+          }
+          if (name === 'list_tasks') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer', 'reviewer'],
+                stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  'In review': { kind: 'claimable', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: prereqDone
+                ? [
+                    {
+                      id: 't-dep',
+                      key: 'ENG-301',
+                      title: 'Unblocked dependent',
+                      status: depDone ? 'Done' : 'In review',
+                      role: 'reviewer',
+                      assignee_kind: 'role',
+                      leased: false,
+                      lease_run: null,
+                    },
+                  ]
+                : [],
+              next: null,
+              total: prereqDone ? 1 : 0,
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const role = /^- role: (.+)$/m.exec(spec.prompt)?.[1] ?? ''
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        launched.push({ role, key })
+        return {
+          waitForExit: async () => {
+            if (key === 'ENG-300') {
+              prereqDone = true
+            } else {
+              depDone = true
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    expect(await runner.handleClaimableEvent(claimableEvent('t-pre', 'developer', 'ENG-300'))).toBe(
+      true,
+    )
+    await runner.waitForIdle()
+
+    expect(launched).toEqual([
+      { role: 'developer', key: 'ENG-300' },
+      { role: 'reviewer', key: 'ENG-301' },
+    ])
+  })
 })
