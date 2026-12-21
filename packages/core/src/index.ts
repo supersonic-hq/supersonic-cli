@@ -461,8 +461,6 @@ export {
 export {
   HERDR_MOD_PLACES,
   HerdrModJsonSchema,
-  HerdrTemplateFrontmatterSchema,
-  HerdrTemplateSchema,
   ORCA_CAPABILITY_KINDS,
   ORCA_EVENT_NAMES,
   ORCA_EXECUTION_PROFILES,
@@ -470,12 +468,9 @@ export {
   PINNED_ORCA_UPSTREAM_SHA,
   validateHerdrModDirectory,
   validateHerdrModJson,
-  validateHerdrTemplate,
   validateOrcaManifest,
   type HerdrModJson,
   type HerdrModValidationResult,
-  type HerdrTemplate,
-  type HerdrTemplateFrontmatter,
   type OrcaPluginManifestV2,
   type ValidateOrcaManifestOptions,
 } from './manifests'

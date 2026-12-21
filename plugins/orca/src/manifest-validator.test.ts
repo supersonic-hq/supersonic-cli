@@ -1,24 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { z } from 'zod'
 import { validateOrcaPluginManifest } from './manifest-validator'
-
-const RawSettingSchema = z.object({
-  key: z.string(),
-  type: z.string(),
-  enum: z.array(z.string()).optional(),
-  enumLabels: z.array(z.string()).optional(),
-  default: z.unknown().optional(),
-})
-
-const RawManifestSettingsSchema = z.object({
-  contributes: z
-    .object({
-      settings: z.array(RawSettingSchema).optional(),
-    })
-    .optional(),
-})
 
 describe('validateOrcaPluginManifest (against upstream orca-plugin.v2.schema.json)', () => {
   it('validates the bundled plugins/orca/orca-plugin.json and checks referenced entry files', () => {
@@ -31,33 +14,18 @@ describe('validateOrcaPluginManifest (against upstream orca-plugin.v2.schema.jso
     expect(manifest.pluginApi).toBe(1)
     expect(manifest.id).toBe('supersonic')
     expect(manifest.main).toBe('worker/main.mjs')
-    expect(manifest.contributes?.panels?.[0]?.entry).toBe('sidebar.html')
+    expect(manifest.contributes?.panels).toBeUndefined()
+    expect(manifest.contributes?.settings).toBeUndefined()
+    expect(manifest.contributes?.events).toBeUndefined()
     expect(manifest.contributes?.commands?.map((command) => command.id)).toEqual([
-      'supersonic.refreshBoard',
-      'supersonic.toggleRunner',
-      'supersonic.jumpBlocked',
-      'supersonic.openHumanGates',
+      'supersonic.openTui',
       'supersonic.openWeb',
-      'supersonic.openDocs',
-      'supersonic.openCalendar',
     ])
-    expect(manifest.contributes?.settings?.map((setting) => setting.key)).toEqual([
-      'serverUrl',
-      'projectId',
-      'boardId',
-      'defaultAgent',
-      'openWebIn',
+    expect(manifest.capabilities?.map((cap) => cap.kind)).toEqual([
+      'workspace:read',
+      'terminal:send',
+      'notifications:show',
     ])
-
-    const parsedRaw = RawManifestSettingsSchema.parse(JSON.parse(raw))
-    const openWebInSetting = parsedRaw.contributes?.settings?.find((s) => s.key === 'openWebIn')
-    expect(openWebInSetting).toMatchObject({
-      key: 'openWebIn',
-      type: 'string',
-      enum: ['embedded', 'external'],
-      enumLabels: ['Orca embedded browser', 'System browser'],
-      default: 'embedded',
-    })
   })
 
   it('rejects the old invented schemaVersion / permissions / sidebar / worker manifest format', () => {

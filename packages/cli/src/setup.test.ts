@@ -8,9 +8,9 @@ import {
   defaultHerdrToggleChord,
   defaultSetupCommandRunner,
   formatRexInitBlock,
-  HERDR_TOGGLE_ACTION,
-  HERDR_TOGGLE_CLI_FALLBACK,
-  HERDR_TOGGLE_PALETTE_TITLE,
+  HERDR_LEGACY_TOGGLE_ACTION,
+  HERDR_OPEN_TUI_ACTION,
+  HERDR_OPEN_TUI_PALETTE_TITLE,
   REX_INIT_END_MARKER,
   REX_INIT_START_MARKER,
   isSetupTarget,
@@ -24,6 +24,7 @@ const tempDirs: string[] = []
 const KeysJsonSchema = z.object({
   global: z.record(z.string(), z.unknown()).optional(),
   terminal: z.record(z.string(), z.unknown()).optional(),
+  'layout:main': z.record(z.string(), z.unknown()).optional(),
 })
 
 function readKeysJson(keysPath: string): z.infer<typeof KeysJsonSchema> {
@@ -44,11 +45,11 @@ function writeFixtureFile(root: string, relPath: string, content: string): void 
 
 function createFixtureAssets(): string {
   const assetsDir = makeTempDir('supersonic-assets-')
-  writeFixtureFile(assetsDir, 'herdr/mods/supersonic/main.js', 'export default function mod() {}\n')
-  writeFixtureFile(assetsDir, 'herdr/mods/supersonic/mod.json', '{"name":"supersonic"}\n')
-  writeFixtureFile(assetsDir, 'herdr/mods/supersonic/jsconfig.json', '{"compilerOptions":{}}\n')
-  writeFixtureFile(assetsDir, 'herdr/templates/supersonic-dev.md', '# dev template\n')
-  writeFixtureFile(assetsDir, 'herdr/templates/supersonic-reviewer.md', '# reviewer template\n')
+  writeFixtureFile(
+    assetsDir,
+    'herdr/mods/supersonic/mod.json',
+    '{"place":"none","title":"Supersonic","palette":[]}\n',
+  )
 
   writeFixtureFile(
     assetsDir,
@@ -65,12 +66,9 @@ function createFixtureAssets(): string {
     'orca/dist/worker.mjs',
     'export default async function activate() {}\n',
   )
-  writeFixtureFile(assetsDir, 'orca/dist/sidebar.js', 'console.log("sidebar")\n')
-  writeFixtureFile(assetsDir, 'orca/sidebar.html', '<!doctype html><html></html>\n')
-  writeFixtureFile(assetsDir, 'orca/sidebar.css', 'body { margin: 0; }\n')
+  writeFixtureFile(assetsDir, 'orca/README.md', '# Supersonic Orca Plugin\n')
 
   writeFixtureFile(assetsDir, 'rex/lua/supersonic.lua', 'return { setup = function() end }\n')
-  writeFixtureFile(assetsDir, 'rex/lua/supersonic/osc.lua', 'return {}\n')
   return assetsDir
 }
 
@@ -115,13 +113,13 @@ describe('supersonic setup', () => {
     expect(resolveAssetsDir()).toContain('assets')
   })
 
-  it('installs Herdr mod and hc templates and runs herdr-app check + hc templates', async () => {
+  it('installs Herdr pure mod.json launcher and runs herdr-app --version', async () => {
     const assetsDir = createFixtureAssets()
     const homeDir = makeTempDir('supersonic-home-')
     const calls: Array<{ bin: string; args: readonly string[] }> = []
     const runCommand: SetupCommandRunner = async (bin, args) => {
       calls.push({ bin, args })
-      return { ok: true, exitCode: 0, stdout: 'ok\n', stderr: '' }
+      return { ok: true, exitCode: 0, stdout: 'herdr-app 0.1.21\n', stderr: '' }
     }
 
     const res = await runSetup({
@@ -134,26 +132,20 @@ describe('supersonic setup', () => {
 
     expect(res.exitCode).toBe(0)
     expect(res.stderr).toBe('')
-    const modMain = join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic', 'main.js')
-    const devTpl = join(homeDir, '.config', 'herdr-core', 'templates', 'supersonic-dev.md')
-    expect(readFileSync(modMain, 'utf8')).toContain('export default function mod')
-    expect(readFileSync(devTpl, 'utf8')).toContain('# dev template')
-    expect(calls).toEqual([
-      {
-        bin: 'herdr-app',
-        args: ['check', join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic')],
-      },
-      { bin: 'hc', args: ['templates'] },
-    ])
-    expect(res.stdout).toContain('herdr-app check')
-    expect(res.stdout).toContain('hc templates: ok')
-    expect(res.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
-    expect(res.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    const modJson = join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic', 'mod.json')
+    expect(readFileSync(modJson, 'utf8')).toContain('"place":"none"')
+    expect(existsSync(join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic', 'main.js'))).toBe(
+      false,
+    )
+    expect(existsSync(join(homeDir, '.config', 'herdr-core', 'templates'))).toBe(false)
+    expect(calls).toEqual([{ bin: 'herdr-app', args: ['--version'] }])
+    expect(res.stdout).toContain('herdr-app --version: ok')
+    expect(res.stdout).toContain(HERDR_OPEN_TUI_PALETTE_TITLE)
     expect(existsSync(join(homeDir, '.config', 'herdr-app', 'keys.json'))).toBe(false)
     expect(res.stdout).toContain('launch Herdr once')
   })
 
-  it('merges the default Herdr toggle keybinding on macOS and Linux into existing keys.json', async () => {
+  it('merges the default Herdr Open TUI keybinding on macOS and Linux into existing keys.json', async () => {
     expect(defaultHerdrToggleChord('darwin')).toBe('cmd-shift-s')
     expect(defaultHerdrToggleChord('linux')).toBe('ctrl-shift-s')
 
@@ -185,12 +177,10 @@ describe('supersonic setup', () => {
     })
 
     expect(macRes.exitCode).toBe(0)
-    expect(macRes.stdout).toContain('bound global "cmd-shift-s" -> "mod.open:supersonic"')
-    expect(macRes.stdout).toContain('cmd-shift-s (mod.open:supersonic)')
-    expect(macRes.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
-    expect(macRes.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    expect(macRes.stdout).toContain('bound global "cmd-shift-s" -> terminal.open supersonic tui')
+    expect(macRes.stdout).toContain(HERDR_OPEN_TUI_PALETTE_TITLE)
     const macKeys = readKeysJson(macKeysPath)
-    expect(macKeys.global?.['cmd-shift-s']).toBe(HERDR_TOGGLE_ACTION)
+    expect(macKeys.global?.['cmd-shift-s']).toEqual(HERDR_OPEN_TUI_ACTION)
     expect(macKeys.global?.['cmd-p']).toBe('mod.open:picker')
     expect(macKeys.terminal?.['cmd-c']).toBe('terminal.copy')
 
@@ -213,26 +203,27 @@ describe('supersonic setup', () => {
     })
 
     expect(linuxRes.exitCode).toBe(0)
-    expect(linuxRes.stdout).toContain('bound global "ctrl-shift-s" -> "mod.open:supersonic"')
-    expect(linuxRes.stdout).toContain('ctrl-shift-s (mod.open:supersonic)')
+    expect(linuxRes.stdout).toContain('bound global "ctrl-shift-s" -> terminal.open supersonic tui')
     const linuxKeys = readKeysJson(linuxKeysPath)
-    expect(linuxKeys.global?.['ctrl-shift-s']).toBe(HERDR_TOGGLE_ACTION)
+    expect(linuxKeys.global?.['ctrl-shift-s']).toEqual(HERDR_OPEN_TUI_ACTION)
     expect(linuxKeys.global?.['ctrl-shift-p']).toBe('app.palette')
   })
 
-  it('leaves keys.json untouched when mod.open:supersonic is already bound (string or object form)', async () => {
+  it('migrates legacy mod.open:supersonic bindings (string or object) to terminal.open and is idempotent afterwards', async () => {
     const assetsDir = createFixtureAssets()
 
-    // String shorthand on a custom chord
-    const homeString = makeTempDir('supersonic-home-bound-str-')
+    // String shorthand on a custom chord -> migrated to HERDR_OPEN_TUI_ACTION
+    const homeString = makeTempDir('supersonic-home-migrate-str-')
     const strKeysPath = join(homeString, '.config', 'herdr-app', 'keys.json')
-    const strOriginal =
+    writeFixtureFile(
+      homeString,
+      '.config/herdr-app/keys.json',
       JSON.stringify(
-        { global: { 'cmd-alt-s': 'mod.open:supersonic', 'cmd-shift-p': 'app.palette' } },
+        { global: { 'cmd-alt-s': HERDR_LEGACY_TOGGLE_ACTION, 'cmd-shift-p': 'app.palette' } },
         null,
         2,
-      ) + '\n'
-    writeFixtureFile(homeString, '.config/herdr-app/keys.json', strOriginal)
+      ) + '\n',
+    )
 
     const strRes = await runSetup({
       target: 'herdr',
@@ -243,14 +234,29 @@ describe('supersonic setup', () => {
       runCommand: missingBinRunner,
     })
     expect(strRes.exitCode).toBe(0)
-    expect(strRes.stdout).toContain('already bound: global "cmd-alt-s"')
-    expect(strRes.stdout).toContain('cmd-alt-s (already bound in global)')
-    expect(readFileSync(strKeysPath, 'utf8')).toBe(strOriginal)
+    expect(strRes.stdout).toContain('migrated:')
+    expect(strRes.stdout).toContain(HERDR_LEGACY_TOGGLE_ACTION)
+    const migratedStrKeys = readKeysJson(strKeysPath)
+    expect(migratedStrKeys.global?.['cmd-alt-s']).toEqual(HERDR_OPEN_TUI_ACTION)
 
-    // Object command/args form in a layout section
-    const homeObj = makeTempDir('supersonic-home-bound-obj-')
+    // Re-running is idempotent (already bound)
+    const rerunRes = await runSetup({
+      target: 'herdr',
+      homeDir: homeString,
+      env: {},
+      platform: 'darwin',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(rerunRes.exitCode).toBe(0)
+    expect(rerunRes.stdout).toContain('already bound: global "cmd-alt-s"')
+
+    // Object command/args form in a layout section -> migrated in-place
+    const homeObj = makeTempDir('supersonic-home-migrate-obj-')
     const objKeysPath = join(homeObj, '.config', 'herdr-app', 'keys.json')
-    const objOriginal =
+    writeFixtureFile(
+      homeObj,
+      '.config/herdr-app/keys.json',
       JSON.stringify(
         {
           global: { 'ctrl-shift-p': 'app.palette' },
@@ -260,8 +266,8 @@ describe('supersonic setup', () => {
         },
         null,
         2,
-      ) + '\n'
-    writeFixtureFile(homeObj, '.config/herdr-app/keys.json', objOriginal)
+      ) + '\n',
+    )
 
     const objRes = await runSetup({
       target: 'herdr',
@@ -272,8 +278,9 @@ describe('supersonic setup', () => {
       runCommand: missingBinRunner,
     })
     expect(objRes.exitCode).toBe(0)
-    expect(objRes.stdout).toContain('already bound: layout:main "ctrl-alt-s"')
-    expect(readFileSync(objKeysPath, 'utf8')).toBe(objOriginal)
+    expect(objRes.stdout).toContain('migrated:')
+    const migratedObjKeys = readKeysJson(objKeysPath)
+    expect(migratedObjKeys['layout:main']?.['ctrl-alt-s']).toEqual(HERDR_OPEN_TUI_ACTION)
   })
 
   it('never overwrites a conflicting user shortcut in keys.json, even with --force', async () => {
@@ -301,8 +308,7 @@ describe('supersonic setup', () => {
     expect(res.exitCode).toBe(0)
     expect(res.stdout).toContain('"cmd-shift-s" is already bound to "layout.toggle:sidebar"')
     expect(res.stdout).toContain('not overwriting')
-    expect(res.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
-    expect(res.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    expect(res.stdout).toContain(HERDR_OPEN_TUI_PALETTE_TITLE)
     expect(readFileSync(keysPath, 'utf8')).toBe(original)
   })
 
@@ -326,7 +332,7 @@ describe('supersonic setup', () => {
 
     expect(dryRes.exitCode).toBe(0)
     expect(dryRes.stdout).toContain('[dry-run] update:')
-    expect(dryRes.stdout).toContain('would bind "mod.open:supersonic" in keys.json')
+    expect(dryRes.stdout).toContain('would bind terminal.open supersonic tui in keys.json')
     expect(readFileSync(keysPath, 'utf8')).toBe(original)
     expect(runCommand).not.toHaveBeenCalled()
 
@@ -370,9 +376,83 @@ describe('supersonic setup', () => {
     })
 
     expect(res.exitCode).toBe(0)
-    expect(existsSync(join(customHerdrHome, 'mods', 'supersonic', 'main.js'))).toBe(true)
+    expect(existsSync(join(customHerdrHome, 'mods', 'supersonic', 'mod.json'))).toBe(true)
     const updatedKeys = readKeysJson(customKeysPath)
-    expect(updatedKeys.global?.['cmd-shift-s']).toBe(HERDR_TOGGLE_ACTION)
+    expect(updatedKeys.global?.['cmd-shift-s']).toEqual(HERDR_OPEN_TUI_ACTION)
+  })
+
+  it('prunes legacy stale files on upgrade for Orca, Herdr, and Rex (and previews in --dry-run)', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-prune-')
+
+    // Seed legacy files across all three hosts
+    const orcaDest = join(homeDir, '.local', 'share', 'supersonic', 'plugins', 'orca')
+    writeFixtureFile(orcaDest, 'sidebar.html', '<html>legacy</html>')
+    writeFixtureFile(orcaDest, 'sidebar.css', 'body {}')
+    writeFixtureFile(orcaDest, 'dist/sidebar.js', 'console.log("old")')
+
+    const herdrDest = join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic')
+    writeFixtureFile(herdrDest, 'main.js', 'export default class Old {}')
+    writeFixtureFile(herdrDest, 'jsconfig.json', '{}')
+    writeFixtureFile(herdrDest, 'gpui-kit.d.ts', 'declare module "gpui-kit" {}')
+
+    const rexDest = join(homeDir, '.config', 'rex', 'plugins', 'supersonic', 'lua')
+    writeFixtureFile(rexDest, 'supersonic/osc.lua', 'return {}')
+
+    // Dry-run reports prunes without deleting files
+    const orcaDry = await runSetup({
+      target: 'orca',
+      dryRun: true,
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(orcaDry.exitCode).toBe(0)
+    expect(orcaDry.stdout).toContain('[dry-run] prune:')
+    expect(existsSync(join(orcaDest, 'sidebar.html'))).toBe(true)
+
+    // Real runs prune all legacy files
+    const orcaRes = await runSetup({
+      target: 'orca',
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(orcaRes.exitCode).toBe(0)
+    expect(orcaRes.stdout).toContain('pruned:')
+    expect(existsSync(join(orcaDest, 'sidebar.html'))).toBe(false)
+    expect(existsSync(join(orcaDest, 'sidebar.css'))).toBe(false)
+    expect(existsSync(join(orcaDest, 'dist', 'sidebar.js'))).toBe(false)
+    expect(existsSync(join(orcaDest, 'orca-plugin.json'))).toBe(true)
+
+    const herdrRes = await runSetup({
+      target: 'herdr',
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(herdrRes.exitCode).toBe(0)
+    expect(herdrRes.stdout).toContain('pruned:')
+    expect(existsSync(join(herdrDest, 'main.js'))).toBe(false)
+    expect(existsSync(join(herdrDest, 'jsconfig.json'))).toBe(false)
+    expect(existsSync(join(herdrDest, 'gpui-kit.d.ts'))).toBe(false)
+    expect(existsSync(join(herdrDest, 'mod.json'))).toBe(true)
+
+    const rexRes = await runSetup({
+      target: 'rex',
+      homeDir,
+      env: {},
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(rexRes.exitCode).toBe(0)
+    expect(rexRes.stdout).toContain('pruned:')
+    expect(existsSync(join(rexDest, 'supersonic', 'osc.lua'))).toBe(false)
+    expect(existsSync(join(rexDest, 'supersonic'))).toBe(false)
+    expect(existsSync(join(rexDest, 'supersonic.lua'))).toBe(true)
   })
 
   it('skips missing host binaries cleanly and fails when installed host check fails', async () => {
@@ -388,7 +468,6 @@ describe('supersonic setup', () => {
     })
     expect(okRes.exitCode).toBe(0)
     expect(okRes.stdout).toContain('skipped (herdr-app not found on PATH)')
-    expect(okRes.stdout).toContain('skipped (hc not found on PATH)')
 
     const failRes = await runSetup({
       target: 'herdr',
@@ -423,9 +502,7 @@ describe('supersonic setup', () => {
     expect(existsSync(join(orcaDest, 'orca-plugin.json'))).toBe(true)
     expect(existsSync(join(orcaDest, 'worker', 'main.mjs'))).toBe(true)
     expect(existsSync(join(orcaDest, 'dist', 'worker.mjs'))).toBe(true)
-    expect(existsSync(join(orcaDest, 'dist', 'sidebar.js'))).toBe(true)
-    expect(existsSync(join(orcaDest, 'sidebar.html'))).toBe(true)
-    expect(existsSync(join(orcaDest, 'sidebar.css'))).toBe(true)
+    expect(existsSync(join(orcaDest, 'sidebar.html'))).toBe(false)
     expect(calls).toEqual([
       { bin: 'orca', args: ['plugin', 'validate', orcaDest] },
       { bin: 'orca', args: ['plugin', 'check', orcaDest] },
@@ -433,8 +510,8 @@ describe('supersonic setup', () => {
     expect(res.stdout).toContain(`orca plugin dev load ${orcaDest}`)
     expect(res.stdout).toContain('supersonic setup orca --load')
     expect(res.stdout).toContain('Settings → Plugins → Development folders…')
-    expect(res.stdout).toContain('Project ID override')
-    expect(res.stdout).toContain('Board ID override')
+    expect(res.stdout).toContain('Supersonic: Open TUI')
+    expect(res.stdout).toContain('Supersonic: Open Web App')
     expect(res.stdout).toContain('supersonic login --device')
   })
 
@@ -612,19 +689,19 @@ describe('supersonic setup', () => {
     expect(res.exitCode).toBe(0)
     const luaDest = join(homeDir, '.config', 'rex', 'plugins', 'supersonic', 'lua')
     expect(existsSync(join(luaDest, 'supersonic.lua'))).toBe(true)
-    expect(existsSync(join(luaDest, 'supersonic', 'osc.lua'))).toBe(true)
+    expect(existsSync(join(luaDest, 'supersonic', 'osc.lua'))).toBe(false)
     expect(readFileSync(initLuaPath, 'utf8')).toBe('-- user custom init.lua\n')
     expect(res.stdout).toContain('package.path =')
     expect(res.stdout).toContain('require("supersonic")')
     expect(res.stdout).toContain(luaDest)
     expect(res.stdout).toContain('supersonic setup rex --write-init')
     expect(res.stdout).toContain('supersonic login --device')
-    expect(res.stdout).toContain('ctrl+alt+d')
-    expect(res.stdout).toContain('supersonic_docs')
-    expect(res.stdout).toContain('ctrl+alt+c')
-    expect(res.stdout).toContain('supersonic_calendar')
-    expect(res.stdout).toContain('ctrl+alt+i')
-    expect(res.stdout).toContain('supersonic_status')
+    expect(res.stdout).toContain('ctrl+alt+s')
+    expect(res.stdout).toContain('supersonic_tui')
+    expect(res.stdout).toContain('ctrl+alt+o')
+    expect(res.stdout).toContain('supersonic_tui_layer')
+    expect(res.stdout).toContain('ctrl+alt+w')
+    expect(res.stdout).toContain('supersonic_open_web')
     expect(res.stdout).toContain('npx skills add supersonic-hq/supersonic-agent-skills')
     expect(res.stdout).toContain('skipped (rex not found on PATH)')
     expect(res.stdout).toContain('skipped (lua5.4/lua/luajit not found on PATH)')
@@ -751,7 +828,7 @@ describe('supersonic setup', () => {
 
     // 4. Modified marker block conflicts without --force, updates only marker block with --force
     const modifiedContent =
-      afterAppend.replace('cockpit_placement = "split"', 'cockpit_placement = "layer"') +
+      afterAppend.replace('supersonic_bin = "supersonic"', 'supersonic_bin = "/opt/supersonic"') +
       '\n-- trailing user config\n'
     writeFileSync(initLuaPath, modifiedContent, 'utf8')
 
@@ -781,7 +858,7 @@ describe('supersonic setup', () => {
     expect(forcedRes.stdout).toContain('updated marker-delimited Supersonic plugin block')
     const afterForce = readFileSync(initLuaPath, 'utf8')
     expect(afterForce).toContain('-- my custom Rex bindings')
-    expect(afterForce).toContain('cockpit_placement = "split"')
+    expect(afterForce).toContain('supersonic_bin = "supersonic"')
     expect(afterForce).toContain('-- trailing user config')
 
     // 5. Already-configured init.lua (without markers) is never duplicated or clobbered
@@ -873,11 +950,9 @@ describe('supersonic setup', () => {
     expect(second.exitCode).toBe(0)
     expect(second.stdout).toContain('unchanged:')
 
-    // Modify one file and remove another to verify atomic conflict check writes nothing
+    // Modify supersonic.lua to verify conflict check refuses overwrite without --force
     const mainLua = join(rexLuaDir, 'supersonic.lua')
-    const oscLua = join(rexLuaDir, 'supersonic', 'osc.lua')
     writeFileSync(mainLua, '-- user local edits\n', 'utf8')
-    rmSync(oscLua)
 
     const conflictRes = await runSetup({ target: 'rex', homeDir, env: {}, assetsDir })
     expect(conflictRes.exitCode).toBe(1)
@@ -885,14 +960,12 @@ describe('supersonic setup', () => {
     expect(conflictRes.stderr).toContain(mainLua)
     expect(conflictRes.stderr).toContain('--force')
     expect(readFileSync(mainLua, 'utf8')).toBe('-- user local edits\n')
-    expect(existsSync(oscLua)).toBe(false)
 
-    // With --force, overwrites modified file and installs missing file
+    // With --force, overwrites modified file
     const forcedRes = await runSetup({ target: 'rex', force: true, homeDir, env: {}, assetsDir })
     expect(forcedRes.exitCode).toBe(0)
     expect(forcedRes.stdout).toContain('overwritten:')
     expect(readFileSync(mainLua, 'utf8')).toBe('return { setup = function() end }\n')
-    expect(existsSync(oscLua)).toBe(true)
   })
 
   it('respects XDG_CONFIG_HOME and XDG_DATA_HOME overrides', async () => {

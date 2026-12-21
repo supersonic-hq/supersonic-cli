@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
@@ -9,7 +9,6 @@ import {
   ORCA_EXECUTION_PROFILES,
   validateHerdrModDirectory,
   validateHerdrModJson,
-  validateHerdrTemplate,
   validateOrcaManifest,
 } from './manifests'
 
@@ -195,33 +194,18 @@ describe('Herdr mod contract validator', () => {
     expect(() => validateHerdrModJson(JSON.stringify({ place: 'right', panes: [] }))).toThrow()
   })
 
-  it('validates the bundled plugins/herdr/mods/supersonic directory and hc templates', () => {
+  it('validates the bundled pure mod.json plugins/herdr/mods/supersonic directory', () => {
     const modDir = resolve(import.meta.dirname, '../../../plugins/herdr/mods/supersonic')
     const modResult = validateHerdrModDirectory(modDir)
-    expect(modResult.hasMainJs).toBe(true)
-    expect(modResult.modJson?.place).toBe('right')
+    expect(modResult.hasMainJs).toBe(false)
+    expect(modResult.hasLinkJs).toBe(false)
+    expect(modResult.modJson?.place).toBe('none')
     expect(modResult.modJson?.title).toBe('Supersonic')
-
-    const templatesDir = resolve(import.meta.dirname, '../../../plugins/herdr/templates')
-    const files = readdirSync(templatesDir).filter((file) => file.endsWith('.md'))
-    expect(files.length).toBeGreaterThanOrEqual(2)
-    for (const file of files) {
-      const parsed = validateHerdrTemplate(readFileSync(join(templatesDir, file), 'utf8'))
-      expect(parsed.name).toBe(basename(file, '.md'))
-      expect(parsed.command.length).toBeGreaterThan(0)
-      expect(parsed.body.length).toBeGreaterThan(0)
-    }
+    expect(modResult.modJson?.palette).toHaveLength(3)
   })
 
-  it('rejects malformed herdr-core templates', () => {
-    expect(() => validateHerdrTemplate('missing frontmatter')).toThrow()
-    expect(() =>
-      validateHerdrTemplate(`---
-name: Invalid Name!
-description: Bad
-command: claude
----
-body`),
-    ).toThrow()
+  it('rejects an empty Herdr mod directory without main.js, link.js, or palette mod.json', () => {
+    const emptyDir = makeTempDir('herdr-mod-empty-')
+    expect(() => validateHerdrModDirectory(emptyDir)).toThrow(/expected main\.js, link\.js/)
   })
 })

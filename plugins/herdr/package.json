@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@supersonic/core": "workspace:*",
-    "zod": "^4.6.7"
+    "@supersonic/core": "workspace:*"
   }
 }
