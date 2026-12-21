@@ -244,17 +244,17 @@ export class OrcaSupersonicWorker {
       await this.syncOrcaWorkspaces()
       await this.restorePersistedRunnerPreference()
       await this.resolveRuntimeConfig()
-      await this.refreshBoard()
+      const board = await this.refreshBoard()
+      if (board && !this.eventLoopPromise) {
+        this.startEventStream()
+      }
     } catch (err) {
       this.loading = false
       this.connectionMode = 'error'
       this.errorMessage = formatConnectionError(err, Boolean(this.token))
       this.orca.log(`Supersonic startup failed: ${this.errorMessage}`)
       this.postState()
-      return
     }
-
-    this.startEventStream()
   }
 
   async stop(): Promise<void> {
@@ -278,10 +278,33 @@ export class OrcaSupersonicWorker {
   }
 
   async refreshBoard(): Promise<BoardSnapshot | null> {
-    if (!this.client || !this.projectId || !this.boardId || !this.token) {
+    const prevEndpoint = this.endpoint
+    const prevProjectId = this.projectId
+    const prevBoardId = this.boardId
+    const prevToken = this.token
+    const wasErrorOrRevoked = this.connectionMode === 'error' || this.connectionMode === 'revoked'
+    const needsConfigReload =
+      !this.client || !this.projectId || !this.boardId || !this.token || wasErrorOrRevoked
+
+    let targetChanged = false
+    if (needsConfigReload) {
       try {
         await this.syncOrcaWorkspaces()
         await this.resolveRuntimeConfig()
+        targetChanged =
+          prevEndpoint !== this.endpoint ||
+          prevProjectId !== this.projectId ||
+          prevBoardId !== this.boardId ||
+          prevToken !== this.token
+        if (targetChanged) {
+          this.runner = null
+          if (this.runnerEnabled) {
+            this.ensureRunnerInitialized()
+          }
+        }
+        if (targetChanged || wasErrorOrRevoked) {
+          await this.stopEventStream()
+        }
       } catch (err) {
         this.loading = false
         this.connectionMode = 'error'
@@ -300,6 +323,9 @@ export class OrcaSupersonicWorker {
       this.errorMessage = null
       this.lastUpdatedAt = this.now().toISOString()
       this.reconcileBindingsWithSnapshot(next)
+      if (this.connectionMode === 'error' || this.connectionMode === 'revoked' || targetChanged) {
+        this.connectionMode = 'connecting'
+      }
       if (!this.eventLoopPromise) {
         this.startEventStream()
       }
@@ -414,21 +440,23 @@ export class OrcaSupersonicWorker {
         prevBoardId !== this.boardId ||
         prevToken !== this.token
 
-      if (targetChanged) {
-        this.runner = null
-        if (this.runnerEnabled) {
-          this.ensureRunnerInitialized()
+      if (targetChanged || this.connectionMode === 'revoked') {
+        if (targetChanged) {
+          this.runner = null
+          if (this.runnerEnabled) {
+            this.ensureRunnerInitialized()
+          }
         }
         await this.stopEventStream()
       }
 
-      if (this.connectionMode === 'error' || targetChanged) {
+      if (this.connectionMode === 'error' || this.connectionMode === 'revoked' || targetChanged) {
         this.connectionMode = 'connecting'
       }
 
-      await this.refreshBoard()
+      const board = await this.refreshBoard()
 
-      if (!this.eventLoopPromise) {
+      if (board && !this.eventLoopPromise) {
         this.startEventStream()
       }
     } catch (err) {

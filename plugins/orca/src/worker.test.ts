@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { BoardSnapshot } from '@supersonic/core'
+import { DEFAULT_SERVER_URL, saveCredential, type BoardSnapshot } from '@supersonic/core'
 import {
   DEFAULT_MCP_ENDPOINT,
   McpJsonRpcBodySchema,
@@ -1065,5 +1065,153 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     expect(worker.getState().errorMessage).toBeNull()
 
     await worker.stop()
+  })
+
+  it('reloads updated credentials from disk and restarts SEP-3415 stream on refreshBoard after 401 and revocation', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'orca-supersonic-cred-'))
+    const observedBoardTokens: Array<string | null> = []
+    const observedStreamTokens: Array<string | null> = []
+
+    const writeStoredToken = (token: string) => {
+      saveCredential(
+        {
+          kind: 'oauth',
+          server_url: DEFAULT_SERVER_URL,
+          mcp_endpoint: DEFAULT_MCP_ENDPOINT,
+          access_token: token,
+          token_type: 'Bearer',
+          created_at: '2026-12-21T06:00:00.000Z',
+        },
+        configDir,
+      )
+    }
+
+    try {
+      writeStoredToken('tok-expired')
+
+      server.use(
+        http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+          const authHeader = request.headers.get('authorization')
+          const body = McpJsonRpcBodySchema.parse(await request.json())
+
+          if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+            observedBoardTokens.push(authHeader)
+            if (authHeader === 'Bearer tok-expired') {
+              return HttpResponse.json({ error: 'token_expired' }, { status: 401 })
+            }
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                board: baseSnapshot.board,
+                project: { id: PROJECT_ID, name: 'Supersonic' },
+                items: baseSnapshot.tasks,
+                next: null,
+                total: baseSnapshot.tasks.length,
+              },
+            })
+          }
+
+          if (body.method === 'events/stream') {
+            observedStreamTokens.push(authHeader)
+            if (authHeader === 'Bearer tok-revoked-later') {
+              const revokedSse = [
+                'event: open',
+                'data: {"cursor":"cur-rev-1"}',
+                '',
+                'event: close',
+                'data: {"reason":"access_revoked"}',
+                '',
+                '',
+              ].join('\n')
+              return new HttpResponse(revokedSse, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              })
+            }
+
+            if (authHeader === 'Bearer tok-fresh') {
+              const stream = new ReadableStream({
+                start(controller) {
+                  const encoder = new TextEncoder()
+                  controller.enqueue(
+                    encoder.encode('event: open\ndata: {"cursor":"cur-fresh-1"}\n\n'),
+                  )
+                  request.signal.addEventListener(
+                    'abort',
+                    () => {
+                      controller.close()
+                    },
+                    { once: true },
+                  )
+                },
+              })
+              return new HttpResponse(stream, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              })
+            }
+
+            return HttpResponse.json({ error: 'unauthorized' }, { status: 401 })
+          }
+
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+        }),
+      )
+
+      const harness = createFakeOrcaWorker({
+        initialSettings: {
+          projectId: PROJECT_ID,
+          boardId: BOARD_ID,
+        },
+      })
+
+      const worker = new OrcaSupersonicWorker(harness.orca, {
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        configDir,
+        startEventLoop: true,
+      })
+
+      // 1. Starts with stored expired token -> hits 401 and enters error state
+      await worker.start()
+      expect(observedBoardTokens).toEqual(['Bearer tok-expired'])
+      expect(worker.getState().connectionMode).toBe('error')
+      expect(worker.getState().errorMessage).toContain('supersonic login')
+
+      // 2. Overwrite stored credential on disk -> refreshBoard reloads token, recovers board, starts stream,
+      //    and then the stream delivers access_revoked so eventLoopPromise resolves in revoked state
+      writeStoredToken('tok-revoked-later')
+      const midBoard = await worker.refreshBoard()
+      expect(midBoard?.board.key).toBe('ENG')
+      expect(observedBoardTokens).toEqual(['Bearer tok-expired', 'Bearer tok-revoked-later'])
+
+      await vi.waitFor(() => {
+        expect(worker.getState().connectionMode).toBe('revoked')
+        expect(worker.getState().errorMessage).toContain('Access revoked')
+      })
+      expect(observedStreamTokens).toEqual(['Bearer tok-revoked-later'])
+
+      // 3. Overwrite stored credential again with a fresh token -> refreshBoard reloads from disk,
+      //    clears errorMessage, resets connectionMode, and restarts SEP-3415 stream with the fresh token
+      writeStoredToken('tok-fresh')
+      const recovered = await worker.refreshBoard()
+      expect(recovered?.board.key).toBe('ENG')
+      expect(observedBoardTokens).toEqual([
+        'Bearer tok-expired',
+        'Bearer tok-revoked-later',
+        'Bearer tok-fresh',
+      ])
+
+      await vi.waitFor(() => {
+        const state = worker.getState()
+        expect(state.connectionMode).toBe('stream')
+        expect(state.errorMessage).toBeNull()
+      })
+      expect(observedStreamTokens).toEqual(['Bearer tok-revoked-later', 'Bearer tok-fresh'])
+
+      await worker.stop()
+    } finally {
+      rmSync(configDir, { recursive: true, force: true })
+    }
   })
 })
