@@ -8,6 +8,7 @@ import {
   detectMcpClientConfig,
   OFFICIAL_MCP_CLIENTS,
   stripJsoncComments,
+  toHeadlessLaunchSpec,
 } from './agent-clients'
 
 const tempDirs: string[] = []
@@ -399,5 +400,32 @@ describe('buildAgentLaunchSpec', () => {
     expect(() =>
       buildAgentLaunchSpec({ agent: 'missing-bot', task: sampleTask, workspaceDir }),
     ).toThrow(/Unknown agent preset/)
+  })
+
+  it('converts interactive launch specs to exact headless one-shot specs for all 5 official clients', () => {
+    const homeDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+
+    for (const client of OFFICIAL_MCP_CLIENTS) {
+      for (const permissions of ['auto', 'prompt'] as const) {
+        const interactiveSpec = buildAgentLaunchSpec({
+          agent: client,
+          mode: 'interactive',
+          permissions,
+          task: sampleTask,
+          homeDir,
+          workspaceDir,
+        })
+        const expectedHeadless = buildAgentLaunchSpec({
+          agent: client,
+          mode: 'headless',
+          permissions,
+          task: sampleTask,
+          homeDir,
+          workspaceDir,
+        })
+        expect(toHeadlessLaunchSpec(interactiveSpec)).toEqual(expectedHeadless)
+      }
+    }
   })
 })

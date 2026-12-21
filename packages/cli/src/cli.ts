@@ -1522,6 +1522,7 @@ async function runTuiCommand(
       roles: userConfig.runner.roles,
       cooldownMs: userConfig.runner.cooldown_ms,
       permissions: userConfig.runner.permissions,
+      headless: true,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: userConfig.custom_templates,
       ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),

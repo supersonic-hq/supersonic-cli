@@ -31,6 +31,7 @@ import {
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
+  type AgentLaunchMode,
   type AgentLaunchSpec,
   type AgentSpawner,
   type CockpitAction,
@@ -275,6 +276,11 @@ export async function runInteractiveTuiSession(
   const effectiveSpawner: AgentSpawner =
     spawner ??
     (options.spawnProcess ? createTuiBackgroundSpawner(options.spawnProcess) : ptySpawner!.spawn)
+  const effectiveLaunchMode: AgentLaunchMode = ptySpawner
+    ? ptySpawner.resolveLaunchMode()
+    : useAltScreen
+      ? 'interactive'
+      : 'headless'
 
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
   const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
@@ -896,7 +902,8 @@ export async function runInteractiveTuiSession(
       roles: latestConfig.runner.roles,
       cooldownMs: latestConfig.runner.cooldown_ms,
       permissions: latestConfig.runner.permissions,
-      headless: !useAltScreen,
+      headless: effectiveLaunchMode === 'headless',
+      launchMode: effectiveLaunchMode,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
@@ -1329,16 +1336,20 @@ export async function runInteractiveTuiSession(
         })
       }
       const latestConfig = loadUserConfig(configDir)
-      const roleAgent = taskToLaunch.role
-        ? latestConfig.runner.roles[taskToLaunch.role]?.agent
+      const roleConfig = taskToLaunch.role
+        ? latestConfig.runner.roles[taskToLaunch.role]
         : undefined
+      const roleAgent = roleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
+      const resolvedPermissions = roleConfig?.permissions ?? latestConfig.runner.permissions
       void launchTaskFromCockpit({
         client,
         projectId,
         boardId,
         task: taskToLaunch,
         agent: resolvedAgent,
+        mode: effectiveLaunchMode,
+        ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
         repoRoot: cwd,
         ...(homeDir ? { homeDir } : {}),
         ...(worktreeBootstrap ? { worktreeBootstrap } : {}),

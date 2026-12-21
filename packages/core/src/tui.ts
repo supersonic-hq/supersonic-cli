@@ -8,8 +8,13 @@ import {
   wrapTextWithAnsi,
   type TuiMouseEvent,
 } from '@earendil-works/pi-tui'
-import { buildAgentLaunchSpec } from './agent-clients'
-import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
+import { buildAgentLaunchSpec, type AgentLaunchMode } from './agent-clients'
+import {
+  DEFAULT_SERVER_URL,
+  normalizeServerUrl,
+  type AgentPermissionMode,
+  type CustomAgentTemplate,
+} from './config'
 import {
   calendarEventWebUrl,
   calendarWebUrl,
@@ -5286,6 +5291,8 @@ export interface LaunchTaskFromCockpitOptions {
   boardId: string
   task: BoardTaskSummary
   agent: string
+  mode?: AgentLaunchMode
+  permissions?: AgentPermissionMode
   repoRoot: string
   homeDir?: string
   inPlace?: boolean
@@ -5315,6 +5322,8 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
 
   const spec = buildAgentLaunchSpec({
     agent: options.agent,
+    ...(options.mode ? { mode: options.mode } : {}),
+    ...(options.permissions ? { permissions: options.permissions } : {}),
     task: {
       projectId: options.projectId,
       boardId: options.boardId,

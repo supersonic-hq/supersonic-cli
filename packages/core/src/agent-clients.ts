@@ -499,3 +499,97 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     autoWiredBridge: true,
   }
 }
+
+function insertBeforePrompt(
+  args: readonly string[],
+  prompt: string,
+  flag: string,
+  anchor?: string,
+): string[] {
+  const next = [...args]
+  if (anchor !== undefined) {
+    const anchorIdx = next.lastIndexOf(anchor)
+    if (anchorIdx !== -1) {
+      next.splice(anchorIdx, 0, flag)
+      return next
+    }
+  }
+  const promptIdx = next.lastIndexOf(prompt)
+  if (promptIdx !== -1) {
+    next.splice(promptIdx, 0, flag)
+    return next
+  }
+  next.push(flag)
+  return next
+}
+
+export function toHeadlessLaunchSpec(spec: AgentLaunchSpec): AgentLaunchSpec {
+  if (spec.mode === 'headless') {
+    return spec
+  }
+
+  if (!isOfficialClient(spec.agent)) {
+    return { ...spec, mode: 'headless' }
+  }
+
+  const officialSpec = OFFICIAL_MCP_CLIENT_SPECS.find((entry) => entry.id === spec.agent)
+  if (!officialSpec || spec.command !== officialSpec.binary) {
+    return { ...spec, mode: 'headless' }
+  }
+
+  let nextArgs: string[]
+  switch (spec.agent) {
+    case 'claude-code':
+      nextArgs = spec.args.includes('--print')
+        ? [...spec.args]
+        : insertBeforePrompt(spec.args, spec.prompt, '--print')
+      break
+    case 'codex': {
+      const filtered: string[] = []
+      for (let i = 0; i < spec.args.length; i += 1) {
+        if (spec.args[i] === '--ask-for-approval') {
+          i += 1
+          continue
+        }
+        filtered.push(spec.args[i]!)
+      }
+      nextArgs = filtered[0] === 'exec' ? filtered : ['exec', ...filtered]
+      break
+    }
+    case 'antigravity': {
+      const idx = spec.args.indexOf('--prompt-interactive')
+      if (idx !== -1) {
+        nextArgs = [...spec.args]
+        nextArgs[idx] = '--print'
+      } else if (spec.args.includes('--print')) {
+        nextArgs = [...spec.args]
+      } else {
+        nextArgs = insertBeforePrompt(spec.args, spec.prompt, '--print')
+      }
+      break
+    }
+    case 'pi':
+      nextArgs = spec.args.includes('-p')
+        ? [...spec.args]
+        : insertBeforePrompt(spec.args, spec.prompt, '-p', '--')
+      break
+    case 'opencode': {
+      const idx = spec.args.indexOf('--prompt')
+      if (idx !== -1) {
+        nextArgs = [...spec.args]
+        nextArgs[idx] = 'run'
+      } else if (spec.args[0] === 'run') {
+        nextArgs = [...spec.args]
+      } else {
+        nextArgs = ['run', ...spec.args]
+      }
+      break
+    }
+  }
+
+  return {
+    ...spec,
+    mode: 'headless',
+    args: nextArgs,
+  }
+}

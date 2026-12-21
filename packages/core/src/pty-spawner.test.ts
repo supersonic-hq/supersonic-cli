@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { AgentLaunchSpec } from './agent-clients'
+import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import {
   PtyOutputRingBuffer,
   buildEnvWrappedArgv,
@@ -12,6 +12,7 @@ import {
   isPosixPtyHelperAvailable,
   readWorkerLogTail,
   readWorkerOutput,
+  resolveEffectiveLaunchMode,
   resolvePtyBackend,
   stopWorkerTarget,
   type BunRuntimePtyApi,
@@ -303,6 +304,120 @@ describe('createUniversalPtySpawner', () => {
     mockChild.emit('exit', 0, null)
     const exit = await handle.waitForExit()
     expect(exit.exitCode).toBe(0)
+  })
+
+  it('converts interactive specs to verified headless one-shot flags on automatic CI/non-TTY and PTY-error fallback', async () => {
+    const repoRoot = makeTempDir()
+    const spawnCalls: Array<{ cmd: string; args: readonly string[] }> = []
+    const onSpawnedSpecs: AgentLaunchSpec[] = []
+
+    const children: Array<EventEmitter & HeadlessChildProcess> = []
+    const spawnHeadless: HeadlessSpawnFn = (cmd, args) => {
+      spawnCalls.push({ cmd, args })
+      const child = new EventEmitter() as EventEmitter & HeadlessChildProcess
+      Object.defineProperty(child, 'pid', { value: 9100 + spawnCalls.length })
+      child.unref = () => undefined
+      children.push(child)
+      return child
+    }
+
+    // 1. Automatic fallback due to CI=true
+    const ciSpawner = createUniversalPtySpawner({
+      repoRoot,
+      isTty: true,
+      platform: 'linux',
+      env: { CI: 'true' },
+      bunPtyApi: null,
+      hasPosixHelper: true,
+      spawnHeadless,
+      onSpawned: ({ spec }) => onSpawnedSpecs.push(spec),
+    })
+
+    expect(ciSpawner.resolveLaunchMode()).toBe('headless')
+    expect(
+      resolveEffectiveLaunchMode({ isTty: true, env: { CI: 'true' }, hasBunTerminal: true }),
+    ).toBe('headless')
+
+    const agyInteractiveSpec = buildAgentLaunchSpec({
+      agent: 'antigravity',
+      mode: 'interactive',
+      permissions: 'auto',
+      task: {
+        projectId: 'p-1',
+        boardId: 'b-1',
+        taskId: 't-1',
+        taskKey: 'ENG-253',
+        taskTitle: 'Test fallback',
+        role: 'developer',
+        runId: 'run-ci-fallback',
+        worktreePath: repoRoot,
+      },
+      homeDir: repoRoot,
+      workspaceDir: repoRoot,
+    })
+    expect(agyInteractiveSpec.args).toContain('--prompt-interactive')
+
+    const ciHandle = await ciSpawner.spawn(agyInteractiveSpec)
+    expect(ciHandle.interactive).toBe(false)
+    expect(ciHandle.target?.host).toBe('headless')
+    expect(spawnCalls[0]?.cmd).toBe('agy')
+    expect(spawnCalls[0]?.args).toContain('--print')
+    expect(spawnCalls[0]?.args).not.toContain('--prompt-interactive')
+    expect(onSpawnedSpecs[0]?.mode).toBe('headless')
+    expect(onSpawnedSpecs[0]?.args).toContain('--print')
+    children[0]?.emit('exit', 0, null)
+    await ciHandle.waitForExit()
+
+    // 2. Runtime PTY spawn failure fallback
+    const failingBunApi: BunRuntimePtyApi = {
+      createTerminal() {
+        throw new Error('PTY allocation failed')
+      },
+      spawn() {
+        throw new Error('should not be reached')
+      },
+    }
+    const errSpawner = createUniversalPtySpawner({
+      repoRoot,
+      isTty: true,
+      platform: 'darwin',
+      env: {},
+      bunPtyApi: failingBunApi,
+      spawnHeadless,
+      onSpawned: ({ spec }) => onSpawnedSpecs.push(spec),
+    })
+
+    expect(errSpawner.resolveLaunchMode()).toBe('interactive')
+
+    const codexInteractiveSpec = buildAgentLaunchSpec({
+      agent: 'codex',
+      mode: 'interactive',
+      permissions: 'auto',
+      task: {
+        projectId: 'p-1',
+        boardId: 'b-1',
+        taskId: 't-2',
+        taskKey: 'ENG-254',
+        taskTitle: 'Test runtime fallback',
+        role: 'developer',
+        runId: 'run-err-fallback',
+        worktreePath: repoRoot,
+      },
+      homeDir: repoRoot,
+      workspaceDir: repoRoot,
+    })
+    expect(codexInteractiveSpec.args).toContain('--ask-for-approval')
+
+    const errHandle = await errSpawner.spawn(codexInteractiveSpec)
+    expect(errHandle.interactive).toBe(false)
+    expect(errHandle.target?.host).toBe('headless')
+    expect(spawnCalls[1]?.cmd).toBe('codex')
+    expect(spawnCalls[1]?.args[0]).toBe('exec')
+    expect(spawnCalls[1]?.args).not.toContain('--ask-for-approval')
+    expect(onSpawnedSpecs[1]?.mode).toBe('headless')
+    expect(onSpawnedSpecs[1]?.args[0]).toBe('exec')
+    children[1]?.emit('exit', 0, null)
+    await errHandle.waitForExit()
   })
 
   it('readWorkerOutput, stopWorkerTarget, and buildEnvWrappedArgv behave cleanly', () => {

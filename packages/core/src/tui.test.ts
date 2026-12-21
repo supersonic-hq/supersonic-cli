@@ -1332,6 +1332,29 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(spawnedSpec?.prompt).toContain('task_locked')
     expect(spawnedSpec?.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
     expect(result.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-1')
+
+    // Forwarding mode and permissions through launchTaskFromCockpit
+    let headlessSpec: { mode: string; permissions: string; args: string[] } | undefined
+    await launchTaskFromCockpit({
+      client,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      task: sampleSnapshot.tasks[0]!,
+      agent: 'claude-code',
+      mode: 'headless',
+      permissions: 'prompt',
+      repoRoot: '/tmp/repo',
+      homeDir: '/tmp/no-home',
+      worktreeProvider: wtProvider,
+      spawner: (spec) => {
+        headlessSpec = { mode: spec.mode, permissions: spec.permissions, args: spec.args }
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(headlessSpec?.mode).toBe('headless')
+    expect(headlessSpec?.permissions).toBe('prompt')
+    expect(headlessSpec?.args).toContain('--print')
+    expect(headlessSpec?.args).not.toContain('--dangerously-skip-permissions')
   })
 
   it('renders passive update badges without line overflow across 60/90/140 cols and NO_COLOR', () => {

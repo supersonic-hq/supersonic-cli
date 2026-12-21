@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { AgentLaunchSpec } from './agent-clients'
+import { toHeadlessLaunchSpec, type AgentLaunchMode, type AgentLaunchSpec } from './agent-clients'
 import type { AgentSpawner, SpawnedAgentExit, SpawnedAgentHandle, WorkerTargetInfo } from './runner'
 import { sanitizeTaskKey } from './worktree'
 
@@ -182,6 +182,7 @@ export interface UniversalPtySpawnerOptions {
 
 export interface UniversalPtySpawner {
   readonly spawn: AgentSpawner
+  resolveLaunchMode(requestedMode?: AgentLaunchMode): AgentLaunchMode
   getSession(targetId: string): PtySession | undefined
   getSessionByTaskId(taskId: string): PtySession | undefined
   listSessions(): PtySession[]
@@ -404,6 +405,12 @@ export function resolvePtyBackend(options: PtyBackendDetectionOptions = {}): Pty
   }
 
   return 'headless'
+}
+
+export function resolveEffectiveLaunchMode(
+  options: PtyBackendDetectionOptions = {},
+): AgentLaunchMode {
+  return resolvePtyBackend(options) === 'headless' ? 'headless' : 'interactive'
 }
 
 export function buildEnvWrappedArgv(
@@ -1032,6 +1039,17 @@ export function createUniversalPtySpawner(
   const sessionsByTaskId = new Map<string, PtySession>()
   const bunApi = options.bunPtyApi !== undefined ? options.bunPtyApi : getRuntimeBunPtyApi()
 
+  const resolveBackendForMode = (specMode?: AgentLaunchMode): PtyBackendKind =>
+    resolvePtyBackend({
+      ...(options.headless !== undefined ? { headless: options.headless } : {}),
+      ...(specMode !== undefined ? { specMode } : {}),
+      ...(options.isTty !== undefined ? { isTty: options.isTty } : {}),
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      hasBunTerminal: bunApi !== null,
+      ...(options.hasPosixHelper !== undefined ? { hasPosixHelper: options.hasPosixHelper } : {}),
+    })
+
   const spawnAgent: AgentSpawner = async (spec: AgentLaunchSpec): Promise<SpawnedAgentHandle> => {
     const taskId = spec.env['SUPERSONIC_TASK_ID']
     const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'task'
@@ -1040,31 +1058,27 @@ export function createUniversalPtySpawner(
     const shortRun = runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'run'
     const sessionId = `${sanitizeTaskKey(taskKey)}-${shortRun}`
 
-    const backend = resolvePtyBackend({
-      ...(options.headless !== undefined ? { headless: options.headless } : {}),
-      specMode: spec.mode,
-      ...(options.isTty !== undefined ? { isTty: options.isTty } : {}),
-      ...(options.platform !== undefined ? { platform: options.platform } : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      hasBunTerminal: bunApi !== null,
-      ...(options.hasPosixHelper !== undefined ? { hasPosixHelper: options.hasPosixHelper } : {}),
-    })
+    const backend = resolveBackendForMode(spec.mode)
 
+    let effectiveSpec = spec
     let created: { session: PtySession; handle: SpawnedAgentHandle }
     if (backend === 'bun-pty' && bunApi) {
       try {
         created = spawnBunPtySession(spec, options, bunApi, logPath, sessionId)
       } catch {
-        created = spawnHeadlessSession(spec, options, logPath, sessionId)
+        effectiveSpec = toHeadlessLaunchSpec(spec)
+        created = spawnHeadlessSession(effectiveSpec, options, logPath, sessionId)
       }
     } else if (backend === 'node-pty') {
       try {
         created = spawnNodePosixPtySession(spec, options, logPath, sessionId)
       } catch {
-        created = spawnHeadlessSession(spec, options, logPath, sessionId)
+        effectiveSpec = toHeadlessLaunchSpec(spec)
+        created = spawnHeadlessSession(effectiveSpec, options, logPath, sessionId)
       }
     } else {
-      created = spawnHeadlessSession(spec, options, logPath, sessionId)
+      effectiveSpec = toHeadlessLaunchSpec(spec)
+      created = spawnHeadlessSession(effectiveSpec, options, logPath, sessionId)
     }
 
     sessions.set(created.session.id, created.session)
@@ -1074,7 +1088,7 @@ export function createUniversalPtySpawner(
 
     if (created.handle.target) {
       options.onSpawned?.({
-        spec,
+        spec: effectiveSpec,
         target: created.handle.target,
         ...(created.handle.pid !== undefined ? { pid: created.handle.pid } : {}),
       })
@@ -1085,6 +1099,8 @@ export function createUniversalPtySpawner(
 
   return {
     spawn: spawnAgent,
+    resolveLaunchMode: (requestedMode?: AgentLaunchMode) =>
+      resolveBackendForMode(requestedMode) === 'headless' ? 'headless' : 'interactive',
     getSession: (targetId) => sessions.get(targetId),
     getSessionByTaskId: (taskId) => sessionsByTaskId.get(taskId),
     listSessions: () => [...sessions.values()],

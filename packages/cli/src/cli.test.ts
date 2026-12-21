@@ -24,6 +24,7 @@ import {
   saveUserConfig,
   stripAnsi,
   SUPERSONIC_VERSION,
+  type AgentLaunchSpec,
   type BackgroundUpdateSpawnSpec,
 } from '@supersonic/core'
 import { createSupersonicHandlers, createTestServer } from '@supersonic/core/testing/msw'
@@ -1190,6 +1191,150 @@ describe('runCli', () => {
     })
     expect(cfgHeadless.exitCode).toBe(1)
     expect(cfgHeadless.stderr).toContain('Cannot combine --headless with --configure-runner')
+  })
+
+  it('passes headless=true to AutonomousQueueRunner for tui --run --headless so one-shot flags are used', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const taskId = '11111111-1111-4111-8111-111111111111'
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_headless_flag_test',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveUserConfig(
+      {
+        server_url: TEST_SERVER,
+        custom_templates: {},
+        runner: {
+          cooldown_ms: 1000,
+          roles: {
+            developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+          },
+        },
+      },
+      configDir,
+    )
+
+    server.use(
+      ...createSupersonicHandlers((body) => {
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return meta
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  project: { id: projectId, name: 'CLI Test' },
+                  board: {
+                    id: boardId,
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Ready', 'In progress', 'Done'],
+                    statuses: {
+                      Ready: { kind: 'claimable', role: null },
+                      'In progress': { kind: 'working', role: 'developer' },
+                      Done: { kind: 'completed', role: null },
+                    },
+                  },
+                  items: [
+                    {
+                      id: taskId,
+                      key: 'ENG-253',
+                      title: 'Verify headless launch flags',
+                      status: 'Ready',
+                      role: 'developer',
+                      assignee_kind: 'role',
+                      leased: false,
+                      claimable: true,
+                      blockers: [],
+                    },
+                  ],
+                  next: null,
+                  total: 1,
+                }),
+              },
+            ],
+          }
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  task: {
+                    id: taskId,
+                    key: 'ENG-253',
+                    title: 'Verify headless launch flags',
+                    status: 'Done',
+                    role: 'developer',
+                    assignee_kind: 'role',
+                    leased: false,
+                    claimable: false,
+                    blockers: [],
+                  },
+                }),
+              },
+            ],
+          }
+        }
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return { events: [], cursor: 'c-headless', hasMore: false }
+      }, TEST_MCP),
+    )
+
+    const capturedSpecs: AgentLaunchSpec[] = []
+    const res = await runCli(['tui', '--run', '--headless', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      worktreeProvider: {
+        ensureWorktree: async ({ taskKey }) => ({
+          path: join(workspaceDir, '.supersonic', 'worktrees', taskKey),
+          inPlace: false,
+          created: true,
+          bootstrapped: false,
+        }),
+        isClean: async () => true,
+        removeWorktree: async () => ({ removed: false, skippedReason: 'test' }),
+      },
+      spawner: (spec) => {
+        capturedSpecs.push(spec)
+        return {
+          pid: 4242,
+          interactive: false,
+          waitForExit: async () => ({ exitCode: 0, signal: null }),
+        }
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(capturedSpecs).toHaveLength(1)
+    expect(capturedSpecs[0]?.mode).toBe('headless')
+    expect(capturedSpecs[0]?.command).toBe('codex')
+    expect(capturedSpecs[0]?.args[0]).toBe('exec')
+    expect(capturedSpecs[0]?.args).not.toContain('--ask-for-approval')
   })
 
   it('launches interactive runner setup wizard on first run, saves 0600 config.json, and optionally starts runner', async () => {
