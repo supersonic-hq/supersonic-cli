@@ -703,21 +703,25 @@ end
 ---@param value string
 ---@return string
 local function safe_percent_decode(value)
-  return (value:gsub("%%(%x%x)", function(hex)
-    local byte = tonumber(hex, 16)
-    if byte then
-      return string.char(byte)
-    end
-    return "%" .. hex
-  end))
+  return (
+    value:gsub("%%(%x%x)", function(hex)
+      local byte = tonumber(hex, 16)
+      if byte then
+        return string.char(byte)
+      end
+      return "%" .. hex
+    end)
+  )
 end
 
 ---@param value string
 ---@return string
 local function url_encode_segment(value)
-  return (value:gsub("([^A-Za-z0-9%-_%.~])", function(ch)
-    return string.format("%%%02X", string.byte(ch))
-  end))
+  return (
+    value:gsub("([^A-Za-z0-9%-_%.~])", function(ch)
+      return string.format("%%%02X", string.byte(ch))
+    end)
+  )
 end
 
 ---@param query? string
@@ -1164,11 +1168,7 @@ function M.build_human_gates_url(opts)
     )
   end
   if project_id then
-    return string.format(
-      "%s/projects/%s?filter=human_gated",
-      base,
-      url_encode_segment(project_id)
-    )
+    return string.format("%s/projects/%s?filter=human_gated", base, url_encode_segment(project_id))
   end
   return base .. "/?filter=human_gated"
 end
