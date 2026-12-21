@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -104,6 +104,13 @@ describe('server URL and config dir helpers', () => {
     expect(reloaded.default_agent).toBe('claude-code')
     expect(reloaded.runner.roles['developer']?.agent).toBe('codex')
     expect(reloaded.runner.roles['developer']?.max_concurrency).toBe(2)
+
+    if (process.platform !== 'win32') {
+      const configPath = join(dir, 'config.json')
+      chmodSync(configPath, 0o644)
+      saveUserConfig(reloaded, dir)
+      expect(statSync(configPath).mode & 0o777).toBe(0o600)
+    }
   })
 })
 

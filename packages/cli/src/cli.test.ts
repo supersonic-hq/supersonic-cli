@@ -1,9 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { saveCredential, saveUserConfig, SUPERSONIC_VERSION } from '@supersonic/core'
+import {
+  loadUserConfig,
+  saveCredential,
+  saveUserConfig,
+  SUPERSONIC_VERSION,
+} from '@supersonic/core'
 import {
   createMcpHandler,
   createTestServer,
@@ -967,5 +972,257 @@ describe('runCli', () => {
     expect(httpFailRes.stdout).toBe('')
     expect(httpFailRes.stderr).toContain('MCP HTTP 401')
     expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
+  })
+
+  it('prints runner help documenting interactive setup wizard, --configure, --init, and --once', async () => {
+    const topHelp = await runCli(['--help'])
+    expect(topHelp.exitCode).toBe(0)
+    expect(topHelp.stdout).toContain('interactive setup wizard')
+    expect(topHelp.stdout).toContain('--configure')
+
+    const runnerHelp = await runCli(['runner', '--help'])
+    expect(runnerHelp.exitCode).toBe(0)
+    expect(runnerHelp.stdout).toContain('--configure')
+    expect(runnerHelp.stdout).toContain('--init')
+    expect(runnerHelp.stdout).toContain('--once')
+    expect(runnerHelp.stdout).toContain('setup wizard')
+  })
+
+  it('exits 1 with actionable message when runner.roles is empty in non-TTY or --once mode', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_non_tty_tok_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    // Non-TTY streams
+    const nonTtyIn = new PassThrough()
+    const nonTtyOut = new PassThrough()
+    const nonTtyRes = await runCli(['runner'], {
+      configDir,
+      cwd: workspaceDir,
+      stdin: nonTtyIn,
+      stdout: nonTtyOut,
+    })
+    expect(nonTtyRes.exitCode).toBe(1)
+    expect(nonTtyRes.stderr).toContain('No runner roles configured')
+    expect(nonTtyRes.stderr).toContain('supersonic runner')
+    expect(nonTtyRes.stderr).toContain('config.json')
+
+    // Even in a TTY, --once must stay non-interactive and exit 1 when unconfigured
+    const ttyIn = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyOut = Object.assign(new PassThrough(), { isTTY: true })
+    const onceRes = await runCli(['runner', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      stdin: ttyIn,
+      stdout: ttyOut,
+    })
+    expect(onceRes.exitCode).toBe(1)
+    expect(onceRes.stderr).toContain('No runner roles configured')
+    expect(onceRes.stderr).toContain('supersonic runner')
+
+    // --configure / --init in non-TTY also exits 1 cleanly
+    const cfgNonTty = await runCli(['runner', '--configure'], {
+      configDir,
+      cwd: workspaceDir,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+    })
+    expect(cfgNonTty.exitCode).toBe(1)
+    expect(cfgNonTty.stderr).toContain('Interactive TTY is required')
+
+    const initOnceTty = await runCli(['runner', '--init', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      stdin: Object.assign(new PassThrough(), { isTTY: true }),
+      stdout: Object.assign(new PassThrough(), { isTTY: true }),
+    })
+    expect(initOnceTty.exitCode).toBe(1)
+    expect(initOnceTty.stderr).toContain('Interactive TTY is required')
+  })
+
+  it('launches interactive runner setup wizard on first run, saves 0600 config.json, and optionally starts runner', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_wizard_secret_9999',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveUserConfig(
+      {
+        server_url: TEST_SERVER,
+        custom_templates: {
+          'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
+        },
+        runner: { cooldown_ms: 42_000, roles: {} },
+      },
+      configDir,
+    )
+
+    let pollCount = 0
+    const runnerAbort = new AbortController()
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: {
+                      id: boardId,
+                      name: 'Engineering',
+                      key: 'ENG',
+                      roles: ['developer', 'reviewer'],
+                      stage_order: ['Ready', 'In review'],
+                      statuses: {
+                        Ready: { kind: 'claimable', role: null },
+                        'In review': { kind: 'claimable', role: 'reviewer' },
+                      },
+                    },
+                    project: { id: projectId, name: 'Supersonic' },
+                    items: [],
+                    next: null,
+                    total: 0,
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'events/poll') {
+          pollCount += 1
+          setTimeout(() => runnerAbort.abort(), 5)
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-1', hasMore: false },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    // 1. First run: configure developer (default codex, 2, y), skip reviewer (0), answer No to start now
+    const ttyIn1 = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyOut1 = Object.assign(new PassThrough(), { isTTY: true })
+    const out1: string[] = []
+    ttyOut1.on('data', (c: Buffer) => out1.push(c.toString('utf8')))
+    ttyIn1.end('\n2\ny\n0\nn\n')
+
+    const res1 = await runCli(['runner'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      stdin: ttyIn1,
+      stdout: ttyOut1,
+      isBinaryInstalled: (bin) => bin === 'codex',
+    })
+
+    expect(res1.exitCode).toBe(0)
+    expect(res1.stdout).toBe('')
+    expect(pollCount).toBe(0)
+
+    const configPath = join(configDir, 'config.json')
+    expect(existsSync(configPath)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(statSync(configPath).mode & 0o777).toBe(0o600)
+    }
+    const rawConfig = readFileSync(configPath, 'utf8')
+    expect(rawConfig).not.toContain('sup_wizard_secret_9999')
+
+    expect(loadUserConfig(configDir)).toEqual({
+      server_url: TEST_SERVER,
+      default_agent: 'codex',
+      custom_templates: {
+        'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
+      },
+      runner: {
+        cooldown_ms: 42_000,
+        roles: {
+          developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+        },
+      },
+    })
+    expect(out1.join('')).toContain('Saved runner configuration to')
+
+    // 2. --configure re-runs wizard even when roles exist, and answering Yes starts the runner immediately
+    const ttyIn2 = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyOut2 = Object.assign(new PassThrough(), { isTTY: true })
+    const out2: string[] = []
+    ttyOut2.on('data', (c: Buffer) => out2.push(c.toString('utf8')))
+    // developer: keep defaults (codex, 2, y); reviewer: pick 1 (claude-code), 1, n; start now: Y
+    ttyIn2.end('\n\n\n1\n1\nn\ny\n')
+
+    const res2 = await runCli(['runner', '--configure'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      stdin: ttyIn2,
+      stdout: ttyOut2,
+      signal: runnerAbort.signal,
+      isBinaryInstalled: (bin) => bin === 'codex' || bin === 'claude',
+    })
+
+    expect(res2.exitCode).toBe(0)
+    expect(pollCount).toBe(1)
+    expect(out2.join('')).toContain('Starting autonomous queue runner...')
+    expect(loadUserConfig(configDir).runner.roles).toEqual({
+      developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+      reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+    })
+
+    // 3. --init alias also launches wizard and Ctrl+C exits 0 without modifying config.json
+    const beforeCancel = readFileSync(configPath, 'utf8')
+    const ttyIn3 = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyOut3 = Object.assign(new PassThrough(), { isTTY: true })
+    const initPromise = runCli(['runner', '--init'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      stdin: ttyIn3,
+      stdout: ttyOut3,
+      isBinaryInstalled: () => true,
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    ttyIn3.write('\u0003')
+    const res3 = await initPromise
+
+    expect(res3.exitCode).toBe(0)
+    expect(res3.stderr).toBe('')
+    expect(readFileSync(configPath, 'utf8')).toBe(beforeCancel)
   })
 })
