@@ -1263,4 +1263,314 @@ describe('AutonomousQueueRunner', () => {
       { role: 'reviewer', key: 'ENG-301' },
     ])
   })
+
+  it('skips tasks with non-empty blockers in drainClaimableTasks and dispatches once unblocked', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launchedKeys: string[] = []
+    let blocked = true
+    let done = false
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'list_tasks') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-blocked',
+                  key: 'ENG-233',
+                  title: 'Blocked by prerequisite',
+                  status: done ? 'Done' : 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                  blockers: blocked ? ['ENG-232'] : [],
+                  prerequisites: ['ENG-232'],
+                },
+              ],
+              next: null,
+              total: 1,
+            }
+          }
+          if (name === 'read_task') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              task: {
+                id: 't-blocked',
+                key: 'ENG-233',
+                title: 'Blocked by prerequisite',
+                status: done ? 'Done' : 'Ready',
+                role: 'developer',
+                assignee_kind: 'role',
+                leased: false,
+                lease_run: null,
+                blockers: blocked ? ['ENG-232'] : [],
+                prerequisites: ['ENG-232'],
+              },
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        launchedKeys.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          waitForExit: async () => {
+            done = true
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    // While blockers is non-empty, drainClaimableTasks must not dispatch ENG-233
+    expect(await runner.drainClaimableTasks('developer')).toBe(0)
+    await runner.waitForIdle()
+    expect(launchedKeys).toEqual([])
+
+    // Once blockers clears, drainClaimableTasks dispatches ENG-233
+    blocked = false
+    expect(await runner.drainClaimableTasks('developer')).toBe(1)
+    await runner.waitForIdle()
+    expect(launchedKeys).toEqual(['ENG-233'])
+  })
+
+  it('does not misreport an unclaimed exit on a blocked or unchanged task as a handoff or spin-loop', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launchedKeys: string[] = []
+    const logs: string[] = []
+    const statuses: Array<{ state: string; reason?: string }> = []
+    let nowMs = 1_000
+    let listTasksCalls = 0
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'list_tasks') {
+            listTasksCalls += 1
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-noop',
+                  key: 'ENG-235',
+                  title: 'Unclaimed no-op task',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                  blockers: [],
+                  prerequisites: [],
+                },
+              ],
+              next: null,
+              total: 1,
+            }
+          }
+          if (name === 'read_task') {
+            return {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'In progress', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  'In progress': { kind: 'working', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              task: {
+                id: 't-noop',
+                key: 'ENG-235',
+                title: 'Unclaimed no-op task',
+                status: 'Ready',
+                role: 'developer',
+                assignee_kind: 'role',
+                leased: false,
+                lease_run: null,
+                blockers: [],
+                prerequisites: [],
+              },
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      cooldownMs: 30_000,
+      worktreeProvider: wt,
+      now: () => nowMs,
+      spawner: (spec) => {
+        launchedKeys.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          waitForExit: async () => {
+            // Advance past cooldown so any blind re-drain would spin-loop
+            nowMs += 35_000
+            return { exitCode: 0 }
+          },
+        }
+      },
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onStatusChange: (state, meta) => {
+        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) })
+      },
+    })
+
+    expect(
+      await runner.handleClaimableEvent(claimableEvent('t-noop', 'developer', 'ENG-235')),
+    ).toBe(true)
+    await runner.waitForIdle()
+
+    expect(launchedKeys).toEqual(['ENG-235'])
+    expect(listTasksCalls).toBe(0)
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-235'])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(logs.some((line) => line.includes('after handoff'))).toBe(false)
+    expect(logs.some((line) => line.includes('exited without claiming or handing off'))).toBe(true)
+    expect(statuses).toEqual([
+      { state: 'working' },
+      { state: 'idle', reason: 'exit_without_claim' },
+    ])
+  })
+
+  it('logs prerequisite block cleanly and does not spin-loop when a dispatched task has blockers on exit 0', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launchedKeys: string[] = []
+    const logs: string[] = []
+    const statuses: Array<{ state: string; reason?: string }> = []
+    let nowMs = 1_000
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
+          return {
+            board: {
+              id: 'b-1',
+              name: 'Engineering',
+              key: 'ENG',
+              roles: ['developer'],
+              stage_order: ['Ready', 'In progress', 'Done'],
+              statuses: {
+                Ready: { kind: 'claimable', role: null },
+                'In progress': { kind: 'working', role: null },
+                Done: { kind: 'completed', role: null },
+              },
+            },
+            task: {
+              id: 't-blk-exit',
+              key: 'ENG-236',
+              title: 'Blocked task dispatched via event',
+              status: 'Ready',
+              role: 'developer',
+              assignee_kind: 'role',
+              leased: false,
+              lease_run: null,
+              blockers: ['ENG-232'],
+              prerequisites: ['ENG-232'],
+            },
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      cooldownMs: 30_000,
+      worktreeProvider: wt,
+      now: () => nowMs,
+      spawner: (spec) => {
+        launchedKeys.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          waitForExit: async () => {
+            nowMs += 35_000
+            return { exitCode: 0 }
+          },
+        }
+      },
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onStatusChange: (state, meta) => {
+        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) })
+      },
+    })
+
+    expect(
+      await runner.handleClaimableEvent(claimableEvent('t-blk-exit', 'developer', 'ENG-236')),
+    ).toBe(true)
+    await runner.waitForIdle()
+
+    expect(launchedKeys).toEqual(['ENG-236'])
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-236'])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(logs.some((line) => line.includes('after handoff'))).toBe(false)
+    expect(logs.some((line) => line.includes('task blocked by prerequisites'))).toBe(true)
+    expect(statuses).toEqual([{ state: 'working' }, { state: 'idle', reason: 'task_blocked' }])
+  })
 })

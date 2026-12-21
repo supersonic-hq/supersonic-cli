@@ -77,6 +77,8 @@ const baseSnapshot: BoardSnapshot = {
       role: 'developer',
       assignee_kind: 'role',
       leased: false,
+      blockers: [],
+      prerequisites: [],
     },
     {
       id: 'task-170',
@@ -87,6 +89,8 @@ const baseSnapshot: BoardSnapshot = {
       assignee_kind: 'human',
       assignee_handle: 'victor',
       leased: false,
+      blockers: [],
+      prerequisites: [],
     },
   ],
 }

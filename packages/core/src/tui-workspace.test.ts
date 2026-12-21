@@ -40,6 +40,8 @@ const SAMPLE_BOARD: BoardSnapshot = {
       due_date: '2026-12-20',
       leased: false,
       checkpoint: 'Merged in #36.',
+      blockers: [],
+      prerequisites: [],
     },
     {
       id: 't-215',
@@ -52,6 +54,8 @@ const SAMPLE_BOARD: BoardSnapshot = {
       leased: true,
       lease_run: 'run-215',
       checkpoint: 'Implementing pi-tui Docs & Calendar views.',
+      blockers: [],
+      prerequisites: [],
     },
     {
       id: 't-216',
@@ -63,6 +67,8 @@ const SAMPLE_BOARD: BoardSnapshot = {
       due_date: '2026-12-23',
       leased: false,
       checkpoint: null,
+      blockers: [],
+      prerequisites: [],
     },
   ],
 }
