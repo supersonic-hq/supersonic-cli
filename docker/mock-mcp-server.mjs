@@ -6,6 +6,9 @@ const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const BOARD_ID = '22222222-2222-4222-8222-222222222222'
 const TASK_DEV_ID = '33333333-3333-4333-8333-333333333331'
 const TASK_HUMAN_ID = '33333333-3333-4333-8333-333333333332'
+const DOC_ARCH_ID = '66666666-6666-4666-8666-666666666661'
+const DOC_ADR_ID = '66666666-6666-4666-8666-666666666662'
+const EVENT_REVIEW_ID = '77777777-7777-4777-8777-777777777771'
 
 function parseArg(flag) {
   const idx = process.argv.indexOf(flag)
@@ -45,7 +48,7 @@ const tasksFixture = [
     assignee_kind: 'role',
     assignee_handle: null,
     assignee_account_id: null,
-    due_date: null,
+    due_date: '2026-12-23',
     leased: false,
     lease_run: null,
     expires_at: null,
@@ -78,6 +81,59 @@ const tasksFixture = [
     description: 'Fixture human-gated task for browser deep-link verification.',
     blockers: [],
     prerequisites: [],
+  },
+]
+
+const pagesFixture = [
+  {
+    id: DOC_ARCH_ID,
+    title: 'Architecture Overview',
+    parent_id: null,
+    position: 0,
+    archive_root_id: null,
+    location: 'root:0',
+  },
+  {
+    id: DOC_ADR_ID,
+    title: 'ADR-001: TUI Engine Selection',
+    parent_id: DOC_ARCH_ID,
+    position: 0,
+    archive_root_id: null,
+    location: `${DOC_ARCH_ID}:0`,
+  },
+]
+
+const documentsFixture = {
+  [DOC_ARCH_ID]: {
+    id: DOC_ARCH_ID,
+    title: 'Architecture Overview',
+    parent_id: null,
+    archive_root_id: null,
+    position: 0,
+    revision: 3,
+    markdown:
+      '# Architecture Overview\n\nSupersonic coordinates humans and MCP agents across **Board**, **Docs**, and **Calendar**.\n\n- Real-time SEP-3415 event streaming\n- Revision-safe Markdown documents\n',
+  },
+  [DOC_ADR_ID]: {
+    id: DOC_ADR_ID,
+    title: 'ADR-001: TUI Engine Selection',
+    parent_id: DOC_ARCH_ID,
+    archive_root_id: null,
+    position: 0,
+    revision: 2,
+    markdown:
+      '# ADR-001: TUI Engine Selection\n\nAdopt `@earendil-works/pi-tui` for flicker-free differential rendering and native Markdown views.\n',
+  },
+}
+
+const eventsFixture = [
+  {
+    id: EVENT_REVIEW_ID,
+    title: 'Release Readiness Review',
+    starts_at: '2026-12-22T15:00:00Z',
+    ends_at: '2026-12-22T16:00:00Z',
+    document_id: DOC_ARCH_ID,
+    task_ids: [TASK_DEV_ID, TASK_HUMAN_ID],
   },
 ]
 
@@ -178,6 +234,70 @@ function handleToolCall(name, args) {
         role_guidance: 'Run verification cleanly and open a PR.',
       })
     }
+    case 'list_pages':
+      return wrapToolResult({
+        items: pagesFixture,
+        next: null,
+      })
+    case 'read_document': {
+      const docId = typeof args?.document_id === 'string' ? args.document_id : DOC_ARCH_ID
+      const doc = documentsFixture[docId] ?? documentsFixture[DOC_ARCH_ID]
+      return wrapToolResult(doc)
+    }
+    case 'search_links': {
+      const q = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : ''
+      const kind = typeof args?.kind === 'string' ? args.kind : 'all'
+      const items = []
+      if (kind === 'all' || kind === 'document') {
+        for (const page of pagesFixture) {
+          const doc = documentsFixture[page.id]
+          if (
+            !q ||
+            page.title.toLowerCase().includes(q) ||
+            (doc && doc.markdown.toLowerCase().includes(q))
+          ) {
+            items.push({
+              kind: 'document',
+              id: page.id,
+              title: page.title,
+              path: `/documents/${page.id}`,
+            })
+          }
+        }
+      }
+      if (kind === 'all' || kind === 'task') {
+        for (const task of tasksFixture) {
+          if (!q || task.title.toLowerCase().includes(q) || task.key.toLowerCase().includes(q)) {
+            items.push({
+              kind: 'task',
+              id: task.id,
+              title: task.title,
+              path: `/tasks/${task.id}`,
+              key: task.key,
+              status: task.status,
+            })
+          }
+        }
+      }
+      if (kind === 'all') {
+        for (const ev of eventsFixture) {
+          if (!q || ev.title.toLowerCase().includes(q)) {
+            items.push({
+              kind: 'event',
+              id: ev.id,
+              title: ev.title,
+              path: `/calendar/${ev.id}`,
+            })
+          }
+        }
+      }
+      return wrapToolResult({ items, next: null })
+    }
+    case 'list_events':
+      return wrapToolResult({
+        items: eventsFixture,
+        next: null,
+      })
     default:
       return null
   }
@@ -223,6 +343,10 @@ function handleRpc(body) {
           { name: 'read_task', description: 'Read a task' },
           { name: 'claim_task', description: 'Claim a specific task' },
           { name: 'claim_next', description: 'Claim next task for a role' },
+          { name: 'list_pages', description: 'List active pages' },
+          { name: 'read_document', description: 'Read a Markdown document' },
+          { name: 'search_links', description: 'Search project links' },
+          { name: 'list_events', description: 'List scheduled calendar events' },
         ],
       },
     }

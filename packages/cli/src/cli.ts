@@ -13,6 +13,7 @@ import {
   UpdateCommandJsonSchema,
   acquireUpdateLock,
   buildWebAppUrl,
+  calendarEventWebUrl,
   createInitialCockpitState,
   detectAllMcpClients,
   detectColorDepth,
@@ -20,6 +21,7 @@ import {
   detectInstalledPlugins,
   detectTerminalEnvironment,
   discoverLatestVersion,
+  documentWebUrl,
   emitOsc7501,
   findProjectConfigPath,
   formatCliUpdateNotice,
@@ -55,10 +57,14 @@ import {
   type AgentSpawner,
   type BackgroundUpdateSpawner,
   type BoardSnapshot,
+  type CalendarEvent,
+  type CockpitWorkspaceView,
+  type DocumentSnapshot,
   type FetchLike,
   type HostCommandExecutor,
   type InstallChannel,
   type PackageManagerCommandRunner,
+  type PageRecord,
   type PassiveUpdateNotice,
   type StoredCredential,
   type SupersonicProjectConfig,
@@ -128,6 +134,84 @@ export const TuiBoardSnapshotJsonSchema = z.object({
 })
 
 export type TuiBoardSnapshotJson = z.infer<typeof TuiBoardSnapshotJsonSchema>
+
+export const TuiDocsPageJsonSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  parent_id: z.string().nullable(),
+  position: z.number().int(),
+  url: z.string(),
+})
+
+export const TuiDocsDocumentJsonSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  revision: z.number().int().nonnegative(),
+  markdown: z.string(),
+  url: z.string(),
+})
+
+export const TuiDocsSnapshotJsonSchema = z.object({
+  schema_version: z.literal(1),
+  server_url: z.string(),
+  auth: z.object({
+    signed_in: z.literal(true),
+    kind: z.enum(['oauth', 'api_key']),
+    server_url: z.string(),
+  }),
+  project: z.object({
+    id: z.string(),
+    source: z.string(),
+  }),
+  pages: z.array(TuiDocsPageJsonSchema),
+  document: TuiDocsDocumentJsonSchema.optional(),
+})
+
+export type TuiDocsSnapshotJson = z.infer<typeof TuiDocsSnapshotJsonSchema>
+
+export const TuiCalendarEventJsonSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  starts_at: z.string(),
+  ends_at: z.string(),
+  document_id: z.string().nullable(),
+  document_url: z.string().nullable(),
+  task_ids: z.array(z.string()),
+  url: z.string(),
+})
+
+export const TuiCalendarDeadlineJsonSchema = z.object({
+  id: z.string(),
+  key: z.string(),
+  title: z.string(),
+  status: z.string(),
+  role: z.string().nullable(),
+  due_date: z.string(),
+  url: z.string(),
+})
+
+export const TuiCalendarSnapshotJsonSchema = z.object({
+  schema_version: z.literal(1),
+  server_url: z.string(),
+  auth: z.object({
+    signed_in: z.literal(true),
+    kind: z.enum(['oauth', 'api_key']),
+    server_url: z.string(),
+  }),
+  project: z.object({
+    id: z.string(),
+    source: z.string(),
+  }),
+  board: z.object({
+    id: z.string(),
+    name: z.string(),
+    key: z.string(),
+  }),
+  events: z.array(TuiCalendarEventJsonSchema),
+  deadlines: z.array(TuiCalendarDeadlineJsonSchema),
+})
+
+export type TuiCalendarSnapshotJson = z.infer<typeof TuiCalendarSnapshotJsonSchema>
 
 export interface CliResult {
   exitCode: number
@@ -204,11 +288,13 @@ Description:
   The autonomous queue runner starts OFF by default unless --run is passed.
 
 Options:
+  --view VIEW          Initial workspace view: board (default), docs, calendar, or workers
+  --doc ID             Open or fetch a specific document ID (implies --view docs)
   --run                Start with the autonomous queue runner ON immediately
   --configure-runner   Open the interactive role-mapping setup wizard directly
   --headless           Run without a TUI (requires --run; supports --once for CI/cron)
   --once               Render one snapshot (or run a single poll cycle with --run --headless)
-  --json               Output machine-readable JSON board snapshot
+  --json               Output machine-readable JSON snapshot (supports --view board|docs|calendar)
   --open-human-gates   Open or list pending human-gated tasks
   --external           Bypass web_opener and embedded browser when opening links
   --osc-7501           Emit OSC 7501 terminal status sequences
@@ -1108,6 +1194,117 @@ export function buildTuiBoardSnapshotJson(params: {
   })
 }
 
+export function buildTuiDocsSnapshotJson(params: {
+  serverUrl: string
+  credentialKind: StoredCredential['kind']
+  projectId: string
+  projectSource: string
+  pages: readonly PageRecord[]
+  document?: DocumentSnapshot
+}): TuiDocsSnapshotJson {
+  return TuiDocsSnapshotJsonSchema.parse({
+    schema_version: 1,
+    server_url: params.serverUrl,
+    auth: {
+      signed_in: true,
+      kind: params.credentialKind,
+      server_url: params.serverUrl,
+    },
+    project: {
+      id: params.projectId,
+      source: params.projectSource,
+    },
+    pages: params.pages.map((page) => ({
+      id: page.id,
+      title: page.title,
+      parent_id: page.parent_id ?? null,
+      position: page.position,
+      url: documentWebUrl(params.serverUrl, params.projectId, page.id),
+    })),
+    ...(params.document
+      ? {
+          document: {
+            id: params.document.id,
+            title: params.document.title,
+            revision: params.document.revision,
+            markdown: params.document.markdown,
+            url: documentWebUrl(params.serverUrl, params.projectId, params.document.id),
+          },
+        }
+      : {}),
+  })
+}
+
+export function buildTuiCalendarSnapshotJson(params: {
+  serverUrl: string
+  credentialKind: StoredCredential['kind']
+  projectId: string
+  projectSource: string
+  boardId: string
+  snapshot: BoardSnapshot
+  events: readonly CalendarEvent[]
+}): TuiCalendarSnapshotJson {
+  return TuiCalendarSnapshotJsonSchema.parse({
+    schema_version: 1,
+    server_url: params.serverUrl,
+    auth: {
+      signed_in: true,
+      kind: params.credentialKind,
+      server_url: params.serverUrl,
+    },
+    project: {
+      id: params.projectId,
+      source: params.projectSource,
+    },
+    board: {
+      id: params.snapshot.board.id,
+      name: params.snapshot.board.name,
+      key: params.snapshot.board.key,
+    },
+    events: params.events.map((event) => ({
+      id: event.id,
+      title: event.title,
+      starts_at: event.starts_at,
+      ends_at: event.ends_at,
+      document_id: event.document_id ?? null,
+      document_url: event.document_id
+        ? documentWebUrl(params.serverUrl, params.projectId, event.document_id)
+        : null,
+      task_ids: [...event.task_ids],
+      url: calendarEventWebUrl(params.serverUrl, params.projectId, event.id),
+    })),
+    deadlines: params.snapshot.tasks
+      .filter((task): task is typeof task & { due_date: string } => Boolean(task.due_date))
+      .map((task) => ({
+        id: task.id,
+        key: task.key,
+        title: task.title,
+        status: task.status,
+        role: task.role ?? null,
+        due_date: task.due_date,
+        url: taskDeepLinkUrl(params.serverUrl, params.projectId, params.boardId, task.id),
+      })),
+  })
+}
+
+function parseTuiViewFlag(args: readonly string[], hasDocFlag: boolean): CockpitWorkspaceView {
+  const rawView = parseFlagValue(args, '--view')?.trim().toLowerCase()
+  if (!rawView) {
+    return hasDocFlag ? 'docs' : 'board'
+  }
+  if (
+    rawView === 'board' ||
+    rawView === 'docs' ||
+    rawView === 'calendar' ||
+    rawView === 'workers'
+  ) {
+    return rawView
+  }
+  throw new Error(
+    `Invalid --view value "${rawView}": expected one of board, docs, calendar, workers.`,
+  )
+}
+
 async function runTuiCommand(
   args: readonly string[],
   ctx: CliRuntimeContext & {
@@ -1129,6 +1326,9 @@ async function runTuiCommand(
   const configureRequested = hasFlag(args, '--configure-runner')
   const headlessRequested = hasFlag(args, '--headless')
   const runOnce = hasFlag(args, '--once')
+  const jsonRequested = hasFlag(args, '--json')
+  const docIdFlag = parseFlagValue(args, '--doc')?.trim() || undefined
+  const initialView = parseTuiViewFlag(args, Boolean(docIdFlag))
 
   if (headlessRequested && !runRequested) {
     return {
@@ -1288,16 +1488,89 @@ async function runTuiCommand(
   }
 
   const runnerConfigured = Object.keys(userConfig.runner.roles).length > 0
+  let initialPages: PageRecord[] | undefined
+  let initialDocument: DocumentSnapshot | undefined
+  let initialEvents: CalendarEvent[] | undefined
+
+  if (initialView === 'docs' || docIdFlag) {
+    initialPages = await client.listPages(projectId, ctx.signal)
+    const targetDocId = docIdFlag ?? (!jsonRequested ? initialPages[0]?.id : undefined)
+    if (targetDocId) {
+      initialDocument = await client.readDocument(projectId, targetDocId, ctx.signal)
+    }
+  } else if (initialView === 'calendar') {
+    initialEvents = await client.listEvents(projectId, ctx.signal)
+    try {
+      initialPages = await client.listPages(projectId, ctx.signal)
+    } catch {
+      // Pages are optional for Calendar link titles
+    }
+  }
+
   const state = createInitialCockpitState({
     serverUrl,
     projectId,
     boardId,
     snapshot,
+    initialView,
+    ...(initialPages
+      ? {
+          docs: {
+            pages: initialPages,
+            loaded: true,
+            ...(initialDocument
+              ? {
+                  activeDocument: initialDocument,
+                  activeDocumentId: initialDocument.id,
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(initialEvents
+      ? {
+          calendar: {
+            events: initialEvents,
+            loaded: true,
+          },
+        }
+      : {}),
     runnerConfigured,
     ...(ctx.updateNotice ? { updateNotice: ctx.updateNotice } : {}),
   })
 
-  if (hasFlag(args, '--json')) {
+  if (jsonRequested) {
+    if (initialView === 'docs') {
+      const payload = buildTuiDocsSnapshotJson({
+        serverUrl: state.serverUrl,
+        credentialKind: cred.kind,
+        projectId,
+        projectSource,
+        pages: initialPages ?? [],
+        ...(initialDocument ? { document: initialDocument } : {}),
+      })
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(payload, null, 2)}\n`,
+        stderr: '',
+      }
+    }
+    if (initialView === 'calendar') {
+      const payload = buildTuiCalendarSnapshotJson({
+        serverUrl: state.serverUrl,
+        credentialKind: cred.kind,
+        projectId,
+        projectSource,
+        boardId,
+        snapshot,
+        events: initialEvents ?? [],
+      })
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(payload, null, 2)}\n`,
+        stderr: '',
+      }
+    }
     const payload = buildTuiBoardSnapshotJson({
       serverUrl: state.serverUrl,
       credentialKind: cred.kind,

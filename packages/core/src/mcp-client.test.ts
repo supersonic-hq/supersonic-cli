@@ -377,4 +377,198 @@ describe('McpClient', () => {
       'Task is human-gated',
     )
   })
+
+  it('implements listPages, readDocument, searchLinks, and listEvents with cursor pagination and due_date', async () => {
+    const seenPageCursors: Array<string | undefined> = []
+    const seenEventCursors: Array<string | undefined> = []
+    const seenSearchCalls: Array<{ query: unknown; kind: unknown; cursor: unknown }> = []
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = body.params?.['name']
+        const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'] ?? {})
+
+        if (name === 'list_pages') {
+          const cursor = typeof args['cursor'] === 'string' ? args['cursor'] : undefined
+          seenPageCursors.push(cursor)
+          if (!cursor) {
+            return {
+              structuredContent: {
+                items: [
+                  {
+                    id: 'doc-1',
+                    title: 'Architecture',
+                    parent_id: null,
+                    position: 0,
+                    archive_root_id: null,
+                    location: 'root:0',
+                  },
+                ],
+                next: 'pages-2',
+              },
+            }
+          }
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: 'doc-2',
+                  title: 'ADR-001',
+                  parent_id: 'doc-1',
+                  position: 0,
+                  archive_root_id: null,
+                  location: 'doc-1:0',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+
+        if (name === 'read_document') {
+          return {
+            structuredContent: {
+              id: String(args['document_id']),
+              title: 'Architecture',
+              parent_id: null,
+              archive_root_id: null,
+              position: 0,
+              revision: 4,
+              markdown: '# Architecture\n\nDetails here.',
+            },
+          }
+        }
+
+        if (name === 'search_links') {
+          seenSearchCalls.push({
+            query: args['query'],
+            kind: args['kind'],
+            cursor: args['cursor'],
+          })
+          return {
+            structuredContent: {
+              items: [
+                {
+                  kind: 'document',
+                  id: 'doc-1',
+                  title: 'Architecture',
+                  path: '/documents/doc-1',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+
+        if (name === 'list_events') {
+          const cursor = typeof args['cursor'] === 'string' ? args['cursor'] : undefined
+          seenEventCursors.push(cursor)
+          if (!cursor) {
+            return {
+              structuredContent: {
+                items: [
+                  {
+                    id: 'ev-1',
+                    title: 'Design Review',
+                    starts_at: '2026-12-21T15:00:00Z',
+                    ends_at: '2026-12-21T16:00:00Z',
+                    document_id: 'doc-1',
+                    task_ids: ['t-1'],
+                  },
+                ],
+                next: 'events-2',
+              },
+            }
+          }
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: 'ev-2',
+                  title: 'Release Sync',
+                  starts_at: '2026-12-22T17:00:00Z',
+                  ends_at: '2026-12-22T17:30:00Z',
+                  document_id: null,
+                  task_ids: [],
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+
+        if (name === 'list_tasks') {
+          return {
+            structuredContent: {
+              board: {
+                id: 'b-1',
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready'],
+                statuses: { Ready: { kind: 'claimable', role: null } },
+              },
+              items: [
+                {
+                  id: 't-1',
+                  key: 'ENG-1',
+                  title: 'Due soon',
+                  status: 'Ready',
+                  due_date: '2026-12-22',
+                },
+              ],
+              next: null,
+              total: 1,
+            },
+          }
+        }
+
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const pages = await client.listPages('p-1')
+    expect(seenPageCursors).toEqual([undefined, 'pages-2'])
+    expect(pages.map((p) => p.id)).toEqual(['doc-1', 'doc-2'])
+    expect(pages[1]?.parent_id).toBe('doc-1')
+
+    const doc = await client.readDocument('p-1', 'doc-1')
+    expect(doc.revision).toBe(4)
+    expect(doc.markdown).toContain('# Architecture')
+
+    const links = await client.searchLinks('p-1', 'arch', 'document')
+    expect(seenSearchCalls).toEqual([{ query: 'arch', kind: 'document', cursor: undefined }])
+    expect(links).toEqual([
+      { kind: 'document', id: 'doc-1', title: 'Architecture', path: '/documents/doc-1' },
+    ])
+
+    const events = await client.listEvents('p-1')
+    expect(seenEventCursors).toEqual([undefined, 'events-2'])
+    expect(events.map((e) => e.id)).toEqual(['ev-1', 'ev-2'])
+    expect(events[0]?.document_id).toBe('doc-1')
+    expect(events[0]?.task_ids).toEqual(['t-1'])
+
+    const snapshot = await client.openBoard('p-1', 'b-1')
+    expect(snapshot.tasks[0]?.due_date).toBe('2026-12-22')
+  })
+
+  it('guards against pagination cursor loops in listPages, searchLinks, and listEvents', async () => {
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call') {
+          return { structuredContent: { items: [], next: 'same-cursor' } }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    await expect(client.listPages('p-1')).rejects.toThrow(/cursor loop/i)
+    await expect(client.searchLinks('p-1', 'q', 'document')).rejects.toThrow(/cursor loop/i)
+    await expect(client.listEvents('p-1')).rejects.toThrow(/cursor loop/i)
+  })
 })

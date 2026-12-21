@@ -1,7 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
-import { taskWebUrl } from './web'
+import {
+  calendarEventWebUrl,
+  calendarWebUrl,
+  documentWebUrl,
+  documentsWebUrl,
+  taskWebUrl,
+} from './web'
 import type { BoardSnapshot, BoardTaskSummary, McpClient } from './mcp-client'
 import {
   defaultAgentSpawner,
@@ -12,6 +18,24 @@ import {
 } from './runner'
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
 import { SupersonicMarkdownScrollPane } from './tui-components'
+import {
+  buildCalendarAgenda,
+  buildDocsTreeNodes,
+  createInitialCalendarState,
+  createInitialDocsState,
+  getCalendarItemLinks,
+  getSelectedCalendarItem,
+  getSelectedDocNode,
+  getSelectedDocsTargetId,
+  renderCalendarSnapshot,
+  renderCalendarView,
+  renderDocsSnapshot,
+  renderDocsView,
+  renderWorkspaceSwitcher,
+  type CalendarViewState,
+  type CockpitWorkspaceView,
+  type DocsViewState,
+} from './tui-workspace'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
 export interface HumanGatedItem {
@@ -73,7 +97,10 @@ export interface CockpitState {
   serverUrl: string
   projectId: string
   boardId: string
+  activeView: CockpitWorkspaceView
   snapshot: BoardSnapshot
+  docs: DocsViewState
+  calendar: CalendarViewState
   selectedColumnIndex: number
   lastStageColumnIndex: number
   selectedTaskIndex: number
@@ -517,7 +544,7 @@ export function getColumnTasks(snapshot: BoardSnapshot, stage: string): BoardTas
   return snapshot.tasks.filter((task) => task.status === stage)
 }
 
-export function getCockpitTabs(snapshot: BoardSnapshot, workerCount = 0): CockpitTab[] {
+export function getCockpitTabs(snapshot: BoardSnapshot, _workerCount = 0): CockpitTab[] {
   const tabs: CockpitTab[] = [
     {
       id: '__all__',
@@ -533,21 +560,12 @@ export function getCockpitTabs(snapshot: BoardSnapshot, workerCount = 0): Cockpi
       kind: 'stage' as const,
       count: getColumnTasks(snapshot, stage).length,
     })),
-    {
-      id: '__workers__',
-      label: 'Workers',
-      stage: null,
-      kind: 'workers',
-      count: workerCount,
-    },
   ]
   return tabs
 }
 
 export function isWorkersTabActive(state: CockpitState): boolean {
-  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
-  const clamped = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
-  return tabs[clamped]?.kind === 'workers'
+  return state.activeView === 'workers'
 }
 
 export function appendRunnerActivity(
@@ -668,6 +686,9 @@ export function createInitialCockpitState(params: {
   projectId: string
   boardId: string
   snapshot: BoardSnapshot
+  initialView?: CockpitWorkspaceView
+  docs?: Partial<DocsViewState>
+  calendar?: Partial<CalendarViewState>
   runnerConfigured?: boolean
   roleSlots?: CockpitRoleConcurrency[]
   updateNotice?: CockpitUpdateNotice | null
@@ -676,7 +697,10 @@ export function createInitialCockpitState(params: {
     serverUrl: normalizeServerUrl(params.serverUrl ?? DEFAULT_SERVER_URL),
     projectId: params.projectId,
     boardId: params.boardId,
+    activeView: params.initialView ?? 'board',
     snapshot: params.snapshot,
+    docs: createInitialDocsState(params.docs),
+    calendar: createInitialCalendarState(params.calendar),
     selectedColumnIndex: 0,
     lastStageColumnIndex: params.snapshot.board.stage_order.length > 0 ? 1 : 0,
     selectedTaskIndex: 0,
@@ -703,8 +727,12 @@ export type CockpitAction =
   | { type: 'none' }
   | { type: 'quit' }
   | { type: 'refresh' }
+  | { type: 'switch_view'; view: CockpitWorkspaceView }
+  | { type: 'load_document'; documentId: string }
+  | { type: 'search_docs'; query: string }
   | { type: 'launch'; task: BoardTaskSummary }
   | { type: 'open_link'; url: string; task: BoardTaskSummary }
+  | { type: 'open_url'; url: string; label: string }
   | { type: 'toggle_runner'; enabled: boolean }
   | { type: 'configure_runner' }
   | { type: 'focus_worker'; worker: CockpitWorkerItem }
@@ -769,6 +797,549 @@ function switchTab(state: CockpitState, nextCol: number): CockpitState {
   }
 }
 
+function handleDocsKey(
+  state: CockpitState,
+  key: string,
+  pageSize: number,
+): { state: CockpitState; action: CockpitAction } {
+  const docs = state.docs
+
+  // Interactive `/` search input mode
+  if (docs.searchActive) {
+    if (key === '\u001b') {
+      return {
+        state: {
+          ...state,
+          docs: {
+            ...docs,
+            searchActive: false,
+            ...(docs.searchQuery.trim() === ''
+              ? { searchResults: null, searchError: null, selectedSearchIndex: 0 }
+              : {}),
+          },
+          statusMessage: 'Closed docs search.',
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\r' || key === '\n') {
+      const q = docs.searchQuery.trim()
+      if (!q) {
+        return {
+          state: {
+            ...state,
+            docs: {
+              ...docs,
+              searchActive: false,
+              searchResults: null,
+              searchError: null,
+              selectedSearchIndex: 0,
+            },
+            statusMessage: 'Cleared docs search.',
+          },
+          action: { type: 'none' },
+        }
+      }
+      return {
+        state: {
+          ...state,
+          docs: {
+            ...docs,
+            searchActive: false,
+            searchLoading: true,
+            searchError: null,
+            selectedSearchIndex: 0,
+          },
+          statusMessage: `Searching docs for "${q}"…`,
+        },
+        action: { type: 'search_docs', query: q },
+      }
+    }
+    if (key === '\u007f' || key === '\b') {
+      const nextQuery = docs.searchQuery.slice(0, -1)
+      return {
+        state: {
+          ...state,
+          docs: { ...docs, searchQuery: nextQuery },
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (key.length === 1 && key >= ' ' && key <= '~') {
+      return {
+        state: {
+          ...state,
+          docs: { ...docs, searchQuery: `${docs.searchQuery}${key}` },
+        },
+        action: { type: 'none' },
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
+  // Open `/` search input
+  if (key === '/') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, searchActive: true, narrowMode: 'tree' },
+        statusMessage: 'Type search query and press Enter (Esc to cancel).',
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Toggle distraction-free reader sidebar
+  if (key === 't') {
+    const nextVisible = !docs.sidebarVisible
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, sidebarVisible: nextVisible },
+        statusMessage: nextVisible
+          ? 'Docs sidebar shown.'
+          : 'Distraction-free reader (press t for sidebar).',
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Esc / Backspace: clear search results or return from narrow reader to tree
+  if (key === '\u001b' || key === '\u007f' || key === '\b') {
+    if (docs.narrowMode === 'reader') {
+      return {
+        state: {
+          ...state,
+          docs: { ...docs, narrowMode: 'tree' },
+          statusMessage: 'Returned to page tree.',
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (docs.searchResults !== null) {
+      return {
+        state: {
+          ...state,
+          docs: {
+            ...docs,
+            searchQuery: '',
+            searchResults: null,
+            searchError: null,
+            selectedSearchIndex: 0,
+          },
+          statusMessage: 'Cleared docs search filter.',
+        },
+        action: { type: 'none' },
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
+  // Reader scrolling (J/K, Ctrl+D/Ctrl+U, PgUp/PgDn)
+  const halfPage = Math.max(1, Math.floor(pageSize / 2))
+  if (key === 'J') {
+    return {
+      state: { ...state, docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + 1 } },
+      action: { type: 'none' },
+    }
+  }
+  if (key === 'K') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - 1) },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u0004') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + halfPage },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u0015') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - halfPage) },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u001b[6~') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + pageSize },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u001b[5~') {
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - pageSize) },
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Open current doc (or documents library) in Supersonic web app
+  if (key === 'o') {
+    const targetId = docs.activeDocumentId ?? getSelectedDocsTargetId(docs)
+    const url = targetId
+      ? documentWebUrl(state.serverUrl, state.projectId, targetId)
+      : documentsWebUrl(state.serverUrl, state.projectId)
+    const label = docs.activeDocument?.title ?? 'Documents'
+    return {
+      state: { ...state, statusMessage: `Opening ${label}: ${url}` },
+      action: { type: 'open_url', url, label },
+    }
+  }
+
+  // Tree or Search list navigation
+  const moveSelection = (delta: number): { state: CockpitState; action: CockpitAction } => {
+    if (docs.searchResults !== null) {
+      const count = docs.searchResults.length
+      if (count === 0) {
+        return { state, action: { type: 'none' } }
+      }
+      const nextIdx = Math.max(0, Math.min(count - 1, docs.selectedSearchIndex + delta))
+      const nextDocs: DocsViewState = {
+        ...docs,
+        selectedSearchIndex: nextIdx,
+        readerScrollOffset: nextIdx !== docs.selectedSearchIndex ? 0 : docs.readerScrollOffset,
+      }
+      const docId = docs.searchResults[nextIdx]?.id
+      if (docId && docId !== docs.activeDocumentId) {
+        return {
+          state: {
+            ...state,
+            docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
+          },
+          action: { type: 'load_document', documentId: docId },
+        }
+      }
+      return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
+    }
+
+    const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
+    if (nodes.length === 0) {
+      return { state, action: { type: 'none' } }
+    }
+    const nextIdx = Math.max(0, Math.min(nodes.length - 1, docs.selectedPageIndex + delta))
+    const nextDocs: DocsViewState = {
+      ...docs,
+      selectedPageIndex: nextIdx,
+      readerScrollOffset: nextIdx !== docs.selectedPageIndex ? 0 : docs.readerScrollOffset,
+    }
+    const docId = nodes[nextIdx]?.page.id
+    if (docId && docId !== docs.activeDocumentId) {
+      return {
+        state: { ...state, docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true } },
+        action: { type: 'load_document', documentId: docId },
+      }
+    }
+    return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
+  }
+
+  if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+    return moveSelection(1)
+  }
+  if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+    return moveSelection(-1)
+  }
+  if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+    return moveSelection(-10_000)
+  }
+  if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+    return moveSelection(10_000)
+  }
+
+  // Collapse / expand folder in page tree (h/l or Left/Right)
+  if ((key === 'h' || key === '\u001b[D' || key === '\u001bOD') && docs.searchResults === null) {
+    const node = getSelectedDocNode(docs)
+    if (!node) {
+      return { state, action: { type: 'none' } }
+    }
+    if (node.hasChildren && !node.collapsed) {
+      return {
+        state: {
+          ...state,
+          docs: { ...docs, collapsedIds: [...docs.collapsedIds, node.page.id] },
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (node.page.parent_id) {
+      const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
+      const parentIdx = nodes.findIndex((n) => n.page.id === node.page.parent_id)
+      if (parentIdx !== -1) {
+        return {
+          state: { ...state, docs: { ...docs, selectedPageIndex: parentIdx } },
+          action: { type: 'none' },
+        }
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
+  if ((key === 'l' || key === '\u001b[C' || key === '\u001bOC') && docs.searchResults === null) {
+    const node = getSelectedDocNode(docs)
+    if (node && node.hasChildren && node.collapsed) {
+      return {
+        state: {
+          ...state,
+          docs: {
+            ...docs,
+            collapsedIds: docs.collapsedIds.filter((id) => id !== node.page.id),
+          },
+        },
+        action: { type: 'none' },
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
+  // Enter: open document & switch narrow viewport into reader mode
+  if (key === '\r' || key === '\n') {
+    const targetId = getSelectedDocsTargetId(docs)
+    if (!targetId) {
+      return { state, action: { type: 'none' } }
+    }
+    const needsLoad = docs.activeDocument?.id !== targetId
+    return {
+      state: {
+        ...state,
+        docs: {
+          ...docs,
+          activeDocumentId: targetId,
+          narrowMode: 'reader',
+          readerScrollOffset: 0,
+          ...(needsLoad ? { documentLoading: true, documentError: null } : {}),
+        },
+      },
+      action: needsLoad ? { type: 'load_document', documentId: targetId } : { type: 'none' },
+    }
+  }
+
+  return { state, action: { type: 'none' } }
+}
+
+function handleCalendarKey(
+  state: CockpitState,
+  key: string,
+  pageSize: number,
+): { state: CockpitState; action: CockpitAction } {
+  const calendar = state.calendar
+  const model = buildCalendarAgenda(calendar.events, state.snapshot.tasks, {
+    showPast: calendar.showPast,
+    ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
+  })
+  const count = model.items.length
+
+  if (key === 'a') {
+    const nextShowPast = !calendar.showPast
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          showPast: nextShowPast,
+          selectedItemIndex: 0,
+          agendaScrollOffset: 0,
+          detailScrollOffset: 0,
+          selectedLinkIndex: 0,
+        },
+        statusMessage: nextShowPast
+          ? 'Showing past and upcoming calendar items.'
+          : 'Showing upcoming calendar items.',
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  const moveItem = (nextIdx: number): { state: CockpitState; action: CockpitAction } => {
+    const bounded = Math.max(0, Math.min(Math.max(0, count - 1), nextIdx))
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          selectedItemIndex: bounded,
+          detailScrollOffset:
+            bounded !== calendar.selectedItemIndex ? 0 : calendar.detailScrollOffset,
+          selectedLinkIndex:
+            bounded !== calendar.selectedItemIndex ? 0 : calendar.selectedLinkIndex,
+        },
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+    return moveItem(calendar.selectedItemIndex + 1)
+  }
+  if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+    return moveItem(calendar.selectedItemIndex - 1)
+  }
+  if (key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+    return moveItem(0)
+  }
+  if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+    return moveItem(Math.max(0, count - 1))
+  }
+
+  // Detail scrolling
+  const halfPage = Math.max(1, Math.floor(pageSize / 2))
+  if (key === 'J') {
+    return {
+      state: {
+        ...state,
+        calendar: { ...calendar, detailScrollOffset: calendar.detailScrollOffset + 1 },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === 'K') {
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          detailScrollOffset: Math.max(0, calendar.detailScrollOffset - 1),
+        },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u0004') {
+    return {
+      state: {
+        ...state,
+        calendar: { ...calendar, detailScrollOffset: calendar.detailScrollOffset + halfPage },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u0015') {
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          detailScrollOffset: Math.max(0, calendar.detailScrollOffset - halfPage),
+        },
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Tab cycles linked items on selected event
+  if (key === '\t' || key === '\u001b[Z') {
+    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
+    const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
+    if (links.length > 1) {
+      const delta = key === '\t' ? 1 : -1
+      const nextLink = (calendar.selectedLinkIndex + delta + links.length) % links.length
+      return {
+        state: { ...state, calendar: { ...calendar, selectedLinkIndex: nextLink } },
+        action: { type: 'none' },
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
+  // Enter / g: cross-view jump to linked Doc (2 Docs) or Board Task (1 Board)
+  if (key === '\r' || key === '\n' || key === 'g') {
+    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
+    const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
+    if (links.length === 0) {
+      return {
+        state: { ...state, statusMessage: 'Selected event has no linked doc or task.' },
+        action: { type: 'none' },
+      }
+    }
+    const targetIdx = Math.max(0, Math.min(links.length - 1, calendar.selectedLinkIndex))
+    const target = links[targetIdx]!
+    if (target.kind === 'document') {
+      const nodes = buildDocsTreeNodes(state.docs.pages, [])
+      const nodeIdx = nodes.findIndex((n) => n.page.id === target.id)
+      return {
+        state: {
+          ...state,
+          activeView: 'docs',
+          docs: {
+            ...state.docs,
+            collapsedIds: [],
+            ...(nodeIdx !== -1 ? { selectedPageIndex: nodeIdx } : {}),
+            activeDocumentId: target.id,
+            narrowMode: 'reader',
+            readerScrollOffset: 0,
+            documentLoading: state.docs.activeDocument?.id !== target.id,
+            documentError: null,
+          },
+          statusMessage: `Opened linked doc: ${target.title}`,
+        },
+        action: { type: 'load_document', documentId: target.id },
+      }
+    }
+
+    // Jump to Board task
+    const orderedTasks = getAllOrderedTasks(state.snapshot)
+    const taskIdx = orderedTasks.findIndex((t) => t.id === target.id)
+    return {
+      state: {
+        ...state,
+        activeView: 'board',
+        selectedColumnIndex: 0,
+        selectedTaskIndex: taskIdx !== -1 ? taskIdx : 0,
+        scrollOffset: 0,
+        showDetail: true,
+        detailScrollOffset: 0,
+        statusMessage: `Jumped to ${target.key} on Board.`,
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Open event or task deadline in Supersonic web app
+  if (key === 'o') {
+    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
+    if (!selectedItem) {
+      const url = calendarWebUrl(state.serverUrl, state.projectId)
+      return {
+        state: { ...state, statusMessage: `Opening Calendar: ${url}` },
+        action: { type: 'open_url', url, label: 'Calendar' },
+      }
+    }
+    if (selectedItem.kind === 'event') {
+      const url = calendarEventWebUrl(state.serverUrl, state.projectId, selectedItem.event.id)
+      return {
+        state: { ...state, statusMessage: `Opening ${selectedItem.event.title}: ${url}` },
+        action: { type: 'open_url', url, label: selectedItem.event.title },
+      }
+    }
+    const url = taskDeepLinkUrl(
+      state.serverUrl,
+      state.projectId,
+      state.boardId,
+      selectedItem.task.id,
+    )
+    return {
+      state: { ...state, statusMessage: `Opening ${selectedItem.task.key}: ${url}` },
+      action: { type: 'open_link', url, task: selectedItem.task },
+    }
+  }
+
+  return { state, action: { type: 'none' } }
+}
+
 export function handleCockpitKey(
   state: CockpitState,
   key: string,
@@ -780,7 +1351,16 @@ export function handleCockpitKey(
   const pageSize = Math.max(1, options.pageSize ?? 8)
   const onWorkersTab = isWorkersTabActive(state)
 
-  if (key === 'q' || key === '\u0003') {
+  if (key === '\u0003') {
+    return { state, action: { type: 'quit' } }
+  }
+
+  // When Docs search input is focused, route all keys directly to Docs input handler
+  if (state.activeView === 'docs' && state.docs.searchActive && !state.showHelp) {
+    return handleDocsKey(state, key, pageSize)
+  }
+
+  if (key === 'q') {
     return { state, action: { type: 'quit' } }
   }
 
@@ -798,13 +1378,16 @@ export function handleCockpitKey(
         action: { type: 'none' },
       }
     }
+    if (state.activeView === 'docs') {
+      return handleDocsKey(state, key, pageSize)
+    }
     if (onWorkersTab && state.activeWorkerLog) {
       return {
         state: { ...state, activeWorkerLog: null, statusMessage: 'Closed worker log.' },
         action: { type: 'none' },
       }
     }
-    if (state.showDetail) {
+    if (state.activeView === 'board' && state.showDetail) {
       return {
         state: { ...state, showDetail: false },
         action: { type: 'none' },
@@ -817,52 +1400,40 @@ export function handleCockpitKey(
     return { state, action: { type: 'none' } }
   }
 
-  // Tab navigation: left / right / Tab / Shift+Tab / 'a' (All) / 'w' (Workers)
-  if (key === 'h' || key === '\u001b[D' || key === '\u001bOD') {
-    const nextCol = Math.max(0, state.selectedColumnIndex - 1)
-    return { state: switchTab(state, nextCol), action: { type: 'none' } }
-  }
-
-  if (key === 'l' || key === '\u001b[C' || key === '\u001bOC') {
-    const nextCol = Math.min(maxCol, state.selectedColumnIndex + 1)
-    return { state: switchTab(state, nextCol), action: { type: 'none' } }
-  }
-
-  if (key === '\t') {
-    const nextCol = (state.selectedColumnIndex + 1) % tabCount
-    return { state: switchTab(state, nextCol), action: { type: 'none' } }
-  }
-
-  if (key === '\u001b[Z') {
-    const nextCol = (state.selectedColumnIndex - 1 + tabCount) % tabCount
-    return { state: switchTab(state, nextCol), action: { type: 'none' } }
-  }
-
-  if (key === 'a') {
-    const allIdx = 0
-    if (state.selectedColumnIndex === allIdx && state.snapshot.board.stage_order.length > 0) {
-      const targetStage = Math.max(
-        1,
-        Math.min(state.snapshot.board.stage_order.length, state.lastStageColumnIndex),
-      )
-      return { state: switchTab(state, targetStage), action: { type: 'none' } }
+  // Primary two-level workspace switcher: 1 Board · 2 Docs · 3 Calendar · 4 Workers
+  if (key === '1' || key === '2' || key === '3' || key === '4') {
+    const viewMap: Record<string, CockpitWorkspaceView> = {
+      '1': 'board',
+      '2': 'docs',
+      '3': 'calendar',
+      '4': 'workers',
     }
-    return { state: switchTab(state, allIdx), action: { type: 'none' } }
-  }
-
-  if (key === 'w') {
-    const workersIdx = maxCol
-    if (state.selectedColumnIndex === workersIdx) {
-      const targetBoard = Math.max(0, Math.min(maxCol - 1, state.lastStageColumnIndex))
-      return { state: switchTab(state, targetBoard), action: { type: 'none' } }
-    }
-    return { state: switchTab(state, workersIdx), action: { type: 'none' } }
-  }
-
-  // Global: Refresh board immediately
-  if (key === 'r') {
+    const nextView = viewMap[key]!
     return {
-      state: { ...state, statusMessage: 'Refreshing board…' },
+      state: { ...state, activeView: nextView },
+      action: { type: 'switch_view', view: nextView },
+    }
+  }
+
+  // Global: Quick toggle Workers workspace ('w')
+  if (key === 'w') {
+    const nextView: CockpitWorkspaceView = state.activeView === 'workers' ? 'board' : 'workers'
+    return {
+      state: { ...state, activeView: nextView },
+      action: { type: 'switch_view', view: nextView },
+    }
+  }
+
+  // Global: Refresh active view immediately
+  if (key === 'r') {
+    const label =
+      state.activeView === 'docs'
+        ? 'Refreshing documents…'
+        : state.activeView === 'calendar'
+          ? 'Refreshing calendar…'
+          : 'Refreshing board…'
+    return {
+      state: { ...state, statusMessage: label },
       action: { type: 'refresh' },
     }
   }
@@ -904,6 +1475,50 @@ export function handleCockpitKey(
         statusMessage: 'Starting autonomous queue runner…',
       },
       action: { type: 'toggle_runner', enabled: true },
+    }
+  }
+
+  // Delegate to Docs or Calendar views
+  if (state.activeView === 'docs') {
+    return handleDocsKey(state, key, pageSize)
+  }
+
+  if (state.activeView === 'calendar') {
+    return handleCalendarKey(state, key, pageSize)
+  }
+
+  // Board-only stage sub-bar navigation: left / right / Tab / Shift+Tab / 'a' (All)
+  if (state.activeView === 'board') {
+    if (key === 'h' || key === '\u001b[D' || key === '\u001bOD') {
+      const nextCol = Math.max(0, state.selectedColumnIndex - 1)
+      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+    }
+
+    if (key === 'l' || key === '\u001b[C' || key === '\u001bOC') {
+      const nextCol = Math.min(maxCol, state.selectedColumnIndex + 1)
+      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+    }
+
+    if (key === '\t') {
+      const nextCol = (state.selectedColumnIndex + 1) % tabCount
+      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+    }
+
+    if (key === '\u001b[Z') {
+      const nextCol = (state.selectedColumnIndex - 1 + tabCount) % tabCount
+      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+    }
+
+    if (key === 'a') {
+      const allIdx = 0
+      if (state.selectedColumnIndex === allIdx && state.snapshot.board.stage_order.length > 0) {
+        const targetStage = Math.max(
+          1,
+          Math.min(state.snapshot.board.stage_order.length, state.lastStageColumnIndex),
+        )
+        return { state: switchTab(state, targetStage), action: { type: 'none' } }
+      }
+      return { state: switchTab(state, allIdx), action: { type: 'none' } }
     }
   }
 
@@ -2299,22 +2914,22 @@ function renderDetailLines(params: {
 }
 
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
-  ['← / →, h / l', 'Switch tabs (+ Workers)'],
-  ['Tab / S-Tab', 'Cycle all tabs'],
-  ['↑ / ↓, j / k', 'Move task / worker selection'],
-  ['J/K, ^D/^U', 'Scroll task detail pane'],
-  ['PgUp/Dn, [/]', 'Page list/detail / scroll log'],
-  ['a / w', 'Toggle All / Workers tab'],
-  ['Enter / f', 'Detail / focus worker or log'],
+  ['1 / 2 / 3 / 4', 'Board / Docs / Calendar / Workers'],
+  ['← / →, h / l', 'Stage tabs / fold Docs tree'],
+  ['↑ / ↓, j / k', 'Move selection'],
+  ['J/K, ^D/^U', 'Scroll reader / detail pane'],
+  ['/ , t', 'Docs search / toggle sidebar'],
+  ['a / w', 'All stages or past / Workers'],
+  ['Enter / g', 'Open detail / jump doc or task'],
 ]
 
 const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['x', 'Launch task in worktree'],
-  ['o', 'Open browser deep-link'],
-  ['r', 'Refresh board immediately'],
+  ['o', 'Open doc/event/task in web'],
+  ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['u', 'Resume paused role'],
-  ['? / Esc / q', 'Help / close / quit'],
+  ['u / f', 'Resume role / focus worker'],
+  ['? / Esc / q', 'Help / back or close / quit'],
 ]
 
 const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
@@ -2920,108 +3535,173 @@ function renderWorkersView(params: {
 function renderKeyHintsBar(
   width: number,
   palette: AnsiPalette,
-  onWorkersTab = false,
+  activeView: CockpitWorkspaceView = 'board',
   showDetail = false,
 ): string {
-  const pairs: ReadonlyArray<readonly [string, string]> = onWorkersTab
-    ? width >= 110
-      ? [
-          ['←/→/Tab', 'tab'],
-          ['↑/↓', 'select'],
-          ['⏎/f', 'focus/log'],
-          ['u', 'resume'],
-          ['[/]', 'scroll log'],
-          ['R', 'runner'],
-          ['C', 'config'],
-          ['w', 'board'],
-          ['?', 'help'],
-          ['q', 'quit'],
-        ]
-      : width >= 82
+  const onWorkersTab = activeView === 'workers'
+  const pairs: ReadonlyArray<readonly [string, string]> =
+    activeView === 'docs'
+      ? width >= 110
         ? [
-            ['↑↓', 'select'],
-            ['⏎/f', 'focus/log'],
-            ['u', 'resume'],
-            ['[/]', 'log'],
-            ['R', 'runner'],
-            ['C', 'config'],
-            ['?', 'help'],
-            ['q', 'quit'],
-          ]
-        : [
-            ['⏎/f', 'focus'],
-            ['u', 'resume'],
-            ['R', 'run'],
-            ['C', 'cfg'],
-            ['?', 'help'],
-            ['q', 'quit'],
-          ]
-    : showDetail
-      ? width >= 114
-        ? [
-            ['↑/↓/jk', 'task'],
-            ['J/K/^D/^U', 'scroll detail'],
-            ['PgUp/Dn', 'page'],
-            ['Esc', 'close'],
-            ['x', 'launch'],
-            ['o', 'open'],
-            ['R', 'runner'],
-            ['w', 'workers'],
+            ['1-4', 'view'],
+            ['↑/↓', 'page'],
+            ['h/l', 'fold'],
+            ['⏎', 'read'],
+            ['t', 'sidebar'],
+            ['/', 'search'],
+            ['J/K/^D/^U', 'scroll'],
+            ['o', 'open web'],
             ['?', 'help'],
             ['q', 'quit'],
           ]
         : width >= 82
           ? [
-              ['jk', 'task'],
-              ['J/K/^D/^U', 'scroll'],
-              ['Esc', 'close'],
-              ['o', 'open'],
-              ['x', 'run'],
-              ['?', 'help'],
-              ['q', 'quit'],
-            ]
-          : [
-              ['jk', 'task'],
+              ['1-4', 'view'],
+              ['jk', 'page'],
+              ['⏎', 'read'],
+              ['t', 'sidebar'],
+              ['/', 'search'],
               ['J/K', 'scroll'],
-              ['Esc', 'close'],
-              ['o', 'open'],
-              ['q', 'quit'],
-            ]
-      : width >= 114
-        ? [
-            ['←/→/Tab', 'tab'],
-            ['↑/↓/jk', 'move'],
-            ['⏎', 'detail'],
-            ['x', 'launch'],
-            ['o', 'open'],
-            ['r', 'refresh'],
-            ['R', 'runner'],
-            ['C', 'config'],
-            ['w', 'workers'],
-            ['?', 'help'],
-            ['q', 'quit'],
-          ]
-        : width >= 88
-          ? [
-              ['←→/Tab', 'tab'],
-              ['↑↓', 'move'],
-              ['⏎', 'detail'],
-              ['x', 'run'],
-              ['o', 'open'],
-              ['R', 'runner'],
-              ['w', 'workers'],
-              ['?', 'help'],
+              ['o', 'web'],
               ['q', 'quit'],
             ]
           : [
-              ['←→', 'tab'],
-              ['↑↓', 'nav'],
-              ['⏎', 'info'],
-              ['x', 'run'],
-              ['R', 'runner'],
-              ['w', 'wrk'],
+              ['1-4', 'view'],
+              ['⏎', 'read'],
+              ['Esc', 'tree'],
+              ['/', 'find'],
+              ['o', 'web'],
               ['q', 'quit'],
             ]
+      : activeView === 'calendar'
+        ? width >= 110
+          ? [
+              ['1-4', 'view'],
+              ['↑/↓/jk', 'agenda'],
+              ['⏎/g', 'jump doc/task'],
+              ['Tab', 'next link'],
+              ['a', 'past/upcoming'],
+              ['o', 'open web'],
+              ['r', 'refresh'],
+              ['?', 'help'],
+              ['q', 'quit'],
+            ]
+          : width >= 82
+            ? [
+                ['1-4', 'view'],
+                ['jk', 'agenda'],
+                ['⏎/g', 'jump'],
+                ['a', 'past'],
+                ['o', 'web'],
+                ['?', 'help'],
+                ['q', 'quit'],
+              ]
+            : [
+                ['1-4', 'view'],
+                ['jk', 'move'],
+                ['⏎', 'jump'],
+                ['a', 'past'],
+                ['o', 'web'],
+                ['q', 'quit'],
+              ]
+        : onWorkersTab
+          ? width >= 110
+            ? [
+                ['1-4', 'view'],
+                ['↑/↓', 'select'],
+                ['⏎/f', 'focus/log'],
+                ['u', 'resume'],
+                ['[/]', 'scroll log'],
+                ['R', 'runner'],
+                ['C', 'config'],
+                ['w', 'board'],
+                ['?', 'help'],
+                ['q', 'quit'],
+              ]
+            : width >= 82
+              ? [
+                  ['↑↓', 'select'],
+                  ['⏎/f', 'focus/log'],
+                  ['u', 'resume'],
+                  ['[/]', 'log'],
+                  ['R', 'runner'],
+                  ['C', 'config'],
+                  ['?', 'help'],
+                  ['q', 'quit'],
+                ]
+              : [
+                  ['⏎/f', 'focus'],
+                  ['u', 'resume'],
+                  ['R', 'run'],
+                  ['C', 'cfg'],
+                  ['?', 'help'],
+                  ['q', 'quit'],
+                ]
+          : showDetail
+            ? width >= 114
+              ? [
+                  ['1-4', 'view'],
+                  ['↑/↓/jk', 'task'],
+                  ['J/K/^D/^U', 'scroll detail'],
+                  ['PgUp/Dn', 'page'],
+                  ['Esc', 'close'],
+                  ['x', 'launch'],
+                  ['o', 'open'],
+                  ['R', 'runner'],
+                  ['?', 'help'],
+                  ['q', 'quit'],
+                ]
+              : width >= 82
+                ? [
+                    ['jk', 'task'],
+                    ['J/K/^D/^U', 'scroll'],
+                    ['Esc', 'close'],
+                    ['o', 'open'],
+                    ['x', 'run'],
+                    ['?', 'help'],
+                    ['q', 'quit'],
+                  ]
+                : [
+                    ['jk', 'task'],
+                    ['J/K', 'scroll'],
+                    ['Esc', 'close'],
+                    ['o', 'open'],
+                    ['q', 'quit'],
+                  ]
+            : width >= 114
+              ? [
+                  ['1-4', 'view'],
+                  ['←/→/Tab', 'stage'],
+                  ['↑/↓/jk', 'move'],
+                  ['⏎', 'detail'],
+                  ['x', 'launch'],
+                  ['o', 'open'],
+                  ['r', 'refresh'],
+                  ['R', 'runner'],
+                  ['C', 'config'],
+                  ['?', 'help'],
+                  ['q', 'quit'],
+                ]
+              : width >= 88
+                ? [
+                    ['1-4', 'view'],
+                    ['←→/Tab', 'stage'],
+                    ['↑↓', 'move'],
+                    ['⏎', 'detail'],
+                    ['x', 'run'],
+                    ['o', 'open'],
+                    ['R', 'runner'],
+                    ['?', 'help'],
+                    ['q', 'quit'],
+                  ]
+                : [
+                    ['1-4', 'view'],
+                    ['←→', 'stage'],
+                    ['↑↓', 'nav'],
+                    ['⏎', 'info'],
+                    ['x', 'run'],
+                    ['q', 'quit'],
+                  ]
 
   if (!palette.enabled) {
     const plain = pairs.map(([k, label]) => `${k} ${label}`).join(' · ')
@@ -3061,16 +3741,34 @@ function renderInteractiveCockpit(
   const safeHeight = Math.max(10, Math.floor(height))
   const lines: string[] = []
 
-  // Top chrome: brand masthead (4/3-row pixel jet on >=80x16, 2/1-row on narrow/short) + hairline rule + tab strip
+  // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
   const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
   lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
-  lines.push(renderTabStrip(state, safeWidth, palette))
+  lines.push(
+    renderWorkspaceSwitcher({
+      activeView: state.activeView,
+      width: safeWidth,
+      palette,
+      counts: {
+        board: state.snapshot.tasks.length,
+        docs: state.docs.pages.length,
+        calendar: state.calendar.events.length,
+        workers: state.workers.length,
+        pausedRoles: state.pausedRoles.length,
+      },
+    }),
+  )
+  if (state.activeView === 'board') {
+    lines.push(renderTabStrip(state, safeWidth, palette))
+  }
 
-  // Optional 1-line Attention Amber human-gate callout when gates exist and height allows
+  // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
   const gateBanner =
-    safeHeight >= 16 && !state.showHelp ? renderHumanGateBanner(state, safeWidth, palette) : null
+    state.activeView === 'board' && safeHeight >= 16 && !state.showHelp
+      ? renderHumanGateBanner(state, safeWidth, palette)
+      : null
   if (gateBanner) {
     lines.push(gateBanner)
   }
@@ -3084,6 +3782,32 @@ function renderInteractiveCockpit(
 
   if (state.showHelp) {
     lines.push(...renderHelpOverlay(safeWidth, bodyHeight, palette))
+  } else if (state.activeView === 'docs') {
+    lines.push(
+      ...renderDocsView({
+        docs: state.docs,
+        serverUrl: state.serverUrl,
+        projectId: state.projectId,
+        width: safeWidth,
+        height: bodyHeight,
+        palette,
+        hyperlink,
+      }),
+    )
+  } else if (state.activeView === 'calendar') {
+    lines.push(
+      ...renderCalendarView({
+        calendar: state.calendar,
+        snapshot: state.snapshot,
+        pages: state.docs.pages,
+        serverUrl: state.serverUrl,
+        projectId: state.projectId,
+        width: safeWidth,
+        height: bodyHeight,
+        palette,
+        hyperlink,
+      }),
+    )
   } else if (onWorkersTab) {
     lines.push(
       ...renderWorkersView({
@@ -3179,7 +3903,7 @@ function renderInteractiveCockpit(
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   if (showSeparateHints) {
-    lines.push(renderKeyHintsBar(safeWidth, palette, onWorkersTab, state.showDetail))
+    lines.push(renderKeyHintsBar(safeWidth, palette, state.activeView, state.showDetail))
   }
 
   return lines.slice(0, safeHeight).join('\n')
@@ -3200,6 +3924,78 @@ function renderSnapshotCockpit(
   const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
   lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
+  lines.push(
+    renderWorkspaceSwitcher({
+      activeView: state.activeView,
+      width: safeWidth,
+      palette,
+      counts: {
+        board: state.snapshot.tasks.length,
+        docs: state.docs.pages.length,
+        calendar: state.calendar.events.length,
+        workers: state.workers.length,
+        pausedRoles: state.pausedRoles.length,
+      },
+    }),
+  )
+
+  if (state.activeView === 'docs') {
+    lines.push(
+      ...renderDocsSnapshot({
+        docs: state.docs,
+        serverUrl: state.serverUrl,
+        projectId: state.projectId,
+        width: safeWidth,
+        palette,
+        hyperlink,
+      }),
+    )
+    const footerUpdateNotice =
+      !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
+    lines.push(renderRule(safeWidth, palette))
+    lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+    lines.push(renderKeyHintsBar(safeWidth, palette, 'docs'))
+    return `${lines.join('\n')}\n`
+  }
+
+  if (state.activeView === 'calendar') {
+    lines.push(
+      ...renderCalendarSnapshot({
+        calendar: state.calendar,
+        snapshot: state.snapshot,
+        pages: state.docs.pages,
+        serverUrl: state.serverUrl,
+        projectId: state.projectId,
+        width: safeWidth,
+        palette,
+        hyperlink,
+      }),
+    )
+    const footerUpdateNotice =
+      !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
+    lines.push(renderRule(safeWidth, palette))
+    lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+    lines.push(renderKeyHintsBar(safeWidth, palette, 'calendar'))
+    return `${lines.join('\n')}\n`
+  }
+
+  if (state.activeView === 'workers') {
+    lines.push(
+      ...renderWorkersView({
+        state,
+        width: safeWidth,
+        height: 18,
+        palette,
+      }),
+    )
+    const footerUpdateNotice =
+      !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
+    lines.push(renderRule(safeWidth, palette))
+    lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+    lines.push(renderKeyHintsBar(safeWidth, palette, 'workers'))
+    return `${lines.join('\n')}\n`
+  }
+
   lines.push(renderTabStrip(state, safeWidth, palette))
   lines.push(renderRule(safeWidth, palette))
 

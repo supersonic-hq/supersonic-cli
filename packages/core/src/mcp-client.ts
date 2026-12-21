@@ -50,6 +50,7 @@ export const BoardTaskSummarySchema = z.object({
   assignee_account_id: z.string().nullable().optional(),
   leased: z.boolean().optional(),
   lease_run: z.string().nullable().optional(),
+  due_date: z.string().nullable().optional(),
   checkpoint: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
 })
@@ -145,6 +146,76 @@ export const ClaimTaskResponseSchema = z.object({
 })
 
 export type ClaimTaskResponse = z.infer<typeof ClaimTaskResponseSchema>
+
+export const PageRecordSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  parent_id: z.string().nullable().default(null),
+  position: z.number().int(),
+  archive_root_id: z.string().nullable().optional(),
+  location: z.string().optional(),
+})
+
+export type PageRecord = z.infer<typeof PageRecordSchema>
+
+export const ListPagesResponseSchema = z.object({
+  items: z.array(PageRecordSchema).default([]),
+  next: z.string().nullable().optional(),
+})
+
+export type ListPagesResponse = z.infer<typeof ListPagesResponseSchema>
+
+export const DocumentSnapshotSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  revision: z.number().int().nonnegative(),
+  markdown: z.string(),
+  parent_id: z.string().nullable().optional(),
+  archive_root_id: z.string().nullable().optional(),
+  position: z.number().int().optional(),
+})
+
+export type DocumentSnapshot = z.infer<typeof DocumentSnapshotSchema>
+
+export const LinkSearchKindSchema = z.enum(['all', 'document', 'task'])
+
+export type LinkSearchKind = z.infer<typeof LinkSearchKindSchema>
+
+export const LinkSearchItemSchema = z.object({
+  kind: z.enum(['document', 'task', 'event']),
+  id: z.string(),
+  title: z.string(),
+  path: z.string(),
+  key: z.string().optional(),
+  status: z.string().optional(),
+})
+
+export type LinkSearchItem = z.infer<typeof LinkSearchItemSchema>
+
+export const SearchLinksResponseSchema = z.object({
+  items: z.array(LinkSearchItemSchema).default([]),
+  next: z.string().nullable().optional(),
+})
+
+export type SearchLinksResponse = z.infer<typeof SearchLinksResponseSchema>
+
+export const CalendarEventSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  starts_at: z.string(),
+  ends_at: z.string(),
+  document_id: z.string().nullable().default(null),
+  task_ids: z.array(z.string()).default([]),
+})
+
+export type CalendarEvent = z.infer<typeof CalendarEventSchema>
+
+export const ListEventsResponseSchema = z.object({
+  items: z.array(CalendarEventSchema).default([]),
+  next: z.string().nullable().optional(),
+})
+
+export type ListEventsResponse = z.infer<typeof ListEventsResponseSchema>
 
 export class McpRpcError extends Error {
   readonly code: number
@@ -357,5 +428,97 @@ export class McpClient {
       signal,
     )
     return ClaimTaskResponseSchema.parse(raw)
+  }
+
+  async listPages(projectId: string, signal?: AbortSignal): Promise<PageRecord[]> {
+    const firstRaw = await this.callTool('list_pages', { project_id: projectId }, signal)
+    let page = ListPagesResponseSchema.parse(firstRaw)
+    const items: PageRecord[] = [...page.items]
+    const seenCursors = new Set<string>()
+
+    while (page.next) {
+      if (seenCursors.has(page.next)) {
+        throw new Error('Pagination cursor loop detected in list_pages')
+      }
+      seenCursors.add(page.next)
+      const nextRaw = await this.callTool(
+        'list_pages',
+        { project_id: projectId, cursor: page.next },
+        signal,
+      )
+      page = ListPagesResponseSchema.parse(nextRaw)
+      items.push(...page.items)
+    }
+
+    return items
+  }
+
+  async readDocument(
+    projectId: string,
+    documentId: string,
+    signal?: AbortSignal,
+  ): Promise<DocumentSnapshot> {
+    const raw = await this.callTool(
+      'read_document',
+      { project_id: projectId, document_id: documentId },
+      signal,
+    )
+    return DocumentSnapshotSchema.parse(raw)
+  }
+
+  async searchLinks(
+    projectId: string,
+    query: string,
+    kind?: LinkSearchKind,
+    signal?: AbortSignal,
+  ): Promise<LinkSearchItem[]> {
+    const baseArgs: Record<string, unknown> = {
+      project_id: projectId,
+      query,
+      ...(kind ? { kind } : {}),
+    }
+    const firstRaw = await this.callTool('search_links', baseArgs, signal)
+    let page = SearchLinksResponseSchema.parse(firstRaw)
+    const items: LinkSearchItem[] = [...page.items]
+    const seenCursors = new Set<string>()
+
+    while (page.next) {
+      if (seenCursors.has(page.next)) {
+        throw new Error('Pagination cursor loop detected in search_links')
+      }
+      seenCursors.add(page.next)
+      const nextRaw = await this.callTool(
+        'search_links',
+        { ...baseArgs, cursor: page.next },
+        signal,
+      )
+      page = SearchLinksResponseSchema.parse(nextRaw)
+      items.push(...page.items)
+    }
+
+    return items
+  }
+
+  async listEvents(projectId: string, signal?: AbortSignal): Promise<CalendarEvent[]> {
+    const firstRaw = await this.callTool('list_events', { project_id: projectId }, signal)
+    let page = ListEventsResponseSchema.parse(firstRaw)
+    const items: CalendarEvent[] = [...page.items]
+    const seenCursors = new Set<string>()
+
+    while (page.next) {
+      if (seenCursors.has(page.next)) {
+        throw new Error('Pagination cursor loop detected in list_events')
+      }
+      seenCursors.add(page.next)
+      const nextRaw = await this.callTool(
+        'list_events',
+        { project_id: projectId, cursor: page.next },
+        signal,
+      )
+      page = ListEventsResponseSchema.parse(nextRaw)
+      items.push(...page.items)
+    }
+
+    return items
   }
 }

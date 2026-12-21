@@ -238,10 +238,32 @@ export function documentsWebUrl(serverUrl: string | undefined, projectId: string
   )
 }
 
+/** Verified live route: `/projects/$projectId/documents/$documentId` */
+export function documentWebUrl(
+  serverUrl: string | undefined,
+  projectId: string,
+  documentId: string,
+): string {
+  return validateSafeWebUrl(
+    `${normalizedWebBase(serverUrl)}/projects/${requireNonEmptySegment(projectId, 'projectId')}/documents/${requireNonEmptySegment(documentId, 'documentId')}`,
+  )
+}
+
 /** Verified live route: apps/web/src/routes/projects.$projectId.calendar.index.tsx (`/projects/$projectId/calendar`) */
 export function calendarWebUrl(serverUrl: string | undefined, projectId: string): string {
   return validateSafeWebUrl(
     `${normalizedWebBase(serverUrl)}/projects/${requireNonEmptySegment(projectId, 'projectId')}/calendar`,
+  )
+}
+
+/** Verified live route: `/projects/$projectId/calendar/$eventId` */
+export function calendarEventWebUrl(
+  serverUrl: string | undefined,
+  projectId: string,
+  eventId: string,
+): string {
+  return validateSafeWebUrl(
+    `${normalizedWebBase(serverUrl)}/projects/${requireNonEmptySegment(projectId, 'projectId')}/calendar/${requireNonEmptySegment(eventId, 'eventId')}`,
   )
 }
 
