@@ -174,7 +174,8 @@ export class AutonomousQueueRunner {
   private readonly operatorStoppedTaskIds = new Set<string>()
   private readonly drainingRoles = new Set<string>()
   private readonly drainAgainRoles = new Set<string>()
-  private readonly lastLaunchByTaskId = new Map<string, number>()
+  private readonly lastLaunchByTaskRole = new Map<string, number>()
+  private readonly deferredClaimableRolesByTaskId = new Map<string, Set<string>>()
   private readonly pausedRoles = new Map<string, RunnerPausedRole>()
   private readonly pendingCompletions = new Set<Promise<void>>()
   private runSignal?: AbortSignal
@@ -218,6 +219,10 @@ export class AutonomousQueueRunner {
     while (this.pendingCompletions.size > 0) {
       await Promise.allSettled(this.pendingCompletions)
     }
+  }
+
+  private cooldownKey(taskId: string, role: string): string {
+    return `${taskId}:${role}`
   }
 
   private countRoleUsage(role: string): number {
@@ -417,18 +422,28 @@ export class AutonomousQueueRunner {
       return false
     }
 
-    if (this.activeSlots.has(taskId)) {
+    const activeSlot = this.activeSlots.get(taskId)
+    if (activeSlot) {
+      if (activeSlot.role !== role) {
+        let deferred = this.deferredClaimableRolesByTaskId.get(taskId)
+        if (!deferred) {
+          deferred = new Set<string>()
+          this.deferredClaimableRolesByTaskId.set(taskId, deferred)
+        }
+        deferred.add(role)
+      }
       return false
     }
 
-    const lastLaunch = this.lastLaunchByTaskId.get(taskId)
+    const cooldownKey = this.cooldownKey(taskId, role)
+    const lastLaunch = this.lastLaunchByTaskRole.get(cooldownKey)
     const currentTime = this.now()
     if (lastLaunch !== undefined && currentTime - lastLaunch < this.cooldownMs) {
-      this.log(`Cooldown active for ${taskId}; skipping duplicate launch.`)
+      this.log(`Cooldown active for ${taskId} (${role}); skipping duplicate launch.`)
       return false
     }
 
-    this.lastLaunchByTaskId.set(taskId, currentTime)
+    this.lastLaunchByTaskRole.set(cooldownKey, currentTime)
     const runId = randomUUID()
 
     const slot: RunnerSlot = {
@@ -479,6 +494,7 @@ export class AutonomousQueueRunner {
       spawned = await this.spawner(launchSpec)
     } catch (err) {
       this.activeSlots.delete(taskId)
+      this.deferredClaimableRolesByTaskId.delete(taskId)
       this.notifyStateChange()
       throw err
     }
@@ -542,6 +558,8 @@ export class AutonomousQueueRunner {
 
   private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
     let shouldDrainNext = false
+    let handoffTargetRole: string | undefined
+    let leasedByOther = false
     try {
       const { exitCode, signal, stderr } = await handle.waitForExit()
       if (signal === 'DETACHED') {
@@ -561,7 +579,6 @@ export class AutonomousQueueRunner {
       }
       let taskStatus: string | undefined
       let stillLeasedByUs = false
-      let leasedByOther = false
       let otherLeaseRun: string | null = null
 
       try {
@@ -571,6 +588,7 @@ export class AutonomousQueueRunner {
           slot.taskId,
         )
         taskStatus = detail.task.status
+        handoffTargetRole = detail.task.role ?? undefined
         stillLeasedByUs = detail.task.lease_run === slot.runId
         if (!stillLeasedByUs) {
           if (detail.task.lease_run && detail.task.lease_run !== slot.runId) {
@@ -660,10 +678,42 @@ export class AutonomousQueueRunner {
       }
     } finally {
       this.operatorStoppedTaskIds.delete(slot.taskId)
+      const deferredRoles = this.deferredClaimableRolesByTaskId.get(slot.taskId)
+      this.deferredClaimableRolesByTaskId.delete(slot.taskId)
       this.activeSlots.delete(slot.taskId)
       this.notifyStateChange()
-      if (shouldDrainNext && !this.pausedRoles.has(slot.role)) {
-        this.scheduleDrainRole(slot.role)
+      if (shouldDrainNext) {
+        if (!leasedByOther) {
+          if (handoffTargetRole && handoffTargetRole !== slot.role) {
+            this.lastLaunchByTaskRole.delete(this.cooldownKey(slot.taskId, handoffTargetRole))
+          }
+          if (deferredRoles) {
+            for (const deferredRole of deferredRoles) {
+              if (deferredRole !== slot.role) {
+                this.lastLaunchByTaskRole.delete(this.cooldownKey(slot.taskId, deferredRole))
+              }
+            }
+          }
+        }
+
+        const rolesToDrain = new Set<string>()
+        if (handoffTargetRole && this.options.roles[handoffTargetRole]) {
+          rolesToDrain.add(handoffTargetRole)
+        }
+        if (deferredRoles) {
+          for (const deferredRole of deferredRoles) {
+            if (this.options.roles[deferredRole]) {
+              rolesToDrain.add(deferredRole)
+            }
+          }
+        }
+        rolesToDrain.add(slot.role)
+        for (const role of Object.keys(this.options.roles)) {
+          rolesToDrain.add(role)
+        }
+        for (const role of rolesToDrain) {
+          this.scheduleDrainRole(role)
+        }
       }
     }
   }
