@@ -17,7 +17,6 @@ import {
   TUI_THEME_TOKENS,
   loadUserConfig,
   saveUserConfig,
-  stripAnsi,
 } from '@supersonic/core'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -546,7 +545,8 @@ describe('runRunnerSetupWizard', () => {
     expect(lightOut).toContain(`\u001b[38;2;${TUI_THEME_TOKENS.light.teal.rgb}m`)
     expect(lightOut).toContain(`\u001b[38;2;${TUI_THEME_TOKENS.light.coral.rgb}m`)
 
-    // 3. NO_COLOR=1 produces zero ANSI escape sequences while keeping all text intact
+    // 3. NO_COLOR=1 produces zero SGR color/style escape sequences while keeping all text intact
+    //    (readline in TTY mode may still emit cursor-positioning CSI sequences when TERM !== 'dumb')
     const noColorStreams = makeTtyStreams()
     noColorStreams.input.end('\n\n\n0\ny\nn\n')
     const noColorResult = await runRunnerSetupWizard({
@@ -563,8 +563,8 @@ describe('runRunnerSetupWizard', () => {
     })
     expect(noColorResult.status).toBe('saved')
     const noColorOut = noColorStreams.readOutput()
-    expect(noColorOut).not.toContain('\u001b[')
-    expect(noColorOut).toBe(stripAnsi(noColorOut))
+    const sgrEscapeRe = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`)
+    expect(noColorOut).not.toMatch(sgrEscapeRe)
     expect(noColorOut).toContain('Supersonic Runner Setup')
     expect(noColorOut).toContain('Review runner configuration')
     expect(noColorOut).toContain('Save & apply? [Y/n/e(dit)]:')
