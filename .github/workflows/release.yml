@@ -184,7 +184,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 26.13.1
-          registry-url: 'https://registry.npmjs.org'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -203,6 +202,4 @@ jobs:
         run: bun run smoke:npm
       - name: Publish @supersonic-hq/cli to npm
         working-directory: packages/cli
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
