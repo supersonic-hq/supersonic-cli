@@ -468,12 +468,17 @@ describe('runInteractiveTuiSession', () => {
     expect(output.allText()).toContain('ENG-2')
     expect(output.allText()).toContain('Board refreshed (2 tasks).')
 
-    // 2. Press 'R' while runner.roles is empty -> never fakes Runner:ON
+    // 2. Press 'R' while runner.roles is empty -> suspends TUI & runs in-place role wizard!
+    // In this test, input is a TTY without pre-queued wizard answers, so let's verify non-TTY fallback
+    // or configure via wizard; here we verify that pressing 'R' on unconfigured runner never fakes Runner:ON
+    // when input closes or is non-interactive.
+    const origIsTty = input.isTTY
+    input.isTTY = false
     input.write('R')
     await new Promise((r) => setTimeout(r, 25))
+    input.isTTY = origIsTty
     const textAfterUnconfigured = output.allText()
-    expect(textAfterUnconfigured).toContain('Runner unconfigured')
-    expect(textAfterUnconfigured).toContain('config.json')
+    expect(textAfterUnconfigured).toContain('--configure-runner')
     expect(textAfterUnconfigured).not.toContain('Runner:ON')
     expect(runnerEventStreams).toBe(0)
 
@@ -626,8 +631,8 @@ describe('runInteractiveTuiSession', () => {
         `\u001b]8;;https://gosupersonic.sh/projects/${projectUuid}/tasks/${taskUuid}\u001b\\ENG-199\u001b]8;;\u001b\\`,
       )
 
-      // 2. Switch to Human review tab and press 'x' on human-gated ENG-200
-      input.write('lx')
+      // 2. Switch to Human review tab (All=0, Ready=1, Human review=2) and press 'x' on human-gated ENG-200
+      input.write('llx')
       await new Promise((r) => setTimeout(r, 20))
       const afterHumanChunk = output.chunks[output.chunks.length - 1] ?? ''
       expect(afterHumanChunk.startsWith(CLEAR_HOME)).toBe(true)
@@ -970,5 +975,168 @@ describe('runInteractiveTuiSession', () => {
 
     input2.write('q')
     await session2
+  })
+
+  it('suspends raw mode/alt-screen for in-place role wizard on R when unconfigured, saves config, and resumes TUI with runner ON', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(90, 28)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      isBinaryInstalled: (bin) => bin === 'codex',
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    // Press 'R' while unconfigured -> suspends alt-screen & raw mode, runs wizard
+    input.write('R')
+    await new Promise((r) => setTimeout(r, 20))
+    // Answer wizard prompts: developer (codex, 1, y), skip reviewer (0), start now (y)
+    input.write('\n\n\n0\ny\n')
+    await new Promise((r) => setTimeout(r, 50))
+
+    expect(output.allText()).toContain('Supersonic Runner Setup')
+    expect(output.allText()).toContain('Runner:ON')
+    expect(input.rawModeCalls[0]).toBe(true)
+    expect(input.rawModeCalls[1]).toBe(false)
+    expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(true)
+
+    input.write('q')
+    await sessionPromise
+    expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(false)
+  })
+
+  it('tracks live workers in Workers tab, leaves in-flight workers alive on quit, and prints exit summary', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'claim_task') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: 't-1',
+                      key: 'ENG-1',
+                      title: 'Implement interactive TUI session',
+                      status: 'In progress',
+                      role: 'developer',
+                    },
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(110, 30)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      worktreeProvider: {
+        ensureWorktree: async () => ({
+          path: repoDir,
+          inPlace: true,
+          created: false,
+          bootstrapped: false,
+        }),
+        isClean: async () => true,
+        removeWorktree: async () => ({ removed: false, reason: 'in_place' }),
+      },
+      spawner: () => ({
+        target: { host: 'herdr', target: 't7' },
+        waitForExit: () => new Promise(() => {}),
+      }),
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    // Launch ENG-1 with 'x', switch to Workers tab with 'w', then quit with 'q'
+    input.write('x')
+    await new Promise((r) => setTimeout(r, 40))
+    input.write('w')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(output.allText()).toContain('ENG-1')
+    expect(output.allText()).toContain('hc:t7')
+
+    input.write('q')
+    await sessionPromise
+    expect(output.allText()).toContain(
+      'Stopped claiming new tasks. 1 in-flight worker remains running:',
+    )
+    expect(output.allText()).toContain('ENG-1 (developer · claude-code) → Herdr pane t7')
   })
 })

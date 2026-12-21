@@ -8,6 +8,7 @@ import {
   SUPERSONIC_JET_GRID_FULL,
   SUPERSONIC_JET_GRID_MICRO,
   SUPERSONIC_JET_GRID_NARROW,
+  appendRunnerActivity,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -16,6 +17,7 @@ import {
   getSelectedTask,
   getVisibleTasks,
   handleCockpitKey,
+  isWorkersTabActive,
   launchTaskFromCockpit,
   parseCockpitKeys,
   renderCockpit,
@@ -324,45 +326,52 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       snapshot: large,
     })
 
-    // Stage tabs include all stages + All
+    // Stage tabs include All + all stages + Workers
     const tabs = getCockpitTabs(large)
     expect(tabs.map((t) => t.label)).toEqual([
+      'All',
       'Backlog',
       'Ready',
       'In progress',
       'In review',
       'Human review',
       'Done',
-      'All',
+      'Workers',
     ])
 
-    // l moves RIGHT to Ready (zero collision with launch!)
+    // l moves RIGHT from All (0) -> Backlog (1) -> Ready (2)
     const afterL = handleCockpitKey(state, 'l')
     expect(afterL.action).toEqual({ type: 'none' })
     expect(afterL.state.selectedColumnIndex).toBe(1)
     state = afterL.state
 
-    // h moves LEFT back to Backlog, arrow right moves back to Ready
+    // h moves LEFT back to All (0), arrow right moves to Backlog (1), then Ready (2)
     state = handleCockpitKey(state, 'h').state
     expect(state.selectedColumnIndex).toBe(0)
     state = handleCockpitKey(state, '\u001b[C').state
     expect(state.selectedColumnIndex).toBe(1)
+    state = handleCockpitKey(state, '\u001b[C').state
+    expect(state.selectedColumnIndex).toBe(2)
 
-    // Tab cycles forward and wraps from All -> Backlog; Shift+Tab wraps backward
-    const allIdx = tabs.length - 1
+    // 'a' toggles All (0) <-> last stage (Ready = 2); 'w' toggles Workers (last tab)
+    const workersIdx = tabs.length - 1
     state = handleCockpitKey(state, 'a').state
-    expect(state.selectedColumnIndex).toBe(allIdx)
+    expect(state.selectedColumnIndex).toBe(0)
     expect(getVisibleTasks(state)).toHaveLength(25)
 
+    state = handleCockpitKey(state, 'w').state
+    expect(state.selectedColumnIndex).toBe(workersIdx)
+    expect(isWorkersTabActive(state)).toBe(true)
+
+    // Tab wraps from Workers -> All (0); Shift+Tab wraps backward to Workers
     state = handleCockpitKey(state, '\t').state
     expect(state.selectedColumnIndex).toBe(0)
-
     state = handleCockpitKey(state, '\u001b[Z').state
-    expect(state.selectedColumnIndex).toBe(allIdx)
+    expect(state.selectedColumnIndex).toBe(workersIdx)
 
-    // 'a' toggles back to last stage (Backlog=0 -> switch to Ready=1 first)
-    state = handleCockpitKey(state, '\t').state // 0
-    state = handleCockpitKey(state, '\u001b[C').state // 1 (Ready, 18 tasks)
+    // 'w' toggles back to last stage (Ready = 2, 18 tasks)
+    state = handleCockpitKey(state, 'w').state
+    expect(state.selectedColumnIndex).toBe(2)
     expect(getVisibleTasks(state)).toHaveLength(18)
 
     // j / k / arrows / PageDown / PageUp / End / Home
@@ -413,11 +422,15 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(refreshRes.action).toEqual({ type: 'refresh' })
     expect(refreshRes.state.runnerEnabled).toBe(false)
 
-    // 'R' does NOT fake Runner: ON when runnerConfigured is false
+    // 'R' does NOT fake Runner: ON when runnerConfigured is false (triggers in-place setup wizard)
     const unconfiguredRunner = handleCockpitKey(state, 'R')
     expect(unconfiguredRunner.state.runnerEnabled).toBe(false)
-    expect(unconfiguredRunner.state.statusMessage).toContain('config.json')
+    expect(unconfiguredRunner.state.statusMessage).toContain('runner role setup')
     expect(unconfiguredRunner.action).toEqual({ type: 'toggle_runner', enabled: true })
+
+    // 'C' opens runner role setup anytime from any tab
+    const configureRes = handleCockpitKey(state, 'C')
+    expect(configureRes.action).toEqual({ type: 'configure_runner' })
 
     // 'R' toggles real runner when runnerConfigured is true
     const configuredState = { ...state, runnerConfigured: true }
@@ -447,7 +460,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       boardId: 'b-large',
       snapshot: large,
     })
-    // Select Ready stage (index 1, 18 tasks), scroll down to task 12, and open detail
+    // Select Ready stage (index 2, 18 tasks), scroll down to task 12, and open detail
+    state = handleCockpitKey(state, 'l').state
     state = handleCockpitKey(state, 'l').state
     for (let i = 0; i < 11; i++) {
       state = handleCockpitKey(state, 'j').state
@@ -632,7 +646,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       snapshot: large,
       runnerConfigured: true,
     })
-    state = handleCockpitKey(state, 'l').state // Ready
+    state = handleCockpitKey(state, 'l').state // Backlog (1)
+    state = handleCockpitKey(state, 'l').state // Ready (2)
     state = {
       ...state,
       connectionMode: 'stream',
@@ -971,10 +986,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       snapshot: longStageSnapshot,
     })
 
-    // Active tab width is 33; at width 34..36, activeTab.width <= width,
+    // Active tab width is 33 (index 2 = Long Stage); at width 34..36, activeTab.width <= width,
     // yet activeTab.width + 4 ("‹ " + " ›") = 37 > width!
     for (const width of [30, 33, 34, 35, 36, 37]) {
-      const middleActiveState = { ...baseState, selectedColumnIndex: 1 }
+      const middleActiveState = { ...baseState, selectedColumnIndex: 2 }
       const rendered = renderCockpit(middleActiveState, {
         width,
         height: 16,
@@ -1022,7 +1037,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       boardId: 'b-large',
       snapshot: large,
     })
-    state = handleCockpitKey(state, 'l').state // Ready
+    state = handleCockpitKey(state, 'l').state // Backlog (1)
+    state = handleCockpitKey(state, 'l').state // Ready (2)
     state = handleCockpitKey(state, 'j').state // ENG-102 (t-2)
     expect(getSelectedTask(state)?.id).toBe('t-2')
 
@@ -1187,5 +1203,153 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     expect(snapshotFrame).toBe(stripAnsi(snapshotFrame))
     expect(snapshotFrame).toContain('↑ v0.13.0 · supersonic update')
+  })
+
+  it('renders the dedicated Workers tab responsively across 60x20, 90x28, 140x40, and NO_COLOR with active workers, paused roles, and scrollable activity log', () => {
+    const large = makeLargeBoardSnapshot()
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-large',
+      snapshot: large,
+      runnerConfigured: true,
+      roleSlots: [
+        { role: 'developer', agent: 'claude-code', active: 1, max: 2 },
+        { role: 'reviewer', agent: 'codex', active: 0, max: 1 },
+      ],
+    })
+
+    state = {
+      ...state,
+      connectionMode: 'stream',
+      runnerEnabled: true,
+      workers: [
+        {
+          taskId: 't-19',
+          taskKey: 'ENG-119',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-12345678-abcd',
+          worktreePath: '/repo/.supersonic/worktrees/eng-119',
+          state: 'working',
+          host: 'herdr',
+          target: 'vps/t7',
+          startedAt: Date.now() - 45_000,
+        },
+        {
+          taskId: 't-20',
+          taskKey: 'ENG-120',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-87654321-efgh',
+          worktreePath: '/repo/.supersonic/worktrees/eng-120',
+          state: 'working',
+          host: 'standalone',
+          target: '/repo/.supersonic/runs/eng-120-run87654321.log',
+          logPath: '/repo/.supersonic/runs/eng-120-run87654321.log',
+          startedAt: Date.now() - 15_000,
+        },
+      ],
+      pausedRoles: [
+        {
+          role: 'reviewer',
+          taskId: 't-21',
+          taskKey: 'ENG-121',
+          runId: 'run-paused-1',
+          worktreePath: '/repo/.supersonic/worktrees/eng-121',
+          reason: 'blocked',
+        },
+      ],
+    }
+
+    state = appendRunnerActivity(
+      state,
+      'Claimed ENG-119 (developer · claude-code) → herdr:vps/t7.',
+      'success',
+      '09:12:01',
+    )
+    state = appendRunnerActivity(
+      state,
+      'Paused role "reviewer" (blocked) for ENG-121; preserved worktree.',
+      'warn',
+      '09:13:15',
+    )
+    state = appendRunnerActivity(
+      state,
+      'Claimed ENG-120 (developer · codex) → standalone:.supersonic/runs/eng-120-run87654321.log.',
+      'success',
+      '09:14:02',
+    )
+
+    state = handleCockpitKey(state, 'w').state
+    expect(isWorkersTabActive(state)).toBe(true)
+
+    const focusFirst = handleCockpitKey(state, 'f')
+    expect(focusFirst.action.type).toBe('focus_worker')
+    if (focusFirst.action.type === 'focus_worker') {
+      expect(focusFirst.action.worker.taskKey).toBe('ENG-119')
+    }
+
+    const downOne = handleCockpitKey(state, 'j').state
+    const focusSecond = handleCockpitKey(downOne, '\r')
+    expect(focusSecond.action.type).toBe('focus_worker')
+    if (focusSecond.action.type === 'focus_worker') {
+      expect(focusSecond.action.worker.taskKey).toBe('ENG-120')
+    }
+
+    const resumeAction = handleCockpitKey(state, 'u')
+    expect(resumeAction.action).toEqual({ type: 'resume_role', role: 'reviewer' })
+
+    const scrolledUp = handleCockpitKey(state, '[', { pageSize: 4 }).state
+    expect(scrolledUp.activityLogScroll).toBeGreaterThan(0)
+    const scrolledDown = handleCockpitKey(scrolledUp, ']', { pageSize: 4 }).state
+    expect(scrolledDown.activityLogScroll).toBe(0)
+
+    for (const [w, h, color] of [
+      [60, 20, 'truecolor'],
+      [90, 28, 'truecolor'],
+      [140, 40, 'truecolor'],
+      [90, 28, 'none'],
+    ] as const) {
+      const rendered = renderCockpit(state, {
+        width: w,
+        height: h,
+        color,
+        interactive: true,
+      })
+      assertFitsViewport(rendered, w, h)
+      const plain = stripAnsi(rendered)
+      expect(plain).toContain('Workers')
+      expect(plain).toContain('Runner')
+      expect(plain).toContain('ENG-119')
+      expect(plain).toContain('Paused Roles')
+      expect(plain).toContain('reviewer')
+      expect(plain).toContain('Activity Log')
+      if (color === 'none') {
+        expect(rendered).not.toContain('\u001b')
+      }
+    }
+
+    const withLog = {
+      ...state,
+      activeWorkerLog: {
+        taskKey: 'ENG-120',
+        logPath: '/repo/.supersonic/runs/eng-120-run87654321.log',
+        lines: ['[09:14:03] Starting codex worker...', '[09:14:05] Running bun test...'],
+        scroll: 0,
+      },
+    }
+    const logRendered = renderCockpit(withLog, {
+      width: 140,
+      height: 40,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(logRendered, 140, 40)
+    expect(stripAnsi(logRendered)).toContain('Log · ENG-120')
+    expect(stripAnsi(logRendered)).toContain('Running bun test...')
+
+    const afterEsc = handleCockpitKey(withLog, '\u001b').state
+    expect(afterEsc.activeWorkerLog).toBeNull()
   })
 })

@@ -5,10 +5,13 @@ import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
   SUPERSONIC_VERSION,
+  appendRunnerActivity,
+  createHostNativeSpawner,
   deriveCockpitOsc7501State,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
+  focusWorkerTarget,
   formatTerminalLinkLine,
   handleCockpitKey,
   launchTaskFromCockpit,
@@ -16,20 +19,30 @@ import {
   loadUserConfig,
   openWebUrl,
   parseCockpitKeys,
+  readWorkerLogTail,
   renderCockpit,
   resolvePassiveUpdateNotice,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
   type AgentSpawner,
+  type CockpitRoleConcurrency,
   type CockpitState,
+  type CockpitWorkerItem,
+  type HostCommandExecutor,
   type InstallChannel,
   type McpClient,
   type OpenWebUrlResult,
+  type SupersonicUserConfig,
   type TerminalEnvironment,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
+import {
+  isInteractiveTty,
+  runRunnerSetupWizard,
+  type BinaryInstalledChecker,
+} from './runner-wizard'
 
 export const ENTER_ALT_SCREEN = '\u001b[?1049h'
 export const LEAVE_ALT_SCREEN = '\u001b[?1049l'
@@ -83,11 +96,14 @@ export interface InteractiveTuiSessionOptions {
   emitOscStatus: boolean
   input: TtyReadable
   output: TtyWritable
+  autoStartRunner?: boolean
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   spawnProcess?: BackgroundSpawnFn
+  hostExecutor?: HostCommandExecutor
+  isBinaryInstalled?: BinaryInstalledChecker
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
   onBeforeLoop?: () => void | Promise<void>
@@ -134,6 +150,37 @@ export function readViewportSize(output: TtyWritable): { width: number; height: 
   return { width, height }
 }
 
+function buildRoleSlots(
+  config: SupersonicUserConfig,
+  workers: readonly CockpitWorkerItem[],
+): CockpitRoleConcurrency[] {
+  return Object.entries(config.runner.roles).map(([role, cfg]) => ({
+    role,
+    agent: cfg.agent,
+    active: workers.filter((w) => w.role === role && w.state === 'working').length,
+    max: cfg.max_concurrency,
+  }))
+}
+
+function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): string {
+  if (workers.length === 0) {
+    return ''
+  }
+  const lines = [
+    `Stopped claiming new tasks. ${String(workers.length)} in-flight ${workers.length === 1 ? 'worker remains' : 'workers remain'} running:`,
+  ]
+  for (const w of workers) {
+    const targetDesc =
+      w.host === 'herdr'
+        ? `Herdr pane ${w.target}`
+        : w.host === 'rex'
+          ? `Rex block ${w.target}`
+          : `log ${w.logPath ?? w.target}`
+    lines.push(`  - ${w.taskKey} (${w.role} · ${w.agent}) → ${targetDesc}`)
+  }
+  return `${lines.join('\n')}\n`
+}
+
 export async function runInteractiveTuiSession(
   options: InteractiveTuiSessionOptions,
 ): Promise<void> {
@@ -161,7 +208,18 @@ export async function runInteractiveTuiSession(
   } = options
 
   const signalTarget = options.signalTarget ?? process
-  const effectiveSpawner: AgentSpawner = spawner ?? createTuiBackgroundSpawner(options.spawnProcess)
+  const controller = new AbortController()
+  const effectiveSpawner: AgentSpawner =
+    spawner ??
+    (options.spawnProcess
+      ? createTuiBackgroundSpawner(options.spawnProcess)
+      : createHostNativeSpawner({
+          repoRoot: cwd,
+          env,
+          stopPollingSignal: controller.signal,
+          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+        }))
+
   const isRawCapable = Boolean(input.isTTY && typeof input.setRawMode === 'function')
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
@@ -172,6 +230,7 @@ export async function runInteractiveTuiSession(
   let state: CockpitState = {
     ...options.initialState,
     runnerConfigured: Object.keys(initialUserConfig.runner.roles).length > 0,
+    roleSlots: buildRoleSlots(initialUserConfig, options.initialState.workers),
   }
 
   let lastOscSequence = ''
@@ -187,13 +246,64 @@ export async function runInteractiveTuiSession(
     }
   }
 
-  const controller = new AbortController()
+  let activeRunner: AutonomousQueueRunner | null = null
   let activeRunnerAbort: AbortController | null = null
   let activeRunnerTask: Promise<void> | null = null
+  const manualWorkers = new Map<string, CockpitWorkerItem>()
   let refreshInFlight = false
+  let wizardInProgress = false
   let enteredAltScreen = false
   let enabledRawMode = false
   let cleanedUp = false
+  let remainingWorkersOnExit: CockpitWorkerItem[] = []
+
+  const syncWorkersState = (configOverride?: SupersonicUserConfig) => {
+    const cfg = configOverride ?? loadUserConfig(configDir)
+    const runnerWorkers: CockpitWorkerItem[] = (activeRunner?.getActiveSlots() ?? []).map(
+      (slot) => ({
+        taskId: slot.taskId,
+        taskKey: slot.taskKey,
+        role: slot.role,
+        agent: slot.agent,
+        runId: slot.runId,
+        worktreePath: slot.worktreePath,
+        state: 'working',
+        host: slot.target?.host ?? 'standalone',
+        target: slot.target?.target ?? slot.worktreePath,
+        ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
+        ...(slot.target?.sessionId ? { sessionId: slot.target.sessionId } : {}),
+        startedAt: slot.startedAt,
+      }),
+    )
+
+    const seenTaskIds = new Set(runnerWorkers.map((w) => w.taskId))
+    const mergedWorkers = [...runnerWorkers]
+    for (const mw of manualWorkers.values()) {
+      if (!seenTaskIds.has(mw.taskId)) {
+        mergedWorkers.push(mw)
+      }
+    }
+
+    const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
+    const roleSlots = buildRoleSlots(cfg, mergedWorkers)
+
+    let activeWorkerLog = state.activeWorkerLog ?? null
+    if (activeWorkerLog) {
+      activeWorkerLog = {
+        ...activeWorkerLog,
+        lines: readWorkerLogTail(activeWorkerLog.logPath),
+      }
+    }
+
+    state = {
+      ...state,
+      runnerConfigured: Object.keys(cfg.runner.roles).length > 0,
+      workers: mergedWorkers,
+      pausedRoles,
+      roleSlots,
+      activeWorkerLog,
+    }
+  }
 
   const refreshPassiveUpdateNotice = (current: CockpitState): CockpitState => {
     if (!options.autoUpdateAllowed || !options.updateChannel) {
@@ -218,7 +328,7 @@ export async function runInteractiveTuiSession(
   }
 
   const redraw = () => {
-    if (cleanedUp) {
+    if (cleanedUp || wizardInProgress) {
       return
     }
     const { width, height } = readViewportSize(output)
@@ -256,6 +366,7 @@ export async function runInteractiveTuiSession(
       return
     }
     cleanedUp = true
+    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     stopActiveRunner()
     controller.abort()
     signal?.removeEventListener('abort', onExternalAbort)
@@ -284,6 +395,14 @@ export async function runInteractiveTuiSession(
         // Ignore pause errors during teardown
       }
     }
+
+    if (remainingWorkersOnExit.length > 0) {
+      try {
+        output.write(formatWorkerExitSummary(remainingWorkersOnExit))
+      } catch {
+        // Ignore write errors during terminal teardown
+      }
+    }
   }
 
   const triggerRefresh = () => {
@@ -301,6 +420,7 @@ export async function runInteractiveTuiSession(
           ...updateCockpitSnapshot(state, updated),
           statusMessage: `Board refreshed (${String(updated.tasks.length)} ${updated.tasks.length === 1 ? 'task' : 'tasks'}).`,
         }
+        syncWorkersState()
         redraw()
       })
       .catch((err: unknown) => {
@@ -316,32 +436,11 @@ export async function runInteractiveTuiSession(
       })
   }
 
-  const triggerRunnerToggle = (requestedEnable: boolean) => {
-    if (!requestedEnable || activeRunnerAbort) {
-      stopActiveRunner()
-      state = {
-        ...state,
-        runnerEnabled: false,
-        statusMessage: 'Autonomous queue runner stopped.',
-      }
-      redraw()
-      return
-    }
+  let detachCurrentInput: (() => void) | null = null
+  let attachCurrentInput: (() => void) | null = null
 
-    const latestConfig = loadUserConfig(configDir)
+  const startRunnerWithConfig = (latestConfig: SupersonicUserConfig) => {
     const roleNames = Object.keys(latestConfig.runner.roles)
-    if (roleNames.length === 0) {
-      const configPath = join(configDir, 'config.json')
-      state = {
-        ...state,
-        runnerConfigured: false,
-        runnerEnabled: false,
-        statusMessage: `Runner unconfigured: run "supersonic runner" or add runner.roles to config.json (${configPath}).`,
-      }
-      redraw()
-      return
-    }
-
     const runnerAbort = new AbortController()
     activeRunnerAbort = runnerAbort
     const runner = new AutonomousQueueRunner({
@@ -357,30 +456,46 @@ export async function runInteractiveTuiSession(
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
       spawner: effectiveSpawner,
+      waitForIdleOnAbort: false,
       onLog: (msg) => {
         if (controller.signal.aborted) {
           return
         }
-        state = { ...state, statusMessage: `Runner: ${msg}` }
+        state = appendRunnerActivity({ ...state, statusMessage: `Runner: ${msg}` }, msg)
+        syncWorkersState(latestConfig)
+        redraw()
+      },
+      onStateChange: () => {
+        if (controller.signal.aborted) {
+          return
+        }
+        syncWorkersState(latestConfig)
         redraw()
       },
       ...(emitOscStatus
         ? {
             onStatusChange: (status, meta) => {
-              if (!cleanedUp) {
+              if (!cleanedUp && !wizardInProgress) {
                 lastOscSequence = emitOsc7501(output, status, meta)
               }
             },
           }
         : {}),
     })
+    activeRunner = runner
 
-    state = {
-      ...state,
-      runnerConfigured: true,
-      runnerEnabled: true,
-      statusMessage: `Autonomous queue runner started (${roleNames.join(', ')}).`,
-    }
+    const startMsg = `Autonomous queue runner started (${roleNames.join(', ')}).`
+    state = appendRunnerActivity(
+      {
+        ...state,
+        runnerConfigured: true,
+        runnerEnabled: true,
+        statusMessage: startMsg,
+      },
+      startMsg,
+      'success',
+    )
+    syncWorkersState(latestConfig)
     redraw()
 
     const task = runner
@@ -389,11 +504,16 @@ export async function runInteractiveTuiSession(
         if (activeRunnerAbort === runnerAbort) {
           activeRunnerAbort = null
           if (!controller.signal.aborted) {
-            state = {
-              ...state,
-              runnerEnabled: false,
-              statusMessage: 'Autonomous queue runner stopped.',
-            }
+            state = appendRunnerActivity(
+              {
+                ...state,
+                runnerEnabled: false,
+                statusMessage: 'Autonomous queue runner stopped.',
+              },
+              'Autonomous queue runner stopped.',
+              'info',
+            )
+            syncWorkersState()
             redraw()
           }
         }
@@ -403,16 +523,156 @@ export async function runInteractiveTuiSession(
           activeRunnerAbort = null
           if (!controller.signal.aborted) {
             const msg = err instanceof Error ? err.message : String(err)
-            state = {
-              ...state,
-              runnerEnabled: false,
-              statusMessage: `Runner error: ${msg}`,
-            }
+            state = appendRunnerActivity(
+              {
+                ...state,
+                runnerEnabled: false,
+                statusMessage: `Runner error: ${msg}`,
+              },
+              `Runner error: ${msg}`,
+              'error',
+            )
+            syncWorkersState()
             redraw()
           }
         }
       })
     activeRunnerTask = task
+  }
+
+  const runWizardInPlace = async () => {
+    if (wizardInProgress || controller.signal.aborted) {
+      return
+    }
+    if (!isInteractiveTty(input, output)) {
+      const configPath = join(configDir, 'config.json')
+      state = {
+        ...state,
+        runnerEnabled: false,
+        statusMessage: `Interactive TTY required for wizard. Run "supersonic tui --configure-runner" or edit ${configPath}.`,
+      }
+      redraw()
+      return
+    }
+
+    wizardInProgress = true
+    detachCurrentInput?.()
+
+    if (enabledRawMode) {
+      enabledRawMode = false
+      try {
+        input.setRawMode?.(false)
+      } catch {
+        // Ignore raw-mode restore errors
+      }
+    }
+    if (enteredAltScreen) {
+      enteredAltScreen = false
+      try {
+        output.write(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
+      } catch {
+        // Ignore alt-screen leave errors
+      }
+    }
+
+    let wizardResult: Awaited<ReturnType<typeof runRunnerSetupWizard>> | null = null
+    let wizardError: string | null = null
+
+    try {
+      const latestConfig = loadUserConfig(configDir)
+      wizardResult = await runRunnerSetupWizard({
+        board: state.snapshot.board,
+        userConfig: latestConfig,
+        configDir,
+        workspaceDir: cwd,
+        ...(homeDir ? { homeDir } : {}),
+        env,
+        platform,
+        input,
+        output,
+        signal: controller.signal,
+        ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
+      })
+    } catch (err) {
+      wizardError = err instanceof Error ? err.message : String(err)
+    } finally {
+      wizardInProgress = false
+      if (!cleanedUp && !controller.signal.aborted) {
+        if (useAltScreen) {
+          output.write(`${ENTER_ALT_SCREEN}${HIDE_CURSOR}`)
+          enteredAltScreen = true
+        }
+        if (isRawCapable) {
+          input.setRawMode!(true)
+          enabledRawMode = true
+          input.resume?.()
+        }
+        attachCurrentInput?.()
+      }
+    }
+
+    if (cleanedUp || controller.signal.aborted) {
+      return
+    }
+
+    if (wizardError) {
+      state = appendRunnerActivity(
+        {
+          ...state,
+          statusMessage: `Runner setup failed: ${wizardError}`,
+        },
+        `Runner setup failed: ${wizardError}`,
+        'error',
+      )
+      redraw()
+      return
+    }
+
+    if (wizardResult?.status === 'saved') {
+      syncWorkersState(wizardResult.config)
+      const savedMsg = `Saved runner roles (${Object.keys(wizardResult.config.runner.roles).join(', ')}).`
+      state = appendRunnerActivity({ ...state, statusMessage: savedMsg }, savedMsg, 'success')
+      if (wizardResult.startRunner) {
+        if (activeRunnerAbort) {
+          stopActiveRunner()
+        }
+        startRunnerWithConfig(wizardResult.config)
+        return
+      }
+    } else if (wizardResult?.status === 'cancelled') {
+      state = { ...state, statusMessage: 'Runner setup cancelled.' }
+    } else if (wizardResult?.status === 'skipped_all') {
+      state = { ...state, statusMessage: 'No runner roles enabled.' }
+    }
+
+    redraw()
+  }
+
+  const triggerRunnerToggle = (requestedEnable: boolean) => {
+    if (!requestedEnable || activeRunnerAbort) {
+      stopActiveRunner()
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerEnabled: false,
+          statusMessage: 'Autonomous queue runner stopped.',
+        },
+        'Autonomous queue runner stopped.',
+        'info',
+      )
+      syncWorkersState()
+      redraw()
+      return
+    }
+
+    const latestConfig = loadUserConfig(configDir)
+    const roleNames = Object.keys(latestConfig.runner.roles)
+    if (roleNames.length === 0) {
+      void runWizardInPlace()
+      return
+    }
+
+    startRunnerWithConfig(latestConfig)
   }
 
   let eventsTask: Promise<unknown> | null = null
@@ -440,6 +700,10 @@ export async function runInteractiveTuiSession(
       await options.onBeforeLoop()
     }
 
+    if (options.autoStartRunner) {
+      triggerRunnerToggle(true)
+    }
+
     eventsTask = subscribeSep3415Events({
       endpoint,
       token,
@@ -459,6 +723,7 @@ export async function runInteractiveTuiSession(
           return
         }
         state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
+        syncWorkersState()
         redraw()
       },
       onFallbackTick: async () => {
@@ -467,21 +732,21 @@ export async function runInteractiveTuiSession(
           return
         }
         state = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
+        syncWorkersState()
         redraw()
       },
       onRevoked: () => {
-        state = { ...state, connectionMode: 'revoked', statusMessage: 'Access revoked.' }
+        state = appendRunnerActivity(
+          { ...state, connectionMode: 'revoked', statusMessage: 'Access revoked.' },
+          'Access revoked.',
+          'error',
+        )
         redraw()
         controller.abort()
       },
     }).catch(() => {})
 
     await new Promise<void>((resolveLoop, rejectLoop) => {
-      const detachInput = () => {
-        input.off('data', onData)
-        input.off('error', onInputError)
-      }
-
       const onInputError = (err: Error) => {
         detachInput()
         rejectLoop(err)
@@ -489,6 +754,9 @@ export async function runInteractiveTuiSession(
       }
 
       const onData = (chunk: Buffer | string) => {
+        if (wizardInProgress) {
+          return
+        }
         const raw = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
         const keys = parseCockpitKeys(raw)
         const { height } = readViewportSize(output)
@@ -516,6 +784,83 @@ export async function runInteractiveTuiSession(
 
           if (next.action.type === 'toggle_runner') {
             triggerRunnerToggle(next.action.enabled)
+            continue
+          }
+
+          if (next.action.type === 'configure_runner') {
+            void runWizardInPlace()
+            return
+          }
+
+          if (next.action.type === 'focus_worker') {
+            const worker = next.action.worker
+            void focusWorkerTarget(
+              {
+                host: worker.host,
+                target: worker.target,
+                ...(worker.logPath ? { logPath: worker.logPath } : {}),
+                ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+              },
+              {
+                env,
+                ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+              },
+            )
+              .then((res) => {
+                if (controller.signal.aborted) {
+                  return
+                }
+                if (res.action === 'tail_log' && res.logPath) {
+                  const lines = readWorkerLogTail(res.logPath)
+                  state = {
+                    ...state,
+                    activeWorkerLog: {
+                      taskKey: worker.taskKey,
+                      logPath: res.logPath,
+                      lines,
+                      scroll: 0,
+                    },
+                    statusMessage: res.message,
+                  }
+                } else {
+                  state = appendRunnerActivity(
+                    { ...state, statusMessage: res.message },
+                    res.message,
+                    res.focused ? 'info' : 'warn',
+                  )
+                }
+                redraw()
+              })
+              .catch((err: unknown) => {
+                if (controller.signal.aborted) {
+                  return
+                }
+                const msg = err instanceof Error ? err.message : String(err)
+                state = { ...state, statusMessage: `Focus failed: ${msg}` }
+                redraw()
+              })
+            redraw()
+            continue
+          }
+
+          if (next.action.type === 'resume_role') {
+            const role = next.action.role
+            const resumedInRunner = activeRunner?.resumeRole(role) ?? false
+            const nextPaused = state.pausedRoles.filter((p) => p.role !== role)
+            const msg = resumedInRunner
+              ? `Resumed role "${role}".`
+              : `Cleared paused role "${role}".`
+            state = appendRunnerActivity(
+              {
+                ...state,
+                pausedRoles: nextPaused,
+                statusMessage: msg,
+              },
+              msg,
+              'success',
+            )
+            syncWorkersState()
+            redraw()
             continue
           }
 
@@ -570,10 +915,11 @@ export async function runInteractiveTuiSession(
                 redraw()
               })
           } else if (next.action.type === 'launch') {
+            const taskToLaunch = next.action.task
             if (emitOscStatus) {
               lastOscSequence = emitOsc7501(output, 'working', {
-                taskKey: next.action.task.key,
-                ...(next.action.task.role ? { role: next.action.task.role } : {}),
+                taskKey: taskToLaunch.key,
+                ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
               })
             }
             const latestConfig = loadUserConfig(configDir)
@@ -582,7 +928,7 @@ export async function runInteractiveTuiSession(
               client,
               projectId,
               boardId,
-              task: next.action.task,
+              task: taskToLaunch,
               agent: defaultAgent,
               repoRoot: cwd,
               ...(homeDir ? { homeDir } : {}),
@@ -595,10 +941,47 @@ export async function runInteractiveTuiSession(
                 if (controller.signal.aborted) {
                   return
                 }
-                state = {
-                  ...state,
-                  statusMessage: `Launched in ${res.worktreePath} (run ${res.runId})`,
+                const workerEntry: CockpitWorkerItem = {
+                  taskId: taskToLaunch.id,
+                  taskKey: taskToLaunch.key,
+                  role: taskToLaunch.role ?? 'worker',
+                  agent: defaultAgent,
+                  runId: res.runId,
+                  worktreePath: res.worktreePath,
+                  state: 'working',
+                  host: res.target?.host ?? 'standalone',
+                  target: res.target?.target ?? res.worktreePath,
+                  ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
+                  ...(res.target?.sessionId ? { sessionId: res.target.sessionId } : {}),
+                  startedAt: Date.now(),
                 }
+                manualWorkers.set(taskToLaunch.id, workerEntry)
+
+                if (res.handle) {
+                  void res.handle.waitForExit().then(({ signal: exitSig }) => {
+                    if (exitSig === 'DETACHED') {
+                      return
+                    }
+                    manualWorkers.delete(taskToLaunch.id)
+                    if (!controller.signal.aborted) {
+                      state = appendRunnerActivity(
+                        state,
+                        `Worker finished for ${taskToLaunch.key}.`,
+                        'info',
+                      )
+                      syncWorkersState()
+                      redraw()
+                    }
+                  })
+                }
+
+                const launchMsg = `Launched ${taskToLaunch.key} in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
+                state = appendRunnerActivity(
+                  { ...state, statusMessage: launchMsg },
+                  launchMsg,
+                  'success',
+                )
+                syncWorkersState(latestConfig)
                 redraw()
               })
               .catch((err: unknown) => {
@@ -606,7 +989,11 @@ export async function runInteractiveTuiSession(
                   return
                 }
                 const msg = err instanceof Error ? err.message : String(err)
-                state = { ...state, statusMessage: `Launch failed: ${msg}` }
+                state = appendRunnerActivity(
+                  { ...state, statusMessage: `Launch failed: ${msg}` },
+                  `Launch failed (${taskToLaunch.key}): ${msg}`,
+                  'error',
+                )
                 redraw()
               })
           }
@@ -615,8 +1002,19 @@ export async function runInteractiveTuiSession(
         }
       }
 
-      input.on('data', onData)
-      input.once('error', onInputError)
+      const detachInput = () => {
+        input.off('data', onData)
+        input.off('error', onInputError)
+      }
+      const attachInput = () => {
+        input.on('data', onData)
+        input.once('error', onInputError)
+      }
+
+      detachCurrentInput = detachInput
+      attachCurrentInput = attachInput
+      attachInput()
+
       controller.signal.addEventListener(
         'abort',
         () => {

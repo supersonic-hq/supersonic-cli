@@ -579,7 +579,7 @@ export async function runRunnerSetupWizard(
     if (Object.keys(configuredForBoard).length === 0) {
       writeLine('')
       writeLine('No roles were enabled; config.json was not modified.')
-      writeLine('Run "supersonic runner --configure" anytime to configure runner roles.')
+      writeLine('Run "supersonic tui --configure-runner" anytime to configure runner roles.')
       return { status: 'skipped_all', startRunner: false }
     }
 
@@ -624,14 +624,18 @@ export async function runRunnerSetupWizard(
     } catch (err) {
       if (err instanceof WizardCancelledError) {
         writeLine('')
-        writeLine('Runner configuration saved. Run "supersonic runner" whenever you are ready.')
+        writeLine(
+          'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+        )
         return { status: 'saved', configPath, config: nextConfig, startRunner: false }
       }
       throw err
     }
 
     if (!startRunner) {
-      writeLine('Runner configuration saved. Run "supersonic runner" whenever you are ready.')
+      writeLine(
+        'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+      )
     }
 
     return {

@@ -85,7 +85,7 @@ afterAll(() => {
 })
 
 describe('runCli', () => {
-  it('prints help text for --help and empty args', async () => {
+  it('prints help text for --help and empty args in non-TTY, and rejects removed runner command with migration hint', async () => {
     const result = await runCli([])
     expect(result.exitCode).toBe(0)
     expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
@@ -93,7 +93,13 @@ describe('runCli', () => {
     expect(result.stdout).toContain('login')
     expect(result.stdout).toContain('mcp')
     expect(result.stdout).toContain('tui')
-    expect(result.stdout).toContain('runner')
+    expect(result.stdout).not.toContain('\n  runner ')
+
+    const removedRunner = await runCli(['runner'])
+    expect(removedRunner.exitCode).toBe(1)
+    expect(removedRunner.stderr).toContain('supersonic tui --run')
+    expect(removedRunner.stderr).toContain('supersonic tui --run --headless')
+    expect(removedRunner.stderr).toContain('supersonic tui --configure-runner')
   })
 
   it('prints version for --version', async () => {
@@ -238,14 +244,14 @@ describe('runCli', () => {
       }),
     )
 
-    const runnerRes = await runCli(['runner', '--once'], {
+    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
       configDir,
       cwd: workspaceDir,
     })
     expect(runnerRes.exitCode).toBe(0)
   })
 
-  it('returns clear errors when unauthenticated for mcp, tui, and runner', async () => {
+  it('returns clear errors when unauthenticated for mcp and tui (including --run --headless)', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
 
@@ -257,7 +263,10 @@ describe('runCli', () => {
     expect(tuiRes.exitCode).toBe(1)
     expect(tuiRes.stderr).toContain('Not signed in')
 
-    const runnerRes = await runCli(['runner', '--once'], { configDir, cwd: workspaceDir })
+    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+    })
     expect(runnerRes.exitCode).toBe(1)
     expect(runnerRes.stderr).toContain('Not signed in')
   })
@@ -751,7 +760,7 @@ describe('runCli', () => {
       runnerChunks.push(c.toString('utf8'))
     })
 
-    const runnerRes = await runCli(['runner', '--once'], {
+    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
       configDir,
       cwd: workspaceDir,
       env: { SSH_TTY: '/dev/pts/3' },
@@ -1012,21 +1021,23 @@ describe('runCli', () => {
     expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
   })
 
-  it('prints runner help documenting interactive setup wizard, --configure, --init, and --once', async () => {
+  it('prints unified tui help documenting --run, --configure-runner, --headless, and --once', async () => {
     const topHelp = await runCli(['--help'])
     expect(topHelp.exitCode).toBe(0)
-    expect(topHelp.stdout).toContain('interactive setup wizard')
-    expect(topHelp.stdout).toContain('--configure')
+    expect(topHelp.stdout).toContain('--run')
+    expect(topHelp.stdout).toContain('--configure-runner')
+    expect(topHelp.stdout).toContain('--headless')
 
-    const runnerHelp = await runCli(['runner', '--help'])
-    expect(runnerHelp.exitCode).toBe(0)
-    expect(runnerHelp.stdout).toContain('--configure')
-    expect(runnerHelp.stdout).toContain('--init')
-    expect(runnerHelp.stdout).toContain('--once')
-    expect(runnerHelp.stdout).toContain('setup wizard')
+    const tuiHelp = await runCli(['tui', '--help'])
+    expect(tuiHelp.exitCode).toBe(0)
+    expect(tuiHelp.stdout).toContain('--run')
+    expect(tuiHelp.stdout).toContain('--configure-runner')
+    expect(tuiHelp.stdout).toContain('--headless')
+    expect(tuiHelp.stdout).toContain('--once')
+    expect(tuiHelp.stdout).toContain('Workers tab')
   })
 
-  it('exits 1 with actionable message when runner.roles is empty in non-TTY or --once mode', async () => {
+  it('exits 1 with actionable message for invalid headless combinations or unconfigured roles', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
 
@@ -1042,10 +1053,18 @@ describe('runCli', () => {
       configDir,
     )
 
-    // Non-TTY streams
+    // --headless without --run fails clearly
+    const headlessNoRun = await runCli(['tui', '--headless'], {
+      configDir,
+      cwd: workspaceDir,
+    })
+    expect(headlessNoRun.exitCode).toBe(1)
+    expect(headlessNoRun.stderr).toContain('--headless requires --run')
+
+    // Non-TTY streams with --run --headless when unconfigured
     const nonTtyIn = new PassThrough()
     const nonTtyOut = new PassThrough()
-    const nonTtyRes = await runCli(['runner'], {
+    const nonTtyRes = await runCli(['tui', '--run', '--headless'], {
       configDir,
       cwd: workspaceDir,
       stdin: nonTtyIn,
@@ -1053,13 +1072,13 @@ describe('runCli', () => {
     })
     expect(nonTtyRes.exitCode).toBe(1)
     expect(nonTtyRes.stderr).toContain('No runner roles configured')
-    expect(nonTtyRes.stderr).toContain('supersonic runner')
+    expect(nonTtyRes.stderr).toContain('supersonic tui --configure-runner')
     expect(nonTtyRes.stderr).toContain('config.json')
 
-    // Even in a TTY, --once must stay non-interactive and exit 1 when unconfigured
+    // Even in a TTY, --run --headless --once must stay non-interactive and exit 1 when unconfigured
     const ttyIn = Object.assign(new PassThrough(), { isTTY: true })
     const ttyOut = Object.assign(new PassThrough(), { isTTY: true })
-    const onceRes = await runCli(['runner', '--once'], {
+    const onceRes = await runCli(['tui', '--run', '--headless', '--once'], {
       configDir,
       cwd: workspaceDir,
       stdin: ttyIn,
@@ -1067,10 +1086,10 @@ describe('runCli', () => {
     })
     expect(onceRes.exitCode).toBe(1)
     expect(onceRes.stderr).toContain('No runner roles configured')
-    expect(onceRes.stderr).toContain('supersonic runner')
+    expect(onceRes.stderr).toContain('supersonic tui --configure-runner')
 
-    // --configure / --init in non-TTY also exits 1 cleanly
-    const cfgNonTty = await runCli(['runner', '--configure'], {
+    // --configure-runner in non-TTY also exits 1 cleanly
+    const cfgNonTty = await runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       stdin: new PassThrough(),
@@ -1079,14 +1098,15 @@ describe('runCli', () => {
     expect(cfgNonTty.exitCode).toBe(1)
     expect(cfgNonTty.stderr).toContain('Interactive TTY is required')
 
-    const initOnceTty = await runCli(['runner', '--init', '--once'], {
+    // Combining --headless with --configure-runner exits 1 cleanly
+    const cfgHeadless = await runCli(['tui', '--run', '--headless', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       stdin: Object.assign(new PassThrough(), { isTTY: true }),
       stdout: Object.assign(new PassThrough(), { isTTY: true }),
     })
-    expect(initOnceTty.exitCode).toBe(1)
-    expect(initOnceTty.stderr).toContain('Interactive TTY is required')
+    expect(cfgHeadless.exitCode).toBe(1)
+    expect(cfgHeadless.stderr).toContain('Cannot combine --headless with --configure-runner')
   })
 
   it('launches interactive runner setup wizard on first run, saves 0600 config.json, and optionally starts runner', async () => {
@@ -1181,7 +1201,7 @@ describe('runCli', () => {
     ttyOut1.on('data', (c: Buffer) => out1.push(c.toString('utf8')))
     ttyIn1.end('\n2\ny\n0\nn\n')
 
-    const res1 = await runCli(['runner'], {
+    const res1 = await runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1218,15 +1238,22 @@ describe('runCli', () => {
     })
     expect(out1.join('')).toContain('Saved runner configuration to')
 
-    // 2. --configure re-runs wizard even when roles exist, and answering Yes starts the runner immediately
-    const ttyIn2 = Object.assign(new PassThrough(), { isTTY: true })
-    const ttyOut2 = Object.assign(new PassThrough(), { isTTY: true })
+    // 2. --configure-runner re-runs wizard even when roles exist, and answering Yes enters TUI with runner ON
+    const ttyIn2 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => {},
+    })
+    const ttyOut2 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 90,
+      rows: 28,
+    })
     const out2: string[] = []
     ttyOut2.on('data', (c: Buffer) => out2.push(c.toString('utf8')))
     // developer: keep defaults (codex, 2, y); reviewer: pick 1 (claude-code), 1, n; start now: Y
     ttyIn2.end('\n\n\n1\n1\nn\ny\n')
 
-    const res2 = await runCli(['runner', '--configure'], {
+    const res2 = await runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1237,18 +1264,18 @@ describe('runCli', () => {
     })
 
     expect(res2.exitCode).toBe(0)
-    expect(pollCount).toBe(1)
-    expect(out2.join('')).toContain('Starting autonomous queue runner...')
+    expect(pollCount).toBeGreaterThanOrEqual(1)
+    expect(out2.join('')).toContain('Runner:ON')
     expect(loadUserConfig(configDir).runner.roles).toEqual({
       developer: { agent: 'codex', max_concurrency: 2, worktree: true },
       reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
     })
 
-    // 3. --init alias also launches wizard and Ctrl+C exits 0 without modifying config.json
+    // 3. Ctrl+C during --configure-runner exits 0 without modifying config.json
     const beforeCancel = readFileSync(configPath, 'utf8')
     const ttyIn3 = Object.assign(new PassThrough(), { isTTY: true })
     const ttyOut3 = Object.assign(new PassThrough(), { isTTY: true })
-    const initPromise = runCli(['runner', '--init'], {
+    const initPromise = runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1401,10 +1428,13 @@ describe('runCli', () => {
     s1.ttyIn.write('r')
     await new Promise((r) => setTimeout(r, 30))
 
-    // Try runner toggle 'R' while unconfigured -> must NOT show Runner:ON
+    // Try runner toggle 'R' while unconfigured -> launches in-place wizard (non-TTY fallback tested cleanly here)
+    const origTty = s1.ttyIn.isTTY
+    s1.ttyIn.isTTY = false
     s1.ttyIn.write('R')
     await new Promise((r) => setTimeout(r, 20))
-    expect(s1.chunks.join('')).toContain('Runner unconfigured')
+    s1.ttyIn.isTTY = origTty
+    expect(s1.chunks.join('')).toContain('--configure-runner')
     expect(s1.chunks.join('')).not.toContain('Runner:ON')
     expect(runnerStreamCalls).toBe(0)
 
@@ -1428,6 +1458,21 @@ describe('runCli', () => {
     s1.ttyIn.write('q')
     const res1 = await p1
     const rendered1 = s1.chunks.join('')
+
+    // Bare `supersonic` in an interactive TTY launches the unified TUI directly
+    const sBare = makeMockTty(90, 28)
+    const pBare = runCli([], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      stdin: sBare.ttyIn,
+      stdout: sBare.ttyOut,
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    sBare.ttyIn.write('q')
+    const resBare = await pBare
+    expect(resBare.exitCode).toBe(0)
+    expect(sBare.chunks.join('')).toContain('S U P E R S O N I C')
     expect(res1.exitCode).toBe(0)
     expect(s1.rawCalls).toEqual([true, false])
     expect(rendered1).toContain('\u001b[?1049h\u001b[?25l')

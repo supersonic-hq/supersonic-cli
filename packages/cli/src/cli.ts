@@ -56,6 +56,7 @@ import {
   type BackgroundUpdateSpawner,
   type BoardSnapshot,
   type FetchLike,
+  type HostCommandExecutor,
   type InstallChannel,
   type PackageManagerCommandRunner,
   type PassiveUpdateNotice,
@@ -164,6 +165,7 @@ export interface CliRuntimeContext {
   runOpenerCommand?: WebOpenerCommandRunner
   pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>
   spawner?: AgentSpawner
+  hostExecutor?: HostCommandExecutor
   worktreeProvider?: WorktreeProvider
   signal?: AbortSignal
   setupAssetsDir?: string
@@ -175,21 +177,52 @@ export interface CliRuntimeContext {
 const HELP_TEXT = `supersonic ${SUPERSONIC_VERSION}
 
 Usage:
-  supersonic <command> [options]
+  supersonic [command] [options]
 
 Commands:
+  tui      Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --headless, --once, --json, --open-human-gates)
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
   open     Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
   setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
-  tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
-  runner   Run the opt-in autonomous queue runner (interactive setup wizard on first run, --configure, --init, --once)
   status   Show authentication, project config, and detected MCP clients
   update   Check for and install CLI updates (--check, --json)
 
 Options:
   -h, --help     Show help
   -v, --version  Show version
+`
+
+const TUI_HELP_TEXT = `Usage:
+  supersonic [options]
+  supersonic tui [options]
+
+Description:
+  Open the unified Supersonic TUI app with live board stages, Workers tab,
+  in-place role setup wizard (press R or C), and host-native worker spawning
+  (Herdr hc panes, Rex terminal blocks, or standalone .supersonic/runs/*.log files).
+  The autonomous queue runner starts OFF by default unless --run is passed.
+
+Options:
+  --run                Start with the autonomous queue runner ON immediately
+  --configure-runner   Open the interactive role-mapping setup wizard directly
+  --headless           Run without a TUI (requires --run; supports --once for CI/cron)
+  --once               Render one snapshot (or run a single poll cycle with --run --headless)
+  --json               Output machine-readable JSON board snapshot
+  --open-human-gates   Open or list pending human-gated tasks
+  --external           Bypass web_opener and embedded browser when opening links
+  --osc-7501           Emit OSC 7501 terminal status sequences
+  --project ID         Override project ID
+  --board ID           Override board ID
+  --server URL         Override Supersonic server URL
+  -h, --help           Show help for tui
+`
+
+const REMOVED_RUNNER_HINT = `The "supersonic runner" command has been removed and unified into "supersonic tui".
+Use:
+  supersonic tui --run                 Start the unified TUI with the autonomous queue runner ON
+  supersonic tui --run --headless      Run the autonomous queue runner headlessly (supports --once)
+  supersonic tui --configure-runner    Configure role-to-agent mappings interactively
 `
 
 const UPDATE_HELP_TEXT = `Usage:
@@ -231,26 +264,6 @@ Options:
   --external      Bypass web_opener and embedded browser; use client/system browser
   --print-url     Print the resolved URL without opening a browser (plain text when non-TTY)
   -h, --help      Show help for open
-`
-
-const RUNNER_HELP_TEXT = `Usage:
-  supersonic runner [options]
-
-Description:
-  Run the opt-in autonomous queue runner for configured board roles.
-  On first run in an interactive TTY (when runner.roles is empty), launches
-  an interactive setup wizard to map board roles to installed coding agents
-  and save ~/.config/supersonic/config.json (0600).
-
-Options:
-  --configure    Launch the interactive runner setup wizard (even if roles are already configured)
-  --init         Alias for --configure
-  --once         Run a single non-interactive poll cycle (exits 1 if runner.roles is unconfigured)
-  --project ID   Override project ID
-  --board ID     Override board ID
-  --server URL   Override Supersonic server URL
-  --osc-7501     Emit OSC 7501 terminal status sequences
-  -h, --help     Show help for runner
 `
 
 export function parseFlagValue(args: readonly string[], flag: string): string | undefined {
@@ -295,14 +308,38 @@ export async function runCli(
   argv: readonly string[],
   ctx: CliRuntimeContext = {},
 ): Promise<CliResult> {
-  const [command, ...rest] = argv
+  const [rawCommand, ...rawRest] = argv
 
-  if (!command || command === '-h' || command === '--help') {
+  if (rawCommand === '-h' || rawCommand === '--help') {
     return { exitCode: 0, stdout: HELP_TEXT, stderr: '' }
   }
 
-  if (command === '-v' || command === '--version') {
+  if (rawCommand === '-v' || rawCommand === '--version') {
     return { exitCode: 0, stdout: `${SUPERSONIC_VERSION}\n`, stderr: '' }
+  }
+
+  let command = rawCommand
+  let rest = rawRest
+
+  if (!command) {
+    const input = ctx.stdin ?? process.stdin
+    const output = ctx.stdout ?? process.stdout
+    if (!isInteractiveTty(input, output)) {
+      return { exitCode: 0, stdout: HELP_TEXT, stderr: '' }
+    }
+    command = 'tui'
+    rest = []
+  } else if (command.startsWith('-')) {
+    command = 'tui'
+    rest = [...argv]
+  }
+
+  if (command === 'runner') {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: REMOVED_RUNNER_HINT,
+    }
   }
 
   const cwd = ctx.cwd ?? process.cwd()
@@ -419,19 +456,6 @@ export async function runCli(
         updateChannel: autoUpdate.channelInfo.channel,
         autoUpdateAllowed: autoUpdate.allowed,
         currentVersion,
-      })
-    }
-
-    if (command === 'runner') {
-      return await runRunnerCommand(rest, {
-        ...ctx,
-        cwd,
-        configDir,
-        env,
-        platform,
-        updateNotice: autoUpdate.notice
-          ? formatRunnerUpdateNotice(autoUpdate.notice, currentVersion)
-          : undefined,
       })
     }
 
@@ -1097,6 +1121,33 @@ async function runTuiCommand(
     currentVersion?: string
   },
 ): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: TUI_HELP_TEXT, stderr: '' }
+  }
+
+  const runRequested = hasFlag(args, '--run')
+  const configureRequested = hasFlag(args, '--configure-runner')
+  const headlessRequested = hasFlag(args, '--headless')
+  const runOnce = hasFlag(args, '--once')
+
+  if (headlessRequested && !runRequested) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr:
+        'Option --headless requires --run (e.g. "supersonic tui --run --headless" or "supersonic tui --run --headless --once").\n',
+    }
+  }
+
+  if (headlessRequested && configureRequested) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr:
+        'Cannot combine --headless with --configure-runner. Run "supersonic tui --configure-runner" in an interactive terminal.\n',
+    }
+  }
+
   const cred = loadCredential(ctx.configDir)
   if (!cred) {
     return {
@@ -1106,11 +1157,41 @@ async function runTuiCommand(
     }
   }
 
+  const input = (ctx.stdin ?? process.stdin) as TtyReadable
+  const output = (ctx.stdout ?? process.stdout) as TtyWritable
+  const interactive = isInteractiveTty(input, output)
+  const configPath = join(ctx.configDir, 'config.json')
+  let userConfig = loadUserConfig(ctx.configDir)
+  const hasRoles = Object.keys(userConfig.runner.roles).length > 0
+
+  if (configureRequested && !interactive) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Interactive TTY is required for "supersonic tui --configure-runner". Run in an interactive terminal, or edit ${configPath} directly.\n`,
+    }
+  }
+
+  if (headlessRequested && !hasRoles) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.roles to ${configPath}.\n`,
+    }
+  }
+
+  if (runRequested && !headlessRequested && !hasRoles && !interactive && !runOnce) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal, or add runner.roles to ${configPath}.\n`,
+    }
+  }
+
   const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
   const client = new McpClient({ endpoint, token: cred.access_token })
-  const userConfig = loadUserConfig(ctx.configDir)
   const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard(
     args,
     client,
@@ -1118,7 +1199,94 @@ async function runTuiCommand(
     ctx.pickProjectBoard,
   )
 
+  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
+
+  // Headless autonomous queue runner mode (--run --headless [--once])
+  if (headlessRequested && runRequested) {
+    const logs: string[] = []
+    const streamLogsLive = interactive && !runOnce
+    const runnerUpdateNotice = ctx.updateNotice
+      ? formatRunnerUpdateNotice(ctx.updateNotice, ctx.currentVersion ?? SUPERSONIC_VERSION)
+      : undefined
+    const runner = new AutonomousQueueRunner({
+      endpoint,
+      token: cred.access_token,
+      projectId,
+      boardId,
+      repoRoot: ctx.cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      roles: userConfig.runner.roles,
+      cooldownMs: userConfig.runner.cooldown_ms,
+      ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
+      customTemplates: userConfig.custom_templates,
+      ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
+      ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
+      ...(runnerUpdateNotice ? { updateNotice: runnerUpdateNotice } : {}),
+      onLog: (msg) => {
+        logs.push(msg)
+        if (streamLogsLive) {
+          output.write(`${msg}\n`)
+        }
+      },
+      ...(emitOscStatus
+        ? {
+            onStatusChange: (status, meta) => {
+              emitOsc7501(output, status, meta)
+            },
+          }
+        : {}),
+    })
+
+    const maxPolls = runOnce ? 1 : undefined
+    await runner.run(ctx.signal, maxPolls)
+
+    if (streamLogsLive) {
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    return {
+      exitCode: 0,
+      stdout: logs.length > 0 ? `${logs.join('\n')}\n` : 'Runner finished.\n',
+      stderr: '',
+    }
+  }
+
   const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
+
+  let autoStartRunner = runRequested
+  if (configureRequested || (runRequested && !hasRoles && interactive && !runOnce)) {
+    const wizardResult = await runRunnerSetupWizard({
+      board: snapshot.board,
+      userConfig,
+      configDir: ctx.configDir,
+      workspaceDir: ctx.cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      env: ctx.env,
+      platform: ctx.platform,
+      input,
+      output,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
+    })
+
+    if (wizardResult.status !== 'saved') {
+      if (configureRequested && !runRequested) {
+        return { exitCode: 0, stdout: '', stderr: '' }
+      }
+      autoStartRunner = false
+    } else {
+      userConfig = wizardResult.config
+      if (configureRequested && !runRequested) {
+        if (!wizardResult.startRunner) {
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+        autoStartRunner = true
+      } else {
+        autoStartRunner = wizardResult.startRunner
+      }
+    }
+  }
+
   const runnerConfigured = Object.keys(userConfig.runner.roles).length > 0
   const state = createInitialCockpitState({
     serverUrl,
@@ -1187,7 +1355,7 @@ async function runTuiCommand(
     return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
   }
 
-  if (hasFlag(args, '--once')) {
+  if (runOnce) {
     const targetOut = ctx.stdout as TtyWritable | undefined
     const isStdoutTty = Boolean(targetOut?.isTTY)
     const { width } = isStdoutTty && targetOut ? readViewportSize(targetOut) : { width: 90 }
@@ -1201,10 +1369,6 @@ async function runTuiCommand(
       stderr: '',
     }
   }
-
-  const output = (ctx.stdout ?? process.stdout) as TtyWritable
-  const input = (ctx.stdin ?? process.stdin) as TtyReadable
-  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
 
   await runInteractiveTuiSession({
     initialState: state,
@@ -1223,10 +1387,13 @@ async function runTuiCommand(
     emitOscStatus,
     input,
     output,
+    autoStartRunner,
     ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
+    ...(ctx.hostExecutor ? { hostExecutor: ctx.hostExecutor } : {}),
+    ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.updateChannel ? { updateChannel: ctx.updateChannel } : {}),
     ...(ctx.autoUpdateAllowed !== undefined ? { autoUpdateAllowed: ctx.autoUpdateAllowed } : {}),
@@ -1234,145 +1401,6 @@ async function runTuiCommand(
   })
 
   return { exitCode: 0, stdout: '', stderr: '' }
-}
-
-async function runRunnerCommand(
-  args: readonly string[],
-  ctx: CliRuntimeContext & {
-    cwd: string
-    configDir: string
-    env: NodeJS.ProcessEnv
-    platform: NodeJS.Platform
-    updateNotice?: string | undefined
-  },
-): Promise<CliResult> {
-  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
-    return { exitCode: 0, stdout: RUNNER_HELP_TEXT, stderr: '' }
-  }
-
-  const cred = loadCredential(ctx.configDir)
-  if (!cred) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: 'Not signed in. Run "supersonic login" first.\n',
-    }
-  }
-
-  let userConfig = loadUserConfig(ctx.configDir)
-  const configureRequested = hasFlag(args, '--configure') || hasFlag(args, '--init')
-  const runOnce = hasFlag(args, '--once')
-  const hasRoles = Object.keys(userConfig.runner.roles).length > 0
-  const needsWizard = configureRequested || !hasRoles
-
-  const input = ctx.stdin ?? process.stdin
-  const output = ctx.stdout ?? process.stdout
-  const interactive = isInteractiveTty(input, output)
-  const configPath = join(ctx.configDir, 'config.json')
-
-  if (needsWizard && (!interactive || runOnce)) {
-    if (configureRequested) {
-      return {
-        exitCode: 1,
-        stdout: '',
-        stderr: `Interactive TTY is required for "supersonic runner --configure". Run in an interactive terminal without --once, or edit ${configPath} directly.\n`,
-      }
-    }
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic runner" in an interactive terminal to launch the setup wizard (or "supersonic runner --configure"), or add runner.roles to ${configPath}.\n`,
-    }
-  }
-
-  const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
-  const endpoint = mcpEndpointForServer(serverUrl)
-  const client = new McpClient({ endpoint, token: cred.access_token })
-  const { projectId, boardId, worktreeBootstrap } = await resolveProjectAndBoard(
-    args,
-    client,
-    ctx.cwd,
-    ctx.pickProjectBoard,
-  )
-
-  if (needsWizard) {
-    const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
-    const wizardResult = await runRunnerSetupWizard({
-      board: snapshot.board,
-      userConfig,
-      configDir: ctx.configDir,
-      workspaceDir: ctx.cwd,
-      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      env: ctx.env,
-      platform: ctx.platform,
-      input,
-      output,
-      ...(ctx.signal ? { signal: ctx.signal } : {}),
-      ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
-    })
-
-    if (wizardResult.status !== 'saved' || !wizardResult.startRunner) {
-      return {
-        exitCode: 0,
-        stdout: '',
-        stderr: '',
-      }
-    }
-
-    userConfig = wizardResult.config
-    output.write('Starting autonomous queue runner...\n')
-  }
-
-  const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
-  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
-
-  const logs: string[] = []
-  const streamLogsLive = interactive && !runOnce
-  const runner = new AutonomousQueueRunner({
-    endpoint,
-    token: cred.access_token,
-    projectId,
-    boardId,
-    repoRoot: ctx.cwd,
-    ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-    roles: userConfig.runner.roles,
-    cooldownMs: userConfig.runner.cooldown_ms,
-    ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
-    customTemplates: userConfig.custom_templates,
-    ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
-    ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
-    ...(ctx.updateNotice ? { updateNotice: ctx.updateNotice } : {}),
-    onLog: (msg) => {
-      logs.push(msg)
-      if (streamLogsLive) {
-        output.write(`${msg}\n`)
-      }
-    },
-    ...(emitOscStatus
-      ? {
-          onStatusChange: (status, meta) => {
-            emitOsc7501(output, status, meta)
-          },
-        }
-      : {}),
-  })
-
-  const maxPolls = runOnce ? 1 : undefined
-  await runner.run(ctx.signal, maxPolls)
-
-  if (streamLogsLive) {
-    return {
-      exitCode: 0,
-      stdout: '',
-      stderr: '',
-    }
-  }
-
-  return {
-    exitCode: 0,
-    stdout: logs.length > 0 ? `${logs.join('\n')}\n` : 'Runner finished.\n',
-    stderr: '',
-  }
 }
 
 async function runSetupCommand(
