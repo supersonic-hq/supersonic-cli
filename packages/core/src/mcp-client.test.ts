@@ -718,4 +718,94 @@ describe('McpClient', () => {
     expect(detail.task.blockers).toEqual(['ENG-232'])
     expect(detail.task.prerequisites).toEqual(['ENG-231', 'ENG-232'])
   })
+
+  it('forwards claimable_only and role filters on listTasks and preserves claimable and cursor fields', async () => {
+    const receivedArgs: Array<Record<string, unknown>> = []
+    const boardMeta = {
+      id: 'b-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = body.params?.['name']
+        const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'] ?? {})
+        if (name === 'list_tasks') {
+          receivedArgs.push(args)
+          return {
+            structuredContent: {
+              board: boardMeta,
+              items: [
+                {
+                  id: 't-claimable',
+                  key: 'ENG-240',
+                  title: 'Ready task',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                  leased: false,
+                  lease_run: null,
+                  claimable: true,
+                  cursor: 42,
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        if (name === 'read_task') {
+          return {
+            structuredContent: {
+              board: boardMeta,
+              cursor: 43,
+              task: {
+                id: 't-claimable',
+                key: 'ENG-240',
+                title: 'Ready task',
+                status: 'In review',
+                role: 'reviewer',
+                assignee_kind: 'role',
+                leased: false,
+                lease_run: null,
+                claimable: true,
+              },
+            },
+          }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const snapshot = await client.listTasks('p-1', 'b-1', {
+      claimableOnly: true,
+      role: 'developer',
+    })
+    expect(receivedArgs).toEqual([
+      {
+        project_id: 'p-1',
+        board_id: 'b-1',
+        format: 'full',
+        claimable_only: true,
+        role: 'developer',
+      },
+    ])
+    expect(snapshot.tasks[0]?.claimable).toBe(true)
+    expect(snapshot.tasks[0]?.cursor).toBe(42)
+
+    const detail = await client.readTask('p-1', 'b-1', 't-claimable')
+    expect(detail.cursor).toBe(43)
+    expect(detail.task.claimable).toBe(true)
+  })
 })

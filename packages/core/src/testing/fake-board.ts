@@ -1,0 +1,753 @@
+import { randomUUID } from 'node:crypto'
+import { http, HttpResponse, type RequestHandler } from 'msw'
+import { z } from 'zod'
+import type { WorkspaceEvent } from '../events'
+import type { BoardMetadata, BoardTaskSummary } from '../mcp-client'
+import { DEFAULT_MCP_ENDPOINT, McpJsonRpcBodySchema } from './msw'
+
+export interface FakeBoardStage {
+  kind: 'waiting' | 'claimable' | 'working' | 'completed' | 'human'
+  role?: string | null
+}
+
+export interface FakeBoardTaskInput {
+  id: string
+  key: string
+  title: string
+  status: string
+  role?: string | null
+  assignee_kind?: 'role' | 'human'
+  assignee_handle?: string | null
+  assignee_account_id?: string | null
+  prerequisites?: string[]
+  checkpoint?: string | null
+  description?: string | null
+}
+
+export interface FakeTaskLease {
+  leaseId: string
+  runId: string
+  expiresAt: string
+}
+
+export interface FakeTaskHistoryEntry {
+  cursor: number
+  action: 'created' | 'claimed' | 'renewed' | 'checkpointed' | 'handed_off'
+  status: string
+  role: string | null
+  assignee_kind: 'role' | 'human'
+  run_id: string | null
+  checkpoint: string | null
+}
+
+export interface FakeBoardTaskRecord {
+  id: string
+  key: string
+  title: string
+  status: string
+  role: string | null
+  assignee_kind: 'role' | 'human'
+  assignee_handle: string | null
+  assignee_account_id: string | null
+  prerequisites: string[]
+  checkpoint: string | null
+  description: string | null
+  cursor: number
+  lease: FakeTaskLease | null
+  history: FakeTaskHistoryEntry[]
+}
+
+export interface FakeBoardOptions {
+  endpoint?: string
+  projectId?: string
+  boardId?: string
+  boardName?: string
+  boardKey?: string
+  roles?: string[]
+  stageOrder?: string[]
+  statuses?: Record<string, FakeBoardStage>
+  tasks?: FakeBoardTaskInput[]
+}
+
+export interface FakeToolCallRecord {
+  name: string
+  args: Record<string, unknown>
+}
+
+interface SseSubscriber {
+  controller: ReadableStreamDefaultController<Uint8Array>
+  eventTypes: Set<string> | null
+  boardId?: string
+  closed: boolean
+}
+
+const DEFAULT_STAGE_ORDER = ['Backlog', 'Ready', 'In progress', 'In review', 'Done']
+
+const DEFAULT_STATUSES: Record<string, FakeBoardStage> = {
+  Backlog: { kind: 'waiting', role: null },
+  Ready: { kind: 'claimable', role: null },
+  'In progress': { kind: 'working', role: null },
+  'In review': { kind: 'claimable', role: null },
+  Done: { kind: 'completed', role: null },
+}
+
+export class FakeBoard {
+  readonly endpoint: string
+  readonly projectId: string
+  readonly boardId: string
+  readonly boardName: string
+  readonly boardKey: string
+  readonly roles: string[]
+  readonly stageOrder: string[]
+  readonly statuses: Record<string, FakeBoardStage>
+
+  private readonly tasks = new Map<string, FakeBoardTaskRecord>()
+  private readonly eventLog: WorkspaceEvent[] = []
+  private readonly subscribers = new Set<SseSubscriber>()
+  private readonly encoder = new TextEncoder()
+  readonly toolCalls: FakeToolCallRecord[] = []
+  private historySeq = 0
+  private eventSeq = 0
+
+  constructor(options: FakeBoardOptions = {}) {
+    this.endpoint = options.endpoint ?? DEFAULT_MCP_ENDPOINT
+    this.projectId = options.projectId ?? 'p-1'
+    this.boardId = options.boardId ?? 'b-1'
+    this.boardName = options.boardName ?? 'Engineering'
+    this.boardKey = options.boardKey ?? 'ENG'
+    this.roles = [...(options.roles ?? ['developer', 'reviewer'])]
+    this.stageOrder = [...(options.stageOrder ?? DEFAULT_STAGE_ORDER)]
+    this.statuses = { ...(options.statuses ?? DEFAULT_STATUSES) }
+
+    for (const task of options.tasks ?? []) {
+      this.addTask(task)
+    }
+  }
+
+  getBoardMetadata(): BoardMetadata {
+    return {
+      id: this.boardId,
+      name: this.boardName,
+      key: this.boardKey,
+      roles: [...this.roles],
+      stage_order: [...this.stageOrder],
+      statuses: { ...this.statuses },
+    }
+  }
+
+  addTask(input: FakeBoardTaskInput): FakeBoardTaskRecord {
+    const cursor = ++this.historySeq
+    const record: FakeBoardTaskRecord = {
+      id: input.id,
+      key: input.key,
+      title: input.title,
+      status: input.status,
+      role: input.role ?? null,
+      assignee_kind: input.assignee_kind ?? 'role',
+      assignee_handle: input.assignee_handle ?? null,
+      assignee_account_id: input.assignee_account_id ?? null,
+      prerequisites: [...(input.prerequisites ?? [])],
+      checkpoint: input.checkpoint ?? null,
+      description: input.description ?? null,
+      cursor,
+      lease: null,
+      history: [
+        {
+          cursor,
+          action: 'created',
+          status: input.status,
+          role: input.role ?? null,
+          assignee_kind: input.assignee_kind ?? 'role',
+          run_id: null,
+          checkpoint: input.checkpoint ?? null,
+        },
+      ],
+    }
+    this.tasks.set(record.id, record)
+    return record
+  }
+
+  getTask(taskId: string): FakeBoardTaskRecord | undefined {
+    return this.tasks.get(taskId)
+  }
+
+  getBlockers(taskId: string): string[] {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      return []
+    }
+    const blockers: string[] = []
+    for (const prereqId of task.prerequisites) {
+      const prereq = this.tasks.get(prereqId)
+      if (!prereq) {
+        blockers.push(prereqId)
+        continue
+      }
+      const meta = this.statuses[prereq.status]
+      if (meta?.kind !== 'completed') {
+        blockers.push(prereq.key)
+      }
+    }
+    return blockers
+  }
+
+  effectiveRoleFor(task: FakeBoardTaskRecord): string | null {
+    const statusMeta = this.statuses[task.status]
+    return task.role ?? statusMeta?.role ?? null
+  }
+
+  isClaimable(taskId: string): boolean {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      return false
+    }
+    const statusMeta = this.statuses[task.status]
+    if (statusMeta?.kind !== 'claimable') {
+      return false
+    }
+    if (task.lease !== null) {
+      return false
+    }
+    if (task.assignee_kind === 'human') {
+      return false
+    }
+    if (!this.effectiveRoleFor(task)) {
+      return false
+    }
+    return this.getBlockers(taskId).length === 0
+  }
+
+  serializeTask(task: FakeBoardTaskRecord): BoardTaskSummary {
+    return {
+      id: task.id,
+      key: task.key,
+      title: task.title,
+      status: task.status,
+      role: task.role,
+      assignee_kind: task.assignee_kind,
+      assignee_handle: task.assignee_handle,
+      assignee_account_id: task.assignee_account_id,
+      leased: task.lease !== null,
+      lease_run: task.lease?.runId ?? null,
+      claimable: this.isClaimable(task.id),
+      cursor: task.cursor,
+      checkpoint: task.checkpoint,
+      description: task.description,
+      blockers: this.getBlockers(task.id),
+      prerequisites: [...task.prerequisites],
+    }
+  }
+
+  listTasks(args: Record<string, unknown> = {}): {
+    board: BoardMetadata
+    items: BoardTaskSummary[]
+    next: null
+    total: number
+  } {
+    const includeCompleted = args['include_completed'] === true
+    const claimableOnly = args['claimable_only'] === true
+    const roleFilter = typeof args['role'] === 'string' ? args['role'] : undefined
+    const stageFilter = typeof args['stage'] === 'string' ? args['stage'] : undefined
+    const leasedFilter = typeof args['leased'] === 'boolean' ? args['leased'] : undefined
+    const assigneeKindFilter =
+      typeof args['assignee_kind'] === 'string' ? args['assignee_kind'] : undefined
+
+    const items: BoardTaskSummary[] = []
+    for (const task of this.tasks.values()) {
+      const statusMeta = this.statuses[task.status]
+      if (!includeCompleted && statusMeta?.kind === 'completed') {
+        continue
+      }
+      if (claimableOnly && !this.isClaimable(task.id)) {
+        continue
+      }
+      if (roleFilter && this.effectiveRoleFor(task) !== roleFilter) {
+        continue
+      }
+      if (stageFilter && task.status !== stageFilter) {
+        continue
+      }
+      if (leasedFilter !== undefined && (task.lease !== null) !== leasedFilter) {
+        continue
+      }
+      if (assigneeKindFilter && task.assignee_kind !== assigneeKindFilter) {
+        continue
+      }
+      items.push(this.serializeTask(task))
+    }
+
+    return {
+      board: this.getBoardMetadata(),
+      items,
+      next: null,
+      total: items.length,
+    }
+  }
+
+  readTask(taskId: string): {
+    task: BoardTaskSummary
+    board: BoardMetadata
+    prerequisites: string[]
+    cursor: number
+    history: { items: FakeTaskHistoryEntry[]; next: null }
+  } {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      throw new Error(`Task not found: ${taskId}`)
+    }
+    return {
+      task: this.serializeTask(task),
+      board: this.getBoardMetadata(),
+      prerequisites: [...task.prerequisites],
+      cursor: task.cursor,
+      history: {
+        items: task.history.toReversed(),
+        next: null,
+      },
+    }
+  }
+
+  private findWorkingStage(role: string): string {
+    for (const [name, meta] of Object.entries(this.statuses)) {
+      if (meta.kind === 'working' && meta.role === role) {
+        return name
+      }
+    }
+    for (const [name, meta] of Object.entries(this.statuses)) {
+      if (meta.kind === 'working' && !meta.role) {
+        return name
+      }
+    }
+    return 'In progress'
+  }
+
+  claimTask(
+    taskId: string,
+    runId: string,
+  ): {
+    outcome: 'claimed' | 'task_locked' | 'task_blocked' | 'not_claimable'
+    lease_id?: string
+    run_id?: string
+    expires_at?: string
+    role_guidance?: string | null
+    task: BoardTaskSummary
+  } {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      throw new Error(`Task not found: ${taskId}`)
+    }
+    if (task.lease !== null) {
+      return { outcome: 'task_locked', task: this.serializeTask(task) }
+    }
+    if (this.getBlockers(taskId).length > 0) {
+      return { outcome: 'task_blocked', task: this.serializeTask(task) }
+    }
+    if (!this.isClaimable(taskId)) {
+      return { outcome: 'not_claimable', task: this.serializeTask(task) }
+    }
+
+    const role = this.effectiveRoleFor(task) ?? 'developer'
+    const leaseId = randomUUID()
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString()
+    task.status = this.findWorkingStage(role)
+    task.lease = { leaseId, runId, expiresAt }
+    task.cursor = ++this.historySeq
+    task.history.push({
+      cursor: task.cursor,
+      action: 'claimed',
+      status: task.status,
+      role: task.role,
+      assignee_kind: task.assignee_kind,
+      run_id: runId,
+      checkpoint: task.checkpoint,
+    })
+
+    return {
+      outcome: 'claimed',
+      lease_id: leaseId,
+      run_id: runId,
+      expires_at: expiresAt,
+      role_guidance: null,
+      task: this.serializeTask(task),
+    }
+  }
+
+  claimNext(
+    role: string,
+    runId: string,
+  ): {
+    outcome: 'claimed' | 'empty' | 'task_locked' | 'task_blocked' | 'not_claimable'
+    lease_id?: string
+    run_id?: string
+    expires_at?: string
+    role_guidance?: string | null
+    task: BoardTaskSummary | null
+  } {
+    for (const task of this.tasks.values()) {
+      if (this.isClaimable(task.id) && this.effectiveRoleFor(task) === role) {
+        return this.claimTask(task.id, runId)
+      }
+    }
+    return { outcome: 'empty', task: null }
+  }
+
+  renewLease(
+    taskId: string,
+    leaseId: string,
+    runId: string,
+  ): { outcome: 'renewed'; expires_at: string; task: BoardTaskSummary } {
+    const task = this.assertValidLease(taskId, leaseId, runId)
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString()
+    task.lease = { leaseId, runId, expiresAt }
+    return { outcome: 'renewed', expires_at: expiresAt, task: this.serializeTask(task) }
+  }
+
+  checkpointTask(
+    taskId: string,
+    leaseId: string,
+    runId: string,
+    checkpoint: string,
+  ): { outcome: 'checkpointed'; cursor: number; task: BoardTaskSummary } {
+    const task = this.assertValidLease(taskId, leaseId, runId)
+    task.checkpoint = checkpoint
+    task.cursor = ++this.historySeq
+    task.history.push({
+      cursor: task.cursor,
+      action: 'checkpointed',
+      status: task.status,
+      role: task.role,
+      assignee_kind: task.assignee_kind,
+      run_id: runId,
+      checkpoint,
+    })
+    return { outcome: 'checkpointed', cursor: task.cursor, task: this.serializeTask(task) }
+  }
+
+  handoffTask(input: {
+    taskId: string
+    leaseId: string
+    runId: string
+    status: string
+    role?: string | null
+    assigneeKind?: 'role' | 'human'
+    checkpoint: string
+  }): { outcome: 'handed_off'; cursor: number; task: BoardTaskSummary } {
+    const task = this.assertValidLease(input.taskId, input.leaseId, input.runId)
+    const previouslyCompleted = this.statuses[task.status]?.kind === 'completed'
+
+    task.status = input.status
+    task.checkpoint = input.checkpoint
+    task.lease = null
+    if (input.assigneeKind === 'human') {
+      task.assignee_kind = 'human'
+      task.role = null
+    } else {
+      task.assignee_kind = 'role'
+      if (input.role !== undefined) {
+        task.role = input.role
+      }
+    }
+    task.cursor = ++this.historySeq
+    task.history.push({
+      cursor: task.cursor,
+      action: 'handed_off',
+      status: task.status,
+      role: task.role,
+      assignee_kind: task.assignee_kind,
+      run_id: input.runId,
+      checkpoint: task.checkpoint,
+    })
+
+    // Emit SEP-3415 task.claimable immediately (before worker process exits)
+    if (this.isClaimable(task.id)) {
+      this.emitTaskClaimable(task)
+    }
+
+    const nowCompleted = this.statuses[task.status]?.kind === 'completed'
+    if (!previouslyCompleted && nowCompleted) {
+      for (const dependent of this.tasks.values()) {
+        if (dependent.prerequisites.includes(task.id) && this.isClaimable(dependent.id)) {
+          this.emitTaskClaimable(dependent)
+        }
+      }
+    }
+
+    return { outcome: 'handed_off', cursor: task.cursor, task: this.serializeTask(task) }
+  }
+
+  emitTaskClaimable(task: FakeBoardTaskRecord): WorkspaceEvent {
+    const role = this.effectiveRoleFor(task)
+    const seq = ++this.eventSeq
+    const cursor = `evt-${String(seq)}`
+    const event: WorkspaceEvent = {
+      event: 'task.claimable',
+      eventId: `ev-${String(seq)}-${task.id}`,
+      occurredAt: new Date().toISOString(),
+      cursor,
+      payload: {
+        task_id: task.id,
+        task_key: task.key,
+        title: task.title,
+        board_id: this.boardId,
+        status: task.status,
+        role,
+        task_cursor: task.cursor,
+        ...(task.checkpoint ? { checkpoint: task.checkpoint } : {}),
+      },
+    }
+    this.eventLog.push(event)
+    this.broadcastEvent(event)
+    return event
+  }
+
+  getEvents(): readonly WorkspaceEvent[] {
+    return this.eventLog
+  }
+
+  closeStreams(): void {
+    for (const sub of this.subscribers) {
+      if (!sub.closed) {
+        sub.closed = true
+        try {
+          sub.controller.close()
+        } catch {
+          // Stream already closed
+        }
+      }
+    }
+    this.subscribers.clear()
+  }
+
+  private assertValidLease(taskId: string, leaseId: string, runId: string): FakeBoardTaskRecord {
+    const task = this.tasks.get(taskId)
+    if (!task) {
+      throw new Error(`Task not found: ${taskId}`)
+    }
+    if (!task.lease || task.lease.leaseId !== leaseId || task.lease.runId !== runId) {
+      throw new Error('stale_lease')
+    }
+    return task
+  }
+
+  private broadcastEvent(event: WorkspaceEvent): void {
+    const frame = `event: message\nid: ${event.cursor ?? event.eventId}\ndata: ${JSON.stringify(event)}\n\n`
+    const encoded = this.encoder.encode(frame)
+    for (const sub of this.subscribers) {
+      if (sub.closed) {
+        this.subscribers.delete(sub)
+        continue
+      }
+      if (sub.eventTypes && !sub.eventTypes.has(event.event)) {
+        continue
+      }
+      if (sub.boardId && event.payload['board_id'] && event.payload['board_id'] !== sub.boardId) {
+        continue
+      }
+      try {
+        sub.controller.enqueue(encoded)
+      } catch {
+        sub.closed = true
+        this.subscribers.delete(sub)
+      }
+    }
+  }
+
+  private handleToolCall(name: string, args: Record<string, unknown>): unknown {
+    this.toolCalls.push({ name, args })
+    switch (name) {
+      case 'list_tasks':
+        return this.listTasks(args)
+      case 'read_task':
+        return this.readTask(String(args['task_id']))
+      case 'open_board':
+        return this.getBoardMetadata()
+      case 'claim_task':
+        return this.claimTask(String(args['task_id']), String(args['run_id']))
+      case 'claim_next':
+        return this.claimNext(String(args['role']), String(args['run_id']))
+      case 'renew':
+        return this.renewLease(
+          String(args['task_id']),
+          String(args['lease_id']),
+          String(args['run_id']),
+        )
+      case 'checkpoint':
+        return this.checkpointTask(
+          String(args['task_id']),
+          String(args['lease_id']),
+          String(args['run_id']),
+          typeof args['checkpoint'] === 'string' ? args['checkpoint'] : '',
+        )
+      case 'handoff':
+        return this.handoffTask({
+          taskId: String(args['task_id']),
+          leaseId: String(args['lease_id']),
+          runId: String(args['run_id']),
+          status: String(args['status']),
+          ...(args['role'] !== undefined
+            ? { role: typeof args['role'] === 'string' ? args['role'] : null }
+            : {}),
+          ...(args['assignee_kind'] === 'human' || args['assignee_kind'] === 'role'
+            ? { assigneeKind: args['assignee_kind'] }
+            : {}),
+          checkpoint: typeof args['checkpoint'] === 'string' ? args['checkpoint'] : '',
+        })
+      default:
+        throw new Error(`Unsupported fake-board tool: ${name}`)
+    }
+  }
+
+  createHandler(): RequestHandler {
+    return http.post(this.endpoint, async ({ request }) => {
+      const raw: unknown = await request.json()
+      const body = McpJsonRpcBodySchema.parse(raw)
+
+      if (body.method === 'events/stream') {
+        const params = body.params ?? {}
+        const rawEvents = Array.isArray(params['events']) ? params['events'] : undefined
+        const eventTypes = rawEvents
+          ? new Set(rawEvents.filter((item): item is string => typeof item === 'string'))
+          : null
+        const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
+        const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
+        const boardId =
+          typeof filterArgs?.['board_id'] === 'string' ? filterArgs['board_id'] : undefined
+        const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+
+        const currentCursor = `evt-${String(this.eventSeq)}`
+        let subscriberRef: SseSubscriber | undefined
+
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            const sub: SseSubscriber = {
+              controller,
+              eventTypes,
+              ...(boardId ? { boardId } : {}),
+              closed: false,
+            }
+            subscriberRef = sub
+            this.subscribers.add(sub)
+
+            controller.enqueue(
+              this.encoder.encode(
+                `event: open\ndata: ${JSON.stringify({ cursor: currentCursor })}\n\n`,
+              ),
+            )
+
+            if (requestedCursor) {
+              const idx = this.eventLog.findIndex((ev) => ev.cursor === requestedCursor)
+              const replay = idx >= 0 ? this.eventLog.slice(idx + 1) : []
+              for (const ev of replay) {
+                if (eventTypes && !eventTypes.has(ev.event)) {
+                  continue
+                }
+                if (boardId && ev.payload['board_id'] && ev.payload['board_id'] !== boardId) {
+                  continue
+                }
+                controller.enqueue(
+                  this.encoder.encode(
+                    `event: message\nid: ${ev.cursor ?? ev.eventId}\ndata: ${JSON.stringify(ev)}\n\n`,
+                  ),
+                )
+              }
+            }
+
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                if (!sub.closed) {
+                  sub.closed = true
+                  this.subscribers.delete(sub)
+                  try {
+                    controller.close()
+                  } catch {
+                    // Already closed
+                  }
+                }
+              },
+              { once: true },
+            )
+          },
+          cancel: () => {
+            if (subscriberRef) {
+              subscriberRef.closed = true
+              this.subscribers.delete(subscriberRef)
+            }
+          },
+        })
+
+        return new HttpResponse(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-cache',
+          },
+        })
+      }
+
+      if (body.method === 'events/poll') {
+        const params = body.params ?? {}
+        const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+        const idx = requestedCursor
+          ? this.eventLog.findIndex((ev) => ev.cursor === requestedCursor)
+          : -1
+        const events = idx >= 0 ? this.eventLog.slice(idx + 1) : []
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            events,
+            cursor: `evt-${String(this.eventSeq)}`,
+            hasMore: false,
+            nextPollMs: 50,
+          },
+        })
+      }
+
+      if (body.method === 'initialize') {
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            protocolVersion: '2025-11-25',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'supersonic-fake-board', version: '1.0.0' },
+          },
+        })
+      }
+
+      if (body.method === 'tools/call') {
+        const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+        const parsedArgs = z.record(z.string(), z.unknown()).safeParse(body.params?.['arguments'])
+        const args = parsedArgs.success ? parsedArgs.data : {}
+        try {
+          const result = this.handleToolCall(name, args)
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              structuredContent: result,
+            },
+          })
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: message }],
+            },
+          })
+        }
+      }
+
+      return HttpResponse.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        error: { code: -32_601, message: `Method not found: ${body.method}` },
+      })
+    })
+  }
+}

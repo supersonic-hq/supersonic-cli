@@ -1,0 +1,582 @@
+import { describe, expect, it } from 'vitest'
+import {
+  abortDispatch,
+  beginRoleDrain,
+  consumePendingRoleRedrain,
+  countRoleActiveSlots,
+  createInitialRunnerState,
+  finishRoleDrain,
+  getTrippedCircuitBreakers,
+  hasRoleCapacity,
+  hasTaskAdvanced,
+  isTaskClaimable,
+  markSlotOperatorStopped,
+  normalizeCursor,
+  resolveSlotExit,
+  resumePausedRole,
+  tryBeginDispatch,
+  updateBoardStatuses,
+  updateSlotDetails,
+  type RunnerFsmConfig,
+} from './runner-state'
+
+const BOARD_STATUSES = {
+  Backlog: { kind: 'waiting', role: null },
+  Ready: { kind: 'claimable', role: null },
+  'In progress': { kind: 'working', role: null },
+  'In review': { kind: 'claimable', role: null },
+  Done: { kind: 'completed', role: null },
+}
+
+const DEFAULT_CONFIG: RunnerFsmConfig = {
+  roles: {
+    developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+    reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+  },
+  cooldownMs: 30_000,
+}
+
+describe('runner-state pure FSM', () => {
+  it('trusts server-computed claimable boolean and falls back safely when omitted', () => {
+    expect(
+      isTaskClaimable(
+        {
+          status: 'Ready',
+          claimable: true,
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'role',
+          blockers: [],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(true)
+
+    expect(
+      isTaskClaimable(
+        {
+          status: 'Ready',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'role',
+          blockers: [],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(false)
+
+    // Fallback when claimable is undefined
+    expect(
+      isTaskClaimable(
+        {
+          status: 'Ready',
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'role',
+          blockers: [],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(true)
+
+    expect(
+      isTaskClaimable(
+        {
+          status: 'Ready',
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'human',
+          blockers: [],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(false)
+
+    expect(
+      isTaskClaimable(
+        {
+          status: 'Ready',
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'role',
+          blockers: ['ENG-1'],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(false)
+
+    expect(
+      isTaskClaimable(
+        {
+          status: 'In progress',
+          leased: false,
+          lease_run: null,
+          assignee_kind: 'role',
+          blockers: [],
+        },
+        BOARD_STATUSES,
+      ),
+    ).toBe(false)
+  })
+
+  it('tracks re-entrant role draining and pending redrain flags purely', () => {
+    let state = createInitialRunnerState()
+
+    const first = beginRoleDrain(state, 'developer', DEFAULT_CONFIG)
+    expect(first.action).toBe('start')
+    state = first.state
+
+    const second = beginRoleDrain(state, 'developer', DEFAULT_CONFIG)
+    expect(second.action).toBe('queued_redrain')
+    state = second.state
+
+    const consumed = consumePendingRoleRedrain(state, 'developer')
+    expect(consumed.hadPending).toBe(true)
+    state = consumed.state
+
+    const consumedAgain = consumePendingRoleRedrain(state, 'developer')
+    expect(consumedAgain.hadPending).toBe(false)
+
+    state = finishRoleDrain(state, 'developer')
+    expect(state.drainingRoles.has('developer')).toBe(false)
+
+    const unknown = beginRoleDrain(state, 'unknown', DEFAULT_CONFIG)
+    expect(unknown.action).toBe('skip')
+  })
+
+  it('records pendingRedrain when task.claimable arrives for a different role while slot is active, and drains it on exit', () => {
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES)
+
+    const dispatched = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-1',
+        role: 'developer',
+        taskKey: 'ENG-1',
+        runId: 'run-dev-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 10,
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(dispatched.accepted).toBe(true)
+    if (!dispatched.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    state = dispatched.state
+    expect(countRoleActiveSlots(state, 'developer')).toBe(1)
+    expect(hasRoleCapacity(state, DEFAULT_CONFIG, 'developer')).toBe(false)
+    expect(hasRoleCapacity(state, DEFAULT_CONFIG, 'reviewer')).toBe(true)
+
+    // Handoff SSE event arrives for reviewer BEFORE developer process exits
+    const deferredAttempt = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-1',
+        role: 'reviewer',
+        taskKey: 'ENG-1',
+        runId: 'run-rev-ignored',
+        repoRoot: '/repo',
+        status: 'In review',
+        cursor: 12,
+      },
+      DEFAULT_CONFIG,
+      2_000,
+    )
+    expect(deferredAttempt.accepted).toBe(false)
+    if (deferredAttempt.accepted) {
+      throw new Error('expected active slot rejection')
+    }
+    expect(deferredAttempt.reason).toBe('slot_active')
+    state = deferredAttempt.state
+    expect(state.pendingRedrainByTaskId.get('t-1')?.has('reviewer')).toBe(true)
+
+    // Developer exits after handoff (cursor advanced 10 -> 12)
+    const exitRes = resolveSlotExit(
+      state,
+      {
+        slot: dispatched.slot,
+        exitCode: 0,
+        observation: {
+          status: 'In review',
+          role: 'reviewer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 12,
+        },
+      },
+      DEFAULT_CONFIG,
+      3_000,
+    )
+
+    expect(exitRes.outcome).toBe('handoff')
+    expect(exitRes.removeWorktree).toBe(true)
+    expect(exitRes.rolesToDrain[0]).toBe('reviewer')
+    expect(exitRes.state.activeSlots.size).toBe(0)
+    expect(exitRes.state.pendingRedrainByTaskId.size).toBe(0)
+  })
+
+  it('uses cursor-based handoff detection when cursor is present and detects no-op exits accurately', () => {
+    const slot = {
+      role: 'developer',
+      agent: 'codex',
+      taskId: 't-1',
+      taskKey: 'ENG-1',
+      runId: 'run-1',
+      worktreePath: '/repo/.wt/ENG-1',
+      inPlace: false,
+      startedAt: 1_000,
+      dispatchedStatus: 'Ready',
+      dispatchedCursor: '42',
+    }
+
+    // Same cursor -> no progress
+    expect(
+      hasTaskAdvanced(
+        slot,
+        { status: 'Ready', role: 'developer', assigneeKind: 'role', blockers: [], cursor: 42 },
+        BOARD_STATUSES,
+      ),
+    ).toBe(false)
+
+    // Advanced cursor -> progress even if status/role returned to Ready/developer
+    expect(
+      hasTaskAdvanced(
+        slot,
+        { status: 'Ready', role: 'developer', assigneeKind: 'role', blockers: [], cursor: 45 },
+        BOARD_STATUSES,
+      ),
+    ).toBe(true)
+
+    expect(normalizeCursor(null)).toBeUndefined()
+    expect(normalizeCursor('  ')).toBeUndefined()
+    expect(normalizeCursor(123)).toBe('123')
+  })
+
+  it('trips per-(taskId, role) circuit breaker after 2 consecutive no-op exits and recovers after backoff', () => {
+    const cfg: RunnerFsmConfig = {
+      ...DEFAULT_CONFIG,
+      cooldownMs: 1_000,
+      circuitBreakerBackoffMs: 60_000,
+    }
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES)
+
+    // Dispatch 1 -> exits 0 without advancing cursor
+    const d1 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-loop',
+        role: 'developer',
+        taskKey: 'ENG-9',
+        runId: 'run-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      cfg,
+      10_000,
+    )
+    expect(d1.accepted).toBe(true)
+    if (!d1.accepted) {
+      throw new Error('expected d1 accepted')
+    }
+    state = d1.state
+
+    const e1 = resolveSlotExit(
+      state,
+      {
+        slot: d1.slot,
+        exitCode: 0,
+        observation: {
+          status: 'Ready',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 100,
+        },
+      },
+      cfg,
+      11_000,
+    )
+    expect(e1.outcome).toBe('no_progress')
+    expect(e1.rolesToDrain).toEqual([])
+    expect(e1.circuitBreaker?.consecutiveNoProgress).toBe(1)
+    expect(e1.circuitBreaker?.trippedAt).toBeUndefined()
+    state = e1.state
+
+    // Dispatch 2 (after cooldown) -> exits 0 without advancing cursor again -> trips breaker!
+    const d2 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-loop',
+        role: 'developer',
+        taskKey: 'ENG-9',
+        runId: 'run-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      cfg,
+      15_000,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected d2 accepted')
+    }
+    state = d2.state
+
+    const e2 = resolveSlotExit(
+      state,
+      {
+        slot: d2.slot,
+        exitCode: 0,
+        observation: {
+          status: 'Ready',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 100,
+        },
+      },
+      cfg,
+      16_000,
+    )
+    expect(e2.outcome).toBe('circuit_breaker_tripped')
+    expect(e2.warning).toContain('Warning: circuit breaker tripped')
+    expect(e2.warning).toContain('ENG-9')
+    expect(e2.rolesToDrain).toEqual([])
+    state = e2.state
+    expect(getTrippedCircuitBreakers(state, 20_000)).toHaveLength(1)
+
+    // Dispatch 3 while breaker is open -> blocked!
+    const d3 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-loop',
+        role: 'developer',
+        taskKey: 'ENG-9',
+        runId: 'run-3',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      cfg,
+      30_000,
+    )
+    expect(d3.accepted).toBe(false)
+    if (d3.accepted) {
+      throw new Error('expected circuit breaker open')
+    }
+    expect(d3.reason).toBe('circuit_breaker_open')
+
+    // After backoff expires (16_000 + 60_000 = 76_000), dispatch is allowed again
+    const d4 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-loop',
+        role: 'developer',
+        taskKey: 'ENG-9',
+        runId: 'run-4',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      cfg,
+      80_000,
+    )
+    expect(d4.accepted).toBe(true)
+  })
+
+  it('trips circuit breaker when >3 dispatches occur within 5 minutes for the same (taskId, role)', () => {
+    const cfg: RunnerFsmConfig = {
+      ...DEFAULT_CONFIG,
+      cooldownMs: 1_000,
+      circuitBreakerWindowMs: 300_000,
+      circuitBreakerMaxDispatchesInWindow: 3,
+      circuitBreakerBackoffMs: 120_000,
+    }
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES)
+
+    for (let i = 1; i <= 3; i += 1) {
+      const t = i * 10_000
+      const d = tryBeginDispatch(
+        state,
+        {
+          taskId: 't-flappy',
+          role: 'developer',
+          taskKey: 'ENG-77',
+          runId: `run-${String(i)}`,
+          repoRoot: '/repo',
+          status: 'Ready',
+          cursor: i,
+        },
+        cfg,
+        t,
+      )
+      expect(d.accepted).toBe(true)
+      if (!d.accepted) {
+        throw new Error('expected accepted')
+      }
+      const exit = resolveSlotExit(
+        d.state,
+        {
+          slot: d.slot,
+          exitCode: 0,
+          observation: {
+            status: 'In review',
+            role: 'reviewer',
+            assigneeKind: 'role',
+            blockers: [],
+            leased: false,
+            leaseRun: null,
+            cursor: i + 100,
+          },
+        },
+        cfg,
+        t + 1_000,
+      )
+      expect(exit.outcome).toBe('handoff')
+      state = exit.state
+    }
+
+    // 4th dispatch within 5 minutes trips rate-limit circuit breaker
+    const d4 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-flappy',
+        role: 'developer',
+        taskKey: 'ENG-77',
+        runId: 'run-4',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 200,
+      },
+      cfg,
+      40_000,
+    )
+    expect(d4.accepted).toBe(false)
+    if (d4.accepted) {
+      throw new Error('expected circuit breaker tripped')
+    }
+    expect(d4.reason).toBe('circuit_breaker_tripped')
+    expect(d4.warning).toContain('Warning: circuit breaker tripped')
+    expect(d4.circuitBreaker?.reason).toBe('dispatch_rate_limit')
+  })
+
+  it('handles operator stop, detached exit, abortDispatch, updateSlotDetails, and resumePausedRole', () => {
+    let state = createInitialRunnerState()
+    const d = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-op',
+        role: 'developer',
+        taskKey: 'ENG-5',
+        runId: 'run-op',
+        repoRoot: '/repo',
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(d.accepted).toBe(true)
+    if (!d.accepted) {
+      throw new Error('expected accepted')
+    }
+    state = updateSlotDetails(d.state, 't-op', { worktreePath: '/repo/.wt/ENG-5', inPlace: false })
+    expect(state.activeSlots.get('t-op')?.worktreePath).toBe('/repo/.wt/ENG-5')
+
+    const stopped = markSlotOperatorStopped(state, 't-op')
+    expect(stopped.marked).toBe(true)
+    const opExit = resolveSlotExit(
+      stopped.state,
+      { slot: state.activeSlots.get('t-op')!, exitCode: 1, observation: null },
+      DEFAULT_CONFIG,
+      2_000,
+    )
+    expect(opExit.outcome).toBe('operator_stopped')
+    expect(opExit.state.activeSlots.size).toBe(0)
+
+    // Crash pauses role, resumePausedRole unpauses it
+    const d2 = tryBeginDispatch(
+      opExit.state,
+      {
+        taskId: 't-crash',
+        role: 'developer',
+        taskKey: 'ENG-6',
+        runId: 'run-crash',
+        repoRoot: '/repo',
+      },
+      DEFAULT_CONFIG,
+      50_000,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected accepted')
+    }
+    const crashExit = resolveSlotExit(
+      d2.state,
+      { slot: d2.slot, exitCode: 2, lastStderrLine: 'boom', observation: null },
+      DEFAULT_CONFIG,
+      51_000,
+    )
+    expect(crashExit.outcome).toBe('paused')
+    expect(crashExit.pausedRole?.reason).toBe('crash_without_handoff')
+    expect(crashExit.state.pausedRoles.has('developer')).toBe(true)
+
+    const resumed = resumePausedRole(crashExit.state, 'developer')
+    expect(resumed.resumed).toBe(true)
+    expect(resumed.state.pausedRoles.size).toBe(0)
+
+    // Detached and abortDispatch
+    const d3 = tryBeginDispatch(
+      resumed.state,
+      {
+        taskId: 't-det',
+        role: 'reviewer',
+        taskKey: 'ENG-7',
+        runId: 'run-det',
+        repoRoot: '/repo',
+      },
+      DEFAULT_CONFIG,
+      60_000,
+    )
+    expect(d3.accepted).toBe(true)
+    if (!d3.accepted) {
+      throw new Error('expected accepted')
+    }
+    const detached = resolveSlotExit(
+      d3.state,
+      { slot: d3.slot, exitCode: 0, signal: 'DETACHED', observation: null },
+      DEFAULT_CONFIG,
+      61_000,
+    )
+    expect(detached.outcome).toBe('detached')
+
+    const d4 = tryBeginDispatch(
+      detached.state,
+      {
+        taskId: 't-abort',
+        role: 'reviewer',
+        taskKey: 'ENG-8',
+        runId: 'run-abort',
+        repoRoot: '/repo',
+      },
+      DEFAULT_CONFIG,
+      100_000,
+    )
+    expect(d4.accepted).toBe(true)
+    if (!d4.accepted) {
+      throw new Error('expected accepted')
+    }
+    const aborted = abortDispatch(d4.state, 't-abort')
+    expect(aborted.activeSlots.size).toBe(0)
+  })
+})
