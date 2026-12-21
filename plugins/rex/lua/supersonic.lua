@@ -2480,8 +2480,7 @@ function M.setup(opts, api)
       session_id = ctx and ctx.session_id or nil,
     })
     local bin = M.resolve_supersonic_bin(remote_ctx)
-    local cwd = remote_ctx.cwd
-      or (state.config.repo_root ~= "." and state.config.repo_root or nil)
+    local cwd = remote_ctx.cwd or (state.config.repo_root ~= "." and state.config.repo_root or nil)
     local cmd = { bin, "tui" }
     for _, flag in ipairs(extra_args) do
       cmd[#cmd + 1] = flag
