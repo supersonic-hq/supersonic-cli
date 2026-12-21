@@ -3,7 +3,6 @@ import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-clie
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
-  type CockpitState,
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
   appendRunnerActivity,
@@ -790,7 +789,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(rendered).toContain('\u001b[38;2;244;199;123m') // Attention Amber #f4c77b
       expect(rendered).toContain('\u001b[48;2;53;40;21m') // Attention Amber subtle surface #352815
       expect(rendered).toContain('\u001b[48;2;27;42;61m') // Active row subtle surface #1b2a3d
-      expect(stripAnsi(rendered)).toContain('[o] open')
+      expect(stripAnsi(rendered)).toContain('[O] open gate')
     }
 
     // 2b. Compact wide/standard viewports (80x24, 90x24, 80x16; height <= 26) render 2-row (9x4) pixel-art origami jet
@@ -851,7 +850,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(top0).toContain('▲3')
       expect(rule1).toMatch(/^─+$/)
       if (h >= 16) {
-        expect(stripAnsi(narrowSingle)).toContain('[o]')
+        expect(stripAnsi(narrowSingle)).toContain('[O]')
       }
     }
 
@@ -875,7 +874,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(top0).toContain('▲3')
       expect(rule1).toMatch(/^─+$/)
       if (h >= 16) {
-        expect(stripAnsi(narrowTight)).toContain('[o]')
+        expect(stripAnsi(narrowTight)).toContain('[O]')
       }
     }
 
@@ -2822,5 +2821,361 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(pausedJunctionCol).toBe(topJunctionCol)
       expect(pausedRuleLine!.slice(pausedJunctionCol - 1, pausedJunctionCol + 2)).toBe('─┤ ')
     }
+  })
+
+  it('opens the advertised human-gated task on O or clicking the Human Gate banner while o keeps opening the selected task', () => {
+    const snapshot = sampleSnapshot
+    const state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot,
+    })
+
+    // First task selected is ENG-1 (non-gated Ready task); ENG-2 is human-gated
+    expect(getSelectedTask(state)?.key).toBe('ENG-1')
+
+    // 'o' still opens the selected task (ENG-1)
+    const openSelected = handleCockpitKey(state, 'o')
+    expect(openSelected.action.type).toBe('open_link')
+    if (openSelected.action.type === 'open_link') {
+      expect(openSelected.action.task.key).toBe('ENG-1')
+    }
+
+    // 'O' opens the first human-gated task (ENG-2) regardless of selection
+    const openGate = handleCockpitKey(state, 'O')
+    expect(openGate.action.type).toBe('open_link')
+    if (openGate.action.type === 'open_link') {
+      expect(openGate.action.task.key).toBe('ENG-2')
+      expect(openGate.action.url).toContain('/tasks/t-2')
+    }
+
+    // Clicking the Human Gate banner hit-target opens ENG-2 regardless of selection
+    const frame = renderCockpitFrame(state, { width: 100, height: 24, color: 'truecolor' })
+    expect(frame.hitMap.humanGateBanner).toBeDefined()
+    expect(stripAnsi(frame.lines[frame.hitMap.humanGateBanner!.y] ?? '')).toContain('[O] open gate')
+
+    const clickedGate = handleCockpitMouse(
+      state,
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'left',
+        x: frame.hitMap.humanGateBanner!.x + 4,
+        y: frame.hitMap.humanGateBanner!.y,
+        width: 100,
+        height: 24,
+      }),
+      frame.hitMap,
+    )
+    expect(clickedGate.handled).toBe(true)
+    expect(clickedGate.action.type).toBe('open_link')
+    if (clickedGate.action.type === 'open_link') {
+      expect(clickedGate.action.task.key).toBe('ENG-2')
+    }
+
+    // 'O' with no human-gated tasks produces a clear status message and no-op action
+    const noGateSnapshot: BoardSnapshot = {
+      ...snapshot,
+      tasks: snapshot.tasks.filter((t) => t.key !== 'ENG-2'),
+    }
+    const noGateState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: noGateSnapshot,
+    })
+    const noGateRes = handleCockpitKey(noGateState, 'O')
+    expect(noGateRes.action.type).toBe('none')
+    expect(noGateRes.state.statusMessage).toContain('No human-gated tasks')
+  })
+
+  it('displays a quiet blocked badge on Board rows and Due, Blockers, and Prerequisites metadata in Detail', () => {
+    const blockedSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-blk',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready', 'In progress', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-blk-1',
+          key: 'ENG-301',
+          title: 'Wait for upstream schema migration',
+          status: 'Ready',
+          role: 'developer',
+          due_date: '2026-12-31',
+          checkpoint: 'Waiting on ENG-300.',
+          description: 'Dependent task.',
+          blockers: ['ENG-300'],
+          prerequisites: ['ENG-299', 'ENG-300'],
+        },
+      ],
+    }
+
+    const state = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-blk',
+        snapshot: blockedSnapshot,
+      }),
+      showDetail: true,
+    }
+
+    for (const width of [60, 90, 140]) {
+      for (const color of ['truecolor', 'none'] as const) {
+        const rendered = renderCockpit(state, {
+          width,
+          height: 26,
+          color,
+          interactive: true,
+        })
+        assertFitsViewport(rendered, width, 26)
+        const plain = stripAnsi(rendered)
+        expect(plain).toContain('blocked')
+        expect(plain).toContain('Due: 2026-12-31')
+        expect(plain).toContain('Blockers: ENG-300')
+        expect(plain).toContain('Prerequisites: ENG-299, ENG-300')
+      }
+    }
+  })
+
+  it('guards manual x launch against completed, active-worker, leased, and blocked tasks', () => {
+    const guardedSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-guard',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer', 'reviewer'],
+        stage_order: ['Ready', 'In progress', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-ok',
+          key: 'ENG-401',
+          title: 'Eligible ready task',
+          status: 'Ready',
+          role: 'developer',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-blocked',
+          key: 'ENG-402',
+          title: 'Blocked ready task',
+          status: 'Ready',
+          role: 'developer',
+          leased: false,
+          blockers: ['ENG-401'],
+          prerequisites: ['ENG-401'],
+        },
+        {
+          id: 't-leased',
+          key: 'ENG-403',
+          title: 'Already leased task',
+          status: 'In progress',
+          role: 'developer',
+          leased: true,
+          lease_run: 'run-abcdef1234',
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-done',
+          key: 'ENG-404',
+          title: 'Completed task',
+          status: 'Done',
+          role: 'developer',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-guard',
+      snapshot: guardedSnapshot,
+    })
+
+    // Eligible task launches cleanly
+    const okRes = handleCockpitKey({ ...baseState, selectedTaskIndex: 0 }, 'x')
+    expect(okRes.action.type).toBe('launch')
+
+    // Active worker in state.workers refuses duplicate launch
+    const withActiveWorker: CockpitState = {
+      ...baseState,
+      selectedTaskIndex: 0,
+      workers: [
+        {
+          taskId: 't-ok',
+          taskKey: 'ENG-401',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-1',
+          worktreePath: '/tmp/wt/ENG-401',
+          state: 'working',
+          host: 'standalone',
+          target: '/tmp/wt/ENG-401',
+          startedAt: Date.now(),
+        },
+      ],
+    }
+    const activeWorkerRes = handleCockpitKey(withActiveWorker, 'x')
+    expect(activeWorkerRes.action.type).toBe('none')
+    expect(activeWorkerRes.state.statusMessage).toContain('already has an active worker')
+
+    // Blocked task refuses launch
+    const blockedRes = handleCockpitKey({ ...baseState, selectedTaskIndex: 1 }, 'x')
+    expect(blockedRes.action.type).toBe('none')
+    expect(blockedRes.state.statusMessage).toContain('blocked by ENG-401')
+
+    // Already-leased task refuses launch
+    const leasedRes = handleCockpitKey({ ...baseState, selectedTaskIndex: 2 }, 'x')
+    expect(leasedRes.action.type).toBe('none')
+    expect(leasedRes.state.statusMessage).toContain('already leased')
+    expect(leasedRes.state.statusMessage).toContain('run-abcd')
+
+    // Completed task refuses launch
+    const doneRes = handleCockpitKey({ ...baseState, selectedTaskIndex: 3 }, 'x')
+    expect(doneRes.action.type).toBe('none')
+    expect(doneRes.state.statusMessage).toContain('already completed')
+  })
+
+  it('derives OSC 7501 error/blocked/working states from pausedRoles and local workers, updates Help shortcuts, and clears docs.searchActive on view switches', () => {
+    const idleSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-osc',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready'],
+        statuses: { Ready: { kind: 'claimable', role: null } },
+      },
+      tasks: [
+        {
+          id: 't-idle',
+          key: 'ENG-501',
+          title: 'Idle task',
+          status: 'Ready',
+          role: 'developer',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-osc',
+      snapshot: idleSnapshot,
+    })
+
+    expect(deriveCockpitOsc7501State(baseState).state).toBe('idle')
+
+    // Local active worker emits working
+    const workingOsc = deriveCockpitOsc7501State({
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-idle',
+          taskKey: 'ENG-501',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-local-1',
+          worktreePath: '/tmp/wt/ENG-501',
+          state: 'working',
+          host: 'standalone',
+          target: '/tmp/wt/ENG-501',
+          startedAt: Date.now(),
+        },
+      ],
+    })
+    expect(workingOsc.state).toBe('working')
+    expect(workingOsc.meta?.taskKey).toBe('ENG-501')
+    expect(workingOsc.meta?.runId).toBe('run-local-1')
+
+    // Blocked paused role emits blocked
+    const blockedOsc = deriveCockpitOsc7501State({
+      ...baseState,
+      pausedRoles: [
+        {
+          role: 'developer',
+          taskId: 't-idle',
+          taskKey: 'ENG-501',
+          runId: 'run-blk-1',
+          worktreePath: '/tmp/wt/ENG-501',
+          reason: 'blocked',
+        },
+      ],
+    })
+    expect(blockedOsc.state).toBe('blocked')
+    expect(blockedOsc.meta?.reason).toBe('blocked')
+
+    // Crashed paused role emits error
+    const errorOsc = deriveCockpitOsc7501State({
+      ...baseState,
+      pausedRoles: [
+        {
+          role: 'developer',
+          taskId: 't-idle',
+          taskKey: 'ENG-501',
+          runId: 'run-err-1',
+          worktreePath: '/tmp/wt/ENG-501',
+          reason: 'crash_without_handoff',
+          exitCode: 1,
+        },
+      ],
+    })
+    expect(errorOsc.state).toBe('error')
+    expect(errorOsc.meta?.reason).toBe('crash_without_handoff')
+
+    // Help overlay documents mouse/wheel, Calendar Tab, Space detail toggle, and O open gate
+    const helpRendered = stripAnsi(
+      renderCockpit({ ...baseState, showHelp: true }, { width: 110, height: 26, color: 'none' }),
+    )
+    expect(helpRendered).toContain('Click / Wheel')
+    expect(helpRendered).toContain('Space')
+    expect(helpRendered).toContain('Tab')
+    expect(helpRendered).toContain('o / O')
+    expect(helpRendered).toContain('open gate')
+
+    // Clicking away from Docs while docs.searchActive === true resets docs.searchActive to false
+    const docsSearchState: CockpitState = {
+      ...baseState,
+      activeView: 'docs',
+      docs: { ...baseState.docs, searchActive: true, searchQuery: 'arch' },
+    }
+    const docsFrame = renderCockpitFrame(docsSearchState, { width: 100, height: 24, color: 'none' })
+    const boardTab = docsFrame.hitMap.viewTabs.find((t) => t.view === 'board')
+    expect(boardTab).toBeDefined()
+
+    const clickedBoard = handleCockpitMouse(
+      docsSearchState,
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'left',
+        x: boardTab!.rect.x + 1,
+        y: boardTab!.rect.y,
+        width: 100,
+        height: 24,
+      }),
+      docsFrame.hitMap,
+    )
+    expect(clickedBoard.handled).toBe(true)
+    expect(clickedBoard.state.activeView).toBe('board')
+    expect(clickedBoard.state.docs.searchActive).toBe(false)
   })
 })

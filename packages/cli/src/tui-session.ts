@@ -301,6 +301,7 @@ export async function runInteractiveTuiSession(
   const manualWorkers = new Map<string, CockpitWorkerItem>(
     options.initialState.workers.map((w) => [w.taskId, w]),
   )
+  const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
   let refreshInFlight = false
   let refreshDirty = false
@@ -1346,6 +1347,46 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'launch') {
       const taskToLaunch = action.task
+      const stageKind = state.snapshot.board.statuses[taskToLaunch.status]?.kind
+      if (stageKind === 'completed') {
+        state = {
+          ...state,
+          statusMessage: `${taskToLaunch.key} is already completed (${taskToLaunch.status}).`,
+        }
+        redraw()
+        return
+      }
+      if (
+        launchingTaskIds.has(taskToLaunch.id) ||
+        manualWorkers.has(taskToLaunch.id) ||
+        state.workers.some((w) => w.taskId === taskToLaunch.id && w.state === 'working')
+      ) {
+        state = {
+          ...state,
+          statusMessage: `${taskToLaunch.key} already has an active worker — press 4 or w to inspect.`,
+        }
+        redraw()
+        return
+      }
+      if (taskToLaunch.leased === true) {
+        const runHint = taskToLaunch.lease_run ? ` (run ${taskToLaunch.lease_run.slice(0, 8)})` : ''
+        state = {
+          ...state,
+          statusMessage: `${taskToLaunch.key} is already leased${runHint} — wait for handoff or expiry.`,
+        }
+        redraw()
+        return
+      }
+      if (taskToLaunch.blockers.length > 0) {
+        state = {
+          ...state,
+          statusMessage: `${taskToLaunch.key} is blocked by ${taskToLaunch.blockers.join(', ')} — finish prerequisites first.`,
+        }
+        redraw()
+        return
+      }
+
+      launchingTaskIds.add(taskToLaunch.id)
       if (emitOscStatus) {
         lastOscSequence = emitOsc7501(output, 'working', {
           taskKey: taskToLaunch.key,
@@ -1353,13 +1394,16 @@ export async function runInteractiveTuiSession(
         })
       }
       const latestConfig = loadUserConfig(configDir)
-      const defaultAgent = latestConfig.default_agent ?? 'claude-code'
+      const roleAgent = taskToLaunch.role
+        ? latestConfig.runner.roles[taskToLaunch.role]?.agent
+        : undefined
+      const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
       void launchTaskFromCockpit({
         client,
         projectId,
         boardId,
         task: taskToLaunch,
-        agent: defaultAgent,
+        agent: resolvedAgent,
         repoRoot: cwd,
         ...(homeDir ? { homeDir } : {}),
         ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
@@ -1376,7 +1420,7 @@ export async function runInteractiveTuiSession(
             taskId: taskToLaunch.id,
             taskKey: taskToLaunch.key,
             role: taskToLaunch.role ?? 'worker',
-            agent: defaultAgent,
+            agent: resolvedAgent,
             runId: res.runId,
             worktreePath: res.worktreePath,
             state: 'working',
@@ -1410,7 +1454,7 @@ export async function runInteractiveTuiSession(
             })
           }
 
-          const launchMsg = `Launched ${taskToLaunch.key} in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
+          const launchMsg = `Launched ${taskToLaunch.key} (${resolvedAgent}) in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
           state = appendRunnerActivity({ ...state, statusMessage: launchMsg }, launchMsg, 'success')
           syncWorkersState(latestConfig)
           redraw()
@@ -1426,6 +1470,9 @@ export async function runInteractiveTuiSession(
             'error',
           )
           redraw()
+        })
+        .finally(() => {
+          launchingTaskIds.delete(taskToLaunch.id)
         })
       redraw()
       return

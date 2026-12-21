@@ -14,6 +14,7 @@ import {
   saveCredential,
   saveUserConfig,
   stripAnsi,
+  type AgentLaunchSpec,
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -2500,4 +2501,141 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
       })
     }
   }, 20_000)
+
+  it('resolves role-configured agent on x launch and prevents duplicate launches in the same worktree', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'supersonic-tui-role-agent-cfg-'))
+    const repoDir = mkdtempSync(join(tmpdir(), 'supersonic-tui-role-agent-repo-'))
+    tempDirs.push(configDir, repoDir)
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    // Configure default_agent=claude-code, but reviewer role uses codex
+    saveUserConfig(
+      {
+        default_agent: 'claude-code',
+        runner: {
+          cooldown_ms: 1_000,
+          roles: {
+            developer: { agent: 'claude-code', max_concurrency: 1 },
+            reviewer: { agent: 'codex', max_concurrency: 1 },
+          },
+        },
+      },
+      configDir,
+    )
+
+    const reviewerSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-1',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer', 'reviewer'],
+        stage_order: ['Ready', 'In review', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In review': { kind: 'claimable', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-rev-1',
+          key: 'ENG-246',
+          title: 'Review TUI fixes',
+          status: 'In review',
+          role: 'reviewer',
+          assignee_kind: 'role',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    const spawnedSpecs: AgentLaunchSpec[] = []
+    let releaseWorker!: () => void
+    const workerDone = new Promise<{ exitCode: number | null; signal?: string | null }>(
+      (resolveExit) => {
+        releaseWorker = () => resolveExit({ exitCode: 0, signal: null })
+      },
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(100, 26)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: reviewerSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      worktreeProvider: {
+        ensureWorktree: async ({ taskKey }) => {
+          await new Promise((r) => setTimeout(r, 25))
+          return {
+            path: join(repoDir, '.supersonic', 'worktrees', taskKey),
+            branch: `supersonic/${taskKey}`,
+            created: true,
+            inPlace: false,
+            bootstrapped: false,
+          }
+        },
+        removeWorktree: async () => ({ removed: true, dirty: false }),
+        isClean: async () => true,
+      },
+      spawner: (spec) => {
+        spawnedSpecs.push(spec)
+        return {
+          pid: 4242,
+          waitForExit: () => workerDone,
+        }
+      },
+      signalTarget,
+      eventStreamOptions: {
+        maxConsecutiveStreamFailures: 1,
+        fallbackPollMs: 5_000,
+        maxFallbackPolls: 0,
+      },
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Press x twice rapidly while launch is in-flight, and once more after worker is active
+    input.write('x')
+    input.write('x')
+    await new Promise((r) => setTimeout(r, 60))
+    input.write('x')
+    await new Promise((r) => setTimeout(r, 20))
+
+    releaseWorker()
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('q')
+    await sessionPromise
+
+    expect(spawnedSpecs).toHaveLength(1)
+    expect(spawnedSpecs[0]?.command).toBe('codex')
+    const renderedAll = stripAnsi(output.chunks.join(''))
+    expect(renderedAll).toContain('already has an active worker')
+  })
 })

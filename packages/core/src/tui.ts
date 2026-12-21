@@ -1362,6 +1362,17 @@ function handleCalendarKey(
   return { state, action: { type: 'none' } }
 }
 
+function switchWorkspaceView(state: CockpitState, nextView: CockpitWorkspaceView): CockpitState {
+  if (state.docs.searchActive && nextView !== 'docs') {
+    return {
+      ...state,
+      activeView: nextView,
+      docs: { ...state.docs, searchActive: false },
+    }
+  }
+  return { ...state, activeView: nextView }
+}
+
 export function handleCockpitKey(
   state: CockpitState,
   key: string,
@@ -1504,7 +1515,7 @@ export function handleCockpitKey(
     }
     const nextView = viewMap[key]!
     return {
-      state: { ...state, activeView: nextView },
+      state: switchWorkspaceView(state, nextView),
       action: { type: 'switch_view', view: nextView },
     }
   }
@@ -1513,8 +1524,26 @@ export function handleCockpitKey(
   if (key === 'w') {
     const nextView: CockpitWorkspaceView = state.activeView === 'workers' ? 'board' : 'workers'
     return {
-      state: { ...state, activeView: nextView },
+      state: switchWorkspaceView(state, nextView),
       action: { type: 'switch_view', view: nextView },
+    }
+  }
+
+  // Global: Open first human-gated task in browser ('O') regardless of current selection
+  if (key === 'O') {
+    const firstGated = getHumanGatedTasks(state)[0]
+    if (!firstGated) {
+      return {
+        state: { ...state, statusMessage: 'No human-gated tasks require attention.' },
+        action: { type: 'none' },
+      }
+    }
+    return {
+      state: {
+        ...state,
+        statusMessage: `Opening human gate ${firstGated.task.key}: ${firstGated.deepLink}`,
+      },
+      action: { type: 'open_link', url: firstGated.deepLink, task: firstGated.task },
     }
   }
 
@@ -1964,6 +1993,44 @@ export function handleCockpitKey(
         action: { type: 'open_link', url, task: selected },
       }
     }
+    const stageKind = state.snapshot.board.statuses[selected.status]?.kind
+    if (stageKind === 'completed') {
+      return {
+        state: {
+          ...state,
+          statusMessage: `${selected.key} is already completed (${selected.status}).`,
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (state.workers.some((w) => w.taskId === selected.id && w.state === 'working')) {
+      return {
+        state: {
+          ...state,
+          statusMessage: `${selected.key} already has an active worker — press 4 or w to inspect.`,
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (selected.leased === true) {
+      const runHint = selected.lease_run ? ` (run ${selected.lease_run.slice(0, 8)})` : ''
+      return {
+        state: {
+          ...state,
+          statusMessage: `${selected.key} is already leased${runHint} — wait for handoff or expiry.`,
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (selected.blockers.length > 0) {
+      return {
+        state: {
+          ...state,
+          statusMessage: `${selected.key} is blocked by ${selected.blockers.join(', ')} — finish prerequisites first.`,
+        },
+        action: { type: 'none' },
+      }
+    }
     return {
       state: { ...state, statusMessage: `Launching ${selected.key}…` },
       action: { type: 'launch', task: selected },
@@ -1991,6 +2058,19 @@ export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501St
     return { state: 'error', meta: { reason: 'access_revoked' } }
   }
 
+  const crashedRole = state.pausedRoles.find((p) => p.reason !== 'blocked')
+  if (crashedRole) {
+    return {
+      state: 'error',
+      meta: {
+        taskKey: crashedRole.taskKey,
+        role: crashedRole.role,
+        runId: crashedRole.runId,
+        reason: crashedRole.reason,
+      },
+    }
+  }
+
   const humanGated = getHumanGatedTasks(state)
   const firstGated = humanGated[0]
   if (firstGated) {
@@ -1999,6 +2079,31 @@ export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501St
       meta: {
         taskKey: firstGated.task.key,
         reason: 'human_gated',
+      },
+    }
+  }
+
+  const blockedRole = state.pausedRoles.find((p) => p.reason === 'blocked')
+  if (blockedRole) {
+    return {
+      state: 'blocked',
+      meta: {
+        taskKey: blockedRole.taskKey,
+        role: blockedRole.role,
+        runId: blockedRole.runId,
+        reason: blockedRole.reason,
+      },
+    }
+  }
+
+  const activeWorker = state.workers.find((worker) => worker.state === 'working')
+  if (activeWorker) {
+    return {
+      state: 'working',
+      meta: {
+        taskKey: activeWorker.taskKey,
+        ...(activeWorker.role ? { role: activeWorker.role } : {}),
+        ...(activeWorker.runId ? { runId: activeWorker.runId } : {}),
       },
     }
   }
@@ -2725,6 +2830,7 @@ export interface CockpitLayoutHitMap {
   readonly height: number
   readonly viewTabs: readonly CockpitViewTabHitTarget[]
   readonly stageTabs: readonly CockpitStageTabHitTarget[]
+  readonly humanGateBanner?: CockpitRect
   readonly panes: readonly CockpitScrollPaneHitTarget[]
   readonly helpBox?: CockpitRect
   readonly helpMaxScrollOffset?: number
@@ -2896,10 +3002,10 @@ function renderHumanGateBanner(
   const more = humanGated.length > 1 ? ` (+${String(humanGated.length - 1)})` : ''
   const compact = width < 68
 
-  const actionPlain = compact ? '[o]' : '[o] open'
+  const actionPlain = compact ? '[O]' : '[O] open gate'
   const actionStyled = compact
-    ? `${palette.amber('[')}${palette.boldPaper('o')}${palette.amber(']')}`
-    : `${palette.amber('[')}${palette.boldPaper('o')}${palette.amber('] open')}`
+    ? `${palette.amber('[')}${palette.boldPaper('O')}${palette.amber(']')}`
+    : `${palette.amber('[')}${palette.boldPaper('O')}${palette.amber('] open gate')}`
   const actionWidth = visibleLength(actionPlain)
 
   const leadPlain = palette.enabled
@@ -2988,6 +3094,10 @@ function renderTaskRow(params: {
   } else if (task.leased) {
     const label = palette.enabled ? (compact ? '●' : '● leased') : compact ? '[L]' : '[leased]'
     rightMeta.push({ plain: label, styled: palette.teal(label) })
+  }
+  if (task.blockers.length > 0) {
+    const label = palette.enabled ? (compact ? '⊘' : '⊘ blocked') : compact ? '[B]' : '[blocked]'
+    rightMeta.push({ plain: label, styled: palette.amber(label) })
   }
 
   if (task.assignee_handle) {
@@ -3205,6 +3315,33 @@ function renderDetailLines(params: {
     }
   }
 
+  // 2b. Optional Due / Blockers / Prerequisites metadata
+  if (task.due_date && lines.length < height) {
+    const duePrefix = 'Due: '
+    const dueValue = truncateText(task.due_date, Math.max(1, width - duePrefix.length))
+    lines.push(padRightVisible(`${palette.slate(duePrefix)}${palette.amber(dueValue)}`, width))
+  }
+  if (task.blockers.length > 0 && lines.length < height) {
+    const blockersPrefix = 'Blockers: '
+    const blockersValue = truncateText(
+      task.blockers.join(', '),
+      Math.max(1, width - blockersPrefix.length),
+    )
+    lines.push(
+      padRightVisible(`${palette.slate(blockersPrefix)}${palette.amber(blockersValue)}`, width),
+    )
+  }
+  if (task.prerequisites.length > 0 && lines.length < height) {
+    const prereqPrefix = 'Prerequisites: '
+    const prereqValue = truncateText(
+      task.prerequisites.join(', '),
+      Math.max(1, width - prereqPrefix.length),
+    )
+    lines.push(
+      padRightVisible(`${palette.slate(prereqPrefix)}${palette.paper(prereqValue)}`, width),
+    )
+  }
+
   // 3. Pinned Clickable OSC 8 Link
   if (lines.length < height) {
     const url = taskDeepLinkUrl(state.serverUrl, state.projectId, state.boardId, task.id)
@@ -3243,17 +3380,18 @@ function renderDetailLines(params: {
 
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['1 / 2 / 3 / 4', 'Board / Docs / Calendar / Workers'],
-  ['← / →, h / l', 'Stage tabs / fold Docs tree'],
+  ['←/→, h/l, Tab', 'Stages / fold Docs / Cal links'],
   ['↑ / ↓, j / k', 'Move / scroll narrow log'],
   ['J/K, ^D/^U', 'Scroll detail / log pane'],
   ['/ , t', 'Docs search / toggle sidebar'],
   ['a / w', 'All stages or past / Workers'],
-  ['Enter / g', 'Open detail / jump doc or task'],
+  ['⏎ / Space / g', 'Toggle detail / jump linked'],
+  ['Click / Wheel', 'Select, open gate, or scroll'],
 ]
 
 const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['x', 'Launch task in worktree'],
-  ['o', 'Open doc/event/task in web'],
+  ['o / O', 'Open selected / open gate'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
   ['⏎/f, a, X', 'Worker output / attach / stop'],
@@ -4135,9 +4273,9 @@ function renderKeyHintsBar(
                 : [
                     ['Esc', 'back'],
                     ['jk/^D/^U', 'scroll'],
+                    ['X', 'stop'],
                     ['G', 'bottom'],
                     ['a', 'attach'],
-                    ['X', 'stop'],
                   ]
             : width >= 110
               ? [
@@ -4339,12 +4477,15 @@ function renderInteractiveCockpitFrame(
   }
 
   // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
+  let humanGateBanner: CockpitRect | undefined
   const gateBanner =
     state.activeView === 'board' && safeHeight >= 16 && !state.showHelp
       ? renderHumanGateBanner(state, safeWidth, palette)
       : null
   if (gateBanner) {
+    const bannerY = lines.length
     lines.push(gateBanner)
+    humanGateBanner = { x: 0, y: bannerY, width: safeWidth, height: 1 }
   }
 
   // Bottom chrome: rule (1) + semantic status toast (1) + keycap legend (1) = 3 lines (or 2 if height < 12)
@@ -4584,6 +4725,7 @@ function renderInteractiveCockpitFrame(
       height: safeHeight,
       viewTabs,
       stageTabs,
+      ...(humanGateBanner ? { humanGateBanner } : {}),
       panes,
       ...(helpBox ? { helpBox } : {}),
       ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
@@ -4737,6 +4879,15 @@ function renderSnapshotCockpit(
     lines.push(renderRule(safeWidth, palette, `Detail · ${selectedTask.key}`))
     lines.push(palette.boldPaper(`${selectedTask.key} — ${selectedTask.title}`))
     lines.push(`  Status: ${selectedTask.status} | Role: ${selectedTask.role ?? 'none'}`)
+    if (selectedTask.due_date) {
+      lines.push(`  Due: ${selectedTask.due_date}`)
+    }
+    if (selectedTask.blockers.length > 0) {
+      lines.push(`  Blockers: ${selectedTask.blockers.join(', ')}`)
+    }
+    if (selectedTask.prerequisites.length > 0) {
+      lines.push(`  Prerequisites: ${selectedTask.prerequisites.join(', ')}`)
+    }
     const detailUrl = taskDeepLinkUrl(
       state.serverUrl,
       state.projectId,
@@ -5010,19 +5161,33 @@ export function handleCockpitMouse(
       return { state, action: { type: 'none' }, handled: true }
     }
     return {
-      state: { ...state, activeView: hitViewTab.view },
+      state: switchWorkspaceView(state, hitViewTab.view),
       action: { type: 'switch_view', view: hitViewTab.view },
       handled: true,
     }
   }
 
-  // Board stage sub-bar tabs
+  // Board stage sub-bar tabs & Human Gate banner
   if (state.activeView === 'board') {
     const hitStageTab = layout.stageTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
     if (hitStageTab) {
       return {
         state: switchTab(state, hitStageTab.columnIndex),
         action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (layout.humanGateBanner && rectContains(layout.humanGateBanner, event.x, event.y)) {
+      const firstGated = getHumanGatedTasks(state)[0]
+      if (!firstGated) {
+        return { state, action: { type: 'none' }, handled: false }
+      }
+      return {
+        state: {
+          ...state,
+          statusMessage: `Opening human gate ${firstGated.task.key}: ${firstGated.deepLink}`,
+        },
+        action: { type: 'open_link', url: firstGated.deepLink, task: firstGated.task },
         handled: true,
       }
     }
