@@ -17,14 +17,9 @@ function isHumanGated(task: SidebarTaskSummary, snapshot: SidebarBoardSnapshot):
   return stageMeta?.kind === 'human'
 }
 
-function buildTaskDeepLink(
-  serverUrl: string,
-  projectId: string,
-  boardId: string,
-  taskId: string,
-): string {
+function buildTaskDeepLink(serverUrl: string, projectId: string, taskId: string): string {
   const base = (serverUrl || 'https://gosupersonic.sh').trim().replace(/\/+$/, '')
-  return `${base}/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/tasks/${encodeURIComponent(taskId)}`
+  return `${base}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`
 }
 
 /**
@@ -334,7 +329,7 @@ function renderTaskRow(
 ): string {
   const snapshot = state.snapshot!
   const humanGated = isHumanGated(task, snapshot)
-  const deepLink = buildTaskDeepLink(state.serverUrl, state.projectId, state.boardId, task.id)
+  const deepLink = buildTaskDeepLink(state.serverUrl, state.projectId, task.id)
   const isLaunching = ui.launchingTaskIds.has(task.id)
   const isExpanded = ui.expandedTaskId === task.id
 

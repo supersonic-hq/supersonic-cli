@@ -284,9 +284,9 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     })
     expect(gatesRes).toEqual({
       action: 'open-human-gates',
-      openedUrls: ['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'],
+      openedUrls: ['https://gosupersonic.sh/projects/p-1/tasks/t-140'],
     })
-    expect(openedUrls).toEqual(['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'])
+    expect(openedUrls).toEqual(['https://gosupersonic.sh/projects/p-1/tasks/t-140'])
 
     const toggleRes = await executeHerdrAction('toggle-runner', { driver, bridge })
     expect(toggleRes).toEqual({ action: 'toggle-runner', runnerEnabled: true })
@@ -455,9 +455,9 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     })
     expect(localRes).toEqual({
       action: 'open-human-gates',
-      openedUrls: ['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'],
+      openedUrls: ['https://gosupersonic.sh/projects/p-1/tasks/t-140'],
     })
-    expect(localUrls).toEqual(['https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140'])
+    expect(localUrls).toEqual(['https://gosupersonic.sh/projects/p-1/tasks/t-140'])
 
     const headlessUrls: string[] = []
     const printedLines: string[] = []
@@ -482,15 +482,11 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     expect(headlessUrls).toEqual([])
     expect(sshRes.action).toBe('open-human-gates')
     if (sshRes.action === 'open-human-gates') {
-      expect(sshRes.openedUrls).toEqual([
-        'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
-      ])
+      expect(sshRes.openedUrls).toEqual(['https://gosupersonic.sh/projects/p-1/tasks/t-140'])
       expect(sshRes.printedLinks).toHaveLength(1)
       expect(sshRes.printedLinks?.[0]).toContain('\u001b]8;;https://gosupersonic.sh/')
     }
-    expect(printedLines.join('')).toContain(
-      'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-140',
-    )
+    expect(printedLines.join('')).toContain('https://gosupersonic.sh/projects/p-1/tasks/t-140')
 
     const restored = await restoreHerdrSession({ driver: sshDriver, configDir })
     expect(restored.restoredBindings).toEqual([])

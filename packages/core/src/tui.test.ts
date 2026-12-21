@@ -73,7 +73,11 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     const gated = getHumanGatedTasks(state)
     expect(gated).toHaveLength(1)
+    expect(gated[0]?.deepLink).toBe('https://gosupersonic.sh/projects/p-1/tasks/t-2')
     expect(gated[0]?.deepLink).toBe(taskDeepLinkUrl('https://gosupersonic.sh', 'p-1', 'b-1', 't-2'))
+    expect(taskDeepLinkUrl('https://gosupersonic.sh/', 'p/1', 'b-1', 't 2')).toBe(
+      'https://gosupersonic.sh/projects/p%2F1/tasks/t%202',
+    )
 
     // Toggle detail view with Enter
     state = handleCockpitKey(state, '\r').state
@@ -82,12 +86,13 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const output = renderCockpit(state)
     expect(output).toContain('Human-Gated Attention (1):')
     expect(output).toContain('ENG-2 [@victor] Approve release key')
-    expect(output).toContain('https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2')
+    expect(output).toContain('https://gosupersonic.sh/projects/p-1/tasks/t-2')
+    expect(output).not.toContain('/boards/b-1/tasks/')
     expect(output).toContain('Checkpoint: Ready for dev')
 
     const hyperlinkOutput = renderCockpit(state, { hyperlink: true })
     expect(hyperlinkOutput).toContain(
-      '\u001b]8;;https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2\u001b\\https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-2\u001b]8;;\u001b\\',
+      '\u001b]8;;https://gosupersonic.sh/projects/p-1/tasks/t-2\u001b\\https://gosupersonic.sh/projects/p-1/tasks/t-2\u001b]8;;\u001b\\',
     )
 
     expect(deriveCockpitOsc7501State(state)).toEqual({

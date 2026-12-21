@@ -89,7 +89,7 @@ const fixtureState: SidebarState = {
         description: null,
       },
       deepLink:
-        'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222/tasks/task-170',
+        'https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/tasks/task-170',
     },
   ],
   workspaceBindings: [
@@ -171,6 +171,13 @@ describe('Orca sidebar view', () => {
     expect(html).toContain('Human-gated')
     expect(html).toContain('@victor')
     expect(html).toContain('data-action="open-link"')
+    expect(html).toContain(
+      'data-url="https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/tasks/task-165"',
+    )
+    expect(html).toContain(
+      'data-url="https://gosupersonic.sh/projects/11111111-1111-4111-8111-111111111111/tasks/task-170"',
+    )
+    expect(html).not.toContain('/boards/22222222-2222-4222-8222-222222222222/tasks/')
     expect(html).toContain('data-action="launch-task"')
     expect(html).toContain('data-action="open-workspace"')
     expect(html).toContain('supersonic/eng-165')
@@ -238,7 +245,7 @@ describe('Orca sidebar view', () => {
       makeClickEvent({
         action: 'open-link',
         taskId: 'task-170',
-        url: 'https://gosupersonic.sh/projects/p/boards/b/tasks/task-170',
+        url: 'https://gosupersonic.sh/projects/p/tasks/task-170',
       }),
     )
     clickHandler?.(makeClickEvent({ action: 'toggle-runner', enabled: 'false' }))
@@ -256,9 +263,7 @@ describe('Orca sidebar view', () => {
       agent: null,
       inPlace: false,
     })
-    expect(openExternal).toHaveBeenCalledWith(
-      'https://gosupersonic.sh/projects/p/boards/b/tasks/task-170',
-    )
+    expect(openExternal).toHaveBeenCalledWith('https://gosupersonic.sh/projects/p/tasks/task-170')
     expect(toggleRunner).toHaveBeenCalledWith({ enabled: false })
     expect(resumeRole).toHaveBeenCalledWith({ role: 'developer' })
     expect(openWorkspace).toHaveBeenCalledWith({ workspaceId: 'ws-165' })

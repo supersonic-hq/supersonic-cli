@@ -27,11 +27,11 @@ export interface CockpitState {
 export function taskDeepLinkUrl(
   serverUrl: string,
   projectId: string,
-  boardId: string,
+  _boardId: string,
   taskId: string,
 ): string {
   const base = normalizeServerUrl(serverUrl || DEFAULT_SERVER_URL)
-  return `${base}/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/tasks/${encodeURIComponent(taskId)}`
+  return `${base}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`
 }
 
 export function isHumanGatedTask(task: BoardTaskSummary, snapshot: BoardSnapshot): boolean {

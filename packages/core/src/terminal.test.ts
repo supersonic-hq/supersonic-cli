@@ -77,7 +77,7 @@ describe('SSH hints, OSC 8 hyperlinks, and OSC 7501 status sequences', () => {
   })
 
   it('formats OSC 8 clickable hyperlinks and terminal link lines', () => {
-    const url = 'https://gosupersonic.sh/projects/p-1/boards/b-1/tasks/t-1'
+    const url = 'https://gosupersonic.sh/projects/p-1/tasks/t-1'
     expect(formatOsc8Hyperlink(url)).toBe(`\u001b]8;;${url}\u001b\\${url}\u001b]8;;\u001b\\`)
     expect(formatTerminalLinkLine(url)).toBe(`\u001b]8;;${url}\u001b\\${url}\u001b]8;;\u001b\\`)
     expect(formatTerminalLinkLine(url, 'ENG-1')).toBe(
