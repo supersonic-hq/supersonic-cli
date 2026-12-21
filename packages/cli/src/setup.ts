@@ -1,5 +1,13 @@
 import { execFile } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +35,7 @@ export interface SetupOptions {
   force?: boolean
   homeDir?: string
   env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
   assetsDir?: string
   runCommand?: SetupCommandRunner
 }
@@ -77,6 +86,189 @@ function resolveConfigHome(homeDir: string, env: NodeJS.ProcessEnv): string {
 function resolveDataHome(homeDir: string, env: NodeJS.ProcessEnv): string {
   const xdg = env['XDG_DATA_HOME']?.trim()
   return xdg ? resolve(xdg) : join(homeDir, '.local', 'share')
+}
+
+function resolveHerdrAppDir(configHome: string, env: NodeJS.ProcessEnv): string {
+  const override = env['HERDR_APP_HOME']?.trim()
+  return override ? resolve(override) : join(configHome, 'herdr-app')
+}
+
+export const HERDR_TOGGLE_PALETTE_TITLE = 'Supersonic: Toggle Panel'
+export const HERDR_TOGGLE_CLI_FALLBACK = 'herdr-app do mod.open --name supersonic'
+export const HERDR_TOGGLE_ACTION = 'mod.open:supersonic'
+
+export function defaultHerdrToggleChord(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'darwin' ? 'cmd-shift-s' : 'ctrl-shift-s'
+}
+
+type HerdrKeysPlan =
+  | {
+      status: 'add'
+      keysPath: string
+      chord: string
+      nextContent: string
+    }
+  | {
+      status: 'already_bound'
+      keysPath: string
+      section: string
+      chord: string
+    }
+  | {
+      status: 'conflict'
+      keysPath: string
+      chord: string
+      existingAction: string
+    }
+  | {
+      status: 'missing'
+      keysPath: string
+      chord: string
+    }
+  | {
+      status: 'invalid'
+      keysPath: string
+      chord: string
+      reason: string
+    }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isSupersonicModOpenAction(action: unknown): boolean {
+  if (typeof action === 'string') {
+    return action.trim() === HERDR_TOGGLE_ACTION
+  }
+  if (!isPlainRecord(action)) {
+    return false
+  }
+  const command = action['command']
+  const args = action['args']
+  return command === 'mod.open' && isPlainRecord(args) && args['name'] === 'supersonic'
+}
+
+function formatKeyAction(action: unknown): string {
+  if (typeof action === 'string') {
+    return JSON.stringify(action)
+  }
+  return JSON.stringify(action)
+}
+
+/**
+ * Plan a non-destructive merge of the Supersonic toggle shortcut into an existing Herdr
+ * `keys.json`. Per Herdr's `AGENTS.md`, `keys.json` is the complete keymap (any file present
+ * replaces Herdr's built-in defaults), so a missing file is never created here.
+ */
+function planHerdrKeysUpdate(keysPath: string, chord: string): HerdrKeysPlan {
+  if (!existsSync(keysPath)) {
+    return { status: 'missing', keysPath, chord }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(keysPath, 'utf8'))
+  } catch {
+    return {
+      status: 'invalid',
+      keysPath,
+      chord,
+      reason: 'could not parse existing keys.json as JSON',
+    }
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return {
+      status: 'invalid',
+      keysPath,
+      chord,
+      reason: 'expected a top-level JSON object in keys.json',
+    }
+  }
+
+  for (const [sectionName, sectionValue] of Object.entries(parsed)) {
+    if (!isPlainRecord(sectionValue)) {
+      continue
+    }
+    for (const [existingChord, existingAction] of Object.entries(sectionValue)) {
+      if (isSupersonicModOpenAction(existingAction)) {
+        return {
+          status: 'already_bound',
+          keysPath,
+          section: sectionName,
+          chord: existingChord,
+        }
+      }
+    }
+  }
+
+  const rawGlobal = parsed['global']
+  if (rawGlobal !== undefined && !isPlainRecord(rawGlobal)) {
+    return {
+      status: 'invalid',
+      keysPath,
+      chord,
+      reason: 'expected "global" section in keys.json to be a JSON object',
+    }
+  }
+
+  const globalSection: Record<string, unknown> = rawGlobal ? { ...rawGlobal } : {}
+  if (Object.hasOwn(globalSection, chord)) {
+    return {
+      status: 'conflict',
+      keysPath,
+      chord,
+      existingAction: formatKeyAction(globalSection[chord]),
+    }
+  }
+
+  globalSection[chord] = HERDR_TOGGLE_ACTION
+  const updated: Record<string, unknown> = {
+    ...parsed,
+    global: globalSection,
+  }
+
+  return {
+    status: 'add',
+    keysPath,
+    chord,
+    nextContent: `${JSON.stringify(updated, null, 2)}\n`,
+  }
+}
+
+function formatHerdrKeysAction(plan: HerdrKeysPlan, dryRun: boolean): string {
+  const prefix = dryRun ? '[dry-run] ' : ''
+  if (plan.status === 'add') {
+    return `  ${prefix}${dryRun ? 'update' : 'updated'}: ${plan.keysPath} (bound global "${plan.chord}" -> "${HERDR_TOGGLE_ACTION}")`
+  }
+  if (plan.status === 'already_bound') {
+    return `  ${prefix}unchanged: ${plan.keysPath} (already bound: ${plan.section} "${plan.chord}")`
+  }
+  if (plan.status === 'conflict') {
+    return `  ${prefix}skipped: ${plan.keysPath} ("${plan.chord}" is already bound to ${plan.existingAction}; not overwriting)`
+  }
+  if (plan.status === 'missing') {
+    return `  ${prefix}skipped: ${plan.keysPath} (not found; launch Herdr once to initialize default keymap before binding "${plan.chord}")`
+  }
+  return `  ${prefix}skipped: ${plan.keysPath} (${plan.reason})`
+}
+
+function formatHerdrShortcutSummary(plan: HerdrKeysPlan, dryRun: boolean): string {
+  if (plan.status === 'add') {
+    return dryRun
+      ? `${plan.chord} (would bind "${HERDR_TOGGLE_ACTION}" in keys.json)`
+      : `${plan.chord} (${HERDR_TOGGLE_ACTION})`
+  }
+  if (plan.status === 'already_bound') {
+    return `${plan.chord} (already bound in ${plan.section})`
+  }
+  if (plan.status === 'conflict') {
+    return `not bound ("${plan.chord}" already bound to ${plan.existingAction})`
+  }
+  if (plan.status === 'missing') {
+    return `not bound (launch Herdr once to create keys.json, then re-run "supersonic setup herdr")`
+  }
+  return `not bound (${plan.reason})`
 }
 
 function collectFilesRecursive(rootDir: string): string[] {
@@ -190,6 +382,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const dryRun = options.dryRun === true
   const force = options.force === true
   const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
   const homeDir = options.homeDir ?? homedir()
   const configHome = resolveConfigHome(homeDir, env)
   const dataHome = resolveDataHome(homeDir, env)
@@ -199,15 +392,20 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const plan: PlannedCopy[] = []
   const checks: Array<{ bin: string; args: readonly string[]; label: string }> = []
   const nextSteps: string[] = []
+  let herdrKeysPlan: HerdrKeysPlan | undefined
 
   if (options.target === 'herdr') {
     const modSrc = join(assetsRoot, 'herdr', 'mods', 'supersonic')
     const templatesSrc = join(assetsRoot, 'herdr', 'templates')
-    const modDest = join(configHome, 'herdr-app', 'mods', 'supersonic')
+    const herdrAppDir = resolveHerdrAppDir(configHome, env)
+    const modDest = join(herdrAppDir, 'mods', 'supersonic')
     const templatesDest = join(configHome, 'herdr-core', 'templates')
+    const keysPath = join(herdrAppDir, 'keys.json')
+    const toggleChord = defaultHerdrToggleChord(platform)
 
     plan.push(...planDirectoryCopies(modSrc, modDest, force))
     plan.push(...planDirectoryCopies(templatesSrc, templatesDest, force))
+    herdrKeysPlan = planHerdrKeysUpdate(keysPath, toggleChord)
 
     checks.push(
       { bin: 'herdr-app', args: ['check', modDest], label: `herdr-app check ${modDest}` },
@@ -217,6 +415,9 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     nextSteps.push(
       `Herdr mod directory:       ${modDest}`,
       `Herdr templates directory: ${templatesDest}`,
+      `Panel shortcut:            ${formatHerdrShortcutSummary(herdrKeysPlan, dryRun)}`,
+      `Command palette:           ${HERDR_TOGGLE_PALETTE_TITLE}`,
+      `CLI toggle fallback:       ${HERDR_TOGGLE_CLI_FALLBACK}`,
       'Next steps:',
       '  1. Authenticate once:      supersonic login',
       '  2. Install agent skills:   npx skills add supersonic-hq/supersonic-agent-skills',
@@ -286,6 +487,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       ? `Dry run: supersonic setup ${options.target}`
       : `Setting up Supersonic plugin for ${options.target}:`,
     ...formatPlannedActions(plan, dryRun),
+    ...(herdrKeysPlan ? [formatHerdrKeysAction(herdrKeysPlan, dryRun)] : []),
   ]
 
   if (dryRun) {
@@ -304,6 +506,10 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       mkdirSync(dirname(item.dest), { recursive: true })
       copyFileSync(item.src, item.dest)
     }
+  }
+
+  if (herdrKeysPlan?.status === 'add') {
+    writeFileSync(herdrKeysPlan.keysPath, herdrKeysPlan.nextContent, 'utf8')
   }
 
   const checkFailures: string[] = []

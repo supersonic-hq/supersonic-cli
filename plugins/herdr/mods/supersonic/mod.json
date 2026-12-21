@@ -5,6 +5,15 @@
   "focusable": true,
   "palette": [
     {
+      "title": "Supersonic: Toggle Panel",
+      "command": "mod.open",
+      "args": {
+        "name": "supersonic"
+      },
+      "group": "Supersonic",
+      "words": "panel sidebar mod open toggle supersonic"
+    },
+    {
       "title": "Supersonic: Open Cockpit",
       "command": "terminal.open",
       "args": {

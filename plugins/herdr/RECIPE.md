@@ -6,14 +6,14 @@ A right-hand sidebar panel (`mods/supersonic`) for `herdr-app` paired with `herd
 
 - **Header (top):** Title ("Supersonic"), the active space's machine (`This computer` or `space.machine`) and Git branch when present, and a compact `Refresh` button.
 - **Action row:** Three buttons — `Cockpit` (primary solid fill, opens `supersonic tui` in a right split), `Runner` (opens `supersonic runner` in a bottom split), and `Blocked` (highlights with `theme().blocked` and shows the blocked count whenever an agent needs attention).
-- **CLI Status card:** Shows the latest `supersonic status` summary (or error message bordered in `theme().blocked`) alongside the last refresh timestamp.
+- **CLI Status card:** Shows the latest `supersonic status` summary (`Auth`, `Project`, and configured MCP client count — or error message bordered in `theme().blocked`) alongside the last refresh timestamp.
 - **Workers & Agents list (scrollable):** Every live `hc` terminal carrying `supersonic.managed=true`, `supersonic.task_key`, or `supersonic.run_id` labels followed by remaining live `agents()`, ordered by urgency (`blocked` / `error` > `done` > `working` > `idle`), each showing its task/tab label, terminal address + role + short run ID, and a theme-colored status dot.
 
 ## How it behaves
 
 - **Statuses:** `blocked` and `error` use `theme().blocked`, `working` uses `theme().working`, `done` uses `theme().done`, and `idle` uses `theme().idle`.
 - **Clicks:** Clicking `Cockpit` runs `terminal.open` with `["supersonic", "tui"]` (`place: "right"`). Clicking `Runner` runs `terminal.open` with `["supersonic", "runner"]` (`place: "down"`). Clicking `Blocked` focuses the first blocked worker (`agent.focus` or `pane.focus`), or posts an info toast when none are blocked. Clicking any worker row focuses its terminal.
-- **Keys & commands:** `mod.json` sets `"focusable": true` and registers five command-palette entries (`Supersonic: Open Cockpit`, `Supersonic: Open Cockpit Tab`, `Supersonic: Start Queue Runner`, `Supersonic: Refresh Status`, `Supersonic: Jump to Blocked Agent`). When focused, `r` refreshes CLI status and `b` jumps to the first blocked agent.
+- **Keys & commands:** `mod.json` sets `"focusable": true` and registers six command-palette entries (`Supersonic: Toggle Panel` via `mod.open { "name": "supersonic" }`, `Supersonic: Open Cockpit`, `Supersonic: Open Cockpit Tab`, `Supersonic: Start Queue Runner`, `Supersonic: Refresh Status`, `Supersonic: Jump to Blocked Agent`). Herdr auto-docks the panel on first load; once closed or after switching layouts, toggle it with `Supersonic: Toggle Panel` in the palette, the default global shortcut (`cmd-shift-s` on macOS / `ctrl-shift-s` on Linux -> `mod.open:supersonic`, merged non-destructively into existing `~/.config/herdr-app/keys.json` by `supersonic setup herdr`), or `herdr-app do mod.open --name supersonic`. When focused, `r` refreshes CLI status and `b` jumps to the first blocked agent.
 - **Polling:** Polls `supersonic status` every 15 seconds via `exec("supersonic", ["status"], { cwd, on: space?.machine })`, automatically pausing while `window()?.visible === false` and resuming when visible again.
 
 ## Built from

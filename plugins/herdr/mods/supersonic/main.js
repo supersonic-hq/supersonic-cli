@@ -20,6 +20,70 @@ import {
 const STATUS_RANK = { blocked: 4, error: 4, done: 3, working: 2, idle: 1 }
 
 /**
+ * Format `supersonic status` stdout into a concise single-line summary for the CLI Status card.
+ * Extracts `Auth:` and `Project:` plus a compact configured MCP client count so section headers
+ * such as `MCP Clients:` never dangle at the end of the summary.
+ * @param {string} stdout
+ * @returns {string}
+ */
+export function formatCliStatus(stdout) {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  if (lines.length === 0) return 'Supersonic connected'
+
+  let authLine = ''
+  let projectLine = ''
+  let inMcpSection = false
+  let configuredClients = 0
+  let totalClients = 0
+
+  for (const line of lines) {
+    if (!authLine && line.startsWith('Auth:')) {
+      authLine = line
+      inMcpSection = false
+      continue
+    }
+    if (!projectLine && line.startsWith('Project:')) {
+      projectLine = line
+      inMcpSection = false
+      continue
+    }
+    if (/^MCP Clients:?$/i.test(line)) {
+      inMcpSection = true
+      continue
+    }
+    if (inMcpSection) {
+      if (line.startsWith('- ')) {
+        totalClients += 1
+        if (/:\s*configured\b/i.test(line)) {
+          configuredClients += 1
+        }
+        continue
+      }
+      inMcpSection = false
+    }
+  }
+
+  /** @type {string[]} */
+  const parts = []
+  if (authLine) parts.push(authLine)
+  if (projectLine) parts.push(projectLine)
+  if (totalClients > 0) {
+    parts.push(`MCP: ${configuredClients}/${totalClients} configured`)
+  }
+
+  if (parts.length > 0) {
+    return parts.join(' · ')
+  }
+
+  const fallback = lines.filter((line) => !line.endsWith(':')).slice(0, 2)
+  return fallback.join(' · ') || 'Supersonic connected'
+}
+
+/**
  * Resolve the active folder for a space (first terminal's live cwd, else space.folder).
  * @param {import("herdr").SpaceInfo | undefined} space
  * @param {import("herdr").PaneInfo[]} allPanes
@@ -184,13 +248,7 @@ export default class SupersonicMod extends View {
           timeout: 10_000,
         })
         if (result.code === 0) {
-          const summary = result.stdout
-            .split('\n')
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .slice(0, 3)
-            .join(' · ')
-          this.cliStatus = summary || 'Supersonic connected'
+          this.cliStatus = formatCliStatus(result.stdout)
           this.cliError = ''
         } else {
           this.cliError = (result.stderr || result.stdout || 'supersonic status failed').trim()

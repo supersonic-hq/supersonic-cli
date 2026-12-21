@@ -23,9 +23,17 @@ install -m 755 dist/supersonic ~/.local/bin/supersonic
 supersonic --version
 ```
 
-### 2. Install the `herdr-app` mod and `hc` (`herdr-core`) templates
+### 2. Install the `herdr-app` mod, `hc` templates, and toggle shortcut
 
-Copy the GPUI mod into `~/.config/herdr-app/mods/supersonic` and validate it with `herdr-app check`:
+Run `supersonic setup herdr` to copy the GPUI mod into `~/.config/herdr-app/mods/supersonic`, copy the `hc` templates into `~/.config/herdr-core/templates/`, merge the default toggle shortcut (`Cmd+Shift+S` on macOS / `Ctrl+Shift+S` on Linux -> `"mod.open:supersonic"`) into an existing `~/.config/herdr-app/keys.json` without overwriting user bindings, and run `herdr-app check` + `hc templates`:
+
+```bash
+supersonic setup herdr
+# Preview without modifying files:
+supersonic setup herdr --dry-run
+```
+
+Or copy directly from a source checkout and validate manually:
 
 ```bash
 mkdir -p ~/.config/herdr-app/mods ~/.config/herdr-core/templates
@@ -49,11 +57,16 @@ npx skills add supersonic-hq/supersonic-agent-skills
 
 ### `herdr-app` GPUI Mod (`mods/supersonic/`)
 
-- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers five command-palette entries using real `herdr-app` commands (`terminal.open`, `tab.new`, `supersonic.refresh`, `supersonic.jump_blocked`).
+- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers six command-palette entries using real `herdr-app` commands (`mod.open`, `terminal.open`, `tab.new`, `supersonic.refresh`, `supersonic.jump_blocked`), including **`Supersonic: Toggle Panel`** (`command: "mod.open"`, `args: { "name": "supersonic" }`).
+- **Docking & toggling the panel:**
+  - The first time `herdr-app` sees `~/.config/herdr-app/mods/supersonic/`, it auto-docks the panel on the right. After closing it or switching layouts, reopen or toggle it anytime via:
+    - **Keyboard shortcut:** `Cmd+Shift+S` on macOS (`"cmd-shift-s": "mod.open:supersonic"`) or `Ctrl+Shift+S` on Linux (`"ctrl-shift-s": "mod.open:supersonic"`) under `"global"` in `~/.config/herdr-app/keys.json`. `supersonic setup herdr` merges this automatically when `keys.json` already exists, `mod.open:supersonic` is not yet bound, and the chord is free (it never creates a partial `keys.json` or overwrites existing bindings).
+    - **Command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`):** `Supersonic: Toggle Panel`
+    - **CLI fallback:** `herdr-app do mod.open --name supersonic`
 - **`main.js`:** Native GPUI JavaScript panel using `gpui-kit`, `gpui-base`, and `herdr` (type-checked against verbatim `gpui-kit.d.ts` / `herdr` declarations and verified with `herdr-app check`):
   - Shows the active space's machine (`This computer` or `space.machine`) and Git branch.
   - Opens `supersonic tui` (`Cockpit`) or `supersonic runner` (`Runner`) directly in Herdr panes/tabs.
-  - Polls `supersonic status` via `exec("supersonic", ["status"], { cwd, on: space?.machine })` and pauses automatically when `window()?.visible === false`.
+  - Polls `supersonic status` via `exec("supersonic", ["status"], { cwd, on: space?.machine })`, formats a clean summary (`Auth`, `Project`, and configured MCP client count), and pauses automatically when `window()?.visible === false`.
   - Lists live Supersonic-labeled `hc` terminals (`supersonic.managed=true`, `supersonic.task_key`, `supersonic.run_id`) and Herdr `agents()` sorted by urgency (`blocked` / `error` > `done` > `working` > `idle`), with one-click focus (`agent.focus` / `pane.focus`).
 
 ### `herdr-core` (`hc`) Templates (`templates/`)
