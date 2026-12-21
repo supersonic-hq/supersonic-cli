@@ -22,9 +22,9 @@ PLATFORM="${DOCKER_PLATFORM:-}"
 REBUILD="false"
 SKIP_BUILD="false"
 ALLOW_PENDING_MIGRATION="false"
-IMAGE_TAG="${SUPERSONIC_VERIFY_IMAGE:-supersonic-plugins-verify:local}"
+IMAGE_TAG="${SUPERSONIC_VERIFY_IMAGE:-supersonic-cli-verify:local}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
-BUN_CACHE_VOLUME="${SUPERSONIC_VERIFY_BUN_CACHE_VOLUME:-supersonic-plugins-verify-bun-cache}"
+BUN_CACHE_VOLUME="${SUPERSONIC_VERIFY_BUN_CACHE_VOLUME:-supersonic-cli-verify-bun-cache}"
 
 usage() {
   cat <<'EOF'
@@ -128,7 +128,7 @@ if [[ "${SKIP_BUILD}" != "true" ]]; then
 fi
 
 RAND_SUFFIX="$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
-CONTAINER_NAME="supersonic-plugins-verify-${TARGET}-$$-${RAND_SUFFIX}"
+CONTAINER_NAME="supersonic-cli-verify-${TARGET}-$$-${RAND_SUFFIX}"
 
 RUN_ARGS=(
   run

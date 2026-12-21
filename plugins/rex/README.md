@@ -162,11 +162,11 @@ Both `supersonic_open_web` (`ctrl+alt+w`, Command Palette **Supersonic: Open in 
 
 ## Development / Install from Source
 
-If you are developing `plugins/rex` locally from [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins):
+If you are developing `plugins/rex` locally from [`supersonic-hq/supersonic-cli`](https://github.com/supersonic-hq/supersonic-cli):
 
 ```bash
-git clone https://github.com/supersonic-hq/supersonic-plugins.git
-cd supersonic-plugins
+git clone https://github.com/supersonic-hq/supersonic-cli.git
+cd supersonic-cli
 bun install --frozen-lockfile
 bun run build:cli
 # Copy or symlink ./dist/supersonic to a directory on your PATH (e.g. ~/.local/bin/supersonic)

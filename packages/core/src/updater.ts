@@ -22,7 +22,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { resolveConfigDir, SUPERSONIC_VERSION, type SupersonicUserConfig } from './config'
 
-export const GITHUB_REPO = 'supersonic-hq/supersonic-plugins'
+export const GITHUB_REPO = 'supersonic-hq/supersonic-cli'
 export const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
 export const GITHUB_RELEASES_DOWNLOAD_BASE = `https://github.com/${GITHUB_REPO}/releases/download`
 export const NPM_PACKAGE_NAME = '@supersonic-hq/cli'

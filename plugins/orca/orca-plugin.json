@@ -6,7 +6,7 @@
   "name": "Supersonic",
   "version": "0.19.0",
   "description": "Supersonic task cockpit, Orca workspace launcher, and opt-in queue runner",
-  "repository": "https://github.com/supersonic-hq/supersonic-plugins",
+  "repository": "https://github.com/supersonic-hq/supersonic-cli",
   "homepage": "https://gosupersonic.sh/docs/orca",
   "engines": {
     "orca": ">=1.4.259"

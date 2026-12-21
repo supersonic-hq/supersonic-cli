@@ -13,12 +13,12 @@
   ],
   "homepage": "https://gosupersonic.sh/docs/cli",
   "bugs": {
-    "url": "https://github.com/supersonic-hq/supersonic-plugins/issues"
+    "url": "https://github.com/supersonic-hq/supersonic-cli/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/supersonic-hq/supersonic-plugins.git",
+    "url": "git+https://github.com/supersonic-hq/supersonic-cli.git",
     "directory": "packages/cli"
   },
   "bin": {

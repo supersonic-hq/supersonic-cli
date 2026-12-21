@@ -1989,7 +1989,7 @@ describe('supersonic update & hybrid auto-update', () => {
           new HttpResponse(null, {
             status: 302,
             headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
             },
           }),
       ),
@@ -2070,7 +2070,7 @@ describe('supersonic update & hybrid auto-update', () => {
           new HttpResponse(null, {
             status: 302,
             headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
             },
           }),
       ),
@@ -2178,7 +2178,7 @@ describe('supersonic update & hybrid auto-update', () => {
       updater: {
         currentVersion: '0.12.0',
         execPath: '/Users/dev/.asdf/installs/bun/1.4.5/bin/bun',
-        argv1: '/Users/dev/supersonic-plugins/packages/cli/src/index.ts',
+        argv1: '/Users/dev/supersonic-cli/packages/cli/src/index.ts',
       },
     })
     expect(devRes.exitCode).toBe(0)
