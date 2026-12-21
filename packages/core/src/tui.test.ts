@@ -6,6 +6,7 @@ import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
+  detectColorDepth,
   getCockpitTabs,
   getHumanGatedTasks,
   getSelectedTask,
@@ -21,6 +22,7 @@ import {
   updateCockpitSnapshot,
   visibleLength,
   wrapText,
+  type ColorDepth,
 } from './tui'
 import type { WorktreeProvider } from './worktree'
 
@@ -463,7 +465,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     // Narrow uses bottom drawer, not side-by-side '│' split
     expect(narrowLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(false)
 
-    // 2. Medium viewport: 90x28 (bottom drawer, full badges, zero overflow)
+    // 2. Medium viewport: 90x28 (bottom drawer, 2-row brand masthead, full badges, zero overflow)
     const medium = renderCockpit(state, {
       width: 90,
       height: 28,
@@ -472,7 +474,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       interactive: true,
     })
     const mediumLines = assertFitsViewport(medium, 90, 28)
-    expect(stripAnsi(medium)).toContain('Supersonic Cockpit')
+    expect(stripAnsi(medium)).toContain('S U P E R S O N I C')
+    expect(stripAnsi(medium)).toContain('Cockpit')
     expect(stripAnsi(medium)).toContain('● stream')
     expect(stripAnsi(medium)).toContain('Detail · ENG-112')
     expect(mediumLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(false)
@@ -537,6 +540,191 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     // 7. Snapshot mode (--once) still ends with a trailing newline, while interactive frames never do
     const snapshot = renderCockpit(state)
     expect(snapshot.endsWith('\n')).toBe(true)
+  })
+
+  it('renders the Supersonic origami jet masthead, official palette, color-depth fallbacks, and NO_COLOR ASCII fallback within strict bounds', () => {
+    const large = makeLargeBoardSnapshot()
+    let state = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-large',
+      snapshot: large,
+      runnerConfigured: true,
+    })
+    state = handleCockpitKey(state, 'l').state // Ready
+    state = {
+      ...state,
+      connectionMode: 'stream',
+      runnerEnabled: true,
+      showDetail: true,
+      statusMessage: 'Board refreshed (25 tasks).',
+    }
+
+    // 1. Color depth auto-detection across TrueColor, 256-color, 16-color, and NO_COLOR/non-TTY
+    expect(detectColorDepth({ env: { NO_COLOR: '1', COLORTERM: 'truecolor' }, isTTY: true })).toBe(
+      'none',
+    )
+    expect(detectColorDepth({ env: { TERM: 'dumb', COLORTERM: 'truecolor' }, isTTY: true })).toBe(
+      'none',
+    )
+    expect(detectColorDepth({ env: { COLORTERM: 'truecolor' }, isTTY: false })).toBe('none')
+    expect(detectColorDepth({ env: { COLORTERM: 'truecolor' }, isTTY: true })).toBe('truecolor')
+    expect(detectColorDepth({ env: { COLORTERM: '24bit' }, isTTY: true })).toBe('truecolor')
+    expect(detectColorDepth({ env: { TERM_PROGRAM: 'ghostty' }, isTTY: true })).toBe('truecolor')
+    expect(detectColorDepth({ env: { TERM: 'xterm-256color' }, isTTY: true })).toBe('ansi256')
+    expect(detectColorDepth({ env: { TERM_PROGRAM: 'Apple_Terminal' }, isTTY: true })).toBe(
+      'ansi256',
+    )
+    expect(detectColorDepth({ env: { TERM: 'xterm' }, isTTY: true })).toBe('ansi16')
+
+    // 2. Wide & Medium (>= 80 cols) render 2-row origami jet + upright SUPERSONIC lockup & balanced metadata
+    for (const [w, h] of [
+      [80, 24],
+      [90, 28],
+      [140, 40],
+    ] as const) {
+      const rendered = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+      })
+      const lines = assertFitsViewport(rendered, w, h)
+      const top0 = stripAnsi(lines[0] ?? '')
+      const top1 = stripAnsi(lines[1] ?? '')
+      expect(top0).toContain('◥◣◢██◤')
+      expect(top1).toContain('╱╱◢█◤◥◣')
+      expect(top0).toContain('ENG')
+      expect(top1).toContain('● stream')
+      expect(top1).toContain('Runner:ON')
+      expect(top1).toContain('▲ 3 gates')
+      expect(top0).toContain(w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC')
+
+      // Official dark-mode brand TrueColor SGR values
+      expect(rendered).toContain('\u001b[1;38;2;245;106;59m') // Signal Orange #f56a3b
+      expect(rendered).toContain('\u001b[38;2;255;157;112m') // Signal Orange highlight #ff9d70
+      expect(rendered).toContain('\u001b[38;2;201;73;34m') // Signal Orange deep #c94922
+      expect(rendered).toContain('\u001b[38;2;45;212;191m') // Teal #2dd4bf
+      expect(rendered).toContain('\u001b[1;38;2;243;239;230m') // Warm Paper #f3efe6
+      expect(rendered).toContain('\u001b[38;2;155;168;184m') // Muted Slate #9ba8b8
+      expect(rendered).toContain('\u001b[38;2;244;199;123m') // Attention Amber #f4c77b
+      expect(rendered).toContain('\u001b[48;2;53;40;21m') // Attention Amber subtle surface #352815
+      expect(rendered).toContain('\u001b[48;2;27;42;61m') // Active row subtle surface #1b2a3d
+      expect(stripAnsi(rendered)).toContain('[o] open')
+    }
+
+    // 3. Narrow (< 80 cols) renders compact 1-line jet + SUPERSONIC + board key + live status
+    for (const [w, h] of [
+      [30, 12],
+      [48, 16],
+      [60, 20],
+      [79, 22],
+    ] as const) {
+      const narrow = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+      })
+      const lines = assertFitsViewport(narrow, w, h)
+      const top0 = stripAnsi(lines[0] ?? '')
+      const rule1 = stripAnsi(lines[1] ?? '')
+      expect(top0).toContain('╱╱◢◤')
+      expect(top0).toContain('ENG')
+      expect(rule1).toMatch(/^─+$/)
+      if (w >= 48) {
+        expect(top0).toContain('SUPERSONIC')
+      }
+      if (h >= 16) {
+        expect(stripAnsi(narrow)).toContain('[o]')
+      }
+    }
+
+    // 4. Clean 256-color and 16-color palette fallbacks plus Coral error/revoked treatment
+    const revokedState = {
+      ...state,
+      connectionMode: 'revoked' as const,
+      statusMessage: 'Access revoked.',
+    }
+    const truecolorRevoked = renderCockpit(revokedState, {
+      width: 90,
+      height: 28,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(truecolorRevoked, 90, 28)
+    expect(truecolorRevoked).toContain('\u001b[1;38;2;248;113;113m') // Coral #f87171
+
+    const ansi256 = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: 'ansi256',
+      interactive: true,
+    })
+    assertFitsViewport(ansi256, 90, 28)
+    expect(ansi256).toContain('\u001b[38;5;')
+    expect(ansi256).not.toContain('38;2;')
+    expect(ansi256).not.toContain('48;2;')
+
+    const ansi16 = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: 'ansi16',
+      interactive: true,
+    })
+    assertFitsViewport(ansi16, 90, 28)
+    expect(ansi16).toContain('\u001b[')
+    expect(ansi16).not.toContain('38;2;')
+    expect(ansi16).not.toContain('38;5;')
+    expect(ansi16).not.toContain('48;2;')
+    expect(ansi16).not.toContain('48;5;')
+
+    // 5. NO_COLOR / 'none' uses clean ASCII origami jet fallback at both narrow and wide sizes
+    const noColorWide = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: 'none',
+      interactive: true,
+    })
+    const noColorWideLines = assertFitsViewport(noColorWide, 90, 28)
+    expect(noColorWide).not.toContain('\u001b')
+    expect(noColorWideLines[0]).toContain('\\__//>')
+    expect(noColorWideLines[1]).toContain('//===\\/')
+    expect(noColorWideLines[0]).toContain('S U P E R S O N I C')
+
+    const noColorNarrow = renderCockpit(state, {
+      width: 60,
+      height: 20,
+      color: 'none',
+      interactive: true,
+    })
+    const noColorNarrowLines = assertFitsViewport(noColorNarrow, 60, 20)
+    expect(noColorNarrow).not.toContain('\u001b')
+    expect(noColorNarrowLines[0]).toContain('//>> SUPERSONIC · ENG')
+
+    // 6. All tab + Detail + Help overlay remain strictly bounded across every color depth
+    const allState = { ...handleCockpitKey(state, 'a').state, showDetail: true }
+    for (const depth of ['none', 'ansi16', 'ansi256', 'truecolor'] as ColorDepth[]) {
+      for (const [w, h] of [
+        [60, 20],
+        [90, 28],
+        [140, 40],
+      ] as const) {
+        assertFitsViewport(
+          renderCockpit(allState, { width: w, height: h, color: depth, interactive: true }),
+          w,
+          h,
+        )
+        assertFitsViewport(
+          renderCockpit(
+            { ...allState, showHelp: true },
+            { width: w, height: h, color: depth, interactive: true },
+          ),
+          w,
+          h,
+        )
+      }
+    }
   })
 
   it('truncates OSC 8 hyperlinks and SGR-styled text without ever leaving unterminated escape sequences', () => {

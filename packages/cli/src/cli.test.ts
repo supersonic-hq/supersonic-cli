@@ -193,7 +193,8 @@ describe('runCli', () => {
       cwd: workspaceDir,
     })
     expect(tuiRes.exitCode).toBe(0)
-    expect(tuiRes.stdout).toContain('Supersonic Cockpit')
+    expect(tuiRes.stdout).toContain('S U P E R S O N I C')
+    expect(tuiRes.stdout).toContain('Cockpit')
     expect(tuiRes.stdout).toContain('ENG-1')
 
     // 5. runner --once (fallback poll)

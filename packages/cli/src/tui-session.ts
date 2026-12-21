@@ -5,6 +5,7 @@ import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
   deriveCockpitOsc7501State,
+  detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
   formatTerminalLinkLine,
@@ -13,7 +14,6 @@ import {
   loadUserConfig,
   parseCockpitKeys,
   renderCockpit,
-  shouldUseColor,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
@@ -151,7 +151,7 @@ export async function runInteractiveTuiSession(
   const isRawCapable = Boolean(input.isTTY && typeof input.setRawMode === 'function')
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
-  const useColor = shouldUseColor({ env, isTTY: useAltScreen })
+  const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
   const useHyperlink = environment.isHeadless || isOutputTty
 
   const initialUserConfig = loadUserConfig(configDir)
@@ -189,7 +189,7 @@ export async function runInteractiveTuiSession(
     const frame = renderCockpit(state, {
       width,
       height,
-      color: useColor,
+      color: colorDepth,
       hyperlink: useHyperlink,
       interactive: true,
     })
