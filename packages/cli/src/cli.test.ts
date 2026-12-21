@@ -1292,12 +1292,12 @@ describe('runCli', () => {
       }),
     )
 
-    // 1. First run: configure developer (default codex, 2, y), skip reviewer (0), answer No to start now
+    // 1. First run: configure developer (default codex, 2, y), skip reviewer (0), confirm save (y), answer No to start now
     const ttyIn1 = Object.assign(new PassThrough(), { isTTY: true })
     const ttyOut1 = Object.assign(new PassThrough(), { isTTY: true })
     const out1: string[] = []
     ttyOut1.on('data', (c: Buffer) => out1.push(c.toString('utf8')))
-    ttyIn1.end('\n2\ny\n0\nn\n')
+    ttyIn1.end('\n2\ny\n0\ny\nn\n')
 
     const res1 = await runCli(['tui', '--configure-runner'], {
       configDir,
@@ -1348,8 +1348,8 @@ describe('runCli', () => {
     })
     const out2: string[] = []
     ttyOut2.on('data', (c: Buffer) => out2.push(c.toString('utf8')))
-    // developer: keep defaults (codex, 2, y); reviewer: pick 1 (claude-code), 1, n; start now: Y
-    ttyIn2.end('\n\n\n1\n1\nn\ny\n')
+    // developer: keep defaults (codex, 2, y); reviewer: pick 1 (claude-code), 1, n; confirm save: Y; start now: Y
+    ttyIn2.end('\n\n\n1\n1\nn\ny\ny\n')
 
     const res2 = await runCli(['tui', '--configure-runner'], {
       configDir,

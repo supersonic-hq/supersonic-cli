@@ -1491,6 +1491,7 @@ async function runTuiCommand(
       ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       env: ctx.env,
       platform: ctx.platform,
+      theme: resolvedTheme,
       input,
       output,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
