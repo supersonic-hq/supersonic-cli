@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "supersonic",
   "name": "Supersonic",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "description": "Command-palette launcher for Supersonic TUI and Web App in Orca",
   "repository": "https://github.com/supersonic-hq/supersonic-cli",
   "homepage": "https://gosupersonic.sh/docs/orca",
