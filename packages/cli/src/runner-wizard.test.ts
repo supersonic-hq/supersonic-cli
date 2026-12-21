@@ -293,7 +293,7 @@ describe('runRunnerSetupWizard', () => {
     // reviewer: pick 1 (claude-code), press Enter (default 1), press Enter (default Y)
     // pre-save review: press Enter (default Y)
     // start runner now: press Enter (default Y)
-    input.end('\n2\nn\n1\n\n\n\n\n')
+    input.end('\n2\nn\n1\n\n\n\n\n\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
@@ -358,7 +358,7 @@ describe('runRunnerSetupWizard', () => {
     // reviewer: "skip"
     // pre-save review: press Enter (default Y)
     // start runner now: invalid "wat", then "n"
-    input.end('99\ncodex\n0\n1\nmaybe\ny\nskip\n\nwat\nn\n')
+    input.end('99\ncodex\n0\n1\nmaybe\ny\nskip\n\n\nwat\nn\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
@@ -477,7 +477,7 @@ describe('runRunnerSetupWizard', () => {
 
     const { input, output } = makeTtyStreams()
     // Configure developer, skip reviewer, confirm save (y), then close input at Start now prompt
-    input.end('2\n1\ny\n0\ny\n')
+    input.end('2\n1\ny\n0\n\ny\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
@@ -507,7 +507,7 @@ describe('runRunnerSetupWizard', () => {
 
     // 1. Dark theme truecolor
     const darkStreams = makeTtyStreams()
-    darkStreams.input.end('\n\n\n0\ny\nn\n')
+    darkStreams.input.end('\n\n\n0\n\ny\nn\n')
     const darkResult = await runRunnerSetupWizard({
       board: sampleBoard,
       userConfig: SupersonicUserConfigSchema.parse({}),
@@ -528,7 +528,7 @@ describe('runRunnerSetupWizard', () => {
 
     // 2. Light theme via SUPERSONIC_THEME=light (auto)
     const lightStreams = makeTtyStreams()
-    lightStreams.input.end('\n\n\n0\ny\nn\n')
+    lightStreams.input.end('\n\n\n0\n\ny\nn\n')
     const lightResult = await runRunnerSetupWizard({
       board: sampleBoard,
       userConfig: SupersonicUserConfigSchema.parse({}),
@@ -550,7 +550,7 @@ describe('runRunnerSetupWizard', () => {
     // 3. NO_COLOR=1 produces zero SGR color/style escape sequences while keeping all text intact
     //    (readline in TTY mode may still emit cursor-positioning CSI sequences when TERM !== 'dumb')
     const noColorStreams = makeTtyStreams()
-    noColorStreams.input.end('\n\n\n0\ny\nn\n')
+    noColorStreams.input.end('\n\n\n0\n\ny\nn\n')
     const noColorResult = await runRunnerSetupWizard({
       board: sampleBoard,
       userConfig: SupersonicUserConfigSchema.parse({}),
@@ -584,7 +584,7 @@ describe('runRunnerSetupWizard', () => {
     //   pick "opencode" (not on PATH) -> proceed intentionally (y), 1, n
     // pre-save review: confirm save (y)
     // start runner now: n
-    input.end('pi\nmaybe\nn\ncodex\n1\ny\nopencode\ny\n1\nn\ny\nn\n')
+    input.end('pi\nmaybe\nn\ncodex\n1\ny\nopencode\ny\n1\nn\n\ny\nn\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
@@ -626,7 +626,7 @@ describe('runRunnerSetupWizard', () => {
     // 1. Cancel at pre-save summary leaves config.json untouched
     const cancelStreams = makeTtyStreams()
     // developer: codex, 1, y; reviewer: 0 (skip); pre-save: invalid "x", then "n" (cancel)
-    cancelStreams.input.end('codex\n1\ny\n0\nx\nn\n')
+    cancelStreams.input.end('codex\n1\ny\n0\n\nx\nn\n')
     const cancelResult = await runRunnerSetupWizard({
       board: sampleBoard,
       userConfig: SupersonicUserConfigSchema.parse({}),
@@ -658,7 +658,7 @@ describe('runRunnerSetupWizard', () => {
     //   reviewer: default is now skip; pick codex (2), concurrency 2, worktree y
     // Pre-save summary -> "y" (save)
     // Start runner now -> "n"
-    editStreams.input.end('codex\n1\ny\nb\n\n3\n\n0\ne\n1\n\nn\n2\n2\ny\ny\nn\n')
+    editStreams.input.end('codex\n1\ny\nb\n\n3\n\n0\n\ne\n1\n\nn\n2\n2\ny\nprompt\ny\nn\n')
     const editResult = await runRunnerSetupWizard({
       board: sampleBoard,
       userConfig: SupersonicUserConfigSchema.parse({}),
@@ -678,6 +678,7 @@ describe('runRunnerSetupWizard', () => {
     expect(loadUserConfig(configDir)).toMatchObject({
       default_agent: 'claude-code',
       runner: {
+        permissions: 'prompt',
         roles: {
           developer: { agent: 'claude-code', max_concurrency: 3, worktree: false },
           reviewer: { agent: 'codex', max_concurrency: 2, worktree: true },
@@ -687,6 +688,32 @@ describe('runRunnerSetupWizard', () => {
     const editOut = editStreams.readOutput()
     expect(editOut).toContain('Re-editing role configuration')
     expect(editOut).toContain('reviewer: skipped')
+    expect(editOut).toContain('permissions: prompt')
     expect(editOut).toContain('Saved runner configuration to')
+  })
+
+  it('re-prompts on invalid permissions mode and saves auto or prompt cleanly', async () => {
+    const configDir = makeTempDir('supersonic-cfg-')
+    const workspaceDir = makeTempDir('supersonic-ws-')
+    const homeDir = makeTempDir('supersonic-home-')
+    const streams = makeTtyStreams()
+    // developer: codex, concurrency 1, worktree y; reviewer: skip; permissions: invalid -> prompt; save y; start n
+    streams.input.end('codex\n1\ny\n0\nbogus\nprompt\ny\nn\n')
+
+    const result = await runRunnerSetupWizard({
+      board: sampleBoard,
+      userConfig: SupersonicUserConfigSchema.parse({}),
+      configDir,
+      workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      input: streams.input,
+      output: streams.output,
+      isBinaryInstalled: (bin) => bin === 'codex',
+    })
+
+    expect(result.status).toBe('saved')
+    expect(loadUserConfig(configDir).runner.permissions).toBe('prompt')
+    expect(streams.readOutput()).toContain('Invalid permissions mode "bogus"')
   })
 })

@@ -43,6 +43,7 @@ import {
   type SupersonicRestClient,
   type OpenWebUrlResult,
   type ProcessKillFn,
+  type PtySession,
   type SubscribeEventsOptions,
   type SupersonicUserConfig,
   type Terminal,
@@ -66,7 +67,33 @@ export const HIDE_CURSOR = '\u001b[?25l'
 export const SHOW_CURSOR = '\u001b[?25h'
 export const BEGIN_SYNC_OUTPUT = '\u001b[?2026h'
 export const END_SYNC_OUTPUT = '\u001b[?2026l'
+export const CTRL_BACKSLASH = '\u001c'
+export const TERMINAL_MODE_RESET_SEQUENCE =
+  '\u001b[0m\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1015l\u001b[?2004l\u001b[?1004l\u001b[<u\u001b[?1049l\u001b[?25h'
 export const DEFAULT_DOC_LOAD_DEBOUNCE_MS = 135
+
+export function encodeOscWindowTitle(title: string): string {
+  let safe = ''
+  for (let i = 0; i < title.length; i += 1) {
+    const code = title.charCodeAt(i)
+    safe += code <= 0x1f || code === 0x7f ? ' ' : title[i]!
+  }
+  const trimmed = safe.trim()
+  return `\u001b]0;${trimmed}\u0007\u001b]2;${trimmed}\u0007`
+}
+
+export function isDetachKeySequence(chunk: string | Uint8Array): boolean {
+  const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+  if (text.includes(CTRL_BACKSLASH)) {
+    return true
+  }
+  // Kitty keyboard protocol CSI-u encoding for Ctrl+\ (codepoint 92 or 28 with Ctrl modifier 5)
+  const escIdx = text.indexOf('\u001b[')
+  if (escIdx === -1) {
+    return false
+  }
+  return /^(?:92|28);5(?::[0-9]+)?u/.test(text.slice(escIdx + 2))
+}
 
 export type TtyReadable = Readable & {
   isTTY?: boolean
@@ -125,10 +152,12 @@ export interface InteractiveTuiSessionOptions {
   input: TtyReadable
   output: TtyWritable
   autoStartRunner?: boolean
+  headless?: boolean
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
+  getPtySession?: (worker: CockpitWorkerItem) => PtySession | undefined
   spawnProcess?: BackgroundSpawnFn
   attachProcess?: InteractiveAttachFn
   killProcess?: ProcessKillFn
@@ -270,17 +299,20 @@ export async function runInteractiveTuiSession(
           env,
           platform,
           isTty: useAltScreen,
+          headless: Boolean(options.headless),
           ...(options.killProcess ? { killProcess: options.killProcess } : {}),
         })
       : null
   const effectiveSpawner: AgentSpawner =
     spawner ??
     (options.spawnProcess ? createTuiBackgroundSpawner(options.spawnProcess) : ptySpawner!.spawn)
-  const effectiveLaunchMode: AgentLaunchMode = ptySpawner
-    ? ptySpawner.resolveLaunchMode()
-    : useAltScreen
-      ? 'interactive'
-      : 'headless'
+  const effectiveLaunchMode: AgentLaunchMode = options.headless
+    ? 'headless'
+    : ptySpawner
+      ? ptySpawner.resolveLaunchMode()
+      : useAltScreen
+        ? 'interactive'
+        : 'headless'
 
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
   const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
@@ -314,18 +346,55 @@ export async function runInteractiveTuiSession(
   )
   const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
+  const handedOffTaskKeys = new Set<string>()
   let refreshInFlight = false
   let refreshDirty = false
   let refreshReportStatus = false
   let wizardInProgress = false
   let attachInProgress = false
   let workerOutputTimer: ReturnType<typeof setInterval> | null = null
+  let workerOutputUnsubscribe: (() => void) | null = null
+  let workerOutputFlushTimer: ReturnType<typeof setTimeout> | null = null
   let workerOutputRefreshInFlight = false
   let tuiRunning = false
   let cleanedUp = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
+  let stoppedPtyCountOnExit = 0
   let resolveSessionLoop: (() => void) | null = null
   let rejectSessionLoop: ((err: Error) => void) | null = null
+
+  const defaultWindowTitle = `Supersonic · ${state.snapshot.board.name}`
+
+  const resolvePtySessionForWorker = (worker: {
+    taskId?: string
+    target?: string
+    host?: 'pty' | 'headless'
+  }): PtySession | undefined => {
+    if (worker.host !== 'pty') {
+      return undefined
+    }
+    if (options.getPtySession && worker.taskId && worker.target) {
+      const matched = state.workers.find(
+        (w) => w.taskId === worker.taskId || w.target === worker.target,
+      )
+      if (matched) {
+        const injected = options.getPtySession(matched)
+        if (injected) {
+          return injected
+        }
+      }
+    }
+    if (worker.target) {
+      const byTarget = ptySpawner?.getSession(worker.target)
+      if (byTarget) {
+        return byTarget
+      }
+    }
+    if (worker.taskId) {
+      return ptySpawner?.getSessionByTaskId(worker.taskId)
+    }
+    return undefined
+  }
 
   const terminal = createTerminalForSession(input, output, env)
 
@@ -409,19 +478,42 @@ export async function runInteractiveTuiSession(
         ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
         ...(slot.target?.backend ? { backend: slot.target.backend } : {}),
         ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
+        ...(slot.interactive !== undefined ? { claimedSeen: Boolean(slot.claimedSeen) } : {}),
         startedAt: slot.startedAt,
       }),
     )
 
     const seenTaskIds = new Set(runnerWorkers.map((w) => w.taskId))
     const mergedWorkers = [...runnerWorkers]
+    const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
+    for (const paused of pausedRoles) {
+      if (paused.ptyPreserved && paused.target?.host === 'pty' && !seenTaskIds.has(paused.taskId)) {
+        seenTaskIds.add(paused.taskId)
+        mergedWorkers.push({
+          taskId: paused.taskId,
+          taskKey: paused.taskKey,
+          role: paused.role,
+          agent: cfg.runner.roles[paused.role]?.agent ?? cfg.default_agent ?? 'agent',
+          runId: paused.runId,
+          worktreePath: paused.worktreePath,
+          state: 'blocked',
+          host: 'pty',
+          target: paused.target.target,
+          ...(paused.target.logPath ? { logPath: paused.target.logPath } : {}),
+          ...(paused.target.backend ? { backend: paused.target.backend } : {}),
+          ...(paused.target.pid !== undefined ? { pid: paused.target.pid } : {}),
+          ...(paused.exitCode !== undefined ? { exitCode: paused.exitCode } : {}),
+          attentionReason: paused.reason,
+          startedAt: Date.now(),
+        })
+      }
+    }
     for (const mw of manualWorkers.values()) {
       if (!seenTaskIds.has(mw.taskId)) {
         mergedWorkers.push(mw)
       }
     }
 
-    const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
     const roleSlots = buildRoleSlots(cfg, mergedWorkers)
 
     let activeWorkerLog = state.activeWorkerLog ?? null
@@ -482,6 +574,14 @@ export async function runInteractiveTuiSession(
       clearInterval(workerOutputTimer)
       workerOutputTimer = null
     }
+    if (workerOutputFlushTimer !== null) {
+      clearTimeout(workerOutputFlushTimer)
+      workerOutputFlushTimer = null
+    }
+    if (workerOutputUnsubscribe !== null) {
+      workerOutputUnsubscribe()
+      workerOutputUnsubscribe = null
+    }
   }
 
   const refreshActiveWorkerOutput = async () => {
@@ -503,14 +603,21 @@ export async function runInteractiveTuiSession(
     const target = view.target ?? view.logPath
 
     try {
+      const ptySession = resolvePtySessionForWorker({
+        ...(targetId ? { taskId: targetId } : {}),
+        target,
+        host,
+      })
       const targetInfo = {
         host,
         target,
         ...(view.logPath ? { logPath: view.logPath } : {}),
       }
-      const result = ptySpawner
-        ? ptySpawner.readOutput(targetInfo, 200)
-        : readWorkerOutput(targetInfo, { maxLines: 200 })
+      const result = ptySession
+        ? { lines: ptySession.getOutputTail(200), source: 'pty' as const }
+        : ptySpawner
+          ? ptySpawner.readOutput(targetInfo, 200)
+          : readWorkerOutput(targetInfo, { maxLines: 200 })
       if (controller.signal.aborted || cleanedUp) {
         return
       }
@@ -553,6 +660,34 @@ export async function runInteractiveTuiSession(
 
   const startWorkerOutputPolling = () => {
     stopWorkerOutputPolling()
+    const currentView = state.activeWorkerLog
+    if (currentView) {
+      const ptySession = resolvePtySessionForWorker({
+        ...(currentView.taskId ? { taskId: currentView.taskId } : {}),
+        ...(currentView.target ? { target: currentView.target } : {}),
+        ...(currentView.host ? { host: currentView.host } : {}),
+      })
+      if (ptySession && !ptySession.closed) {
+        workerOutputUnsubscribe = ptySession.onData(() => {
+          if (
+            workerOutputFlushTimer !== null ||
+            cleanedUp ||
+            controller.signal.aborted ||
+            attachInProgress ||
+            wizardInProgress
+          ) {
+            return
+          }
+          workerOutputFlushTimer = setTimeout(() => {
+            workerOutputFlushTimer = null
+            void refreshActiveWorkerOutput()
+          }, 50)
+          if (typeof workerOutputFlushTimer.unref === 'function') {
+            workerOutputFlushTimer.unref()
+          }
+        })
+      }
+    }
     const intervalMs = Math.max(50, options.workerOutputRefreshMs ?? 1_000)
     workerOutputTimer = setInterval(() => {
       if (!state.activeWorkerLog || cleanedUp || controller.signal.aborted) {
@@ -913,6 +1048,10 @@ export async function runInteractiveTuiSession(
         if (controller.signal.aborted) {
           return
         }
+        const handoffMatch = /^Completed interactive handoff for ([^;]+);/.exec(msg)
+        if (handoffMatch?.[1]) {
+          handedOffTaskKeys.add(handoffMatch[1].trim())
+        }
         state = appendRunnerActivity({ ...state, statusMessage: `Runner: ${msg}` }, msg)
         syncWorkersState(latestConfig)
         redraw()
@@ -1108,9 +1247,226 @@ export async function runInteractiveTuiSession(
     startRunnerWithConfig(latestConfig)
   }
 
+  const attachToPtyWorker = async (worker: CockpitWorkerItem) => {
+    if (attachInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
+      return
+    }
+    const session = options.getPtySession?.(worker) ?? resolvePtySessionForWorker(worker)
+    if (!session || session.closed) {
+      state = {
+        ...state,
+        statusMessage: `${worker.taskKey} PTY session is no longer active — press f to view log output.`,
+      }
+      redraw()
+      return
+    }
+
+    const savedSelectedWorkerIndex = state.selectedWorkerIndex
+    const hadActiveWorkerLog = Boolean(state.activeWorkerLog)
+    attachInProgress = true
+    stopWorkerOutputPolling()
+
+    if (tuiRunning) {
+      tuiRunning = false
+      tui.stop({ preserveScreen: true })
+    }
+
+    const attachedTitle = `Supersonic · Attached ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach`
+    output.write(encodeOscWindowTitle(attachedTitle))
+
+    const cachedRaw = session.getRawBuffer()
+    if (cachedRaw.trim().length === 0) {
+      output.write(
+        `\r\nSupersonic · Attached to ${worker.taskKey} (${worker.agent}) — press Ctrl+\\ to detach\r\n`,
+      )
+    } else {
+      output.write(cachedRaw)
+    }
+
+    if (isRawCapable) {
+      try {
+        input.setRawMode?.(true)
+      } catch {
+        // Ignore raw mode errors on virtual streams
+      }
+    }
+    input.resume?.()
+
+    type AttachExitReason =
+      | { kind: 'detached' }
+      | { kind: 'handed_off' }
+      | { kind: 'exited'; exitCode: number | null; signal?: string | null }
+      | { kind: 'aborted' }
+
+    const exitReason = await new Promise<AttachExitReason>((resolveAttach) => {
+      let settled = false
+      let lastCols = 0
+      let lastRows = 0
+
+      const finish = (reason: AttachExitReason) => {
+        if (settled) {
+          return
+        }
+        settled = true
+        unsubscribeData()
+        input.off('data', onAttachedInput)
+        output.off('resize', onAttachedResize)
+        if (output === process.stdout) {
+          signalTarget.off('SIGWINCH', onAttachedResize)
+        }
+        controller.signal.removeEventListener('abort', onSessionAbort)
+        resolveAttach(reason)
+      }
+
+      const unsubscribeData = session.onData((chunk) => {
+        if (settled) {
+          return
+        }
+        try {
+          output.write(chunk)
+        } catch {
+          // Ignore output stream errors during attach
+        }
+      })
+
+      const onAttachedInput = (chunk: Buffer | string) => {
+        if (settled) {
+          return
+        }
+        if (isDetachKeySequence(chunk)) {
+          finish({ kind: 'detached' })
+          return
+        }
+        session.write(typeof chunk === 'string' ? chunk : new Uint8Array(chunk))
+      }
+
+      const onAttachedResize = () => {
+        if (settled) {
+          return
+        }
+        const { width: nextCols, height: nextRows } = readViewportSize(output)
+        if (nextCols === lastCols && nextRows === lastRows) {
+          return
+        }
+        lastCols = nextCols
+        lastRows = nextRows
+        session.resize(nextCols, nextRows)
+      }
+
+      const onSessionAbort = () => {
+        finish({ kind: 'aborted' })
+      }
+
+      input.on('data', onAttachedInput)
+      output.on('resize', onAttachedResize)
+      if (output === process.stdout) {
+        signalTarget.on('SIGWINCH', onAttachedResize)
+      }
+      controller.signal.addEventListener('abort', onSessionAbort, { once: true })
+
+      // SIGWINCH resize nudge (cols - 1 -> cols) so alt-screen agents redraw a crisp full frame
+      const { width: initialCols, height: initialRows } = readViewportSize(output)
+      const nudgeCols = initialCols > 1 ? initialCols - 1 : 1
+      session.resize(nudgeCols, initialRows)
+      lastCols = initialCols
+      lastRows = initialRows
+      session.resize(initialCols, initialRows)
+
+      void session
+        .waitForExit()
+        .then((exit) => {
+          if (handedOffTaskKeys.has(worker.taskKey) || exit.signal === 'HANDOFF') {
+            finish({ kind: 'handed_off' })
+          } else {
+            finish({
+              kind: 'exited',
+              exitCode: exit.exitCode,
+              ...(exit.signal !== undefined ? { signal: exit.signal } : {}),
+            })
+          }
+        })
+        .catch(() => {
+          finish({ kind: 'exited', exitCode: 1, signal: null })
+        })
+    })
+
+    // Cleanly reset terminal modes & restore Supersonic window title before returning to pi-tui
+    try {
+      output.write(`${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}`)
+    } catch {
+      // Ignore write errors during restore
+    }
+    if (isRawCapable) {
+      try {
+        input.setRawMode?.(false)
+      } catch {
+        // Ignore raw mode reset errors on virtual streams
+      }
+    }
+
+    attachInProgress = false
+    if (cleanedUp || controller.signal.aborted || exitReason.kind === 'aborted') {
+      return
+    }
+
+    syncWorkersState()
+    const totalSelectable = state.workers.length + state.pausedRoles.length
+    const restoredIndex =
+      totalSelectable === 0
+        ? 0
+        : Math.max(0, Math.min(totalSelectable - 1, savedSelectedWorkerIndex))
+
+    let toastMessage: string
+    if (exitReason.kind === 'detached') {
+      toastMessage = `Detached from ${worker.taskKey} — still running in background`
+    } else if (exitReason.kind === 'handed_off') {
+      toastMessage = `${worker.taskKey} handed off — returned to Supersonic`
+    } else if (exitReason.exitCode !== null) {
+      toastMessage = `${worker.taskKey} exited (code ${String(exitReason.exitCode)}) — returned to Supersonic`
+    } else if (exitReason.signal) {
+      toastMessage = `${worker.taskKey} exited (signal ${exitReason.signal}) — returned to Supersonic`
+    } else {
+      toastMessage = `${worker.taskKey} exited — returned to Supersonic`
+    }
+
+    state = {
+      ...state,
+      activeView: 'workers',
+      selectedWorkerIndex: restoredIndex,
+      statusMessage: toastMessage,
+    }
+
+    viewComponent.invalidate()
+    tui.start()
+    tui.setFocus(viewComponent)
+    tuiRunning = true
+    redraw(true)
+
+    if (hadActiveWorkerLog && state.activeWorkerLog) {
+      void refreshActiveWorkerOutput()
+      startWorkerOutputPolling()
+    }
+  }
+
   const applyCockpitAction = (action: CockpitAction) => {
     if (action.type === 'quit') {
       clearPendingDocLoadTimer()
+      if (action.stopActivePtys) {
+        const activePtyWorkers = state.workers.filter((w) => w.host === 'pty' && w.state !== 'done')
+        stoppedPtyCountOnExit = activePtyWorkers.length
+        for (const w of activePtyWorkers) {
+          activeRunner?.markWorkerStopped(w.taskId)
+          if (manualWorkers.has(w.taskId)) {
+            operatorStoppedManualTaskIds.add(w.taskId)
+            manualWorkers.delete(w.taskId)
+          }
+          const injectedSession = options.getPtySession?.(w)
+          if (injectedSession && !injectedSession.closed) {
+            injectedSession.kill('SIGTERM')
+          }
+        }
+        ptySpawner?.stopAll()
+      }
       if (emitOscStatus) {
         emitOsc7501(output, 'done')
       }
@@ -1202,11 +1558,7 @@ export async function runInteractiveTuiSession(
     }
 
     if (action.type === 'attach_worker') {
-      state = {
-        ...state,
-        statusMessage: 'Live output is shown inline (press Enter); press X to stop.',
-      }
-      redraw()
+      void attachToPtyWorker(action.worker)
       return
     }
 
@@ -1500,7 +1852,18 @@ export async function runInteractiveTuiSession(
     cleanedUp = true
     clearPendingDocLoadTimer()
     stopWorkerOutputPolling()
-    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
+    const activePtysRemaining = state.workers.filter((w) => w.host === 'pty' && w.state !== 'done')
+    if (stoppedPtyCountOnExit === 0 && activePtysRemaining.length > 0) {
+      stoppedPtyCountOnExit = activePtysRemaining.length
+      for (const w of activePtysRemaining) {
+        const injectedSession = options.getPtySession?.(w)
+        if (injectedSession && !injectedSession.closed) {
+          injectedSession.kill('SIGTERM')
+        }
+      }
+      ptySpawner?.stopAll()
+    }
+    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working' && w.host !== 'pty')
     stopActiveRunner()
     controller.abort()
     signal?.removeEventListener('abort', onExternalAbort)
@@ -1512,6 +1875,17 @@ export async function runInteractiveTuiSession(
       tuiRunning = false
       try {
         tui.stop({ preserveScreen: true })
+      } catch {
+        // Ignore write errors during terminal teardown
+      }
+    }
+
+    if (stoppedPtyCountOnExit > 0) {
+      try {
+        const noun = stoppedPtyCountOnExit === 1 ? 'worker' : 'workers'
+        output.write(
+          `Stopped ${String(stoppedPtyCountOnExit)} interactive PTY ${noun}; Git worktrees preserved.\n`,
+        )
       } catch {
         // Ignore write errors during terminal teardown
       }

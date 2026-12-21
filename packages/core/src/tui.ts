@@ -105,7 +105,40 @@ export interface CockpitWorkerItem {
   logPath?: string
   backend?: 'bun-pty' | 'node-pty' | 'headless'
   pid?: number
+  claimedSeen?: boolean
+  exitCode?: number | null
+  attentionReason?: string
   startedAt: number
+}
+
+export type WorkerStateBadgeKind = 'running' | 'waiting' | 'attention' | 'exited'
+
+export interface WorkerStateBadge {
+  readonly label: string
+  readonly kind: WorkerStateBadgeKind
+}
+
+export function formatWorkerStateBadge(
+  worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'claimedSeen' | 'attentionReason'>,
+  compact = false,
+): WorkerStateBadge {
+  if (worker.state === 'done') {
+    return { label: 'Exited', kind: 'exited' }
+  }
+  if (worker.state === 'blocked' || worker.state === 'error') {
+    if (worker.attentionReason === 'blocked') {
+      return { label: 'Blocked', kind: 'attention' }
+    }
+    return { label: compact ? 'Attention' : 'Needs attention', kind: 'attention' }
+  }
+  if (worker.host === 'pty' && worker.claimedSeen === false) {
+    return { label: compact ? 'Claiming' : 'Waiting to claim', kind: 'waiting' }
+  }
+  return { label: 'Running', kind: 'running' }
+}
+
+export function countActiveInteractivePtyWorkers(state: Pick<CockpitState, 'workers'>): number {
+  return state.workers.filter((w) => w.host === 'pty' && w.state !== 'done').length
 }
 
 export type CockpitPausedRoleItem = RunnerPausedRole
@@ -166,6 +199,7 @@ export interface CockpitState {
   activityLogScroll: number
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
+  confirmQuitActiveWorkers?: number | null
 }
 
 export function stripAnsi(input: string): string {
@@ -509,12 +543,13 @@ export function createInitialCockpitState(params: {
     activityLogScroll: 0,
     activeWorkerLog: null,
     confirmStopWorker: null,
+    confirmQuitActiveWorkers: null,
   }
 }
 
 export type CockpitAction =
   | { type: 'none' }
-  | { type: 'quit' }
+  | { type: 'quit'; stopActivePtys?: boolean }
   | { type: 'refresh' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }
   | { type: 'load_document'; documentId: string; debounce?: boolean }
@@ -1293,7 +1328,33 @@ export function handleCockpitKey(
   const onWorkersTab = isWorkersTabActive(state)
 
   if (key === '\u0003' || matchesKey(key, Key.ctrl('c'))) {
-    return { state, action: { type: 'quit' } }
+    const activePtyCount = countActiveInteractivePtyWorkers(state)
+    return {
+      state: { ...state, confirmQuitActiveWorkers: null },
+      action: { type: 'quit', ...(activePtyCount > 0 ? { stopActivePtys: true } : {}) },
+    }
+  }
+
+  // Active-worker quit confirmation guard (when in-process interactive PTY workers are running)
+  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0 && !state.showHelp) {
+    if (key === 'y' || key === 'Y' || key === 'q') {
+      return {
+        state: {
+          ...state,
+          confirmQuitActiveWorkers: null,
+          statusMessage: 'Stopping active PTY workers and quitting…',
+        },
+        action: { type: 'quit', stopActivePtys: true },
+      }
+    }
+    return {
+      state: {
+        ...state,
+        confirmQuitActiveWorkers: null,
+        statusMessage: 'Quit cancelled — interactive workers still running.',
+      },
+      action: { type: 'none' },
+    }
   }
 
   // Inline y/N confirmation prompt for stopping a selected worker
@@ -1325,6 +1386,19 @@ export function handleCockpitKey(
   }
 
   if (key === 'q') {
+    const activePtyCount = countActiveInteractivePtyWorkers(state)
+    if (activePtyCount > 0) {
+      const noun = activePtyCount === 1 ? 'worker' : 'workers'
+      const pronoun = activePtyCount === 1 ? 'it' : 'them'
+      return {
+        state: {
+          ...state,
+          confirmQuitActiveWorkers: activePtyCount,
+          statusMessage: `${String(activePtyCount)} interactive ${noun} running — quitting will stop ${pronoun}; press y/q again to stop & quit, Esc to cancel`,
+        },
+        action: { type: 'none' },
+      }
+    }
     return { state, action: { type: 'quit' } }
   }
 
@@ -1696,7 +1770,42 @@ export function handleCockpitKey(
       }
     }
 
-    if (key === '\r' || key === '\n' || key === 'f') {
+    if (key === '\r' || key === '\n') {
+      const idx = Math.max(0, state.selectedWorkerIndex)
+      if (idx < state.workers.length) {
+        const worker = state.workers[idx]!
+        if (worker.host === 'pty' && worker.state !== 'done') {
+          return {
+            state: {
+              ...state,
+              statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach…`,
+            },
+            action: { type: 'attach_worker', worker },
+          }
+        }
+        return {
+          state: {
+            ...state,
+            statusMessage: `Viewing output for ${worker.taskKey} (${worker.host}:${worker.target})…`,
+          },
+          action: { type: 'focus_worker', worker },
+        }
+      }
+      const pausedIdx = idx - state.workers.length
+      const paused = state.pausedRoles[pausedIdx]
+      if (paused) {
+        return {
+          state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
+          action: { type: 'resume_role', role: paused.role },
+        }
+      }
+      return {
+        state: { ...state, statusMessage: 'No active worker selected.' },
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'f') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       if (idx < state.workers.length) {
         const worker = state.workers[idx]!
@@ -1731,11 +1840,21 @@ export function handleCockpitKey(
           action: { type: 'none' },
         }
       }
+      if (worker.state === 'done') {
+        return {
+          state: {
+            ...state,
+            statusMessage: `${worker.taskKey} has exited — press f to view log output.`,
+          },
+          action: { type: 'none' },
+        }
+      }
       if (worker.host === 'headless') {
         return {
           state: {
             ...state,
-            statusMessage: 'Live output is shown inline (press Enter); press X to stop.',
+            statusMessage:
+              'Headless worker — live output is shown inline (press Enter); press s to stop.',
           },
           action: { type: 'none' },
         }
@@ -1743,13 +1862,13 @@ export function handleCockpitKey(
       return {
         state: {
           ...state,
-          statusMessage: `Attaching to pty:${worker.target} (${worker.taskKey})…`,
+          statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach…`,
         },
         action: { type: 'attach_worker', worker },
       }
     }
 
-    if (key === 'X') {
+    if (key === 's' || key === 'X') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       const worker = idx < state.workers.length ? state.workers[idx] : undefined
       if (!worker) {
@@ -2669,6 +2788,7 @@ export interface CockpitLayoutHitMap {
   readonly helpBox?: CockpitRect
   readonly helpMaxScrollOffset?: number
   readonly confirmStopRect?: CockpitRect
+  readonly confirmQuitRect?: CockpitRect
 }
 
 export interface CockpitRenderedFrame {
@@ -3235,7 +3355,8 @@ const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['o / O', 'Open selected / open gate'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['⏎/f, a, X', 'Worker output / attach / stop'],
+  ['a / ⏎, Ctrl+\\', 'Attach PTY / detach to TUI'],
+  ['f / s (or X)', 'Worker output / stop worker'],
   ['u / G / [/]', 'Resume role / tail / page log'],
   ['? / Esc / q', 'Help / back or close / quit'],
 ]
@@ -3394,12 +3515,69 @@ function renderConfirmStopBanner(
   }
 }
 
+function renderConfirmQuitBanner(
+  activeCount: number,
+  width: number,
+  palette: AnsiPalette,
+  y = 0,
+): { line: string; confirmRect: CockpitRect } {
+  const safeWidth = Math.max(1, Math.floor(width))
+  const noun = activeCount === 1 ? 'worker' : 'workers'
+  const pronoun = activeCount === 1 ? 'it' : 'them'
+  const wideActions = safeWidth >= 68
+  const confirmPlain = wideActions ? '[y/q] Stop & quit' : '[y/q] Quit'
+  const cancelPlain = safeWidth >= 42 ? ' · [Esc] Cancel' : ' · Esc'
+  const actionsPlain = `${confirmPlain}${cancelPlain}`
+  const actionsWidth = visibleWidth(actionsPlain)
+
+  const actionsStyled = palette.enabled
+    ? `${palette.boldCoral(confirmPlain)}${palette.slate(cancelPlain)}`
+    : actionsPlain
+
+  if (actionsWidth >= safeWidth) {
+    const clippedActions = truncateToWidth(actionsStyled, safeWidth, '')
+    return {
+      line: clippedActions,
+      confirmRect: { x: 0, y, width: Math.min(safeWidth, visibleWidth(confirmPlain)), height: 1 },
+    }
+  }
+
+  const leftBudget = Math.max(0, safeWidth - actionsWidth - 2)
+  const prefixPlain = palette.enabled ? '▲ ' : '! '
+  const prefixStyled = palette.enabled ? `${palette.boldAmber('▲')} ` : '! '
+  const bodyBudget = Math.max(0, leftBudget - visibleWidth(prefixPlain))
+
+  const fullPrompt = `${String(activeCount)} interactive ${noun} running — quitting will stop ${pronoun}`
+  const compactPrompt = `${String(activeCount)} interactive ${noun} running — stop & quit?`
+  const chosenPlain =
+    bodyBudget <= 0
+      ? ''
+      : visibleWidth(fullPrompt) <= bodyBudget
+        ? fullPrompt
+        : truncateText(compactPrompt, bodyBudget)
+
+  const leftStyled =
+    bodyBudget > 0
+      ? `${prefixStyled}${palette.enabled ? palette.amber(chosenPlain) : chosenPlain}`
+      : ''
+  const leftWidth = visibleWidth(leftStyled)
+  const gap = Math.max(1, safeWidth - leftWidth - actionsWidth)
+  const actionsX = leftWidth + gap
+  return {
+    line: `${leftStyled}${' '.repeat(gap)}${actionsStyled}`,
+    confirmRect: { x: actionsX, y, width: visibleWidth(confirmPlain), height: 1 },
+  }
+}
+
 function renderStatusToast(
   state: CockpitState,
   width: number,
   palette: AnsiPalette,
   footerUpdateNotice: CockpitUpdateNotice | null = null,
 ): string {
+  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
+    return renderConfirmQuitBanner(state.confirmQuitActiveWorkers, width, palette).line
+  }
   if (state.confirmStopWorker) {
     return renderConfirmStopBanner(state.confirmStopWorker, width, palette).line
   }
@@ -3540,24 +3718,25 @@ function renderActiveWorkerRow(params: {
   palette: AnsiPalette
 }): string {
   const { worker, selected, width, palette } = params
-  const compact = width < 58
+  const compact = width < 64
+  const badge = formatWorkerStateBadge(worker, compact)
   const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
   const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
 
   const dotStyled = !palette.enabled
-    ? worker.state === 'working'
+    ? badge.kind === 'running'
       ? '*'
-      : worker.state === 'blocked'
-        ? '!'
-        : worker.state === 'error'
-          ? 'x'
+      : badge.kind === 'waiting'
+        ? 'o'
+        : badge.kind === 'attention'
+          ? '!'
           : '+'
-    : worker.state === 'working'
+    : badge.kind === 'running'
       ? palette.teal('●')
-      : worker.state === 'blocked'
-        ? palette.boldAmber('▲')
-        : worker.state === 'error'
-          ? palette.boldCoral('✖')
+      : badge.kind === 'waiting'
+        ? palette.amber('○')
+        : badge.kind === 'attention'
+          ? palette.boldAmber('▲')
           : palette.slate('✓')
 
   const keyStyled = !palette.enabled
@@ -3566,8 +3745,19 @@ function renderActiveWorkerRow(params: {
       ? palette.boldOrange(worker.taskKey)
       : palette.boldPaper(worker.taskKey)
 
+  const badgeText = `[${badge.label}]`
+  const badgeStyled = !palette.enabled
+    ? badgeText
+    : badge.kind === 'running'
+      ? palette.teal(badgeText)
+      : badge.kind === 'waiting'
+        ? palette.amber(badgeText)
+        : badge.kind === 'attention'
+          ? palette.boldAmber(badgeText)
+          : palette.slate(badgeText)
+
   const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
-  const leftBase = `${markerStyled}${dotStyled} ${keyStyled} ${palette.slate(roleAgent)}`
+  const leftBase = `${markerStyled}${dotStyled} ${keyStyled} ${badgeStyled} ${palette.slate(roleAgent)}`
 
   const location = formatWorkerLocation(worker)
   const rightPad = palette.enabled ? 1 : 0
@@ -3820,7 +4010,7 @@ function renderWorkersLeftColumn(params: {
   // Active workers header + rows
   const workerMeta =
     workers.length > 0
-      ? `${String(workers.length)} active${width >= 56 ? ' · ⏎/f output · a attach · X stop' : width >= 42 ? ' · ⏎/f output' : ''}`
+      ? `${String(workers.length)}${width >= 60 ? ' · a Attach · Ctrl+\\ Detach · s Stop' : width >= 44 ? ' · a Attach · s Stop' : ''}`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
@@ -4150,10 +4340,10 @@ function renderKeyHintsBar(
               ? [
                   ['Esc', 'back'],
                   ['J/K/^D/^U', 'scroll'],
-                  ['PgUp/Dn', 'page'],
                   ['G', 'bottom'],
                   ['a', 'attach'],
-                  ['X', 'stop'],
+                  ['Ctrl+\\', 'detach'],
+                  ['s', 'stop'],
                   ['?', 'help'],
                   ['q', 'quit'],
                 ]
@@ -4161,26 +4351,27 @@ function renderKeyHintsBar(
                 ? [
                     ['Esc', 'back'],
                     ['J/K/^D/^U', 'scroll'],
-                    ['G', 'bottom'],
                     ['a', 'attach'],
-                    ['X', 'stop'],
+                    ['Ctrl+\\', 'detach'],
+                    ['s', 'stop'],
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
                 : [
                     ['Esc', 'back'],
                     ['jk/^D/^U', 'scroll'],
-                    ['X', 'stop'],
-                    ['G', 'bottom'],
+                    ['s', 'stop'],
                     ['a', 'attach'],
+                    ['G', 'bottom'],
                   ]
             : width >= 110
               ? [
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
-                  ['⏎/f', 'output'],
-                  ['a', 'attach'],
-                  ['X', 'stop'],
+                  ['a/⏎', 'attach'],
+                  ['Ctrl+\\', 'detach'],
+                  ['f', 'output'],
+                  ['s', 'stop'],
                   ['u', 'resume'],
                   ['J/K/^D/^U', 'scroll'],
                   ['R', 'runner'],
@@ -4188,24 +4379,22 @@ function renderKeyHintsBar(
                   ['?', 'help'],
                   ['q', 'quit'],
                 ]
-              : width >= 82
+              : width >= 80
                 ? [
                     ['↑↓', 'select'],
-                    ['⏎/f', 'output'],
-                    ['a', 'attach'],
-                    ['X', 'stop'],
+                    ['a/⏎', 'attach'],
+                    ['Ctrl+\\', 'detach'],
+                    ['f', 'output'],
+                    ['s', 'stop'],
                     ['u', 'resume'],
-                    ['J/K', 'scroll'],
-                    ['R', 'runner'],
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
                 : [
-                    ['⏎/f', 'output'],
-                    ['a', 'attach'],
-                    ['X', 'stop'],
+                    ['a/⏎', 'attach'],
+                    ['f', 'output'],
+                    ['s', 'stop'],
                     ['u', 'resume'],
-                    ['J/K', 'scroll'],
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
@@ -4344,6 +4533,7 @@ function renderInteractiveCockpitFrame(
   let helpBox: CockpitRect | undefined
   let helpMaxScrollOffset: number | undefined
   let confirmStopRect: CockpitRect | undefined
+  let confirmQuitRect: CockpitRect | undefined
 
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
@@ -4605,7 +4795,17 @@ function renderInteractiveCockpitFrame(
   const footerUpdateNotice =
     !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  if (state.confirmStopWorker) {
+  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
+    const bannerY = lines.length
+    const banner = renderConfirmQuitBanner(
+      state.confirmQuitActiveWorkers,
+      safeWidth,
+      palette,
+      bannerY,
+    )
+    lines.push(banner.line)
+    confirmQuitRect = banner.confirmRect
+  } else if (state.confirmStopWorker) {
     const bannerY = lines.length
     const banner = renderConfirmStopBanner(state.confirmStopWorker, safeWidth, palette, bannerY)
     lines.push(banner.line)
@@ -4637,6 +4837,7 @@ function renderInteractiveCockpitFrame(
       ...(helpBox ? { helpBox } : {}),
       ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
       ...(confirmStopRect ? { confirmStopRect } : {}),
+      ...(confirmQuitRect ? { confirmQuitRect } : {}),
     },
   }
 }
@@ -5078,9 +5279,31 @@ export function handleCockpitMouse(
     return { state, action: { type: 'none' }, handled: false }
   }
 
+  // Active-worker quit confirmation guard: clicking confirm stops active PTYs and quits;
+  // clicking outside cancels cleanly.
+  let clearedConfirmStop = false
+  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
+    if (layout.confirmQuitRect && rectContains(layout.confirmQuitRect, event.x, event.y)) {
+      return {
+        state: {
+          ...state,
+          confirmQuitActiveWorkers: null,
+          statusMessage: 'Stopping active PTY workers and quitting…',
+        },
+        action: { type: 'quit', stopActivePtys: true },
+        handled: true,
+      }
+    }
+    state = {
+      ...state,
+      confirmQuitActiveWorkers: null,
+      statusMessage: 'Quit cancelled — interactive workers still running.',
+    }
+    clearedConfirmStop = true
+  }
+
   // Destructive worker-stop confirmation: only clicking the explicit confirm affordance confirms;
   // any click outside cancels confirmation before processing tab/pane navigation.
-  let clearedConfirmStop = false
   if (state.confirmStopWorker) {
     const targetWorker = state.confirmStopWorker
     if (layout.confirmStopRect && rectContains(layout.confirmStopRect, event.x, event.y)) {

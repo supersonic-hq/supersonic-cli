@@ -10,6 +10,7 @@ import {
   resolveColorDepth,
   resolveTuiTheme,
   saveUserConfig,
+  type AgentPermissionMode,
   type BoardSnapshot,
   type ColorDepth,
   type OfficialMcpClientId,
@@ -367,6 +368,26 @@ function parseYesNo(
   }
 }
 
+function parsePermissionsChoice(
+  raw: string,
+  defaultValue: AgentPermissionMode,
+): { ok: true; value: AgentPermissionMode } | { ok: false; error: string } {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '') {
+    return { ok: true, value: defaultValue }
+  }
+  if (trimmed === 'auto' || trimmed === 'a' || trimmed === '1') {
+    return { ok: true, value: 'auto' }
+  }
+  if (trimmed === 'prompt' || trimmed === 'p' || trimmed === '2') {
+    return { ok: true, value: 'prompt' }
+  }
+  return {
+    ok: false,
+    error: `Invalid permissions mode "${raw.trim()}". Enter auto or prompt.`,
+  }
+}
+
 type SaveConfirmationChoice = 'save' | 'cancel' | 'edit'
 
 function parseSaveConfirmation(
@@ -702,6 +723,20 @@ export async function runRunnerSetupWizard(
         return { status: 'skipped_all', startRunner: false }
       }
 
+      let chosenPermissions: AgentPermissionMode = userConfig.runner.permissions
+      writeLine('')
+      for (;;) {
+        const answer = await session.ask(
+          `  ${palette.paper('Interactive permissions mode')} ${palette.teal(`[default: ${chosenPermissions}]`)} ${palette.slate('(auto/prompt):')} `,
+        )
+        const parsed = parsePermissionsChoice(answer, chosenPermissions)
+        if (parsed.ok) {
+          chosenPermissions = parsed.value
+          break
+        }
+        writeLine(`  ${palette.coral(parsed.error)}`)
+      }
+
       const firstConfiguredAgent = boardRoles
         .map((role) => configuredForBoard[role]?.agent)
         .find((agent): agent is string => Boolean(agent))
@@ -714,7 +749,7 @@ export async function runRunnerSetupWizard(
         custom_templates: userConfig.custom_templates,
         runner: {
           cooldown_ms: userConfig.runner.cooldown_ms,
-          permissions: userConfig.runner.permissions,
+          permissions: chosenPermissions,
           roles: nextRoles,
         },
       }
@@ -727,6 +762,7 @@ export async function runRunnerSetupWizard(
       if (draftConfig.default_agent) {
         writeLine(`  ${palette.slate(`default_agent: ${draftConfig.default_agent}`)}`)
       }
+      writeLine(`  ${palette.slate(`permissions: ${draftConfig.runner.permissions}`)}`)
       for (const role of boardRoles) {
         const roleCfg = configuredForBoard[role]
         if (!roleCfg) {
