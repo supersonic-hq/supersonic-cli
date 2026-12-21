@@ -106,6 +106,28 @@ describe('MCP client config detection (audited 5 clients)', () => {
     )
     expect(JSON.parse(cleaned)).toEqual({ url: 'https://gosupersonic.sh/mcp' })
   })
+
+  it('detects global OpenCode config in ~/.config/opencode/opencode.jsonc', () => {
+    const homeDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    mkdirSync(join(homeDir, '.config', 'opencode'), { recursive: true })
+    writeFileSync(
+      join(homeDir, '.config', 'opencode', 'opencode.jsonc'),
+      `{
+        // Global OpenCode MCP config
+        "mcp": {
+          "servers": {
+            "supersonic": { "type": "remote", "url": "https://gosupersonic.sh/mcp" },
+          },
+        },
+      }`,
+    )
+
+    const detected = detectMcpClientConfig('opencode', { homeDir, workspaceDir })
+    expect(detected.configured).toBe(true)
+    expect(detected.configPath).toBe(join(homeDir, '.config', 'opencode', 'opencode.jsonc'))
+    expect(detected.transport).toBe('remote')
+  })
 })
 
 describe('buildAgentLaunchSpec', () => {

@@ -2678,6 +2678,8 @@ export default class SupersonicMod extends View {
                       .p(8)
                       .rounded(6)
                       .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.border)
                       .text_size(11.5)
                       .text_color(c.dim)
                       .child('Loading board tasks…'),
@@ -2685,15 +2687,31 @@ export default class SupersonicMod extends View {
                 )
                 .when(Boolean(this.boardError), (el) =>
                   el.child(
-                    div()
+                    v_flex()
                       .p(8)
+                      .gap(8)
                       .rounded(6)
                       .bg(c.chrome)
                       .border(1)
                       .border_color(c.blocked)
-                      .text_size(11)
-                      .text_color(c.blocked)
-                      .child(this.boardError),
+                      .child(div().text_size(11).text_color(c.blocked).child(this.boardError))
+                      .child(
+                        h_flex().child(
+                          div()
+                            .id('supersonic-board-retry')
+                            .px(8)
+                            .py(4)
+                            .rounded(5)
+                            .bg(c.raised)
+                            .border(1)
+                            .border_color(c.border)
+                            .text_size(11)
+                            .text_color(c.foreground)
+                            .hover((style) => style.bg(c.hover))
+                            .on_click((_event, clickCx) => this.refreshStatus(clickCx))
+                            .child('Retry'),
+                        ),
+                      ),
                   ),
                 )
                 .when(!this.boardLoading && !this.boardError && !this.boardSnapshot, (el) =>
@@ -2702,6 +2720,8 @@ export default class SupersonicMod extends View {
                       .p(8)
                       .rounded(6)
                       .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.border)
                       .text_size(11.5)
                       .text_color(c.dim)
                       .child('Add .supersonic.json and run "supersonic login" to view live tasks.'),
@@ -2713,6 +2733,8 @@ export default class SupersonicMod extends View {
                       .p(8)
                       .rounded(6)
                       .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.border)
                       .text_size(11.5)
                       .text_color(c.dim)
                       .child('No tasks in this view.'),
@@ -2881,6 +2903,8 @@ export default class SupersonicMod extends View {
                       .p(8)
                       .rounded(6)
                       .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.border)
                       .text_size(11.5)
                       .text_color(c.dim)
                       .child('No active agents yet. Launch a Ready task or open TUI.'),

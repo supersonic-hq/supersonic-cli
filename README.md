@@ -10,7 +10,17 @@ Supersonic has three product pillars:
 
 ## Install the `supersonic` CLI
 
-Until tagged binary releases are published on GitHub Releases, build and install the standalone compiled `supersonic` binary directly from this repository using the pinned Bun runtime in `.tool-versions` (`bun 1.4.5`):
+Install `@supersonic-hq/cli` globally with npm or Bun (requires Node.js `>= 20` or Bun):
+
+```bash
+npm install -g @supersonic-hq/cli
+# or:
+bun add -g @supersonic-hq/cli
+
+supersonic --version
+```
+
+Or build the standalone compiled binary from source using the pinned Bun runtime in `.tool-versions` (`bun 1.4.5`):
 
 ```bash
 git clone https://github.com/supersonic-hq/supersonic-cli.git

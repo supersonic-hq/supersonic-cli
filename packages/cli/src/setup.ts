@@ -563,6 +563,7 @@ function formatRexKeybindingsSummary(): string[] {
     '  ctrl+alt+l  supersonic_quick_launch     Launch a task in a Git worktree',
     '  ctrl+alt+r  supersonic_toggle_runner    Toggle autonomous queue runner',
     '  ctrl+alt+h  supersonic_open_human_gates Open human-gated tasks in browser',
+    '  ctrl+alt+w  supersonic_open_web         Open active workspace in Supersonic web app',
     '  ctrl+alt+b  supersonic_jump_blocked     Focus a blocked agent block',
     '  ctrl+alt+i  supersonic_status           Check local/remote supersonic status',
   ]
