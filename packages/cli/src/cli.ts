@@ -190,6 +190,7 @@ export async function runCli(
     if (command === 'setup') {
       return await runSetupCommand(rest, {
         env,
+        platform,
         ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
         ...(ctx.setupAssetsDir ? { assetsDir: ctx.setupAssetsDir } : {}),
         ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
@@ -749,6 +750,7 @@ async function runSetupCommand(
   args: readonly string[],
   opts: {
     env: NodeJS.ProcessEnv
+    platform: NodeJS.Platform
     homeDir?: string
     assetsDir?: string
     runCommand?: SetupCommandRunner
@@ -790,6 +792,7 @@ async function runSetupCommand(
     dryRun: hasFlag(args, '--dry-run'),
     force: hasFlag(args, '--force'),
     env: opts.env,
+    platform: opts.platform,
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
     ...(opts.assetsDir ? { assetsDir: opts.assetsDir } : {}),
     ...(opts.runCommand ? { runCommand: opts.runCommand } : {}),

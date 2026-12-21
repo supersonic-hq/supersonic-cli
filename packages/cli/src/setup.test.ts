@@ -2,9 +2,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { runCli } from './cli'
 import {
+  defaultHerdrToggleChord,
   defaultSetupCommandRunner,
+  HERDR_TOGGLE_ACTION,
+  HERDR_TOGGLE_CLI_FALLBACK,
+  HERDR_TOGGLE_PALETTE_TITLE,
   isSetupTarget,
   resolveAssetsDir,
   runSetup,
@@ -12,6 +17,15 @@ import {
 } from './setup'
 
 const tempDirs: string[] = []
+
+const KeysJsonSchema = z.object({
+  global: z.record(z.string(), z.unknown()).optional(),
+  terminal: z.record(z.string(), z.unknown()).optional(),
+})
+
+function readKeysJson(keysPath: string): z.infer<typeof KeysJsonSchema> {
+  return KeysJsonSchema.parse(JSON.parse(readFileSync(keysPath, 'utf8')))
+}
 
 function makeTempDir(prefix = 'supersonic-setup-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -123,6 +137,232 @@ describe('supersonic setup', () => {
     ])
     expect(res.stdout).toContain('herdr-app check')
     expect(res.stdout).toContain('hc templates: ok')
+    expect(res.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
+    expect(res.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    expect(existsSync(join(homeDir, '.config', 'herdr-app', 'keys.json'))).toBe(false)
+    expect(res.stdout).toContain('launch Herdr once')
+  })
+
+  it('merges the default Herdr toggle keybinding on macOS and Linux into existing keys.json', async () => {
+    expect(defaultHerdrToggleChord('darwin')).toBe('cmd-shift-s')
+    expect(defaultHerdrToggleChord('linux')).toBe('ctrl-shift-s')
+
+    const assetsDir = createFixtureAssets()
+
+    // macOS: cmd-shift-s
+    const macHome = makeTempDir('supersonic-home-mac-')
+    const macKeysPath = join(macHome, '.config', 'herdr-app', 'keys.json')
+    writeFixtureFile(
+      macHome,
+      '.config/herdr-app/keys.json',
+      JSON.stringify(
+        {
+          global: { 'cmd-p': 'mod.open:picker', 'cmd-shift-p': 'app.palette' },
+          terminal: { 'cmd-c': 'terminal.copy' },
+        },
+        null,
+        2,
+      ) + '\n',
+    )
+
+    const macRes = await runSetup({
+      target: 'herdr',
+      homeDir: macHome,
+      env: {},
+      platform: 'darwin',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+
+    expect(macRes.exitCode).toBe(0)
+    expect(macRes.stdout).toContain('bound global "cmd-shift-s" -> "mod.open:supersonic"')
+    expect(macRes.stdout).toContain('cmd-shift-s (mod.open:supersonic)')
+    expect(macRes.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
+    expect(macRes.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    const macKeys = readKeysJson(macKeysPath)
+    expect(macKeys.global?.['cmd-shift-s']).toBe(HERDR_TOGGLE_ACTION)
+    expect(macKeys.global?.['cmd-p']).toBe('mod.open:picker')
+    expect(macKeys.terminal?.['cmd-c']).toBe('terminal.copy')
+
+    // Linux: ctrl-shift-s
+    const linuxHome = makeTempDir('supersonic-home-linux-')
+    const linuxKeysPath = join(linuxHome, '.config', 'herdr-app', 'keys.json')
+    writeFixtureFile(
+      linuxHome,
+      '.config/herdr-app/keys.json',
+      JSON.stringify({ global: { 'ctrl-shift-p': 'app.palette' } }, null, 2) + '\n',
+    )
+
+    const linuxRes = await runSetup({
+      target: 'herdr',
+      homeDir: linuxHome,
+      env: {},
+      platform: 'linux',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+
+    expect(linuxRes.exitCode).toBe(0)
+    expect(linuxRes.stdout).toContain('bound global "ctrl-shift-s" -> "mod.open:supersonic"')
+    expect(linuxRes.stdout).toContain('ctrl-shift-s (mod.open:supersonic)')
+    const linuxKeys = readKeysJson(linuxKeysPath)
+    expect(linuxKeys.global?.['ctrl-shift-s']).toBe(HERDR_TOGGLE_ACTION)
+    expect(linuxKeys.global?.['ctrl-shift-p']).toBe('app.palette')
+  })
+
+  it('leaves keys.json untouched when mod.open:supersonic is already bound (string or object form)', async () => {
+    const assetsDir = createFixtureAssets()
+
+    // String shorthand on a custom chord
+    const homeString = makeTempDir('supersonic-home-bound-str-')
+    const strKeysPath = join(homeString, '.config', 'herdr-app', 'keys.json')
+    const strOriginal =
+      JSON.stringify(
+        { global: { 'cmd-alt-s': 'mod.open:supersonic', 'cmd-shift-p': 'app.palette' } },
+        null,
+        2,
+      ) + '\n'
+    writeFixtureFile(homeString, '.config/herdr-app/keys.json', strOriginal)
+
+    const strRes = await runSetup({
+      target: 'herdr',
+      homeDir: homeString,
+      env: {},
+      platform: 'darwin',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(strRes.exitCode).toBe(0)
+    expect(strRes.stdout).toContain('already bound: global "cmd-alt-s"')
+    expect(strRes.stdout).toContain('cmd-alt-s (already bound in global)')
+    expect(readFileSync(strKeysPath, 'utf8')).toBe(strOriginal)
+
+    // Object command/args form in a layout section
+    const homeObj = makeTempDir('supersonic-home-bound-obj-')
+    const objKeysPath = join(homeObj, '.config', 'herdr-app', 'keys.json')
+    const objOriginal =
+      JSON.stringify(
+        {
+          global: { 'ctrl-shift-p': 'app.palette' },
+          'layout:main': {
+            'ctrl-alt-s': { command: 'mod.open', args: { name: 'supersonic' } },
+          },
+        },
+        null,
+        2,
+      ) + '\n'
+    writeFixtureFile(homeObj, '.config/herdr-app/keys.json', objOriginal)
+
+    const objRes = await runSetup({
+      target: 'herdr',
+      homeDir: homeObj,
+      env: {},
+      platform: 'linux',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+    expect(objRes.exitCode).toBe(0)
+    expect(objRes.stdout).toContain('already bound: layout:main "ctrl-alt-s"')
+    expect(readFileSync(objKeysPath, 'utf8')).toBe(objOriginal)
+  })
+
+  it('never overwrites a conflicting user shortcut in keys.json, even with --force', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-conflict-')
+    const keysPath = join(homeDir, '.config', 'herdr-app', 'keys.json')
+    const original =
+      JSON.stringify(
+        { global: { 'cmd-shift-s': 'layout.toggle:sidebar', 'cmd-shift-p': 'app.palette' } },
+        null,
+        2,
+      ) + '\n'
+    writeFixtureFile(homeDir, '.config/herdr-app/keys.json', original)
+
+    const res = await runSetup({
+      target: 'herdr',
+      force: true,
+      homeDir,
+      env: {},
+      platform: 'darwin',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.stdout).toContain('"cmd-shift-s" is already bound to "layout.toggle:sidebar"')
+    expect(res.stdout).toContain('not overwriting')
+    expect(res.stdout).toContain(HERDR_TOGGLE_PALETTE_TITLE)
+    expect(res.stdout).toContain(HERDR_TOGGLE_CLI_FALLBACK)
+    expect(readFileSync(keysPath, 'utf8')).toBe(original)
+  })
+
+  it('previews Herdr keys.json update in --dry-run without modifying disk and handles malformed JSON safely', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-dryrun-')
+    const keysPath = join(homeDir, '.config', 'herdr-app', 'keys.json')
+    const original = JSON.stringify({ global: { 'cmd-p': 'mod.open:picker' } }, null, 2) + '\n'
+    writeFixtureFile(homeDir, '.config/herdr-app/keys.json', original)
+
+    const runCommand = vi.fn<SetupCommandRunner>()
+    const dryRes = await runSetup({
+      target: 'herdr',
+      dryRun: true,
+      homeDir,
+      env: {},
+      platform: 'darwin',
+      assetsDir,
+      runCommand,
+    })
+
+    expect(dryRes.exitCode).toBe(0)
+    expect(dryRes.stdout).toContain('[dry-run] update:')
+    expect(dryRes.stdout).toContain('would bind "mod.open:supersonic" in keys.json')
+    expect(readFileSync(keysPath, 'utf8')).toBe(original)
+    expect(runCommand).not.toHaveBeenCalled()
+
+    // Malformed keys.json must be left untouched with a clear skipped notice
+    const badHome = makeTempDir('supersonic-home-bad-keys-')
+    const badKeysPath = join(badHome, '.config', 'herdr-app', 'keys.json')
+    writeFixtureFile(badHome, '.config/herdr-app/keys.json', '{not valid json')
+
+    const badRes = await runSetup({
+      target: 'herdr',
+      homeDir: badHome,
+      env: {},
+      platform: 'linux',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+
+    expect(badRes.exitCode).toBe(0)
+    expect(badRes.stdout).toContain('could not parse existing keys.json')
+    expect(readFileSync(badKeysPath, 'utf8')).toBe('{not valid json')
+  })
+
+  it('respects HERDR_APP_HOME when installing the Herdr mod and updating keys.json', async () => {
+    const assetsDir = createFixtureAssets()
+    const homeDir = makeTempDir('supersonic-home-env-')
+    const customHerdrHome = join(homeDir, 'custom-herdr')
+    const customKeysPath = join(customHerdrHome, 'keys.json')
+    writeFixtureFile(
+      customHerdrHome,
+      'keys.json',
+      JSON.stringify({ terminal: { 'cmd-c': 'terminal.copy' } }, null, 2) + '\n',
+    )
+
+    const res = await runSetup({
+      target: 'herdr',
+      homeDir,
+      env: { HERDR_APP_HOME: customHerdrHome },
+      platform: 'darwin',
+      assetsDir,
+      runCommand: missingBinRunner,
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(existsSync(join(customHerdrHome, 'mods', 'supersonic', 'main.js'))).toBe(true)
+    const updatedKeys = readKeysJson(customKeysPath)
+    expect(updatedKeys.global?.['cmd-shift-s']).toBe(HERDR_TOGGLE_ACTION)
   })
 
   it('skips missing host binaries cleanly and fails when installed host check fails', async () => {
