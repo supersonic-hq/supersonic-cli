@@ -165,6 +165,7 @@ function handleToolCall(name, args) {
         projects: [{ id: PROJECT_ID, name: 'Supersonic Verify' }],
       })
     case 'list_boards':
+    case 'get_project_context':
       return wrapToolResult({
         project_id: PROJECT_ID,
         boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }],
@@ -218,6 +219,7 @@ function handleToolCall(name, args) {
         cursor: 1,
       })
     }
+    case 'claim':
     case 'claim_task':
     case 'claim_next': {
       const runId = typeof args?.run_id === 'string' ? args.run_id : 'run-verify-1'
@@ -244,6 +246,7 @@ function handleToolCall(name, args) {
       const doc = documentsFixture[docId] ?? documentsFixture[DOC_ARCH_ID]
       return wrapToolResult(doc)
     }
+    case 'search_workspace':
     case 'search_links': {
       const q = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : ''
       const kind = typeof args?.kind === 'string' ? args.kind : 'all'
@@ -293,6 +296,7 @@ function handleToolCall(name, args) {
       }
       return wrapToolResult({ items, next: null })
     }
+    case 'manage_events':
     case 'list_events':
       return wrapToolResult({
         items: eventsFixture,
@@ -409,6 +413,89 @@ const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ ok: true }))
     return
+  }
+
+  if (req.url && req.url.startsWith('/api/v1/')) {
+    const auth = req.headers['authorization']
+    if (auth !== `Bearer ${EXPECTED_TOKEN}`) {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+
+    const url = new URL(req.url, 'http://127.0.0.1')
+    const path = url.pathname
+
+    if (req.method === 'GET' && path === '/api/v1/projects') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('list_projects', {}).structuredContent))
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/boards`) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('list_boards', {}).structuredContent))
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/boards/${BOARD_ID}`) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('open_board', {}).structuredContent))
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/tasks`) {
+      const includeCompleted = url.searchParams.get('include_completed') !== 'false'
+      const format = url.searchParams.get('format') ?? 'full'
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          handleToolCall('list_tasks', { include_completed: includeCompleted, format })
+            .structuredContent,
+        ),
+      )
+      return
+    }
+
+    const taskMatch = path.match(/^\/api\/v1\/projects\/[^/]+\/tasks\/([^/]+)$/)
+    if (req.method === 'GET' && taskMatch) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify(handleToolCall('read_task', { task_id: taskMatch[1] }).structuredContent),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/pages`) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('list_pages', {}).structuredContent))
+      return
+    }
+
+    const docMatch = path.match(/^\/api\/v1\/projects\/[^/]+\/documents\/([^/]+)$/)
+    if (req.method === 'GET' && docMatch) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          handleToolCall('read_document', { document_id: docMatch[1] }).structuredContent,
+        ),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/calendar/events`) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('list_events', {}).structuredContent))
+      return
+    }
+
+    if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/links`) {
+      const query = url.searchParams.get('q') ?? ''
+      const kind = url.searchParams.get('kind') ?? 'all'
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(handleToolCall('search_links', { query, kind }).structuredContent))
+      return
+    }
   }
 
   if (req.method === 'POST' && req.url === '/mcp') {
