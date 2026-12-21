@@ -996,6 +996,67 @@ function handleDocsKey(
   return { state, action: { type: 'none' } }
 }
 
+function jumpToCalendarLink(
+  state: CockpitState,
+  linkIndex?: number,
+): { state: CockpitState; action: CockpitAction } {
+  const calendar = state.calendar
+  const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
+  const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
+  if (links.length === 0) {
+    return {
+      state: { ...state, statusMessage: 'Selected event has no linked doc or task.' },
+      action: { type: 'none' },
+    }
+  }
+  const requestedIdx = linkIndex ?? calendar.selectedLinkIndex
+  const targetIdx = Math.max(0, Math.min(links.length - 1, requestedIdx))
+  const target = links[targetIdx]!
+  const nextCalendar = { ...calendar, selectedLinkIndex: targetIdx }
+
+  if (target.kind === 'document') {
+    const nodes = buildDocsTreeNodes(state.docs.pages, [])
+    const nodeIdx = nodes.findIndex((n) => n.page.id === target.id)
+    return {
+      state: {
+        ...state,
+        activeView: 'docs',
+        calendar: nextCalendar,
+        docs: {
+          ...state.docs,
+          collapsedIds: [],
+          ...(nodeIdx !== -1 ? { selectedPageIndex: nodeIdx } : {}),
+          activeDocumentId: target.id,
+          narrowMode: 'reader',
+          readerScrollOffset: 0,
+          documentLoading: state.docs.activeDocument?.id !== target.id,
+          documentError: null,
+        },
+        statusMessage: `Opened linked doc: ${target.title}`,
+      },
+      action: { type: 'load_document', documentId: target.id },
+    }
+  }
+
+  // Jump to Board task
+  const orderedTasks = getAllOrderedTasks(state.snapshot)
+  const taskIdx = orderedTasks.findIndex((t) => t.id === target.id)
+  return {
+    state: {
+      ...state,
+      activeView: 'board',
+      calendar: nextCalendar,
+      selectedColumnIndex: 0,
+      selectedTaskIndex: taskIdx !== -1 ? taskIdx : 0,
+      scrollOffset: 0,
+      showDetail: true,
+      detailScrollOffset: 0,
+      statusMessage: `Jumped to ${target.key} on Board.`,
+    },
+    action: { type: 'none' },
+  }
+}
+
 function handleCalendarKey(
   state: CockpitState,
   key: string,
@@ -1054,7 +1115,7 @@ function handleCalendarKey(
   if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
     return moveItem(calendar.selectedItemIndex - 1)
   }
-  if (key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+  if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
     return moveItem(0)
   }
   if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
@@ -1168,57 +1229,9 @@ function handleCalendarKey(
     return { state, action: { type: 'none' } }
   }
 
-  // Enter / g: cross-view jump to linked Doc (2 Docs) or Board Task (1 Board)
-  if (key === '\r' || key === '\n' || key === 'g') {
-    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
-    const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
-    if (links.length === 0) {
-      return {
-        state: { ...state, statusMessage: 'Selected event has no linked doc or task.' },
-        action: { type: 'none' },
-      }
-    }
-    const targetIdx = Math.max(0, Math.min(links.length - 1, calendar.selectedLinkIndex))
-    const target = links[targetIdx]!
-    if (target.kind === 'document') {
-      const nodes = buildDocsTreeNodes(state.docs.pages, [])
-      const nodeIdx = nodes.findIndex((n) => n.page.id === target.id)
-      return {
-        state: {
-          ...state,
-          activeView: 'docs',
-          docs: {
-            ...state.docs,
-            collapsedIds: [],
-            ...(nodeIdx !== -1 ? { selectedPageIndex: nodeIdx } : {}),
-            activeDocumentId: target.id,
-            narrowMode: 'reader',
-            readerScrollOffset: 0,
-            documentLoading: state.docs.activeDocument?.id !== target.id,
-            documentError: null,
-          },
-          statusMessage: `Opened linked doc: ${target.title}`,
-        },
-        action: { type: 'load_document', documentId: target.id },
-      }
-    }
-
-    // Jump to Board task
-    const orderedTasks = getAllOrderedTasks(state.snapshot)
-    const taskIdx = orderedTasks.findIndex((t) => t.id === target.id)
-    return {
-      state: {
-        ...state,
-        activeView: 'board',
-        selectedColumnIndex: 0,
-        selectedTaskIndex: taskIdx !== -1 ? taskIdx : 0,
-        scrollOffset: 0,
-        showDetail: true,
-        detailScrollOffset: 0,
-        statusMessage: `Jumped to ${target.key} on Board.`,
-      },
-      action: { type: 'none' },
-    }
+  // Enter / l / →: cross-view jump to linked Doc (2 Docs) or Board Task (1 Board)
+  if (key === '\r' || key === '\n' || key === 'l' || key === '\u001b[C' || key === '\u001bOC') {
+    return jumpToCalendarLink(state)
   }
 
   // Open event or task deadline in Supersonic web app
@@ -3207,11 +3220,11 @@ function renderDetailLines(params: {
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['1 / 2 / 3 / 4', 'Board / Docs / Calendar / Workers'],
   ['←/→, h/l, Tab', 'Stages / fold Docs / Cal links'],
-  ['↑ / ↓, j / k', 'Move / scroll narrow log'],
+  ['↑↓/jk, g/G', 'Move / scroll narrow log'],
   ['J/K, ^D/^U', 'Scroll detail / log pane'],
   ['/ , t', 'Docs search / toggle sidebar'],
   ['a / w', 'All stages or past / Workers'],
-  ['⏎ / Space / g', 'Toggle detail / jump linked'],
+  ['⏎ / Space', 'Toggle detail / jump linked'],
   ['Click / Wheel', 'Select, open gate, or scroll'],
 ]
 
@@ -4109,7 +4122,7 @@ function renderKeyHintsBar(
           ? [
               ['1-4', 'view'],
               ['↑/↓/jk', 'agenda'],
-              ['⏎/g', 'jump doc/task'],
+              ['⏎', 'jump doc/task'],
               ['Tab', 'next link'],
               ['a', 'past/upcoming'],
               ['o', 'open web'],
@@ -4121,7 +4134,7 @@ function renderKeyHintsBar(
             ? [
                 ['1-4', 'view'],
                 ['jk', 'agenda'],
-                ['⏎/g', 'jump'],
+                ['⏎', 'jump'],
                 ['a', 'past'],
                 ['o', 'web'],
                 ['?', 'help'],
@@ -4759,13 +4772,14 @@ function renderSnapshotCockpit(
   for (let colIdx = 0; colIdx < board.stage_order.length; colIdx++) {
     const stage = board.stage_order[colIdx]!
     const tasks = getColumnTasks(state.snapshot, stage)
-    const activeColMarker = colIdx === state.selectedColumnIndex ? '*' : ' '
+    const isActiveStage = colIdx + 1 === state.selectedColumnIndex
+    const activeColMarker = isActiveStage ? '*' : ' '
     const stageHeader = `${activeColMarker} [${stage}] (${String(tasks.length)})`
-    lines.push(colIdx === state.selectedColumnIndex ? palette.boldOrange(stageHeader) : stageHeader)
+    lines.push(isActiveStage ? palette.boldOrange(stageHeader) : stageHeader)
     const keyColWidth = tasks.reduce((max, t) => Math.max(max, visibleLength(t.key)), 6)
     for (let taskIdx = 0; taskIdx < tasks.length; taskIdx++) {
       const task = tasks[taskIdx]!
-      const selected = colIdx === state.selectedColumnIndex && taskIdx === state.selectedTaskIndex
+      const selected = isActiveStage && taskIdx === state.selectedTaskIndex
       lines.push(
         renderTaskRow({
           task,
@@ -5205,6 +5219,15 @@ export function handleCockpitMouse(
       return { ...activated, handled: true }
     }
     return { state: selectedState, action: { type: 'none' }, handled: true }
+  }
+
+  if (hitPane.kind === 'calendar_detail' && hitPane.rows) {
+    const row = hitPane.rows.find((r) => r.y === event.y)
+    if (!row) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    const jumped = jumpToCalendarLink(state, row.index)
+    return { ...jumped, handled: true }
   }
 
   if (hitPane.kind === 'workers_list' && hitPane.workerRows) {
