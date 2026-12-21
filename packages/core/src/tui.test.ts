@@ -1282,7 +1282,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       createMcpHandler((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
-          if (name === 'claim_task' || name === 'claim_next') {
+          if (name === 'claim') {
             preClaimCalls.push(name)
           }
         }
@@ -1326,7 +1326,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     expect(preClaimCalls).toEqual([])
     expect(spawnedSpec?.command).toBe('claude')
-    expect(spawnedSpec?.prompt).toContain('claim_task')
+    expect(spawnedSpec?.prompt).toContain('`claim`')
     expect(spawnedSpec?.prompt).toContain('t-1')
     expect(spawnedSpec?.prompt).toContain(result.runId)
     expect(spawnedSpec?.prompt).toContain('task_locked')

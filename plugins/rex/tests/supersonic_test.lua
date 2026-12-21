@@ -1366,4 +1366,51 @@ do
   )
 end
 
+-- 11. Typed CLI JSON helper (`supersonic tasks list --json`)
+do
+  local host, rec = create_mock_rex({
+    exec_result = {
+      ok = true,
+      code = 0,
+      stdout = '{"items":[{"id":"t1","key":"ENG-1","title":"Demo","status":"Ready"}]}',
+      stderr = "",
+    },
+  })
+  supersonic.setup({ supersonic_bin = "/usr/local/bin/supersonic" }, host)
+
+  local result, err = supersonic.list_tasks({
+    stage = "Ready",
+    role = "developer",
+    assignee = "@alice",
+    project_id = "proj-1",
+    board_id = "board-1",
+    cwd = "/tmp/repo",
+  })
+  assert_eq(err, nil, "list_tasks returns nil error on success")
+  assert_true(result ~= nil and result.ok == true, "list_tasks returns exec result")
+  assert_eq(#rec.execs, 1, "list_tasks executes one rex.exec call")
+  local expected_cmd = table.concat({
+    "/usr/local/bin/supersonic",
+    "tasks",
+    "list",
+    "--json",
+    "--stage",
+    "Ready",
+    "--role",
+    "developer",
+    "--assignee",
+    "@alice",
+    "--project",
+    "proj-1",
+    "--board",
+    "board-1",
+  }, " ")
+  assert_eq(
+    table.concat(rec.execs[1].argv, " "),
+    expected_cmd,
+    "list_tasks invokes typed supersonic tasks list --json with filters"
+  )
+  assert_eq(rec.execs[1].opts.cwd, "/tmp/repo", "list_tasks forwards cwd")
+end
+
 print(string.format("Lua tests passed: %d assertions across supersonic.lua & osc.lua", passed))

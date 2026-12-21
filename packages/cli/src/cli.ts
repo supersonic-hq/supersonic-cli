@@ -6,10 +6,10 @@ import { z } from 'zod'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
-  McpClient,
   NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
   SUPERSONIC_VERSION,
+  SupersonicRestClient,
   UpdateCommandJsonSchema,
   acquireUpdateLock,
   buildWebAppUrl,
@@ -76,7 +76,15 @@ import {
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
-import { resolveProjectAndBoard } from './project-resolution'
+import { AGENT_SETUP_HELP_TEXT, runAgentSetupCommand } from './agent-setup'
+import {
+  runBoardsCommand,
+  runDocsCommand,
+  runProjectsCommand,
+  runSearchCommand,
+  runTasksCommand,
+} from './crud-commands'
+import { resolveProjectAndBoard, type ProjectResolutionClient } from './project-resolution'
 import {
   isInteractiveTty,
   runRunnerSetupWizard,
@@ -251,7 +259,7 @@ export interface CliRuntimeContext {
   stdout?: Writable
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
-  pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>
+  pickProjectBoard?: (client: ProjectResolutionClient) => Promise<SupersonicProjectConfig>
   spawner?: AgentSpawner
   hostExecutor?: HostCommandExecutor
   worktreeProvider?: WorktreeProvider
@@ -268,13 +276,19 @@ Usage:
   supersonic [command] [options]
 
 Commands:
-  tui      Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --headless, --once, --json, --open-human-gates)
-  login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
-  open     Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
-  setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
-  mcp      Run the local MCP stdio bridge backed by stored credentials
-  status   Show authentication, project config, and detected MCP clients
-  update   Check for and install CLI updates (--check, --json)
+  tui       Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --headless, --once, --json, --open-human-gates)
+  projects  List accessible projects (list [--json])
+  boards    Inspect project boards and workflows (list|open [--json])
+  tasks     Scriptable task CRUD & lease lifecycle (list|read|create|update|claim|renew|checkpoint|handoff|archive [--json])
+  docs      Scriptable document & page CRUD (list|read|create|patch|update [--json])
+  search    Search tasks, events, and documents (<query> [--kind all|document|task] [--json])
+  agent     Configure coding agents, Remote HTTP MCP, skills, and .supersonic.json (setup [client] [--cli-only] [--dry-run] [--json])
+  login     Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
+  open      Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
+  setup     Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
+  mcp       Fallback local MCP stdio bridge for stdio-only hosts (prefer Remote Streamable HTTP https://gosupersonic.sh/mcp)
+  status    Show authentication, project config, and detected MCP clients
+  update    Check for and install CLI updates (--check, --json)
 
 Options:
   -h, --help     Show help
@@ -307,13 +321,6 @@ Options:
   --board ID           Override board ID
   --server URL         Override Supersonic server URL
   -h, --help           Show help for tui
-`
-
-const REMOVED_RUNNER_HINT = `The "supersonic runner" command has been removed and unified into "supersonic tui".
-Use:
-  supersonic tui --run                 Start the unified TUI with the autonomous queue runner ON
-  supersonic tui --run --headless      Run the autonomous queue runner headlessly (supports --once)
-  supersonic tui --configure-runner    Configure role-to-agent mappings interactively
 `
 
 const LOGIN_HELP_TEXT = `Usage:
@@ -351,8 +358,10 @@ const MCP_HELP_TEXT = `Usage:
   supersonic mcp [options]
 
 Description:
-  Run the local JSON-RPC 2.0 stdio bridge that forwards MCP tool calls to
-  Supersonic using stored credentials and injects run_id into lease calls.
+  Fallback local JSON-RPC 2.0 stdio bridge for stdio-only MCP hosts.
+  For Claude Code, Codex, Antigravity, and OpenCode, prefer native Remote
+  Streamable HTTP (https://gosupersonic.sh/mcp) via "supersonic agent setup".
+  Forwards MCP calls using stored credentials and injects run_id into lease calls.
 
 Options:
   --run-id UUID  Pin a run_id for lease attribution (defaults to SUPERSONIC_RUN_ID)
@@ -467,14 +476,6 @@ export async function runCli(
   } else if (command.startsWith('-')) {
     command = 'tui'
     rest = [...argv]
-  }
-
-  if (command === 'runner') {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: REMOVED_RUNNER_HINT,
-    }
   }
 
   const cwd = ctx.cwd ?? process.cwd()
@@ -592,6 +593,83 @@ export async function runCli(
         autoUpdateAllowed: autoUpdate.allowed,
         currentVersion,
       })
+    }
+
+    if (command === 'projects') {
+      return await runProjectsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'boards') {
+      return await runBoardsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'tasks') {
+      return await runTasksCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'docs') {
+      return await runDocsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'search') {
+      return await runSearchCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'agent') {
+      const [subcommand, ...subRest] = rest
+      if (!subcommand || subcommand === '-h' || subcommand === '--help') {
+        return { exitCode: 0, stdout: AGENT_SETUP_HELP_TEXT, stderr: '' }
+      }
+      if (subcommand === 'setup') {
+        return await runAgentSetupCommand({
+          args: subRest,
+          cwd,
+          env,
+          ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+          ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
+          ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
+        })
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Unknown agent subcommand "${subcommand}". Use "supersonic agent setup".\n`,
+      }
     }
 
     if (command === 'setup') {
@@ -884,7 +962,7 @@ async function resolveTaskIdByKey(params: {
   taskKey: string
   projectId: string
   boardId?: string
-  client: McpClient
+  client: SupersonicRestClient
   signal?: AbortSignal
 }): Promise<{ id: string; key: string }> {
   const normalizedTarget = params.taskKey.trim().toUpperCase()
@@ -992,8 +1070,8 @@ async function runOpenCommand(
           `Not signed in. Run "supersonic login" to resolve task key "${parsed.positionalTask}", or pass the task UUID directly.`,
         )
       }
-      const client = new McpClient({
-        endpoint: mcpEndpointForServer(serverUrl),
+      const client = new SupersonicRestClient({
+        serverUrl,
         token: cred.access_token,
       })
       const matched = await resolveTaskIdByKey({
@@ -1411,7 +1489,7 @@ async function runTuiCommand(
   const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
-  const client = new McpClient({ endpoint, token: cred.access_token })
+  const client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
   const projectIdArg = parseFlagValue(args, '--project')
   const boardIdArg = parseFlagValue(args, '--board')
   const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard({

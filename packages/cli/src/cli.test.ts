@@ -26,11 +26,7 @@ import {
   SUPERSONIC_VERSION,
   type BackgroundUpdateSpawnSpec,
 } from '@supersonic/core'
-import {
-  createMcpHandler,
-  createTestServer,
-  McpJsonRpcBodySchema,
-} from '@supersonic/core/testing/msw'
+import { createSupersonicHandlers, createTestServer } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
@@ -127,11 +123,17 @@ afterAll(() => {
 })
 
 describe('runCli', () => {
-  it('prints help text for --help and empty args in non-TTY, and rejects removed runner command with migration hint', async () => {
+  it('prints help text for --help and empty args in non-TTY, and rejects removed runner command cleanly', async () => {
     const result = await runCli([])
     expect(result.exitCode).toBe(0)
     expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
     expect(result.stdout).toContain(`supersonic ${SUPERSONIC_VERSION}`)
+    expect(result.stdout).toContain('projects')
+    expect(result.stdout).toContain('boards')
+    expect(result.stdout).toContain('tasks')
+    expect(result.stdout).toContain('docs')
+    expect(result.stdout).toContain('search')
+    expect(result.stdout).toContain('agent')
     expect(result.stdout).toContain('login')
     expect(result.stdout).toContain('mcp')
     expect(result.stdout).toContain('tui')
@@ -139,9 +141,7 @@ describe('runCli', () => {
 
     const removedRunner = await runCli(['runner'])
     expect(removedRunner.exitCode).toBe(1)
-    expect(removedRunner.stderr).toContain('supersonic tui --run')
-    expect(removedRunner.stderr).toContain('supersonic tui --run --headless')
-    expect(removedRunner.stderr).toContain('supersonic tui --configure-runner')
+    expect(removedRunner.stderr).toContain('Unknown command: runner')
   })
 
   it('prints version for --version', async () => {
@@ -186,7 +186,7 @@ describe('runCli', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'initialize') {
           return { protocolVersion: '2025-11-25', capabilities: {} }
         }
@@ -297,25 +297,20 @@ describe('runCli', () => {
       configDir,
     )
     server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
+      ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(
           body,
           '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
           'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
         )
         if (meta) {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+          return meta
         }
         if (body.method === 'events/stream') {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
-        return HttpResponse.json({
-          jsonrpc: '2.0',
-          id: body.id,
-          result: { events: [], cursor: 'c-1', hasMore: false },
-        })
-      }),
+        return { events: [], cursor: 'c-1', hasMore: false }
+      }, TEST_MCP),
     )
 
     const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
@@ -407,7 +402,7 @@ describe('runCli', () => {
     const seenTokens: string[] = []
 
     server.use(
-      createMcpHandler((body, request) => {
+      ...createSupersonicHandlers((body, request) => {
         if (body.method === 'initialize') {
           seenTokens.push(request.headers.get('authorization') ?? '')
           return { protocolVersion: '2025-11-25', capabilities: {} }
@@ -634,7 +629,7 @@ describe('runCli', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(
           body,
           '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
@@ -748,17 +743,12 @@ describe('runCli', () => {
     )
 
     server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'events/stream') {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
         if (body.method === 'events/poll') {
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { events: [], cursor: 'c-1', hasMore: false },
-          })
+          return { events: [], cursor: 'c-1', hasMore: false }
         }
         const meta = resolveDefaultProjectBoardTool(
           body,
@@ -766,49 +756,45 @@ describe('runCli', () => {
           'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
         )
         if (meta) {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+          return meta
         }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    board: {
-                      id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-                      name: 'Engineering',
-                      key: 'ENG',
-                      roles: ['developer'],
-                      stage_order: ['Human review'],
-                      statuses: { 'Human review': { kind: 'human', role: null } },
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Human review'],
+                    statuses: { 'Human review': { kind: 'human', role: null } },
+                  },
+                  project: {
+                    id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+                    name: 'Supersonic',
+                  },
+                  items: [
+                    {
+                      id: 't-gate-2',
+                      key: 'ENG-100',
+                      title: 'Review release',
+                      status: 'Human review',
+                      role: null,
+                      assignee_kind: 'human',
                     },
-                    project: {
-                      id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-                      name: 'Supersonic',
-                    },
-                    items: [
-                      {
-                        id: 't-gate-2',
-                        key: 'ENG-100',
-                        title: 'Review release',
-                        status: 'Human review',
-                        role: null,
-                        assignee_kind: 'human',
-                      },
-                    ],
-                    next: null,
-                    total: 1,
-                  }),
-                },
-              ],
-            },
-          })
+                  ],
+                  next: null,
+                  total: 1,
+                }),
+              },
+            ],
+          }
         }
-        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
-      }),
+        return {}
+      }, TEST_MCP),
     )
 
     const tuiIn = new PassThrough()
@@ -890,7 +876,7 @@ describe('runCli', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
         if (meta) {
           return meta
@@ -1102,7 +1088,10 @@ describe('runCli', () => {
     )
 
     server.use(
-      http.post(TEST_MCP, () => HttpResponse.json({ error: 'unauthorized' }, { status: 401 })),
+      ...createSupersonicHandlers(
+        () => HttpResponse.json({ error: 'unauthorized' }, { status: 401 }),
+        TEST_MCP,
+      ),
     )
 
     const httpFailRes = await runCli(['tui', '--once', '--json'], {
@@ -1111,7 +1100,7 @@ describe('runCli', () => {
     })
     expect(httpFailRes.exitCode).toBe(1)
     expect(httpFailRes.stdout).toBe('')
-    expect(httpFailRes.stderr).toContain('MCP HTTP 401')
+    expect(httpFailRes.stderr).toContain('HTTP 401')
     expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
   })
 
@@ -1240,41 +1229,36 @@ describe('runCli', () => {
     const runnerAbort = new AbortController()
 
     server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
+      ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
         if (meta) {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+          return meta
         }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    board: {
-                      id: boardId,
-                      name: 'Engineering',
-                      key: 'ENG',
-                      roles: ['developer', 'reviewer'],
-                      stage_order: ['Ready', 'In review'],
-                      statuses: {
-                        Ready: { kind: 'claimable', role: null },
-                        'In review': { kind: 'claimable', role: 'reviewer' },
-                      },
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: boardId,
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer', 'reviewer'],
+                    stage_order: ['Ready', 'In review'],
+                    statuses: {
+                      Ready: { kind: 'claimable', role: null },
+                      'In review': { kind: 'claimable', role: 'reviewer' },
                     },
-                    project: { id: projectId, name: 'Supersonic' },
-                    items: [],
-                    next: null,
-                    total: 0,
-                  }),
-                },
-              ],
-            },
-          })
+                  },
+                  project: { id: projectId, name: 'Supersonic' },
+                  items: [],
+                  next: null,
+                  total: 0,
+                }),
+              },
+            ],
+          }
         }
         if (body.method === 'events/stream') {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
@@ -1282,14 +1266,10 @@ describe('runCli', () => {
         if (body.method === 'events/poll') {
           pollCount += 1
           setTimeout(() => runnerAbort.abort(), 5)
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { events: [], cursor: 'c-1', hasMore: false },
-          })
+          return { events: [], cursor: 'c-1', hasMore: false }
         }
-        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
-      }),
+        return {}
+      }, TEST_MCP),
     )
 
     // 1. First run: configure developer (default codex, 2, y), skip reviewer (0), confirm save (y), answer No to start now
@@ -1415,8 +1395,7 @@ describe('runCli', () => {
     let listTasksCalls = 0
     let runnerStreamCalls = 0
     server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'events/stream') {
           const rawEvents = body.params?.['events']
           if (
@@ -1429,15 +1408,11 @@ describe('runCli', () => {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
         if (body.method === 'events/poll') {
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { events: [], cursor: 'c-1', hasMore: false },
-          })
+          return { events: [], cursor: 'c-1', hasMore: false }
         }
         const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
         if (meta) {
-          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+          return meta
         }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           listTasksCalls += 1
@@ -1463,37 +1438,33 @@ describe('runCli', () => {
                 ]
               : []),
           ]
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    board: {
-                      id: boardId,
-                      name: 'Engineering',
-                      key: 'ENG',
-                      roles: ['developer'],
-                      stage_order: ['Ready', 'In progress'],
-                      statuses: {
-                        Ready: { kind: 'claimable', role: null },
-                        'In progress': { kind: 'working', role: null },
-                      },
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  board: {
+                    id: boardId,
+                    name: 'Engineering',
+                    key: 'ENG',
+                    roles: ['developer'],
+                    stage_order: ['Ready', 'In progress'],
+                    statuses: {
+                      Ready: { kind: 'claimable', role: null },
+                      'In progress': { kind: 'working', role: null },
                     },
-                    project: { id: projectId, name: 'Supersonic' },
-                    items,
-                    next: null,
-                    total: items.length,
-                  }),
-                },
-              ],
-            },
-          })
+                  },
+                  project: { id: projectId, name: 'Supersonic' },
+                  items,
+                  next: null,
+                  total: items.length,
+                }),
+              },
+            ],
+          }
         }
-        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
-      }),
+        return {}
+      }, TEST_MCP),
     )
 
     // Non-TTY tui --once is strictly ANSI-free
@@ -1814,7 +1785,7 @@ describe('runCli', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           const rawArgs = body.params['arguments']
           const requestedBoardId =
@@ -2059,7 +2030,7 @@ describe('runCli', () => {
       configDir,
     )
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
         if (meta) {
           return meta
@@ -2396,7 +2367,7 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'initialize') {
           return { protocolVersion: '2025-11-25', capabilities: {} }
         }
@@ -2594,7 +2565,7 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method !== 'tools/call') {
           return {}
         }
@@ -2759,7 +2730,7 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method !== 'tools/call') {
           return {}
         }

@@ -560,7 +560,7 @@ export function systemBrowserCommandForPlatform(url, platform) {
 }
 
 /**
- * Parse and validate JSON output from `supersonic tui --once --json`.
+ * Parse and validate JSON output from `supersonic tasks list --json`.
  * Never throws on malformed input.
  * @param {string} stdout
  * @returns {{ ok: true, snapshot: BoardSnapshotData } | { ok: false, error: string }}
@@ -576,7 +576,7 @@ export function parseBoardSnapshotJson(stdout) {
   try {
     raw = JSON.parse(trimmed)
   } catch {
-    return { ok: false, error: 'Invalid JSON returned by supersonic tui --once --json.' }
+    return { ok: false, error: 'Invalid JSON returned by supersonic tasks list --json.' }
   }
 
   if (!raw || typeof raw !== 'object') {
@@ -587,7 +587,7 @@ export function parseBoardSnapshotJson(stdout) {
   const boardRaw = record.board
   const projectRaw = record.project
   const authRaw = record.auth
-  const tasksRaw = record.tasks
+  const tasksRaw = Array.isArray(record.items) ? record.items : record.tasks
 
   if (!boardRaw || typeof boardRaw !== 'object' || !Array.isArray(tasksRaw)) {
     return { ok: false, error: 'Board snapshot payload is missing board or tasks.' }
@@ -600,6 +600,20 @@ export function parseBoardSnapshotJson(stdout) {
       : {}
   const authObj =
     authRaw && typeof authRaw === 'object' ? /** @type {Record<string, unknown>} */ (authRaw) : {}
+
+  const serverUrl =
+    typeof record.server_url === 'string'
+      ? record.server_url
+      : typeof authObj.server_url === 'string'
+        ? authObj.server_url
+        : ''
+  const projectId =
+    typeof record.project_id === 'string'
+      ? record.project_id
+      : typeof projectObj.id === 'string'
+        ? projectObj.id
+        : ''
+  const normalizedServer = serverUrl.endsWith('/') ? serverUrl.slice(0, -1) : serverUrl
 
   /** @type {Record<string, { kind: string, role: string | null }>} */
   const statuses = {}
@@ -640,7 +654,11 @@ export function parseBoardSnapshotJson(stdout) {
       typeof t.claimable === 'boolean'
         ? t.claimable
         : !humanGated && !leased && stageKind === 'claimable'
-    const url = typeof t.url === 'string' ? t.url : ''
+    const derivedUrl =
+      normalizedServer && projectId
+        ? `${normalizedServer}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(id)}`
+        : ''
+    const url = typeof t.url === 'string' && t.url ? t.url : derivedUrl
     const humanGateUrl =
       typeof t.human_gate_url === 'string'
         ? t.human_gate_url
@@ -665,13 +683,6 @@ export function parseBoardSnapshotJson(stdout) {
     })
   }
 
-  const serverUrl =
-    typeof record.server_url === 'string'
-      ? record.server_url
-      : typeof authObj.server_url === 'string'
-        ? authObj.server_url
-        : ''
-
   return {
     ok: true,
     snapshot: {
@@ -683,7 +694,7 @@ export function parseBoardSnapshotJson(stdout) {
         server_url: typeof authObj.server_url === 'string' ? authObj.server_url : serverUrl,
       },
       project: {
-        id: typeof projectObj.id === 'string' ? projectObj.id : '',
+        id: projectId,
         source: typeof projectObj.source === 'string' ? projectObj.source : '',
       },
       board: {
@@ -704,7 +715,7 @@ export function parseBoardSnapshotJson(stdout) {
 }
 
 /**
- * Parse and validate JSON output from `supersonic tui --view docs [--doc <id>] --once --json`.
+ * Parse and validate JSON output from `supersonic docs list --json`.
  * Never throws on malformed input.
  * @param {string} stdout
  * @returns {{ ok: true, snapshot: DocsSnapshotData } | { ok: false, error: string }}
@@ -722,7 +733,7 @@ export function parseDocsSnapshotJson(stdout) {
   } catch {
     return {
       ok: false,
-      error: 'Invalid JSON returned by supersonic tui --view docs --once --json.',
+      error: 'Invalid JSON returned by supersonic docs list --json.',
     }
   }
 
@@ -731,7 +742,8 @@ export function parseDocsSnapshotJson(stdout) {
   }
 
   const record = /** @type {Record<string, unknown>} */ (raw)
-  if (!Array.isArray(record.pages)) {
+  const pagesRaw = Array.isArray(record.items) ? record.items : record.pages
+  if (!Array.isArray(pagesRaw)) {
     return { ok: false, error: 'Docs snapshot payload is missing pages.' }
   }
 
@@ -739,20 +751,32 @@ export function parseDocsSnapshotJson(stdout) {
     record.project && typeof record.project === 'object'
       ? /** @type {Record<string, unknown>} */ (record.project)
       : {}
+  const serverUrl = typeof record.server_url === 'string' ? record.server_url : ''
+  const normalizedServer = serverUrl.endsWith('/') ? serverUrl.slice(0, -1) : serverUrl
+  const projectId =
+    typeof record.project_id === 'string'
+      ? record.project_id
+      : typeof projectObj.id === 'string'
+        ? projectObj.id
+        : ''
 
   /** @type {DocsPageItem[]} */
   const pages = []
-  for (const item of record.pages) {
+  for (const item of pagesRaw) {
     if (!item || typeof item !== 'object') continue
     const p = /** @type {Record<string, unknown>} */ (item)
     const id = typeof p.id === 'string' ? p.id : ''
     if (!id) continue
+    const derivedUrl =
+      normalizedServer && projectId
+        ? `${normalizedServer}/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(id)}`
+        : ''
     pages.push({
       id,
       title: typeof p.title === 'string' && p.title.trim() ? p.title : 'Untitled',
       parent_id: typeof p.parent_id === 'string' && p.parent_id.trim() ? p.parent_id : null,
       position: typeof p.position === 'number' && Number.isFinite(p.position) ? p.position : 0,
-      url: typeof p.url === 'string' ? p.url : '',
+      url: typeof p.url === 'string' && p.url ? p.url : derivedUrl,
     })
   }
 
@@ -762,6 +786,10 @@ export function parseDocsSnapshotJson(stdout) {
     const d = /** @type {Record<string, unknown>} */ (record.document)
     const id = typeof d.id === 'string' ? d.id : ''
     if (id) {
+      const derivedUrl =
+        normalizedServer && projectId
+          ? `${normalizedServer}/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(id)}`
+          : ''
       document = {
         id,
         title: typeof d.title === 'string' && d.title.trim() ? d.title : 'Untitled',
@@ -770,7 +798,7 @@ export function parseDocsSnapshotJson(stdout) {
             ? Math.max(0, d.revision)
             : 0,
         markdown: typeof d.markdown === 'string' ? d.markdown : '',
-        url: typeof d.url === 'string' ? d.url : '',
+        url: typeof d.url === 'string' && d.url ? d.url : derivedUrl,
       }
     }
   }
@@ -779,13 +807,66 @@ export function parseDocsSnapshotJson(stdout) {
     ok: true,
     snapshot: {
       schema_version: typeof record.schema_version === 'number' ? record.schema_version : 1,
-      server_url: typeof record.server_url === 'string' ? record.server_url : '',
+      server_url: serverUrl,
       project: {
-        id: typeof projectObj.id === 'string' ? projectObj.id : '',
+        id: projectId,
         source: typeof projectObj.source === 'string' ? projectObj.source : '',
       },
       pages,
       document,
+    },
+  }
+}
+
+/**
+ * Parse and validate JSON output from `supersonic docs read <id> --json`.
+ * Never throws on malformed input.
+ * @param {string} stdout
+ * @returns {{ ok: true, document: DocsDocumentDetail } | { ok: false, error: string }}
+ */
+export function parseDocDetailJson(stdout) {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Empty document output from supersonic docs read --json.' }
+  }
+
+  /** @type {unknown} */
+  let raw
+  try {
+    raw = JSON.parse(trimmed)
+  } catch {
+    return { ok: false, error: 'Invalid JSON returned by supersonic docs read --json.' }
+  }
+
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Document payload must be a JSON object.' }
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (raw)
+  const id = typeof record.id === 'string' ? record.id : ''
+  if (!id) {
+    return { ok: false, error: 'Document payload is missing id.' }
+  }
+
+  const serverUrl = typeof record.server_url === 'string' ? record.server_url : ''
+  const normalizedServer = serverUrl.endsWith('/') ? serverUrl.slice(0, -1) : serverUrl
+  const projectId = typeof record.project_id === 'string' ? record.project_id : ''
+  const derivedUrl =
+    normalizedServer && projectId
+      ? `${normalizedServer}/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(id)}`
+      : ''
+
+  return {
+    ok: true,
+    document: {
+      id,
+      title: typeof record.title === 'string' && record.title.trim() ? record.title : 'Untitled',
+      revision:
+        typeof record.revision === 'number' && Number.isFinite(record.revision)
+          ? Math.max(0, record.revision)
+          : 0,
+      markdown: typeof record.markdown === 'string' ? record.markdown : '',
+      url: typeof record.url === 'string' && record.url ? record.url : derivedUrl,
     },
   }
 }
@@ -1610,7 +1691,7 @@ export default class SupersonicMod extends View {
   }
 
   /**
-   * Poll `supersonic status` and `supersonic tui --once --json` in the active space's folder and machine.
+   * Poll `supersonic status` and `supersonic tasks list --json` in the active space's folder and machine.
    * @param {import("gpui-kit").Context} cx
    */
   refreshStatus(cx) {
@@ -1635,7 +1716,7 @@ export default class SupersonicMod extends View {
         exec('supersonic', ['status'], execOptions)
           .then((result) => ({ ok: true, result }))
           .catch((err) => ({ ok: false, err })),
-        exec('supersonic', ['tui', '--once', '--json'], execOptions)
+        exec('supersonic', ['tasks', 'list', '--json'], execOptions)
           .then((result) => ({ ok: true, result }))
           .catch((err) => ({ ok: false, err })),
       ])
@@ -1669,7 +1750,7 @@ export default class SupersonicMod extends View {
           const errText = (
             result.stderr ||
             result.stdout ||
-            'supersonic tui --once --json failed'
+            'supersonic tasks list --json failed'
           ).trim()
           this.boardError = errText
         }
@@ -1686,7 +1767,7 @@ export default class SupersonicMod extends View {
   }
 
   /**
-   * Fetch the project's read-only document page tree via `supersonic tui --view docs --once --json`
+   * Fetch the project's read-only document page tree via `supersonic docs list --json`
    * on the active space's local or remote machine.
    * @param {import("gpui-kit").Context} cx
    */
@@ -1710,11 +1791,7 @@ export default class SupersonicMod extends View {
       }
 
       try {
-        const result = await exec(
-          'supersonic',
-          ['tui', '--view', 'docs', '--once', '--json'],
-          execOptions,
-        )
+        const result = await exec('supersonic', ['docs', 'list', '--json'], execOptions)
         if (seq !== this.docsSeq) return
 
         if (result.code === 0) {
@@ -1729,7 +1806,7 @@ export default class SupersonicMod extends View {
           this.docsError = (
             result.stderr ||
             result.stdout ||
-            'supersonic tui --view docs --once --json failed'
+            'supersonic docs list --json failed'
           ).trim()
         }
       } catch (err) {
@@ -1745,7 +1822,7 @@ export default class SupersonicMod extends View {
   }
 
   /**
-   * Drill down into a specific read-only document via `supersonic tui --view docs --doc <id> --once --json`.
+   * Drill down into a specific read-only document via `supersonic docs read <id> --json`.
    * @param {string} docId
    * @param {import("gpui-kit").Context} cx
    */
@@ -1775,23 +1852,14 @@ export default class SupersonicMod extends View {
       }
 
       try {
-        const result = await exec(
-          'supersonic',
-          ['tui', '--view', 'docs', '--doc', docId, '--once', '--json'],
-          execOptions,
-        )
+        const result = await exec('supersonic', ['docs', 'read', docId, '--json'], execOptions)
         if (seq !== this.docSeq || this.selectedDocId !== docId) return
 
         if (result.code === 0) {
-          const parsed = parseDocsSnapshotJson(result.stdout)
+          const parsed = parseDocDetailJson(result.stdout)
           if (parsed.ok) {
-            this.docsSnapshot = parsed.snapshot
-            if (parsed.snapshot.document) {
-              this.selectedDoc = parsed.snapshot.document
-              this.docError = ''
-            } else {
-              this.docError = 'Document content was not included in the CLI snapshot.'
-            }
+            this.selectedDoc = parsed.document
+            this.docError = ''
           } else {
             this.docError = parsed.error
           }
@@ -1799,7 +1867,7 @@ export default class SupersonicMod extends View {
           this.docError = (
             result.stderr ||
             result.stdout ||
-            `supersonic tui --view docs --doc ${docId} failed`
+            `supersonic docs read ${docId} --json failed`
           ).trim()
         }
       } catch (err) {

@@ -381,7 +381,7 @@ export class McpClient {
   }
 
   async listBoardOptions(projectId: string, signal?: AbortSignal): Promise<BoardListResult> {
-    const raw = await this.callTool('list_boards', { project_id: projectId }, signal)
+    const raw = await this.callTool('get_project_context', { project_id: projectId }, signal)
     const schema = z.union([
       z.array(BoardListItemSchema),
       z.object({
@@ -487,7 +487,7 @@ export class McpClient {
     signal?: AbortSignal,
   ): Promise<ClaimTaskResponse> {
     const raw = await this.callTool(
-      'claim_task',
+      'claim',
       { project_id: projectId, board_id: boardId, task_id: taskId, run_id: runId },
       signal,
     )
@@ -502,7 +502,7 @@ export class McpClient {
     signal?: AbortSignal,
   ): Promise<ClaimTaskResponse> {
     const raw = await this.callTool(
-      'claim_next',
+      'claim',
       { project_id: projectId, board_id: boardId, role, run_id: runId },
       signal,
     )
@@ -556,18 +556,18 @@ export class McpClient {
       query,
       ...(kind ? { kind } : {}),
     }
-    const firstRaw = await this.callTool('search_links', baseArgs, signal)
+    const firstRaw = await this.callTool('search_workspace', baseArgs, signal)
     let page = SearchLinksResponseSchema.parse(firstRaw)
     const items: LinkSearchItem[] = [...page.items]
     const seenCursors = new Set<string>()
 
     while (page.next) {
       if (seenCursors.has(page.next)) {
-        throw new Error('Pagination cursor loop detected in search_links')
+        throw new Error('Pagination cursor loop detected in search_workspace')
       }
       seenCursors.add(page.next)
       const nextRaw = await this.callTool(
-        'search_links',
+        'search_workspace',
         { ...baseArgs, cursor: page.next },
         signal,
       )
@@ -579,19 +579,23 @@ export class McpClient {
   }
 
   async listEvents(projectId: string, signal?: AbortSignal): Promise<CalendarEvent[]> {
-    const firstRaw = await this.callTool('list_events', { project_id: projectId }, signal)
+    const firstRaw = await this.callTool(
+      'manage_events',
+      { action: 'list', project_id: projectId },
+      signal,
+    )
     let page = ListEventsResponseSchema.parse(firstRaw)
     const items: CalendarEvent[] = [...page.items]
     const seenCursors = new Set<string>()
 
     while (page.next) {
       if (seenCursors.has(page.next)) {
-        throw new Error('Pagination cursor loop detected in list_events')
+        throw new Error('Pagination cursor loop detected in manage_events')
       }
       seenCursors.add(page.next)
       const nextRaw = await this.callTool(
-        'list_events',
-        { project_id: projectId, cursor: page.next },
+        'manage_events',
+        { action: 'list', project_id: projectId, cursor: page.next },
         signal,
       )
       page = ListEventsResponseSchema.parse(nextRaw)

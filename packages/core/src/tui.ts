@@ -17,7 +17,7 @@ import {
   documentsWebUrl,
   taskWebUrl,
 } from './web'
-import type { BoardSnapshot, BoardTaskSummary, McpClient } from './mcp-client'
+import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
 import {
   defaultAgentSpawner,
   type AgentSpawner,
@@ -5291,7 +5291,7 @@ export function renderCockpit(state: CockpitState, options: CockpitRenderOptions
 }
 
 export interface LaunchTaskFromCockpitOptions {
-  client?: McpClient
+  client?: unknown
   projectId: string
   boardId: string
   task: BoardTaskSummary

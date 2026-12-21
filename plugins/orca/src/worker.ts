@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
-  McpClient,
+  SupersonicRestClient,
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
   buildEnvWrappedArgv,
@@ -269,7 +269,7 @@ export class OrcaSupersonicWorker {
   private readonly workspaceProvider: OrcaWorkspaceProvider
   private readonly now: () => Date
 
-  private client: McpClient | null = null
+  private client: SupersonicRestClient | null = null
   private runner: AutonomousQueueRunner | null = null
   private abortController: AbortController | null = null
   private eventLoopPromise: Promise<void> | null = null
@@ -855,8 +855,8 @@ export class OrcaSupersonicWorker {
     this.runnerCooldownMs = this.options.runnerCooldownMs ?? userConfig.runner.cooldown_ms
     this.customTemplates = this.options.customTemplates ?? userConfig.custom_templates
 
-    this.client = new McpClient({
-      endpoint: this.endpoint,
+    this.client = new SupersonicRestClient({
+      serverUrl: this.endpoint,
       ...(this.token ? { token: this.token } : {}),
     })
 
@@ -864,11 +864,16 @@ export class OrcaSupersonicWorker {
       this.boardId = projectConfig.board_id
     } else {
       const boards = await this.client.listBoards(this.projectId)
-      const firstBoard = boards[0]
-      if (!firstBoard) {
+      if (boards.length === 0) {
         throw new Error(`No boards found for Supersonic project ${this.projectId}.`)
       }
-      this.boardId = firstBoard.id
+      if (boards.length > 1) {
+        const list = boards.map((board) => `${board.name} [${board.key}] (${board.id})`).join(', ')
+        throw new Error(
+          `Multiple active boards found for Supersonic project ${this.projectId}: ${list}. Pin board_id in .supersonic.json or Orca plugin settings.`,
+        )
+      }
+      this.boardId = boards[0]!.id
     }
 
     if (this.runnerEnabled) {

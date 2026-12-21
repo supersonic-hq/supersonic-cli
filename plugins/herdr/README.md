@@ -67,8 +67,8 @@ npx skills add supersonic-hq/supersonic-agent-skills
   - Shows the active board name, space machine (`This computer` or `space.machine`), and Git branch.
   - Opens the unified `supersonic tui` app (`Open TUI`, targeting the active tab's view), the Supersonic web app (`Web` / `Supersonic: Open Web App`), or jumps to blocked agents (`Blocked`) directly from the clean 3-button action bar.
   - Provides a compact **`Board` | `Docs` | `Calendar`** segmented switcher (`1` / `2` / `3` when focused):
-    - **Board:** Polls `supersonic status` and `supersonic tui --once --json` via `exec("supersonic", ..., { cwd, on: space?.machine })`, surfaces **Human Gates** with one-click local **Open**, renders filterable **Board Tasks** with one-click **Launch** (`hc run --bg ...`), and lists live Supersonic-labeled terminals and Herdr `agents()` sorted by urgency.
-    - **Docs (read-only):** Fetches the indented nested page tree via `exec("supersonic", ["tui", "--view", "docs", "--once", "--json"], { cwd, on: space?.machine })` and drills down into any page via `--doc <id>` with a `← Back` button, `rev N` badge, native GPUI `TextView.markdown` rendering (`raw_html(false)`, `selectable(true)`), and local-laptop **Open in Web** (`on: null`).
+    - **Board:** Polls `supersonic status` and `supersonic tasks list --json` via `exec("supersonic", ..., { cwd, on: space?.machine })`, surfaces **Human Gates** with one-click local **Open**, renders filterable **Board Tasks** with one-click **Launch** (`hc run --bg ...`), and lists live Supersonic-labeled terminals and Herdr `agents()` sorted by urgency.
+    - **Docs (read-only):** Fetches the indented nested page tree via `exec("supersonic", ["docs", "list", "--json"], { cwd, on: space?.machine })` and drills down into any page via `supersonic docs read <id> --json` with a `← Back` button, `rev N` badge, native GPUI `TextView.markdown` rendering (`raw_html(false)`, `selectable(true)`), and local-laptop **Open in Web** (`on: null`).
     - **Calendar (read-only):** Fetches upcoming events and task deadlines via `exec("supersonic", ["tui", "--view", "calendar", "--once", "--json"], { cwd, on: space?.machine })`, rendering a day-grouped agenda that distinguishes scheduled events (local time + accent dot) from task `DUE` deadlines (Attention Amber badge + key), with a `Show past` toggle and one-click local **Open** (`on: null`) per item.
   - Resolves workspace URLs on `space.machine` via `exec("supersonic", ["open", ... "--print-url"], { cwd, on: space?.machine })` (falling back gracefully to `https://gosupersonic.sh/projects` with a toast if resolution fails), then opens validated `http:`/`https:` URLs **locally on the desktop host** (`on: null`) — honoring optional `web_opener` in local `~/.config/supersonic/config.json` (e.g. for community browser mods such as `herdr-web-browser`) or falling back to GPUI `Context.open_url` / local OS browser opener.
   - Pauses polling automatically when `window()?.visible === false` and resets/refreshes immediately when switching spaces.
@@ -113,7 +113,7 @@ Then run workspaces, `supersonic` commands, and agent templates on that machine:
 herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
 hc run --bg --on vps --cwd /srv/api supersonic-dev "Implement ENG-164"
 hc exec --on vps --cwd /srv/api supersonic status
-hc exec --on vps --cwd /srv/api supersonic tui --once --json
+hc exec --on vps --cwd /srv/api supersonic tasks list --json
 ```
 
 When you click **Web**, invoke **`Supersonic: Open Web App`**, or click **Open** on a human-gated or board task in the Herdr sidebar, workspace URL resolution runs on the active space's remote machine (`supersonic open --print-url`) while the browser opens **locally on your laptop** (`on: null`), honoring any local `~/.config/supersonic/config.json` `web_opener` override (such as a community Herdr browser mod) before falling back to GPUI's `Context.open_url` / local OS browser.

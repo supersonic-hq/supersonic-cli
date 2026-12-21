@@ -1619,7 +1619,7 @@ describe('runInteractiveTuiSession', () => {
               },
             })
           }
-          if (name === 'search_links') {
+          if (name === 'search_workspace') {
             return HttpResponse.json({
               jsonrpc: '2.0',
               id: body.id,
@@ -1638,7 +1638,7 @@ describe('runInteractiveTuiSession', () => {
               },
             })
           }
-          if (name === 'list_events') {
+          if (name === 'manage_events') {
             const items = [
               {
                 id: 'ev-1',
@@ -2156,8 +2156,75 @@ describe('runInteractiveTuiSession', () => {
     const projectId = '11111111-1111-4111-8111-111111111111'
     const boardId = '22222222-2222-4222-8222-222222222222'
 
-    // Start a real local HTTP mock /mcp server (bypassing MSW for the child process)
+    // Start a real local HTTP mock server supporting REST v1 + /mcp (bypassing MSW for the child process)
     const mockHttpServer = createServer((req, res) => {
+      if (req.method === 'GET' && req.url?.startsWith('/api/v1/')) {
+        const url = new URL(req.url, 'http://127.0.0.1')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        if (url.pathname === '/api/v1/projects') {
+          res.end(JSON.stringify({ projects: [{ id: projectId, name: 'PTY Demo' }] }))
+          return
+        }
+        if (url.pathname === `/api/v1/projects/${projectId}/boards`) {
+          res.end(
+            JSON.stringify({
+              boards: [{ id: boardId, name: 'Engineering', key: 'ENG', roles: ['developer'] }],
+            }),
+          )
+          return
+        }
+        if (url.pathname === `/api/v1/projects/${projectId}/tasks`) {
+          res.end(
+            JSON.stringify({
+              board: sampleSnapshot.board,
+              items: [
+                {
+                  id: 't-1',
+                  key: 'ENG-1',
+                  title: 'First PTY task',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                },
+                {
+                  id: 't-2',
+                  key: 'ENG-2',
+                  title: 'Second PTY task',
+                  status: 'Ready',
+                  role: 'developer',
+                  assignee_kind: 'role',
+                },
+              ],
+              next: null,
+              total: 2,
+            }),
+          )
+          return
+        }
+        if (url.pathname === `/api/v1/projects/${projectId}/pages`) {
+          res.end(
+            JSON.stringify({
+              items: [{ id: 'doc-pty', title: 'PTY Architecture', parent_id: null, position: 0 }],
+              next: null,
+            }),
+          )
+          return
+        }
+        if (url.pathname.startsWith(`/api/v1/projects/${projectId}/documents/`)) {
+          res.end(
+            JSON.stringify({
+              id: 'doc-pty',
+              title: 'PTY Architecture',
+              revision: 1,
+              markdown: '# PTY Architecture\n\nVerified real PTY SGR mouse interaction.',
+            }),
+          )
+          return
+        }
+        res.end(JSON.stringify({ items: [], next: null }))
+        return
+      }
+
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => {
         chunks.push(chunk)

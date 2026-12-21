@@ -11,7 +11,8 @@ import {
 import {
   DEFAULT_MCP_ENDPOINT,
   McpJsonRpcBodySchema,
-  createMcpHandler,
+  createRestHandlers,
+  createSupersonicHandlers,
   createTestServer,
 } from '@supersonic/core/testing/msw'
 import { http, HttpResponse } from 'msw'
@@ -504,7 +505,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       )
 
       server.use(
-        createMcpHandler((req) => {
+        ...createSupersonicHandlers((req) => {
           if (req.method === 'tools/call') {
             const toolName = req.params?.['name']
             if (toolName === 'list_tasks') {
@@ -601,7 +602,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(harness.launchedAgents[0]?.agent).toBe('claude')
       expect(harness.launchedAgents[0]?.workspaceId).toBe('ws-2')
       expect(harness.launchedAgents[0]?.prompt).toContain('ENG-165')
-      expect(harness.launchedAgents[0]?.prompt).toContain('claim_task')
+      expect(harness.launchedAgents[0]?.prompt).toContain('`claim`')
 
       // Open workspace via real workspace.open
       const openRes = parseActionResult(
@@ -645,7 +646,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
 
   it('tracks real workspace.created, workspace.removed, and agent.status.changed events with safe-by-default pause on blocked/waiting/failure', async () => {
     server.use(
-      createMcpHandler((req) => {
+      ...createSupersonicHandlers((req) => {
         if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
           return {
             board: baseSnapshot.board,
@@ -722,7 +723,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
 
   it('supports SSH/remote Orca workspaces when projectId is configured in Orca plugin Settings, and surfaces guidance when unset', async () => {
     server.use(
-      createMcpHandler((req) => {
+      ...createSupersonicHandlers((req) => {
         if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
           return {
             board: baseSnapshot.board,
@@ -847,21 +848,17 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
 
   it('handles SEP-3415 stream events via MSW and exports default activate(orca) + deactivate()', async () => {
     server.use(
+      ...createRestHandlers({
+        listTasks: () => ({
+          board: baseSnapshot.board,
+          project: { id: PROJECT_ID, name: 'Supersonic' },
+          items: baseSnapshot.tasks,
+          next: null,
+          total: baseSnapshot.tasks.length,
+        }),
+      }),
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
-        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
-          return HttpResponse.json({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: {
-              board: baseSnapshot.board,
-              project: { id: PROJECT_ID, name: 'Supersonic' },
-              items: baseSnapshot.tasks,
-              next: null,
-              total: baseSnapshot.tasks.length,
-            },
-          })
-        }
         if (body.method === 'events/stream') {
           const sse = [
             'event: open',
@@ -897,6 +894,16 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
   it('recovers from remote startup error when projectId is set in Orca Settings and connects SEP-3415 stream', async () => {
     const streamProjectIds: string[] = []
     server.use(
+      ...createRestHandlers({
+        listBoards: () => ({ boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }] }),
+        listTasks: () => ({
+          board: baseSnapshot.board,
+          project: { id: PROJECT_ID, name: 'Supersonic' },
+          items: baseSnapshot.tasks,
+          next: null,
+          total: baseSnapshot.tasks.length,
+        }),
+      }),
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
@@ -979,7 +986,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
 
   it('executes supersonic.jumpBlocked to focus blocked/waiting/failed workspaces and notifies cleanly when none are blocked', async () => {
     server.use(
-      createMcpHandler((req) => {
+      ...createSupersonicHandlers((req) => {
         if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
           return {
             board: baseSnapshot.board,
@@ -1069,7 +1076,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
   it('executes supersonic.openHumanGates to highlight open panels and notify pending gates (and handles empty queue)', async () => {
     let tasksToReturn = baseSnapshot.tasks
     server.use(
-      createMcpHandler((req) => {
+      ...createSupersonicHandlers((req) => {
         if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
           return {
             board: baseSnapshot.board,
@@ -1123,6 +1130,20 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
   it('formats 401 auth errors with actionable supersonic login guidance and recovers on refreshBoard', async () => {
     let rejectAuth = true
     server.use(
+      ...createRestHandlers({
+        listTasks: () => {
+          if (rejectAuth) {
+            return HttpResponse.json({ error: 'unauthorized' }, { status: 401 })
+          }
+          return {
+            board: baseSnapshot.board,
+            project: { id: PROJECT_ID, name: 'Supersonic' },
+            items: baseSnapshot.tasks,
+            next: null,
+            total: baseSnapshot.tasks.length,
+          }
+        },
+      }),
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         if (rejectAuth) {
           return HttpResponse.json({ error: 'unauthorized' }, { status: 401 })
@@ -1193,6 +1214,22 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       writeStoredToken('tok-expired')
 
       server.use(
+        ...createRestHandlers({
+          listTasks: (_projectId, _url, request) => {
+            const authHeader = request.headers.get('authorization')
+            observedBoardTokens.push(authHeader)
+            if (authHeader === 'Bearer tok-expired') {
+              return HttpResponse.json({ error: 'token_expired' }, { status: 401 })
+            }
+            return {
+              board: baseSnapshot.board,
+              project: { id: PROJECT_ID, name: 'Supersonic' },
+              items: baseSnapshot.tasks,
+              next: null,
+              total: baseSnapshot.tasks.length,
+            }
+          },
+        }),
         http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
           const authHeader = request.headers.get('authorization')
           const body = McpJsonRpcBodySchema.parse(await request.json())
@@ -1331,7 +1368,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     }
 
     server.use(
-      createMcpHandler((req) => {
+      ...createSupersonicHandlers((req) => {
         if (req.method === 'tools/call' && req.params?.['name'] === 'list_tasks') {
           return {
             board: baseSnapshot.board,
@@ -1521,6 +1558,63 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
     let pollCount = 0
 
     server.use(
+      ...createRestHandlers({
+        listTasks: () => ({
+          board: baseSnapshot.board,
+          items: [{ ...baseSnapshot.tasks[0]!, due_date: '2026-12-24' }, baseSnapshot.tasks[1]!],
+          next: null,
+        }),
+        listPages: () => ({
+          items:
+            pageVersion === 1
+              ? [{ id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 }]
+              : [
+                  { id: 'doc-1', title: 'Architecture v2', parent_id: null, position: 0 },
+                  { id: 'doc-2', title: 'Runbook', parent_id: 'doc-1', position: 0 },
+                ],
+          next: null,
+        }),
+        readDocument: (_projectId, docId) => ({
+          id: docId,
+          title: pageVersion === 1 ? 'Architecture' : 'Architecture v2',
+          revision: pageVersion,
+          markdown: '# Architecture\n\nStrictly read-only.',
+          parent_id: null,
+        }),
+        listEvents: () => ({
+          items:
+            eventVersion === 1
+              ? [
+                  {
+                    id: 'cal-1',
+                    title: 'Design Review',
+                    starts_at: '2026-12-22T15:00:00Z',
+                    ends_at: '2026-12-22T16:00:00Z',
+                    document_id: 'doc-1',
+                    task_ids: ['task-165'],
+                  },
+                ]
+              : [
+                  {
+                    id: 'cal-1',
+                    title: 'Design Review',
+                    starts_at: '2026-12-22T15:00:00Z',
+                    ends_at: '2026-12-22T16:00:00Z',
+                    document_id: 'doc-1',
+                    task_ids: ['task-165'],
+                  },
+                  {
+                    id: 'cal-2',
+                    title: 'Ship Gate',
+                    starts_at: '2026-12-23T17:00:00Z',
+                    ends_at: '2026-12-23T18:00:00Z',
+                    document_id: null,
+                    task_ids: [],
+                  },
+                ],
+          next: null,
+        }),
+      }),
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
         if (body.method === 'events/stream') {
@@ -1753,7 +1847,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       )
 
       server.use(
-        createMcpHandler((req) => {
+        ...createSupersonicHandlers((req) => {
           if (req.method === 'tools/call') {
             const toolName = req.params?.['name']
             if (toolName === 'list_tasks') {
@@ -1831,7 +1925,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(bridgeHarness.createdTerminals[0]?.title).toContain('ENG-165')
       expect(bridgeHarness.createdTerminals[0]?.command).toContain('SUPERSONIC_MCP_BRIDGE_COMMAND=')
       expect(bridgeHarness.createdTerminals[0]?.command).toContain('--mcp-config')
-      expect(bridgeHarness.createdTerminals[0]?.command).toContain('claim_task')
+      expect(bridgeHarness.createdTerminals[0]?.command).toContain('`claim`')
       await bridgeWorker.stop()
 
       // 2. Unconfigured agent when terminal.create is unavailable -> fails loudly instead of silently dropping args/env
@@ -1945,7 +2039,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(claimedTasks).toEqual([])
       expect(drainHarness.launchedAgents).toHaveLength(1)
       expect(drainHarness.launchedAgents[0]?.prompt).toContain('ENG-165')
-      expect(drainHarness.launchedAgents[0]?.prompt).toContain('claim_task')
+      expect(drainHarness.launchedAgents[0]?.prompt).toContain('`claim`')
       await drainWorker.stop()
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
@@ -1979,7 +2073,7 @@ describe('OrcaSupersonicWorker (real orca/worker trusted-worker API)', () => {
       expect(compactCmd).toContain('SUPERSONIC_MCP_BRIDGE_COMMAND=')
       expect(compactCmd).toContain('--mcp-config')
       expect(compactCmd).toContain('task-165')
-      expect(compactCmd).toContain('claim_task')
+      expect(compactCmd).toContain('`claim`')
       expect(compactCmd).toContain('[truncated; call read_task for full checkpoint]')
 
       // 2. Excessively long title (even without checkpoint) still fits within 4096 chars
