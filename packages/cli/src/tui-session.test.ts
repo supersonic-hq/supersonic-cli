@@ -1139,4 +1139,307 @@ describe('runInteractiveTuiSession', () => {
     )
     expect(output.allText()).toContain('ENG-1 (developer · claude-code) → Herdr pane t7')
   })
+
+  it('displays accurate live connectionMode transitions (connecting -> stream -> reconnecting -> stream) and refreshes after reconnect', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const encoder = new TextEncoder()
+    let streamCalls = 0
+    let listTasksCalls = 0
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          streamCalls += 1
+          if (streamCalls === 1) {
+            // Open stream then close cleanly (EOF) to trigger reconnecting state
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-1"}\n\n'))
+                setTimeout(() => {
+                  controller.close()
+                }, 20)
+              },
+            })
+            return new HttpResponse(stream, {
+              status: 200,
+              headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            })
+          }
+
+          // Second stream stays open until aborted
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-1"}\n\n'))
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    controller.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          listTasksCalls += 1
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: sampleSnapshot.board,
+                    items: [
+                      ...sampleSnapshot.tasks,
+                      {
+                        id: 't-reconnected',
+                        key: 'ENG-99',
+                        title: 'Synced after SSE reconnect',
+                        status: 'Ready',
+                        role: 'developer',
+                        assignee_kind: 'role',
+                      },
+                    ],
+                    next: null,
+                    total: 2,
+                  }),
+                },
+              ],
+            },
+          })
+        }
+
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(110, 28)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {},
+      signalTarget,
+      eventStreamOptions: {
+        reconnectMinMs: 25,
+        reconnectMaxMs: 50,
+        reconnectJitterRatio: 0,
+      },
+    })
+
+    // Wait for initial open -> EOF -> reconnecting -> reconnect open -> post-reconnect snapshot refresh
+    await new Promise((r) => setTimeout(r, 120))
+
+    input.write('q')
+    await sessionPromise
+
+    const renderedPlain = stripAnsi(output.allText())
+    expect(renderedPlain).toContain('○ sync')
+    expect(renderedPlain).toContain('● stream')
+    expect(renderedPlain).toContain('◐ reconnecting')
+    expect(renderedPlain).toContain('ENG-99')
+    // Attention Amber ANSI for reconnecting badge
+    expect(output.allText()).toContain('\u001b[38;2;244;199;123m◐ reconnecting\u001b[0m')
+    expect(streamCalls).toBe(2)
+    expect(listTasksCalls).toBeGreaterThanOrEqual(1)
+  })
+
+  it('coalesces rapid burst SSE refreshes without out-of-order overwrites and survives transient openBoard errors', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const encoder = new TextEncoder()
+    let inFlightOpenBoards = 0
+    let maxConcurrentOpenBoards = 0
+    let openBoardCallCount = 0
+    let streamCalls = 0
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          streamCalls += 1
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamController = controller
+              controller.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-burst-0"}\n\n'))
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    controller.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          openBoardCallCount += 1
+          const callNum = openBoardCallCount
+          inFlightOpenBoards += 1
+          maxConcurrentOpenBoards = Math.max(maxConcurrentOpenBoards, inFlightOpenBoards)
+
+          // First fetch takes 35ms (while burst arrives), second fails transiently, third succeeds with latest state
+          await new Promise((r) => setTimeout(r, callNum === 1 ? 35 : 10))
+          inFlightOpenBoards -= 1
+
+          if (callNum === 2) {
+            return HttpResponse.json({ error: 'transient 502' }, { status: 502 })
+          }
+
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: sampleSnapshot.board,
+                    items: [
+                      ...sampleSnapshot.tasks,
+                      {
+                        id: `t-v${String(callNum)}`,
+                        key: `ENG-10${String(callNum)}`,
+                        title: `Snapshot version ${String(callNum)}`,
+                        status: 'Ready',
+                        role: 'developer',
+                        assignee_kind: 'role',
+                      },
+                    ],
+                    next: null,
+                    total: 2,
+                  }),
+                },
+              ],
+            },
+          })
+        }
+
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(110, 28)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {},
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Emit a burst of 5 rapid SSE events on the same connection
+    const pushEvent = (id: string) => {
+      streamController?.enqueue(
+        encoder.encode(
+          [
+            'event: message',
+            `id: cur-${id}`,
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'notifications/events/event',
+              params: {
+                event: 'board.updated',
+                eventId: `ev-burst-${id}`,
+                occurredAt: '2026-12-21T08:30:00.000Z',
+                payload: { seq: id },
+              },
+            })}`,
+            '',
+            '',
+          ].join('\n'),
+        ),
+      )
+    }
+
+    pushEvent('1')
+    pushEvent('2')
+    pushEvent('3')
+    pushEvent('4')
+    pushEvent('5')
+
+    // Wait for call #1 (succeeds) + coalesced call #2 (502 error) to finish
+    await new Promise((r) => setTimeout(r, 90))
+
+    // Stream must STILL be alive (single connection) after the 502 error in call #2!
+    // Emit one more event -> triggers call #3 which succeeds with ENG-103.
+    pushEvent('6')
+    await new Promise((r) => setTimeout(r, 45))
+
+    input.write('q')
+    await sessionPromise
+
+    expect(streamCalls).toBe(1)
+    expect(maxConcurrentOpenBoards).toBe(1)
+    // 5 burst events coalesced into 2 fetches (in-flight + 1 dirty rerun), plus 1 fetch for event #6 = 3 total
+    expect(openBoardCallCount).toBe(3)
+    const latestFrame = stripAnsi(output.chunks[output.chunks.length - 2] ?? '')
+    expect(latestFrame).toContain('ENG-103')
+    expect(latestFrame).not.toContain('ENG-101')
+  })
 })

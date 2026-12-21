@@ -287,6 +287,21 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       meta: { reason: 'access_revoked' },
     })
 
+    const reconnectingState = { ...state, connectionMode: 'reconnecting' as const }
+    const reconnectingPlain = renderCockpit(reconnectingState, {
+      width: 100,
+      height: 24,
+      color: false,
+    })
+    expect(reconnectingPlain).toContain('◐ reconnecting')
+    const reconnectingColor = renderCockpit(reconnectingState, {
+      width: 100,
+      height: 24,
+      color: 'truecolor',
+    })
+    // Attention Amber (#f4c77b = 244;199;123)
+    expect(reconnectingColor).toContain('\u001b[38;2;244;199;123m◐ reconnecting\u001b[0m')
+
     const workingState = createInitialCockpitState({
       projectId: 'p-1',
       boardId: 'b-1',

@@ -81,7 +81,7 @@ export interface CockpitState {
   showHelp: boolean
   runnerEnabled: boolean
   runnerConfigured: boolean
-  connectionMode: 'connecting' | 'stream' | 'poll' | 'revoked'
+  connectionMode: 'connecting' | 'stream' | 'poll' | 'reconnecting' | 'revoked'
   statusMessage: string
   updateNotice?: CockpitUpdateNotice | null
   workers: CockpitWorkerItem[]
@@ -1297,6 +1297,8 @@ function renderConnectionBadge(
         return compact ? '* stream' : '● stream'
       case 'poll':
         return compact ? '* poll' : '● poll'
+      case 'reconnecting':
+        return compact ? '~ reconnecting' : '◐ reconnecting'
       case 'revoked':
         return 'x revoked'
       default:
@@ -1308,6 +1310,8 @@ function renderConnectionBadge(
       return compact ? palette.teal('●') : palette.teal('● stream')
     case 'poll':
       return compact ? palette.amber('●') : palette.amber('● poll')
+    case 'reconnecting':
+      return compact ? palette.amber('◐') : palette.amber('◐ reconnecting')
     case 'revoked':
       return compact ? palette.boldCoral('✖') : palette.boldCoral('✖ revoked')
     default:
@@ -2390,6 +2394,8 @@ function renderStatusToast(
       lower.includes('error') ||
       lower.includes('revoked')
     const isWarn =
+      state.connectionMode === 'reconnecting' ||
+      lower.includes('reconnecting') ||
       lower.includes('unconfigured') ||
       lower.includes('human-gated') ||
       lower.includes('no task') ||
