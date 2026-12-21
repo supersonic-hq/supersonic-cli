@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SUPERSONIC_VERSION } from '@supersonic/core'
 import { createTestServer } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -45,7 +46,8 @@ describe('CLI main entrypoint', () => {
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
     const code = await main(['--version'])
     expect(code).toBe(0)
-    expect(stdoutSpy).toHaveBeenCalledWith('0.1.2\n')
+    expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+    expect(stdoutSpy).toHaveBeenCalledWith(`${SUPERSONIC_VERSION}\n`)
   })
 
   it('writes stderr and returns 1 on unknown command', async () => {

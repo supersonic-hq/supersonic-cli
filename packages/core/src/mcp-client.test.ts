@@ -1,6 +1,7 @@
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
+import { SUPERSONIC_VERSION } from './config'
 import { BoardMetadataSchema, McpClient, McpRpcError, sendMcpRequest } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 
@@ -35,7 +36,7 @@ describe('sendMcpRequest', () => {
       endpoint: DEFAULT_MCP_ENDPOINT,
       token: 'sup_test_token',
       method: 'initialize',
-      params: { clientInfo: { name: 'supersonic-cli', version: '0.1.2' } },
+      params: { clientInfo: { name: 'supersonic-cli', version: SUPERSONIC_VERSION } },
     })
 
     expect(receivedAuth).toBe('Bearer sup_test_token')

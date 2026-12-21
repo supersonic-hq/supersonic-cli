@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import corePackage from '../package.json' with { type: 'json' }
 import {
   AutonomousQueueRunner,
   GitWorktreeManager,
@@ -14,7 +15,8 @@ import {
 
 describe('@supersonic/core entrypoint', () => {
   it('exports all shared CLI/engine primitives', () => {
-    expect(SUPERSONIC_VERSION).toBe('0.1.2')
+    expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+    expect(SUPERSONIC_VERSION).toBe(corePackage.version)
     expect(OFFICIAL_MCP_CLIENTS).toHaveLength(5)
     expect(SEP_3415_EVENT_TYPES).toHaveLength(5)
     expect(typeof sendMcpRequest).toBe('function')
