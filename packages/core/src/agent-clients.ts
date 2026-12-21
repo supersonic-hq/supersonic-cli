@@ -63,9 +63,11 @@ export const OFFICIAL_MCP_CLIENT_SPECS: readonly OfficialMcpClientSpec[] = [
     id: 'opencode',
     displayName: 'OpenCode',
     binary: 'opencode',
-    configPaths: ({ workspaceDir }) => [
+    configPaths: ({ homeDir, workspaceDir }) => [
       join(workspaceDir, 'opencode.jsonc'),
       join(workspaceDir, 'opencode.json'),
+      join(homeDir, '.config', 'opencode', 'opencode.jsonc'),
+      join(homeDir, '.config', 'opencode', 'opencode.json'),
     ],
   },
 ] as const

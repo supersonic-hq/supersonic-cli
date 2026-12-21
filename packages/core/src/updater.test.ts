@@ -866,9 +866,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(sched2.spawned).toBe(false)
     expect(sched2.notice).toEqual({ kind: 'staged', version: '0.13.0' })
     expect(formatCliUpdateNotice(sched2.notice!, '0.12.0')).toContain('v0.13.0 staged')
-    expect(formatRunnerUpdateNotice(sched2.notice!, '0.12.0')).toContain(
-      'restart supersonic runner',
-    )
+    expect(formatRunnerUpdateNotice(sched2.notice!, '0.12.0')).toContain('restart supersonic tui')
 
     // Once running v0.13.0, passive notice automatically clears
     expect(

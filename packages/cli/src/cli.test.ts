@@ -120,6 +120,22 @@ describe('runCli', () => {
     expect(result.stderr).toContain('Unknown command: unknown')
   })
 
+  it('prints subcommand help for login, status, and mcp without triggering side effects', async () => {
+    const loginHelp = await runCli(['login', '--help'])
+    expect(loginHelp.exitCode).toBe(0)
+    expect(loginHelp.stdout).toContain('Usage:\n  supersonic login [options]')
+    expect(loginHelp.stdout).toContain('--api-key-stdin')
+
+    const statusHelp = await runCli(['status', '-h'])
+    expect(statusHelp.exitCode).toBe(0)
+    expect(statusHelp.stdout).toContain('Usage:\n  supersonic status [options]')
+
+    const mcpHelp = await runCli(['mcp', '--help'])
+    expect(mcpHelp.exitCode).toBe(0)
+    expect(mcpHelp.stdout).toContain('Usage:\n  supersonic mcp [options]')
+    expect(mcpHelp.stdout).toContain('--run-id')
+  })
+
   it('supports login --api-key, status, mcp stdio bridge, tui --once, and runner --once via MSW', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()

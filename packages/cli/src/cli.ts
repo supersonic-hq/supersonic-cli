@@ -311,6 +311,50 @@ Use:
   supersonic tui --configure-runner    Configure role-to-agent mappings interactively
 `
 
+const LOGIN_HELP_TEXT = `Usage:
+  supersonic login [options]
+
+Description:
+  Authenticate with Supersonic and store credentials with 0600 permissions in
+  ~/.config/supersonic/credentials.json. Uses OAuth 2.1 loopback on desktop and
+  automatically switches to RFC 8628 device code flow over SSH/headless shells.
+
+Options:
+  --device               Force RFC 8628 device code flow
+  --loopback             Force OAuth loopback callback flow
+  --callback-port PORT   Pin OAuth loopback callback port (useful with ssh -L)
+  --api-key KEY          Authenticate with a revocable API key (or "-" for stdin)
+  --api-key-stdin        Read the API key from stdin (avoids shell history)
+  --server URL           Override Supersonic server URL
+  -h, --help             Show help for login
+`
+
+const STATUS_HELP_TEXT = `Usage:
+  supersonic status [options]
+
+Description:
+  Show redacted authentication status, resolved .supersonic.json project/board
+  context, and detected MCP client configurations.
+
+Options:
+  --project ID   Override project ID
+  --board ID     Override board ID
+  -h, --help     Show help for status
+`
+
+const MCP_HELP_TEXT = `Usage:
+  supersonic mcp [options]
+
+Description:
+  Run the local JSON-RPC 2.0 stdio bridge that forwards MCP tool calls to
+  Supersonic using stored credentials and injects run_id into lease calls.
+
+Options:
+  --run-id UUID  Pin a run_id for lease attribution (defaults to SUPERSONIC_RUN_ID)
+  --server URL   Override Supersonic server URL
+  -h, --help     Show help for mcp
+`
+
 const UPDATE_HELP_TEXT = `Usage:
   supersonic update [options]
 
@@ -595,6 +639,10 @@ async function runLoginCommand(
     signal?: AbortSignal
   },
 ): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: LOGIN_HELP_TEXT, stderr: '' }
+  }
+
   const serverUrl = parseFlagValue(args, '--server') ?? DEFAULT_SERVER_URL
   const rawApiKeyFlag = parseFlagValue(args, '--api-key')
   const apiKeyFromStdin = hasFlag(args, '--api-key-stdin') || rawApiKeyFlag === '-'
@@ -999,6 +1047,10 @@ async function runStatusCommand(
   args: readonly string[],
   opts: { cwd: string; configDir: string; homeDir?: string },
 ): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: STATUS_HELP_TEXT, stderr: '' }
+  }
+
   const cred = loadCredential(opts.configDir)
   const lines: string[] = []
 
@@ -1048,6 +1100,10 @@ async function runMcpCommand(
     signal?: AbortSignal
   },
 ): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: MCP_HELP_TEXT, stderr: '' }
+  }
+
   const cred = loadCredential(opts.configDir)
   if (!cred) {
     return {

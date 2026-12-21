@@ -538,14 +538,14 @@ describe('AutonomousQueueRunner', () => {
       repoRoot: '/tmp/repo',
       roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
       worktreeProvider: wt,
-      updateNotice: 'Update ready: v0.13.0 staged — restart supersonic runner to apply.',
+      updateNotice: 'Update ready: v0.13.0 staged — restart supersonic tui to apply.',
       onLog: (msg) => {
         logs.push(msg)
       },
     })
 
     await runner.run(undefined, 1)
-    expect(logs).toContain('Update ready: v0.13.0 staged — restart supersonic runner to apply.')
+    expect(logs).toContain('Update ready: v0.13.0 staged — restart supersonic tui to apply.')
   })
 
   it('drains pre-existing claimable tasks on run() startup up to max_concurrency without pre-claiming', async () => {

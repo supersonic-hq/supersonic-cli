@@ -1192,9 +1192,9 @@ export function formatRunnerUpdateNotice(
   currentVersion: string,
 ): string {
   if (notice.kind === 'staged') {
-    return `Update ready: v${notice.version} staged — restart supersonic runner to apply.`
+    return `Update ready: v${notice.version} staged — restart supersonic tui to apply.`
   }
-  return `Update available: v${currentVersion} → v${notice.version} — run "supersonic update" and restart runner.`
+  return `Update available: v${currentVersion} → v${notice.version} — run "supersonic update" and restart supersonic tui.`
 }
 
 export function formatCliUpdateNotice(notice: PassiveUpdateNotice, currentVersion: string): string {

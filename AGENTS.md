@@ -1,4 +1,4 @@
-# Supersonic Plugins
+# Supersonic CLI
 
 This monorepo contains the shared `supersonic` CLI/engine and official host plugins for **Herdr**, **Orca**, and **Rex**.
 
