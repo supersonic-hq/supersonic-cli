@@ -6,8 +6,6 @@ import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
-  SUPERSONIC_JET_GRID_MICRO,
-  SUPERSONIC_JET_GRID_NARROW,
   appendRunnerActivity,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
@@ -647,8 +645,6 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     for (const [grid, expectedRows, expectedCols] of [
       [SUPERSONIC_JET_GRID_FULL, 4, 15],
       [SUPERSONIC_JET_GRID_COMPACT, 3, 13],
-      [SUPERSONIC_JET_GRID_NARROW, 2, 10],
-      [SUPERSONIC_JET_GRID_MICRO, 1, 6],
     ] as const) {
       for (const depth of ['truecolor', 'ansi256', 'ansi16', 'none'] as ColorDepth[]) {
         const rendered = renderHalfBlockPixelArt(grid, depth)
@@ -763,54 +759,127 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(stripAnsi(compactWideLines[2] ?? '')).toMatch(/[▀▄█]/)
     expect(stripAnsi(compactWideLines[3] ?? '')).toMatch(/^─+$/)
 
-    // 3. Narrow (< 80 cols): 2-row compact pixel-art jet (10x4) at >= 52x18, 1-row micro pixel jet (6x2) on tighter splits
+    // 3. Narrow / phone (< 80 cols) and short splits (< 16 rows): omit jet mark completely and render crisp single-row SUPERSONIC · ENG lockup
     for (const [w, h] of [
+      [48, 24],
       [60, 20],
       [79, 22],
+      [90, 15],
     ] as const) {
-      const narrow2 = renderCockpit(state, {
+      const narrowSingle = renderCockpit(state, {
         width: w,
         height: h,
         color: 'truecolor',
         interactive: true,
       })
-      const lines = assertFitsViewport(narrow2, w, h)
+      const lines = assertFitsViewport(narrowSingle, w, h)
       const top0 = stripAnsi(lines[0] ?? '')
-      const top1 = stripAnsi(lines[1] ?? '')
-      const rule2 = stripAnsi(lines[2] ?? '')
-      expect(top0).toMatch(/[▀▄█]/)
-      expect(top1).toMatch(/[▀▄█]/)
-      expect(top0).toContain('SUPERSONIC')
-      expect(top0).toContain('ENG')
+      const rule1 = stripAnsi(lines[1] ?? '')
+      expect(top0).not.toMatch(/[▀▄█]/)
+      expect(top0).not.toContain('//>>')
+      expect(top0.startsWith('SUPERSONIC · ENG')).toBe(true)
       expect(top0).toContain('● stream')
-      expect(top1).toContain('R:ON')
-      expect(top1).toContain('▲3')
-      expect(rule2).toMatch(/^─+$/)
-      expect(stripAnsi(narrow2)).toContain('[o]')
+      expect(top0).toContain('R:ON')
+      expect(top0).toContain('▲3')
+      expect(rule1).toMatch(/^─+$/)
+      if (h >= 16) {
+        expect(stripAnsi(narrowSingle)).toContain('[o]')
+      }
     }
 
     for (const [w, h] of [
       [30, 12],
       [48, 16],
     ] as const) {
-      const narrow1 = renderCockpit(state, {
+      const narrowTight = renderCockpit(state, {
         width: w,
         height: h,
         color: 'truecolor',
         interactive: true,
       })
-      const lines = assertFitsViewport(narrow1, w, h)
+      const lines = assertFitsViewport(narrowTight, w, h)
       const top0 = stripAnsi(lines[0] ?? '')
       const rule1 = stripAnsi(lines[1] ?? '')
-      expect(top0).toMatch(/[▀▄█]/)
-      expect(top0).toContain('ENG')
+      expect(top0).not.toMatch(/[▀▄█]/)
+      expect(top0).not.toContain('//>>')
+      expect(top0.startsWith('SUPERSONIC · ENG')).toBe(true)
+      expect(top0).toContain('R:ON')
+      expect(top0).toContain('▲3')
       expect(rule1).toMatch(/^─+$/)
-      if (w >= 48) {
-        expect(top0).toContain('SUPERSONIC')
-      }
       if (h >= 16) {
-        expect(stripAnsi(narrow1)).toContain('[o]')
+        expect(stripAnsi(narrowTight)).toContain('[o]')
       }
+    }
+
+    // Ultra-narrow graceful compaction: SUPERSONIC · KEY -> SUPERSONIC KEY -> KEY
+    const longKeyState = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-long',
+      snapshot: {
+        ...large,
+        board: {
+          ...large.board,
+          key: 'PLATFORM',
+        },
+      },
+      runnerConfigured: true,
+    })
+    const longKeyActive = {
+      ...longKeyState,
+      connectionMode: 'stream' as const,
+      runnerEnabled: true,
+    }
+    const compactKeyFrame = renderCockpit(longKeyActive, {
+      width: 30,
+      height: 16,
+      color: 'truecolor',
+      interactive: true,
+    })
+    const compactKeyLines = assertFitsViewport(compactKeyFrame, 30, 16)
+    expect(stripAnsi(compactKeyLines[0] ?? '')).not.toMatch(/[▀▄█]/)
+    expect(stripAnsi(compactKeyLines[0] ?? '').startsWith('SUPERSONIC PLATFORM')).toBe(true)
+
+    const veryLongKeyState = {
+      ...longKeyActive,
+      snapshot: {
+        ...large,
+        board: {
+          ...large.board,
+          key: 'INFRASTRUCTUREOPS',
+        },
+      },
+    }
+    const tinyKeyFrame = renderCockpit(veryLongKeyState, {
+      width: 30,
+      height: 16,
+      color: 'truecolor',
+      interactive: true,
+    })
+    const tinyKeyLines = assertFitsViewport(tinyKeyFrame, 30, 16)
+    expect(stripAnsi(tinyKeyLines[0] ?? '')).not.toMatch(/[▀▄█]/)
+    expect(stripAnsi(tinyKeyLines[0] ?? '').startsWith('INFRASTRUCTUREOPS')).toBe(true)
+
+    // Narrow viewport renders passive update badge right-aligned in single-row masthead when space allows
+    const narrowUpdateState = {
+      ...state,
+      updateNotice: { kind: 'staged' as const, version: '0.19.1' },
+    }
+    for (const [w, h] of [
+      [48, 24],
+      [60, 20],
+    ] as const) {
+      const frame = renderCockpit(narrowUpdateState, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+      })
+      const lines = assertFitsViewport(frame, w, h)
+      const top0 = stripAnsi(lines[0] ?? '')
+      expect(top0).not.toMatch(/[▀▄█]/)
+      expect(top0.startsWith('SUPERSONIC · ENG')).toBe(true)
+      expect(top0).toContain('↑ v0.19.1')
     }
 
     // 4. Clean 256-color and 16-color palette fallbacks plus Coral error/revoked treatment
@@ -878,7 +947,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const noColorNarrowLines = assertFitsViewport(noColorNarrow, 60, 20)
     expect(noColorNarrow).not.toContain('\u001b')
     expect(noColorNarrow).not.toMatch(/[▀▄█]/)
-    expect(noColorNarrowLines[0]).toContain('//>> SUPERSONIC · ENG')
+    expect(noColorNarrowLines[0]).not.toContain('//>>')
+    expect(noColorNarrowLines[0]?.startsWith('SUPERSONIC · ENG')).toBe(true)
 
     // 6. All tab + Detail + Help overlay remain strictly bounded across every color depth & viewport
     const allState = { ...handleCockpitKey(state, 'a').state, showDetail: true }
@@ -886,6 +956,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       for (const [w, h] of [
         [30, 12],
         [48, 16],
+        [48, 24],
         [60, 20],
         [79, 22],
         [80, 16],

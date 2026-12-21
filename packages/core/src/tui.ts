@@ -2043,17 +2043,6 @@ export const SUPERSONIC_JET_GRID_COMPACT: readonly string[] = [
   '..W.......M..',
 ]
 
-/** Narrow 10x4 pixel-art Supersonic origami jet (2 terminal rows x 10 cols). */
-export const SUPERSONIC_JET_GRID_NARROW: readonly string[] = [
-  '...WWW..HO',
-  '..OMMHHHO.',
-  '.OO.HODMW.',
-  'O.WW...M..',
-]
-
-/** Micro 6x2 pixel-art Supersonic origami jet (1 terminal row x 6 cols). */
-export const SUPERSONIC_JET_GRID_MICRO: readonly string[] = ['..W.HO', 'OWODW.']
-
 function parsePixelToken(ch: string | undefined): PixelColorToken | null {
   if (!ch || ch === '.' || ch === ' ') {
     return null
@@ -2172,29 +2161,23 @@ export function renderHalfBlockPixelArt(grid: readonly string[], depth: ColorDep
   return rows
 }
 
-type MastheadLayout = 'full' | 'compact3' | 'narrow2' | 'micro1'
+type MastheadLayout = 'full' | 'compact3' | 'single'
 
 function selectMastheadLayout(
   width: number,
   height: number | undefined,
   color: boolean,
 ): MastheadLayout {
+  if (width < 80 || (height !== undefined && height < 16)) {
+    return 'single'
+  }
   if (!color) {
-    return width >= 80 && (height === undefined || height >= 16) ? 'full' : 'micro1'
+    return 'full'
   }
-  if (width >= 80) {
-    if (height === undefined || height >= 18) {
-      return 'full'
-    }
-    if (height >= 16) {
-      return 'compact3'
-    }
-    return 'micro1'
+  if (height === undefined || height >= 18) {
+    return 'full'
   }
-  if (width >= 52 && (height === undefined || height >= 18)) {
-    return 'narrow2'
-  }
-  return 'micro1'
+  return 'compact3'
 }
 
 function joinBalancedMastheadRow(left: string, right: string, width: number): string {
@@ -2268,11 +2251,8 @@ function renderBrandMasthead(
   const taskCount = state.snapshot.tasks.length
   const updateNotice = state.updateNotice ?? null
 
-  if (layout === 'micro1') {
-    // Ultra-narrow (< 52 cols), short split, or NO_COLOR narrow: 1-row pixel jet (or ASCII) + SUPERSONIC · ENG + status
-    const jet = palette.enabled
-      ? (renderHalfBlockPixelArt(SUPERSONIC_JET_GRID_MICRO, palette.depth)[0] ?? '')
-      : '//>>'
+  if (layout === 'single') {
+    // Phone / narrow (< 80 cols) or short split (< 16 rows): crisp single-row brand lockup without jet glyph
     const connFull = renderConnectionBadge(state.connectionMode, false, palette)
     const connDot = renderConnectionBadge(state.connectionMode, true, palette)
     const runnerBadge = state.runnerEnabled ? palette.boldTeal('R:ON') : palette.slate('R:OFF')
@@ -2282,82 +2262,66 @@ function renderBrandMasthead(
             palette.enabled ? `▲${String(humanGatedCount)}` : `!${String(humanGatedCount)}`,
           )
         : ''
+    const microUpdateBadge = updateNotice ? formatUpdateBadge(updateNotice, 'micro', palette) : ''
 
     const fullRightParts = [connFull, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
+    const fullRightWithUpdate = microUpdateBadge
+      ? [...fullRightParts, microUpdateBadge]
+      : fullRightParts
     const compactRightParts = [connDot, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
     const minimalRightParts = [connDot, ...(gateBadge ? [gateBadge] : [])]
 
-    const fullLeft = `${jet} ${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
-    const compactLeft = `${jet} ${palette.boldPaper('SUPERSONIC')} ${palette.boldOrange(board.key)}`
-    const tinyLeft = `${jet} ${palette.boldOrange(board.key)}`
+    const fullLeft = `${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
+    const compactLeft = `${palette.boldPaper('SUPERSONIC')} ${palette.boldOrange(board.key)}`
+    const tinyLeft = palette.boldOrange(board.key)
 
-    const attempts: Array<{ left: string; right: string }> = [
-      { left: fullLeft, right: fullRightParts.join('  ') },
-      { left: fullLeft, right: compactRightParts.join(' ') },
-      { left: compactLeft, right: compactRightParts.join(' ') },
-      { left: compactLeft, right: minimalRightParts.join(' ') },
-      { left: tinyLeft, right: minimalRightParts.join(' ') },
+    const attempts: Array<{
+      left: string
+      right: string
+      minGap: number
+      renderedUpdateBadge: boolean
+    }> = [
+      ...(microUpdateBadge
+        ? [
+            {
+              left: fullLeft,
+              right: fullRightWithUpdate.join('  '),
+              minGap: 2,
+              renderedUpdateBadge: true,
+            },
+          ]
+        : []),
+      { left: fullLeft, right: fullRightParts.join('  '), minGap: 2, renderedUpdateBadge: false },
+      { left: fullLeft, right: fullRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
+      { left: fullLeft, right: compactRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
+      {
+        left: compactLeft,
+        right: compactRightParts.join(' '),
+        minGap: 1,
+        renderedUpdateBadge: false,
+      },
+      {
+        left: compactLeft,
+        right: minimalRightParts.join(' '),
+        minGap: 1,
+        renderedUpdateBadge: false,
+      },
+      { left: tinyLeft, right: minimalRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
     ]
 
     for (const attempt of attempts) {
       const lw = visibleLength(attempt.left)
       const rw = visibleLength(attempt.right)
-      if (lw + 1 + rw <= width) {
+      if (lw + attempt.minGap + rw <= width) {
         return {
           lines: [`${attempt.left}${' '.repeat(width - lw - rw)}${attempt.right}`],
-          renderedUpdateBadge: false,
+          renderedUpdateBadge: attempt.renderedUpdateBadge,
         }
       }
     }
 
-    const textBudget = Math.max(0, width - visibleLength(jet) - 1)
-    if (textBudget === 0) {
-      return {
-        lines: [visibleLength(jet) <= width ? jet : truncateText(jet, width)],
-        renderedUpdateBadge: false,
-      }
-    }
     return {
-      lines: [
-        `${jet} ${truncateText(`${palette.boldPaper('SUPERSONIC')} · ${board.key}`, textBudget)}`,
-      ],
-      renderedUpdateBadge: false,
-    }
-  }
-
-  if (layout === 'narrow2') {
-    // Narrow standard (52..79 cols, >= 18 rows): 2-row half-block pixel jet (10x4) + crisp 2-row metadata block
-    const jetRows = renderHalfBlockPixelArt(SUPERSONIC_JET_GRID_NARROW, palette.depth)
-    const jet0 = jetRows[0] ?? ''
-    const jet1 = jetRows[1] ?? ''
-
-    const connFull = renderConnectionBadge(state.connectionMode, false, palette)
-    const connDot = renderConnectionBadge(state.connectionMode, true, palette)
-    const runnerBadge = state.runnerEnabled ? palette.boldTeal('R:ON') : palette.slate('R:OFF')
-    const gateBadge = humanGatedCount > 0 ? palette.boldAmber(`▲${String(humanGatedCount)}`) : ''
-
-    const leftRow0 = `${jet0}  ${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
-    const rightRow0 =
-      visibleLength(leftRow0) + 2 + visibleLength(connFull) <= width ? connFull : connDot
-
-    const subtitleFull = `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}`
-    const rightRow1Full = [runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
-    const rightRow1Compact = [runnerBadge, ...(gateBadge ? [gateBadge] : [])].join(' ')
-
-    const leftRow1Full = `${jet1}  ${palette.slate(subtitleFull)}`
-    const leftRow1Compact = `${jet1}  ${palette.slate('Cockpit')}`
-
-    let row1: string
-    if (visibleLength(leftRow1Full) + 2 + visibleLength(rightRow1Full) <= width) {
-      row1 = joinBalancedMastheadRow(leftRow1Full, rightRow1Full, width)
-    } else if (visibleLength(leftRow1Full) + 1 + visibleLength(rightRow1Compact) <= width) {
-      row1 = joinBalancedMastheadRow(leftRow1Full, rightRow1Compact, width)
-    } else {
-      row1 = joinBalancedMastheadRow(leftRow1Compact, rightRow1Compact, width)
-    }
-
-    return {
-      lines: [joinBalancedMastheadRow(leftRow0, rightRow0, width), row1],
+      lines: [truncateText(fullLeft, width)],
       renderedUpdateBadge: false,
     }
   }

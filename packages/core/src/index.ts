@@ -195,8 +195,6 @@ export {
 export {
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
-  SUPERSONIC_JET_GRID_MICRO,
-  SUPERSONIC_JET_GRID_NARROW,
   appendRunnerActivity,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
