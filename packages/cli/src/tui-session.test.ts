@@ -1034,8 +1034,8 @@ describe('runInteractiveTuiSession', () => {
     // Press 'R' while unconfigured -> suspends alt-screen & raw mode, runs wizard
     input.write('R')
     await new Promise((r) => setTimeout(r, 20))
-    // Answer wizard prompts: developer (codex, 1, y), skip reviewer (0), start now (y)
-    input.write('\n\n\n0\ny\n')
+    // Answer wizard prompts: developer (codex, 1, y), skip reviewer (0), confirm save (y), start now (y)
+    input.write('\n\n\n0\ny\ny\n')
     await new Promise((r) => setTimeout(r, 50))
 
     expect(output.allText()).toContain('Supersonic Runner Setup')

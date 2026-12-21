@@ -1039,6 +1039,7 @@ export async function runInteractiveTuiSession(
         ...(homeDir ? { homeDir } : {}),
         env,
         platform,
+        theme: resolvedTheme,
         input,
         output,
         signal: controller.signal,

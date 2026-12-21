@@ -4,12 +4,19 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import {
   OFFICIAL_MCP_CLIENT_SPECS,
+  createTuiPalette,
   detectAllMcpClients,
+  detectColorDepth,
+  resolveColorDepth,
+  resolveTuiTheme,
   saveUserConfig,
   type BoardSnapshot,
+  type ColorDepth,
   type OfficialMcpClientId,
   type RoleRunnerConfig,
   type SupersonicUserConfig,
+  type TuiPalette,
+  type TuiThemePreference,
 } from '@supersonic/core'
 
 export type BinaryInstalledChecker = (binary: string) => boolean
@@ -32,6 +39,8 @@ export interface RunnerWizardOptions {
   homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
+  theme?: TuiThemePreference
+  color?: boolean | ColorDepth
   input: Readable
   output: Writable
   signal?: AbortSignal
@@ -255,33 +264,44 @@ export function pickDefaultAgentForRole(options: {
   return null
 }
 
-function formatAgentStatusBadge(agent: DetectedAgentOption): string {
+function formatAgentStatusBadge(agent: DetectedAgentOption, palette: TuiPalette): string {
   if (agent.isCustom) {
-    return agent.installed ? '[custom, installed]' : '[custom template]'
+    return agent.installed
+      ? palette.teal('[custom, installed]')
+      : palette.amber('[custom template]')
   }
   if (agent.installed && agent.mcpConfigured) {
-    return '[installed, MCP configured]'
+    return palette.boldTeal('[installed, MCP configured]')
   }
   if (agent.installed) {
-    return '[installed, auto-bridge ready]'
+    return palette.teal('[installed, auto-bridge ready]')
   }
   if (agent.mcpConfigured) {
-    return '[not on PATH, MCP configured]'
+    return palette.amber('[not on PATH, MCP configured]')
   }
-  return '[not found on PATH]'
+  return palette.coral('[not found on PATH]')
 }
 
 function parseAgentChoice(
   raw: string,
   defaultChoice: string | null,
   agents: readonly DetectedAgentOption[],
-): { ok: true; value: string | null } | { ok: false; error: string } {
+  allowBack = false,
+): { ok: true; value: string | null; back?: true } | { ok: false; error: string } {
   const trimmed = raw.trim()
   if (trimmed === '') {
     return { ok: true, value: defaultChoice }
   }
 
   const lower = trimmed.toLowerCase()
+  if (
+    allowBack &&
+    (lower === 'b' || lower === 'back') &&
+    !agents.some((agent) => agent.id.toLowerCase() === lower)
+  ) {
+    return { ok: true, value: null, back: true }
+  }
+
   if (lower === '0' || lower === 'skip' || lower === 's' || lower === 'none' || lower === 'n') {
     return { ok: true, value: null }
   }
@@ -345,6 +365,38 @@ function parseYesNo(
     ok: false,
     error: `Invalid answer "${raw.trim()}". Enter y or n.`,
   }
+}
+
+type SaveConfirmationChoice = 'save' | 'cancel' | 'edit'
+
+function parseSaveConfirmation(
+  raw: string,
+): { ok: true; value: SaveConfirmationChoice } | { ok: false; error: string } {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '' || trimmed === 'y' || trimmed === 'yes') {
+    return { ok: true, value: 'save' }
+  }
+  if (trimmed === 'n' || trimmed === 'no' || trimmed === 'c' || trimmed === 'cancel') {
+    return { ok: true, value: 'cancel' }
+  }
+  if (trimmed === 'e' || trimmed === 'edit' || trimmed === 'b' || trimmed === 'back') {
+    return { ok: true, value: 'edit' }
+  }
+  return {
+    ok: false,
+    error: `Invalid choice "${raw.trim()}". Enter y to save, n to cancel, or e to edit.`,
+  }
+}
+
+function resolveWizardPalette(options: RunnerWizardOptions): TuiPalette {
+  const env = options.env ?? process.env
+  const isTTY = isTtyStream(options.output)
+  const depth =
+    options.color !== undefined
+      ? resolveColorDepth(options.color)
+      : detectColorDepth({ env, isTTY })
+  const theme = resolveTuiTheme({ theme: options.theme, env })
+  return createTuiPalette(depth, theme)
 }
 
 interface PromptSession {
@@ -453,6 +505,7 @@ export async function runRunnerSetupWizard(
   options: RunnerWizardOptions,
 ): Promise<RunnerWizardResult> {
   const { board, userConfig, configDir, output } = options
+  const palette = resolveWizardPalette(options)
   const agents = detectAvailableAgents({
     workspaceDir: options.workspaceDir,
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
@@ -462,29 +515,37 @@ export async function runRunnerSetupWizard(
     ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
   })
   const { roles: boardRoles, usedFallback } = discoverBoardRoles(board)
+  const divider = palette.border('─'.repeat(56))
 
   const writeLine = (line = '') => {
     output.write(`${line}\n`)
   }
 
   writeLine('')
-  writeLine('Supersonic Runner Setup')
+  writeLine(palette.boldOrange('Supersonic Runner Setup'))
+  writeLine(divider)
   writeLine(
-    `Board: ${board.name}${board.key ? ` (${board.key})` : ''} — roles: ${boardRoles.join(', ')}`,
+    `${palette.boldPaper(`Board: ${board.name}${board.key ? ` (${board.key})` : ''}`)} ${palette.border('—')} ${palette.slate(`roles: ${boardRoles.join(', ')}`)}`,
   )
   if (usedFallback) {
-    writeLine('Note: board reported no explicit roles; using default roles (developer, reviewer).')
+    writeLine(
+      palette.amber(
+        'Note: board reported no explicit roles; using default roles (developer, reviewer).',
+      ),
+    )
   }
   writeLine('')
-  writeLine('Detected coding agents:')
+  writeLine(palette.boldPaper('Detected coding agents:'))
   agents.forEach((agent, index) => {
     const label = `${String(index + 1)}. ${agent.id} (${agent.displayName})`
-    writeLine(`  ${label.padEnd(32)} ${formatAgentStatusBadge(agent)}`)
+    writeLine(`  ${palette.paper(label.padEnd(32))} ${formatAgentStatusBadge(agent, palette)}`)
   })
-  writeLine('  0. skip                          [opt out for this role]')
+  writeLine(`  ${palette.slate('0. skip'.padEnd(32))} ${palette.slate('[opt out for this role]')}`)
   writeLine('')
   writeLine(
-    'Configure each role below (press Enter for defaults, choose 0/skip to opt out, or Ctrl+C to cancel).',
+    palette.slate(
+      'Configure each role below (press Enter for defaults, 0/skip to opt out, b/back for previous role, or Ctrl+C to cancel).',
+    ),
   )
 
   const session = createPromptSession({
@@ -495,117 +556,239 @@ export async function runRunnerSetupWizard(
 
   try {
     const configuredForBoard: Record<string, RoleRunnerConfig> = {}
-    let firstConfiguredAgent: string | undefined
+    const skippedInDraft = new Set<string>()
+    let nextConfig: SupersonicUserConfig | null = null
 
-    for (const role of boardRoles) {
-      const existingRole = userConfig.runner.roles[role]
-      const defaultAgentChoice = pickDefaultAgentForRole({
-        ...(existingRole ? { existingRole } : {}),
-        ...(userConfig.default_agent ? { defaultAgent: userConfig.default_agent } : {}),
-        agents,
-      })
+    for (;;) {
+      let roleIndex = 0
+      while (roleIndex < boardRoles.length) {
+        const role = boardRoles[roleIndex]!
+        const draftRole = configuredForBoard[role]
+        const existingRole = draftRole ?? userConfig.runner.roles[role]
+        const defaultAgentChoice = skippedInDraft.has(role)
+          ? null
+          : pickDefaultAgentForRole({
+              ...(existingRole ? { existingRole } : {}),
+              ...(userConfig.default_agent ? { defaultAgent: userConfig.default_agent } : {}),
+              agents,
+            })
 
-      writeLine('')
-      writeLine(`Role: ${role}`)
-
-      let chosenAgent: string | null
-      const defaultDisplay = defaultAgentChoice ?? 'skip'
-      for (;;) {
-        const answer = await session.ask(
-          `  Agent for "${role}" [default: ${defaultDisplay}] (1-${String(agents.length)}, agent id, or 0/skip): `,
+        writeLine('')
+        writeLine(
+          `${palette.boldOrange(`Role: ${role}`)} ${palette.slate(`(${String(roleIndex + 1)}/${String(boardRoles.length)})`)}`,
         )
-        const parsed = parseAgentChoice(answer, defaultAgentChoice, agents)
-        if (parsed.ok) {
-          chosenAgent = parsed.value
+
+        const allowBack = roleIndex > 0
+        const defaultDisplay = defaultAgentChoice ?? 'skip'
+        const backHint = allowBack ? ', or b/back' : ''
+        let chosenAgent: string | null = null
+        let navigatedBack = false
+
+        for (;;) {
+          const answer = await session.ask(
+            `  ${palette.paper(`Agent for "${role}"`)} ${palette.teal(`[default: ${defaultDisplay}]`)} ${palette.slate(`(1-${String(agents.length)}, agent id, 0/skip${backHint}):`)} `,
+          )
+          const parsed = parseAgentChoice(answer, defaultAgentChoice, agents, allowBack)
+          if (!parsed.ok) {
+            writeLine(`  ${palette.coral(parsed.error)}`)
+            continue
+          }
+          if (parsed.back) {
+            navigatedBack = true
+            break
+          }
+
+          const candidateAgent = parsed.value
+          if (candidateAgent !== null) {
+            const selectedAgent = agents.find((agent) => agent.id === candidateAgent)
+            if (selectedAgent && !selectedAgent.installed) {
+              writeLine(
+                `  ${palette.boldAmber('Warning:')} ${palette.amber(`binary "${selectedAgent.binary}" (${selectedAgent.displayName}) was not found on PATH.`)}`,
+              )
+              writeLine(
+                `  ${palette.slate(`Install "${selectedAgent.binary}" or add it to PATH before running tasks, or choose another agent.`)}`,
+              )
+              let proceedAnyway = false
+              for (;;) {
+                const confirmAnswer = await session.ask(
+                  `  ${palette.amber(`Use "${selectedAgent.id}" anyway? [y/N]:`)} `,
+                )
+                const confirmParsed = parseYesNo(confirmAnswer, false)
+                if (confirmParsed.ok) {
+                  proceedAnyway = confirmParsed.value
+                  break
+                }
+                writeLine(`  ${palette.coral(confirmParsed.error)}`)
+              }
+              if (!proceedAnyway) {
+                continue
+              }
+            }
+          }
+
+          chosenAgent = candidateAgent
           break
         }
-        writeLine(`  ${parsed.error}`)
+
+        if (navigatedBack) {
+          roleIndex = Math.max(0, roleIndex - 1)
+          continue
+        }
+
+        if (chosenAgent === null) {
+          delete configuredForBoard[role]
+          skippedInDraft.add(role)
+          writeLine(`  ${palette.slate(`Skipping role "${role}".`)}`)
+          roleIndex += 1
+          continue
+        }
+
+        const defaultConcurrency = existingRole?.max_concurrency ?? 1
+        let maxConcurrency: number
+        for (;;) {
+          const answer = await session.ask(
+            `  ${palette.paper(`Max concurrency for "${role}"`)} ${palette.teal(`[${String(defaultConcurrency)}]:`)} `,
+          )
+          const parsed = parseConcurrency(answer, defaultConcurrency)
+          if (parsed.ok) {
+            maxConcurrency = parsed.value
+            break
+          }
+          writeLine(`  ${palette.coral(parsed.error)}`)
+        }
+
+        const defaultWorktree = existingRole?.worktree ?? true
+        const worktreeHint = defaultWorktree ? 'Y/n' : 'y/N'
+        let useWorktree: boolean
+        for (;;) {
+          const answer = await session.ask(
+            `  ${palette.paper(`Use isolated Git worktree for "${role}"?`)} ${palette.teal(`[${worktreeHint}]:`)} `,
+          )
+          const parsed = parseYesNo(answer, defaultWorktree)
+          if (parsed.ok) {
+            useWorktree = parsed.value
+            break
+          }
+          writeLine(`  ${palette.coral(parsed.error)}`)
+        }
+
+        skippedInDraft.delete(role)
+        configuredForBoard[role] = {
+          agent: chosenAgent,
+          max_concurrency: maxConcurrency,
+          worktree: useWorktree,
+        }
+        roleIndex += 1
       }
 
-      if (chosenAgent === null) {
-        writeLine(`  Skipping role "${role}".`)
+      const nextRoles: Record<string, RoleRunnerConfig> = { ...userConfig.runner.roles }
+      for (const role of boardRoles) {
+        const nextRoleConfig = configuredForBoard[role]
+        if (nextRoleConfig) {
+          nextRoles[role] = nextRoleConfig
+        } else {
+          delete nextRoles[role]
+        }
+      }
+
+      if (Object.keys(configuredForBoard).length === 0) {
+        writeLine('')
+        writeLine(palette.amber('No roles were enabled; config.json was not modified.'))
+        writeLine(
+          palette.slate(
+            'Run "supersonic tui --configure-runner" anytime to configure runner roles.',
+          ),
+        )
+        return { status: 'skipped_all', startRunner: false }
+      }
+
+      const firstConfiguredAgent = boardRoles
+        .map((role) => configuredForBoard[role]?.agent)
+        .find((agent): agent is string => Boolean(agent))
+      const nextDefaultAgent = userConfig.default_agent ?? firstConfiguredAgent
+      const draftConfig: SupersonicUserConfig = {
+        ...(userConfig.server_url ? { server_url: userConfig.server_url } : {}),
+        ...(nextDefaultAgent ? { default_agent: nextDefaultAgent } : {}),
+        ...(userConfig.web_opener ? { web_opener: userConfig.web_opener } : {}),
+        auto_update: userConfig.auto_update,
+        custom_templates: userConfig.custom_templates,
+        runner: {
+          cooldown_ms: userConfig.runner.cooldown_ms,
+          roles: nextRoles,
+        },
+      }
+
+      const targetConfigPath = join(configDir, 'config.json')
+      writeLine('')
+      writeLine(palette.boldOrange('Review runner configuration'))
+      writeLine(divider)
+      writeLine(`  ${palette.slate(`Target: ${targetConfigPath} (0600)`)}`)
+      if (draftConfig.default_agent) {
+        writeLine(`  ${palette.slate(`default_agent: ${draftConfig.default_agent}`)}`)
+      }
+      for (const role of boardRoles) {
+        const roleCfg = configuredForBoard[role]
+        if (!roleCfg) {
+          writeLine(`  ${palette.slate(`${role}: skipped`)}`)
+          continue
+        }
+        const agentMeta = agents.find((agent) => agent.id === roleCfg.agent)
+        const missingBadge =
+          agentMeta && !agentMeta.installed
+            ? ` ${palette.amber(`[${agentMeta.binary} not on PATH]`)}`
+            : ''
+        writeLine(
+          `  ${palette.boldPaper(role)}: ${palette.teal(`agent=${roleCfg.agent}`)}, ${palette.paper(`max_concurrency=${String(roleCfg.max_concurrency)}`)}, ${palette.paper(`worktree=${String(roleCfg.worktree)}`)}${missingBadge}`,
+        )
+      }
+      for (const [role, roleCfg] of Object.entries(nextRoles)) {
+        if (boardRoles.includes(role)) {
+          continue
+        }
+        writeLine(
+          `  ${palette.slate(`${role} (other board): agent=${roleCfg.agent}, max_concurrency=${String(roleCfg.max_concurrency)}, worktree=${String(roleCfg.worktree)}`)}`,
+        )
+      }
+      writeLine('')
+
+      let saveDecision: SaveConfirmationChoice
+      for (;;) {
+        const answer = await session.ask(`${palette.boldPaper('Save & apply? [Y/n/e(dit)]:')} `)
+        const parsed = parseSaveConfirmation(answer)
+        if (parsed.ok) {
+          saveDecision = parsed.value
+          break
+        }
+        writeLine(`  ${palette.coral(parsed.error)}`)
+      }
+
+      if (saveDecision === 'edit') {
+        writeLine(
+          palette.slate('Re-editing role configuration (press Enter to keep current values).'),
+        )
         continue
       }
 
-      const defaultConcurrency = existingRole?.max_concurrency ?? 1
-      let maxConcurrency: number
-      for (;;) {
-        const answer = await session.ask(
-          `  Max concurrency for "${role}" [${String(defaultConcurrency)}]: `,
-        )
-        const parsed = parseConcurrency(answer, defaultConcurrency)
-        if (parsed.ok) {
-          maxConcurrency = parsed.value
-          break
-        }
-        writeLine(`  ${parsed.error}`)
+      if (saveDecision === 'cancel') {
+        writeLine('')
+        writeLine(palette.amber('Runner setup cancelled; config.json was not modified.'))
+        return { status: 'cancelled', startRunner: false }
       }
 
-      const defaultWorktree = existingRole?.worktree ?? true
-      const worktreeHint = defaultWorktree ? 'Y/n' : 'y/N'
-      let useWorktree: boolean
-      for (;;) {
-        const answer = await session.ask(
-          `  Use isolated Git worktree for "${role}"? [${worktreeHint}]: `,
-        )
-        const parsed = parseYesNo(answer, defaultWorktree)
-        if (parsed.ok) {
-          useWorktree = parsed.value
-          break
-        }
-        writeLine(`  ${parsed.error}`)
-      }
-
-      configuredForBoard[role] = {
-        agent: chosenAgent,
-        max_concurrency: maxConcurrency,
-        worktree: useWorktree,
-      }
-      if (!firstConfiguredAgent) {
-        firstConfiguredAgent = chosenAgent
-      }
-    }
-
-    const nextRoles: Record<string, RoleRunnerConfig> = { ...userConfig.runner.roles }
-    for (const role of boardRoles) {
-      const nextRoleConfig = configuredForBoard[role]
-      if (nextRoleConfig) {
-        nextRoles[role] = nextRoleConfig
-      } else {
-        delete nextRoles[role]
-      }
-    }
-
-    if (Object.keys(configuredForBoard).length === 0) {
-      writeLine('')
-      writeLine('No roles were enabled; config.json was not modified.')
-      writeLine('Run "supersonic tui --configure-runner" anytime to configure runner roles.')
-      return { status: 'skipped_all', startRunner: false }
-    }
-
-    const nextDefaultAgent = userConfig.default_agent ?? firstConfiguredAgent
-    const nextConfig: SupersonicUserConfig = {
-      ...(userConfig.server_url ? { server_url: userConfig.server_url } : {}),
-      ...(nextDefaultAgent ? { default_agent: nextDefaultAgent } : {}),
-      ...(userConfig.web_opener ? { web_opener: userConfig.web_opener } : {}),
-      auto_update: userConfig.auto_update,
-      custom_templates: userConfig.custom_templates,
-      runner: {
-        cooldown_ms: userConfig.runner.cooldown_ms,
-        roles: nextRoles,
-      },
+      nextConfig = draftConfig
+      break
     }
 
     const configPath = saveUserConfig(nextConfig, configDir)
 
     writeLine('')
-    writeLine(`Saved runner configuration to ${configPath} (0600):`)
+    writeLine(palette.boldTeal(`Saved runner configuration to ${configPath} (0600):`))
     if (nextConfig.default_agent) {
-      writeLine(`  default_agent: ${nextConfig.default_agent}`)
+      writeLine(`  ${palette.slate(`default_agent: ${nextConfig.default_agent}`)}`)
     }
     for (const [role, roleCfg] of Object.entries(nextConfig.runner.roles)) {
       writeLine(
-        `  ${role}: agent=${roleCfg.agent}, max_concurrency=${String(roleCfg.max_concurrency)}, worktree=${String(roleCfg.worktree)}`,
+        `  ${palette.paper(`${role}: agent=${roleCfg.agent}, max_concurrency=${String(roleCfg.max_concurrency)}, worktree=${String(roleCfg.worktree)}`)}`,
       )
     }
     writeLine('')
@@ -613,19 +796,23 @@ export async function runRunnerSetupWizard(
     let startRunner = false
     try {
       for (;;) {
-        const answer = await session.ask('Start the queue runner now? [Y/n]: ')
+        const answer = await session.ask(
+          `${palette.boldPaper('Start the queue runner now? [Y/n]:')} `,
+        )
         const parsed = parseYesNo(answer, true)
         if (parsed.ok) {
           startRunner = parsed.value
           break
         }
-        writeLine(`  ${parsed.error}`)
+        writeLine(`  ${palette.coral(parsed.error)}`)
       }
     } catch (err) {
       if (err instanceof WizardCancelledError) {
         writeLine('')
         writeLine(
-          'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+          palette.slate(
+            'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+          ),
         )
         return { status: 'saved', configPath, config: nextConfig, startRunner: false }
       }
@@ -634,7 +821,9 @@ export async function runRunnerSetupWizard(
 
     if (!startRunner) {
       writeLine(
-        'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+        palette.slate(
+          'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
+        ),
       )
     }
 
@@ -647,7 +836,7 @@ export async function runRunnerSetupWizard(
   } catch (err) {
     if (err instanceof WizardCancelledError) {
       writeLine('')
-      writeLine('Runner setup cancelled; config.json was not modified.')
+      writeLine(palette.amber('Runner setup cancelled; config.json was not modified.'))
       return { status: 'cancelled', startRunner: false }
     }
     throw err
