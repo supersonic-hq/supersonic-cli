@@ -29,8 +29,20 @@ function createFakeOrcaFrame(): {
 
   function pluginRequest(name: string, input?: unknown): Promise<unknown> {
     requests.push({ name, input })
-    if (name === 'supersonic.getState' || name === 'supersonic.refreshBoard') {
+    if (
+      name === 'supersonic.getState' ||
+      name === 'supersonic.refreshBoard' ||
+      name === 'supersonic.getDocs' ||
+      name === 'supersonic.getCalendar'
+    ) {
       return Promise.resolve(createLoadingSidebarState())
+    }
+    if (name === 'supersonic.readDocument') {
+      return Promise.resolve({
+        ok: true,
+        document: { id: 'doc-1', title: 'Architecture', revision: 2, markdown: '# Arch' },
+        message: null,
+      })
     }
     if (name === 'supersonic.openWeb') {
       return Promise.resolve({
@@ -92,17 +104,28 @@ describe('Orca sidebar browser entrypoint (real window.orca frame API)', () => {
     const client = createOrcaFrameClient(frame)
 
     await client.getState()
+    await client.getDocs()
+    const docRes = await client.readDocument({ documentId: 'doc-1' })
+    await client.getCalendar()
     await client.launchTask({ taskId: 'task-1', agent: 'claude', inPlace: false })
     const webRes = await client.openWeb({ url: 'https://gosupersonic.sh/projects' })
     const opened = await client.openExternal('https://gosupersonic.sh/projects/p')
     const unsubFocus = client.onFocusHumanGates?.(() => undefined)
+    const unsubTab = client.onSwitchTab?.(() => undefined)
+    const unsubDocUpdated = client.onDocumentUpdated?.(() => undefined)
     unsubFocus?.()
+    unsubTab?.()
+    unsubDocUpdated?.()
 
     expect(requests.map((r) => r.name)).toEqual([
       'supersonic.getState',
+      'supersonic.getDocs',
+      'supersonic.readDocument',
+      'supersonic.getCalendar',
       'supersonic.launchTask',
       'supersonic.openWeb',
     ])
+    expect(docRes.document?.title).toBe('Architecture')
     expect(webRes.opened).toBe(true)
     expect(opened).toEqual({ opened: true })
     expect(openedUrls).toEqual(['https://gosupersonic.sh/projects/p'])

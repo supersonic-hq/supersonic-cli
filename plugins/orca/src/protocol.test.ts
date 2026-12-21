@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DismissAlertInputSchema,
+  DocumentUpdatedEventSchema,
   FocusHumanGatesEventSchema,
   LaunchTaskInputSchema,
   OpenWebInSchema,
@@ -8,12 +9,19 @@ import {
   OpenWebResultSchema,
   OpenWorkspaceInputSchema,
   OrcaAgentStateSchema,
+  ReadDocumentInputSchema,
+  ReadDocumentResultSchema,
   ResumeRoleInputSchema,
+  SidebarTabSchema,
+  SwitchTabEventSchema,
   ToggleRunnerInputSchema,
   parseActionResult,
+  parseDocumentUpdatedEvent,
   parseFocusHumanGatesEvent,
   parseOpenWebResult,
+  parseReadDocumentResult,
   parseSidebarState,
+  parseSwitchTabEvent,
 } from './protocol'
 
 describe('Orca panel <-> worker protocol', () => {
@@ -97,6 +105,43 @@ describe('Orca panel <-> worker protocol', () => {
     })
     expect(state?.connectionMode).toBe('stream')
     expect(state?.openWebIn).toBe('embedded')
+    expect(state?.docs).toEqual({ pages: [], loaded: false, loading: false, error: null })
+    expect(state?.calendar).toEqual({ events: [], loaded: false, loading: false, error: null })
     expect(parseSidebarState({ invalid: true })).toBeNull()
+
+    expect(SidebarTabSchema.parse('board')).toBe('board')
+    expect(SidebarTabSchema.parse('docs')).toBe('docs')
+    expect(SidebarTabSchema.parse('calendar')).toBe('calendar')
+    expect(() => SidebarTabSchema.parse('unknown')).toThrow()
+
+    expect(ReadDocumentInputSchema.parse({ documentId: 'doc-1' }).documentId).toBe('doc-1')
+    expect(
+      ReadDocumentResultSchema.parse({
+        ok: true,
+        document: { id: 'doc-1', title: 'Spec', revision: 3, markdown: '# Spec' },
+        message: null,
+      }).document?.revision,
+    ).toBe(3)
+    expect(
+      parseReadDocumentResult({
+        ok: false,
+        document: null,
+        message: 'Not found',
+      })?.ok,
+    ).toBe(false)
+    expect(parseReadDocumentResult({ invalid: true })).toBeNull()
+
+    expect(SwitchTabEventSchema.parse({ tab: 'docs', documentId: 'doc-1' })).toEqual({
+      tab: 'docs',
+      documentId: 'doc-1',
+    })
+    expect(parseSwitchTabEvent({ tab: 'calendar' })?.tab).toBe('calendar')
+    expect(parseSwitchTabEvent({ tab: 'bad' })).toBeNull()
+
+    expect(DocumentUpdatedEventSchema.parse({ documentId: 'doc-1' })).toEqual({
+      documentId: 'doc-1',
+    })
+    expect(parseDocumentUpdatedEvent({ documentId: null })).toEqual({ documentId: null })
+    expect(parseDocumentUpdatedEvent({ documentId: 42 })).toBeNull()
   })
 })

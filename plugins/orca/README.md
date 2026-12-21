@@ -44,15 +44,25 @@ Load `~/.local/share/supersonic/plugins/orca` in Orca:
    npx skills add supersonic-hq/supersonic-agent-skills
    ```
 
+## Sidebar Views (`Board | Docs | Calendar`)
+
+The sandboxed HTML sidebar panel (`sidebar.html`) provides three top-level segmented tabs that adapt automatically to Orca's light and dark themes (`window.orca.on('theme', ...)`):
+
+- **Board:** Live task queue with stage filters, autonomous queue runner toggle, active Orca workspaces, blocked-agent alerts, and human-gated approval links.
+- **Docs (read-only):** Collapsible nested project page tree with quick title filtering and a drill-down Markdown reader (`rev N` badge, **Back**, and **Open in Web**). All rendered Markdown is strictly sanitized (zero raw HTML or unsafe URL schemes) and updates automatically on SEP-3415 `document.updated` events.
+- **Calendar (read-only):** Day-grouped chronological agenda combining project events (`list_events`) and board task deadlines (`due_date`), showing upcoming items first with a **Show past** toggle, distinct `Event` vs `DUE` / `OVERDUE` badges, in-sidebar cross-tab jumps to linked docs and tasks, and **Open in Web** links. Updates automatically on SEP-3415 `calendar.event_changed` and `board.updated` events.
+
 ## Command Palette Actions
 
-The plugin registers five command-palette actions in `orca-plugin.json`:
+The plugin registers seven command-palette actions in `orca-plugin.json`:
 
 - `supersonic.refreshBoard` (**Supersonic: Refresh Board**) — refreshes the active board snapshot and reconnects if credentials or settings were updated.
 - `supersonic.toggleRunner` (**Supersonic: Toggle Queue Runner**) — enables or pauses the opt-in autonomous queue runner (persisted in `orca.storage`).
 - `supersonic.jumpBlocked` (**Supersonic: Jump to Blocked Agent**) — opens/focuses the Orca workspace of the first blocked, waiting, or failed Supersonic agent via `workspace.open` (or shows a desktop notification when none need attention).
 - `supersonic.openHumanGates` (**Supersonic: Open Human Gates**) — highlights pending human-gated tasks in the Supersonic sidebar and posts a desktop notification listing them so you can click **Review** to open the task deep-link.
 - `supersonic.openWeb` (**Supersonic: Open Web App**) — opens the active Supersonic board (falling back to `/projects/<project_id>` → `/projects`) using your `openWebIn` setting (default: Orca's native embedded Chromium browser via `orca open-url --url <url> [--worktree <selector>]`, or a custom `web_opener` in `~/.config/supersonic/config.json`, falling back to a desktop notification when embedded opening is unavailable or `openWebIn` is set to `external`).
+- `supersonic.openDocs` (**Supersonic: Open Docs**) — switches the Supersonic sidebar to the **Docs** tab and refreshes the project page tree.
+- `supersonic.openCalendar` (**Supersonic: Open Calendar**) — switches the Supersonic sidebar to the **Calendar** tab and refreshes project calendar events.
 
 ## Open Web & Embedded Browser Setting (`openWebIn`)
 
