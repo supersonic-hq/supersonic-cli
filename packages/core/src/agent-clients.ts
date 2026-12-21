@@ -271,8 +271,8 @@ export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
     `- worktree: ${input.worktreePath}`,
     ...(input.checkpoint ? [`- latest_checkpoint: ${input.checkpoint}`] : []),
     '',
-    'First, claim this task yourself via Supersonic MCP (`claim_task`) with `project_id`, `board_id`, `task_id`, and `run_id` using your own MCP credential so you receive your own `lease_id` natively.',
-    'If `claim_task` returns `task_locked` (another worker already claimed it), exit cleanly (exit code 0) without mutating the task.',
+    'First, claim this task yourself via Supersonic MCP (`claim`) with `project_id`, `board_id`, `task_id`, and `run_id` using your own MCP credential so you receive your own `lease_id` natively.',
+    'If `claim` returns `task_locked` (another worker already claimed it), exit cleanly (exit code 0) without mutating the task.',
     'After claiming, read the task via Supersonic MCP (`read_task`), renew the lease proactively (`renew`), record verification in `checkpoint`, and call `handoff` when done.',
   ]
   return lines.join('\n')

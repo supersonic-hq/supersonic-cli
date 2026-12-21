@@ -3,6 +3,7 @@ import { http, HttpResponse, type RequestHandler } from 'msw'
 import { z } from 'zod'
 import type { WorkspaceEvent } from '../events'
 import type { BoardMetadata, BoardTaskSummary } from '../mcp-client'
+import { serverUrlFromEndpoint } from '../rest-client'
 import { DEFAULT_MCP_ENDPOINT, McpJsonRpcBodySchema } from './msw'
 
 export interface FakeBoardStage {
@@ -561,9 +562,10 @@ export class FakeBoard {
         return this.readTask(String(args['task_id']))
       case 'open_board':
         return this.getBoardMetadata()
-      case 'claim_task':
-        return this.claimTask(String(args['task_id']), String(args['run_id']))
-      case 'claim_next':
+      case 'claim':
+        if (typeof args['task_id'] === 'string' && args['task_id'].length > 0) {
+          return this.claimTask(args['task_id'], String(args['run_id']))
+        }
         return this.claimNext(String(args['role']), String(args['run_id']))
       case 'renew':
         return this.renewLease(
@@ -595,6 +597,147 @@ export class FakeBoard {
       default:
         throw new Error(`Unsupported fake-board tool: ${name}`)
     }
+  }
+
+  createRestHandlers(): RequestHandler[] {
+    const baseUrl = serverUrlFromEndpoint(this.endpoint)
+    return [
+      http.get(`${baseUrl}/api/v1/projects`, () => {
+        return HttpResponse.json({
+          projects: [{ id: this.projectId, name: 'Fake Project' }],
+        })
+      }),
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards`, () => {
+        return HttpResponse.json({
+          boards: [{ id: this.boardId, name: this.boardName, key: this.boardKey }],
+        })
+      }),
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards/:boardId`, () => {
+        return HttpResponse.json(this.getBoardMetadata())
+      }),
+      http.get(`${baseUrl}/api/v1/projects/:projectId/tasks`, ({ request }) => {
+        const url = new URL(request.url)
+        const stage = url.searchParams.get('stage') ?? undefined
+        const role = url.searchParams.get('role') ?? undefined
+        const assigneeKind = url.searchParams.get('assignee_kind') ?? undefined
+        const leasedParam = url.searchParams.get('leased')
+        const claimableOnlyParam = url.searchParams.get('claimable_only')
+        const includeCompletedParam = url.searchParams.get('include_completed')
+        const args: Record<string, unknown> = {
+          ...(stage ? { stage } : {}),
+          ...(role ? { role } : {}),
+          ...(assigneeKind ? { assignee_kind: assigneeKind } : {}),
+          ...(leasedParam !== null ? { leased: leasedParam === 'true' } : {}),
+          ...(claimableOnlyParam !== null ? { claimable_only: claimableOnlyParam === 'true' } : {}),
+          ...(includeCompletedParam !== null
+            ? { include_completed: includeCompletedParam !== 'false' }
+            : {}),
+        }
+        this.toolCalls.push({ name: 'list_tasks', args })
+        return HttpResponse.json(this.listTasks(args))
+      }),
+      http.get(`${baseUrl}/api/v1/projects/:projectId/tasks/:taskId`, ({ params }) => {
+        const taskId = String(params['taskId'] ?? '')
+        this.toolCalls.push({ name: 'read_task', args: { task_id: taskId } })
+        try {
+          return HttpResponse.json(this.readTask(taskId))
+        } catch (err) {
+          return HttpResponse.json(
+            { error: err instanceof Error ? err.message : 'not_found' },
+            { status: 404 },
+          )
+        }
+      }),
+      http.post(`${baseUrl}/api/v1/projects/:projectId/tasks/claim`, async ({ request }) => {
+        const body = z.record(z.string(), z.unknown()).parse(await request.json())
+        this.toolCalls.push({ name: 'claim', args: body })
+        return HttpResponse.json(this.claimNext(String(body['role']), String(body['run_id'])))
+      }),
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/tasks/:taskId/claim`,
+        async ({ params, request }) => {
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const taskId = String(params['taskId'] ?? '')
+          this.toolCalls.push({ name: 'claim', args: { ...body, task_id: taskId } })
+          return HttpResponse.json(this.claimTask(taskId, String(body['run_id'])))
+        },
+      ),
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/tasks/:taskId/renew`,
+        async ({ params, request }) => {
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const taskId = String(params['taskId'] ?? '')
+          this.toolCalls.push({ name: 'renew', args: { ...body, task_id: taskId } })
+          try {
+            return HttpResponse.json(
+              this.renewLease(taskId, String(body['lease_id']), String(body['run_id'])),
+            )
+          } catch (err) {
+            return HttpResponse.json(
+              { error: err instanceof Error ? err.message : 'stale_lease' },
+              { status: 409 },
+            )
+          }
+        },
+      ),
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/tasks/:taskId/checkpoint`,
+        async ({ params, request }) => {
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const taskId = String(params['taskId'] ?? '')
+          this.toolCalls.push({ name: 'checkpoint', args: { ...body, task_id: taskId } })
+          try {
+            return HttpResponse.json(
+              this.checkpointTask(
+                taskId,
+                String(body['lease_id']),
+                String(body['run_id']),
+                typeof body['checkpoint'] === 'string' ? body['checkpoint'] : '',
+              ),
+            )
+          } catch (err) {
+            return HttpResponse.json(
+              { error: err instanceof Error ? err.message : 'stale_lease' },
+              { status: 409 },
+            )
+          }
+        },
+      ),
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/tasks/:taskId/handoff`,
+        async ({ params, request }) => {
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const taskId = String(params['taskId'] ?? '')
+          this.toolCalls.push({ name: 'handoff', args: { ...body, task_id: taskId } })
+          try {
+            return HttpResponse.json(
+              this.handoffTask({
+                taskId,
+                leaseId: String(body['lease_id']),
+                runId: String(body['run_id']),
+                status: String(body['status']),
+                ...(body['role'] !== undefined
+                  ? { role: typeof body['role'] === 'string' ? body['role'] : null }
+                  : {}),
+                ...(body['assignee_kind'] === 'human' || body['assignee_kind'] === 'role'
+                  ? { assigneeKind: body['assignee_kind'] }
+                  : {}),
+                checkpoint: typeof body['checkpoint'] === 'string' ? body['checkpoint'] : '',
+              }),
+            )
+          } catch (err) {
+            return HttpResponse.json(
+              { error: err instanceof Error ? err.message : 'stale_lease' },
+              { status: 409 },
+            )
+          }
+        },
+      ),
+    ]
+  }
+
+  createHandlers(): RequestHandler[] {
+    return [this.createHandler(), ...this.createRestHandlers()]
   }
 
   createHandler(): RequestHandler {

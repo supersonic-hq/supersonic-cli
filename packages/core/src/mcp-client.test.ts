@@ -80,7 +80,7 @@ describe('sendMcpRequest', () => {
 })
 
 describe('McpClient', () => {
-  it('invokes initialize and tools/call for projects, boards, list_tasks, read_task, and claim_task using real backend contracts', async () => {
+  it('invokes initialize and tools/call for projects, boards, list_tasks, read_task, and claim using real backend contracts', async () => {
     const calledTools: Array<{ name: string; args: Record<string, unknown> }> = []
     const boardMeta = {
       id: 'b-1',
@@ -115,7 +115,7 @@ describe('McpClient', () => {
               ],
             }
           }
-          if (toolName === 'list_boards') {
+          if (toolName === 'get_project_context') {
             return {
               structuredContent: {
                 project_id: 'p-1',
@@ -199,7 +199,7 @@ describe('McpClient', () => {
               ],
             }
           }
-          if (toolName === 'claim_task') {
+          if (toolName === 'claim') {
             return {
               content: [
                 {
@@ -263,7 +263,7 @@ describe('McpClient', () => {
   it('partitions active and archived boards in listBoardOptions for object and array responses', async () => {
     server.use(
       createMcpHandler((body) => {
-        if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'get_project_context') {
           const rawArgs = body.params['arguments']
           const projectId =
             rawArgs && typeof rawArgs === 'object' && 'project_id' in rawArgs
@@ -497,7 +497,7 @@ describe('McpClient', () => {
           }
         }
 
-        if (name === 'search_links') {
+        if (name === 'search_workspace') {
           seenSearchCalls.push({
             query: args['query'],
             kind: args['kind'],
@@ -518,7 +518,7 @@ describe('McpClient', () => {
           }
         }
 
-        if (name === 'list_events') {
+        if (name === 'manage_events') {
           const cursor = typeof args['cursor'] === 'string' ? args['cursor'] : undefined
           seenEventCursors.push(cursor)
           if (!cursor) {

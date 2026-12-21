@@ -1470,6 +1470,60 @@ function M.run_cli(cli_args, opts, remote_ctx)
   return host.exec(argv, opts)
 end
 
+---@class SupersonicListTasksOpts
+---@field stage? string
+---@field role? string
+---@field assignee? string
+---@field project_id? string
+---@field board_id? string
+---@field server_url? string
+---@field server? string
+---@field cwd? string
+---@field timeout? number
+
+--- Query board tasks as structured JSON via `<supersonic_bin> tasks list --json`.
+---@param opts? SupersonicListTasksOpts
+---@param action_ctx? rex.Ctx
+---@return rex.ExecResult|nil result
+---@return string|nil err
+function M.list_tasks(opts, action_ctx)
+  local remote_ctx = M.get_remote_context({
+    server = (opts and non_empty(opts.server)) or (action_ctx and action_ctx.server) or nil,
+    session_id = action_ctx and action_ctx.session_id or nil,
+    block_id = action_ctx and action_ctx.block_id or nil,
+    cwd = opts and non_empty(opts.cwd) or nil,
+  })
+  local cli_args = { "tasks", "list", "--json" }
+  if opts and non_empty(opts.stage) then
+    cli_args[#cli_args + 1] = "--stage"
+    cli_args[#cli_args + 1] = opts.stage
+  end
+  if opts and non_empty(opts.role) then
+    cli_args[#cli_args + 1] = "--role"
+    cli_args[#cli_args + 1] = opts.role
+  end
+  if opts and non_empty(opts.assignee) then
+    cli_args[#cli_args + 1] = "--assignee"
+    cli_args[#cli_args + 1] = opts.assignee
+  end
+  if opts and non_empty(opts.project_id) then
+    cli_args[#cli_args + 1] = "--project"
+    cli_args[#cli_args + 1] = opts.project_id
+  end
+  if opts and non_empty(opts.board_id) then
+    cli_args[#cli_args + 1] = "--board"
+    cli_args[#cli_args + 1] = opts.board_id
+  end
+  if opts and non_empty(opts.server_url) then
+    cli_args[#cli_args + 1] = "--server"
+    cli_args[#cli_args + 1] = opts.server_url
+  end
+  return M.run_cli(cli_args, {
+    cwd = remote_ctx.cwd,
+    timeout = (opts and opts.timeout) or 10,
+  }, remote_ctx)
+end
+
 ---@param text? string
 ---@param code? integer
 ---@return boolean

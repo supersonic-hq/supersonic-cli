@@ -784,7 +784,7 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
           stderr: '',
         }
       }
-      if (args[0] === 'tui' && args.includes('--json')) {
+      if (args[0] === 'tasks' && args[1] === 'list' && args.includes('--json')) {
         return { code: 0, stdout: snapshotJson, stderr: '' }
       }
       return { code: 1, stdout: '', stderr: 'unexpected' }
@@ -806,7 +806,7 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     })
     expect(herdrState.execCalls[1]).toEqual({
       command: 'supersonic',
-      args: ['tui', '--once', '--json'],
+      args: ['tasks', 'list', '--json'],
       options: { cwd: '/srv/app/repo', on: 'vps', timeout: 10_000 },
     })
     expect(mod.boardSnapshot?.board.name).toBe('Engineering')
@@ -1315,29 +1315,6 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
       ],
     })
 
-    const docDetailJson = JSON.stringify({
-      schema_version: 1,
-      server_url: 'https://gosupersonic.sh',
-      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
-      project: { id: 'proj-1', source: 'file' },
-      pages: [
-        {
-          id: 'doc-1',
-          title: 'Product Brief',
-          parent_id: null,
-          position: 0,
-          url: 'https://gosupersonic.sh/projects/proj-1/documents/doc-1',
-        },
-      ],
-      document: {
-        id: 'doc-1',
-        title: 'Product Brief',
-        revision: 7,
-        markdown: '# Product Brief\n\nSee [spec](https://gosupersonic.sh/projects/proj-1).',
-        url: 'https://gosupersonic.sh/projects/proj-1/documents/doc-1',
-      },
-    })
-
     const calJson = JSON.stringify({
       schema_version: 1,
       server_url: 'https://gosupersonic.sh',
@@ -1359,11 +1336,20 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
       deadlines: [],
     })
 
+    const docReadJson = JSON.stringify({
+      server_url: 'https://gosupersonic.sh',
+      project_id: 'proj-1',
+      id: 'doc-1',
+      title: 'Architecture Spec',
+      revision: 7,
+      markdown: '# Architecture Spec\n\nRemote SSH docs test.',
+    })
+
     herdrState.execImpl = async (_command, args = []) => {
-      if (args[0] === 'tui' && args.includes('docs') && args.includes('--doc')) {
-        return { code: 0, stdout: docDetailJson, stderr: '' }
+      if (args[0] === 'docs' && args[1] === 'read' && args[2] === 'doc-1') {
+        return { code: 0, stdout: docReadJson, stderr: '' }
       }
-      if (args[0] === 'tui' && args.includes('docs')) {
+      if (args[0] === 'docs' && args[1] === 'list') {
         return { code: 0, stdout: docsTreeJson, stderr: '' }
       }
       if (args[0] === 'tui' && args.includes('calendar')) {
@@ -1395,18 +1381,18 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(mod.activeTab).toBe('docs')
     expect(herdrState.execCalls[0]).toEqual({
       command: 'supersonic',
-      args: ['tui', '--view', 'docs', '--once', '--json'],
+      args: ['docs', 'list', '--json'],
       options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
     })
     expect(mod.docsSnapshot?.pages).toHaveLength(1)
     expect(() => mod.render(harness.cx)).not.toThrow()
 
-    // 2. Drill down into document -> remote exec with --doc doc-1
+    // 2. Drill down into document -> remote exec with docs read doc-1 --json
     mod.openDocument('doc-1', harness.cx)
     await harness.pendingTasks[harness.pendingTasks.length - 1]
     expect(herdrState.execCalls[1]).toEqual({
       command: 'supersonic',
-      args: ['tui', '--view', 'docs', '--doc', 'doc-1', '--once', '--json'],
+      args: ['docs', 'read', 'doc-1', '--json'],
       options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
     })
     expect(mod.selectedDoc?.revision).toBe(7)
@@ -1460,9 +1446,7 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(
       herdrState.execCalls.some(
         (call) =>
-          call.command === 'supersonic' &&
-          call.args.includes('--view') &&
-          call.args.includes('docs'),
+          call.command === 'supersonic' && call.args[0] === 'docs' && call.args[1] === 'list',
       ),
     ).toBe(true)
     expect(

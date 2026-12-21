@@ -9,7 +9,7 @@ import {
   redactStderrSecrets,
 } from './runner'
 import { FakeBoard } from './testing/fake-board'
-import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
+import { createSupersonicHandlers, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import type { WorktreeProvider } from './worktree'
 
 const server = createTestServer()
@@ -80,7 +80,7 @@ describe('AutonomousQueueRunner', () => {
     let nowMs = 1_000
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           calledTools.push(name)
@@ -135,7 +135,7 @@ describe('AutonomousQueueRunner', () => {
     expect(calledTools).not.toContain('claim_task')
     expect(calledTools).not.toContain('claim_next')
     expect(launched).toHaveLength(1)
-    expect(launched[0]?.prompt).toContain('claim_task')
+    expect(launched[0]?.prompt).toContain('`claim`')
     expect(launched[0]?.prompt).toContain('t-1')
     expect(launched[0]?.prompt).toContain(launched[0]?.env['SUPERSONIC_RUN_ID'] ?? '')
     expect(launched[0]?.prompt).toContain('task_locked')
@@ -158,7 +158,7 @@ describe('AutonomousQueueRunner', () => {
     const logs: string[] = []
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
           return {
             content: [
@@ -216,7 +216,7 @@ describe('AutonomousQueueRunner', () => {
     let activeRunId = ''
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
           return {
             content: [
@@ -272,7 +272,7 @@ describe('AutonomousQueueRunner', () => {
     let activeRunId = ''
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
           if (name === 'read_task') {
@@ -339,7 +339,7 @@ describe('AutonomousQueueRunner', () => {
   it('pauses role slot when task transitions to blocked even on exit code 0', async () => {
     const wt = makeMemoryWorktreeProvider(true)
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = body.params?.['name']
           if (name === 'read_task') {
@@ -396,7 +396,7 @@ describe('AutonomousQueueRunner', () => {
     const completedIds = new Set<string>()
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           calledTools.push(name)
@@ -524,7 +524,7 @@ describe('AutonomousQueueRunner', () => {
     const logs: string[] = []
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'events/poll') {
           return { events: [], next_cursor: '1', has_more: false }
         }
@@ -558,7 +558,7 @@ describe('AutonomousQueueRunner', () => {
     const resolvers: Array<() => void> = []
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'events/poll') {
           return { events: [], cursor: '1', hasMore: false }
         }
@@ -694,7 +694,7 @@ describe('AutonomousQueueRunner', () => {
     let eng20Completed = false
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           calledTools.push(name)
@@ -806,7 +806,7 @@ describe('AutonomousQueueRunner', () => {
     const logs: string[] = []
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'read_task') {
@@ -903,7 +903,7 @@ describe('AutonomousQueueRunner', () => {
     let resolveDevExit: (() => void) | undefined
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'read_task') {
@@ -1032,7 +1032,7 @@ describe('AutonomousQueueRunner', () => {
     let turn = 0
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'read_task') {
@@ -1158,7 +1158,7 @@ describe('AutonomousQueueRunner', () => {
     let depDone = false
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'read_task') {
@@ -1273,7 +1273,7 @@ describe('AutonomousQueueRunner', () => {
     let done = false
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'list_tasks') {
@@ -1381,7 +1381,7 @@ describe('AutonomousQueueRunner', () => {
     let listTasksCalls = 0
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call') {
           const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
           if (name === 'list_tasks') {
@@ -1503,7 +1503,7 @@ describe('AutonomousQueueRunner', () => {
     let nowMs = 1_000
 
     server.use(
-      createMcpHandler((body) => {
+      ...createSupersonicHandlers((body) => {
         if (body.method === 'tools/call' && body.params?.['name'] === 'read_task') {
           return {
             board: {
@@ -1598,7 +1598,7 @@ describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
         },
       ],
     })
-    server.use(board.createHandler())
+    server.use(...board.createHandlers())
 
     const wt = makeMemoryWorktreeProvider(true)
     const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
@@ -1752,7 +1752,7 @@ describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
         },
       ],
     })
-    server.use(board.createHandler())
+    server.use(...board.createHandlers())
 
     const launched: string[] = []
     const runner = new AutonomousQueueRunner({
@@ -1791,7 +1791,7 @@ describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
         },
       ],
     })
-    server.use(board.createHandler())
+    server.use(...board.createHandlers())
 
     const wt = makeMemoryWorktreeProvider(true)
     const logs: string[] = []
@@ -1855,7 +1855,7 @@ describe('AutonomousQueueRunner stateful FakeBoard lifecycle', () => {
         },
       ],
     })
-    server.use(board.createHandler())
+    server.use(...board.createHandlers())
 
     const wt = makeMemoryWorktreeProvider(true)
     const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })

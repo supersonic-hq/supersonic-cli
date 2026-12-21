@@ -162,7 +162,7 @@ describe('buildAgentLaunchSpec', () => {
       )
       expect(spec.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
       expect(spec.prompt).toContain('ENG-133')
-      expect(spec.prompt).toContain('claim_task')
+      expect(spec.prompt).toContain('`claim`')
       expect(spec.prompt).toContain(sampleTask.taskId)
       expect(spec.prompt).toContain(sampleTask.runId)
       expect(spec.prompt).toContain('task_locked')

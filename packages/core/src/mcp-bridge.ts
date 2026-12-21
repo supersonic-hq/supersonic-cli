@@ -2,13 +2,7 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
 
-const RUN_ID_INJECTED_TOOLS = new Set([
-  'claim_next',
-  'claim_task',
-  'checkpoint',
-  'handoff',
-  'renew',
-])
+const RUN_ID_INJECTED_TOOLS = new Set(['claim', 'checkpoint', 'handoff', 'renew'])
 
 const IncomingJsonRpcSchema = z.object({
   jsonrpc: z.literal('2.0'),

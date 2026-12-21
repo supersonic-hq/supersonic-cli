@@ -103,6 +103,31 @@ export {
 } from './mcp-client'
 
 export {
+  DocumentPassageResponseSchema,
+  PageArchiveResultSchema,
+  RestApiError,
+  SupersonicRestClient,
+  TaskMutationResultSchema,
+  serverUrlFromEndpoint,
+  type ArchivePageInput,
+  type ArchiveTaskInput,
+  type CheckpointTaskInput,
+  type CreatePageInput,
+  type CreateTaskInput,
+  type DocumentPassageResponse,
+  type EditTaskInput,
+  type HandoffTaskInput,
+  type ListTasksPageOptions,
+  type MovePageInput,
+  type PageArchiveResult,
+  type PatchPassageInput,
+  type RenamePageInput,
+  type RenewLeaseInput,
+  type SupersonicRestClientOptions,
+  type TaskMutationResult,
+} from './rest-client'
+
+export {
   AccessRevokedError,
   EventsListResponseSchema,
   EventsPollResponseSchema,

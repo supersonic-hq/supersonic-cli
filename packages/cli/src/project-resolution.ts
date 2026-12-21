@@ -8,14 +8,36 @@ import {
   findProjectConfigPath,
   parseSupersonicProjectConfig,
   type BoardListItem,
-  type McpClient,
   type ProjectSummary,
   type SupersonicProjectConfig,
+  type SupersonicRestClient,
 } from '@supersonic/core'
 import { isTtyStream } from './runner-wizard'
 
+export type ProjectResolutionClient = Pick<
+  SupersonicRestClient,
+  'listProjects' | 'listBoardOptions'
+>
+
+export interface ResolveProjectOnlyOptions {
+  client: Pick<SupersonicRestClient, 'listProjects'>
+  cwd: string
+  projectIdArg?: string
+  interactive: boolean
+  jsonMode: boolean
+  input?: Readable
+  output?: Writable
+  signal?: AbortSignal
+}
+
+export interface ResolvedProjectOnly {
+  projectId: string
+  projectSource: 'override' | 'file' | 'inferred' | 'picker'
+  worktreeBootstrap?: string
+}
+
 export interface ResolveProjectAndBoardOptions {
-  client: McpClient
+  client: ProjectResolutionClient
   cwd: string
   projectIdArg?: string
   boardIdArg?: string
@@ -24,7 +46,7 @@ export interface ResolveProjectAndBoardOptions {
   input?: Readable
   output?: Writable
   signal?: AbortSignal
-  pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>
+  pickProjectBoard?: (client: ProjectResolutionClient) => Promise<SupersonicProjectConfig>
 }
 
 export interface ResolvedProjectAndBoard {
@@ -324,6 +346,95 @@ async function promptSaveProjectConfig(
       output.write(`Saved ${targetPath}\n`)
     }
     return
+  }
+}
+
+export async function resolveProjectOnly(
+  options: ResolveProjectOnlyOptions,
+): Promise<ResolvedProjectOnly> {
+  const configPath = findProjectConfigPath(options.cwd)
+  const fileConfig = configPath
+    ? parseSupersonicProjectConfig(readFileSync(configPath, 'utf8'))
+    : undefined
+
+  let requestedProjectId: string | undefined
+  let projectOrigin: string | undefined
+  let projectSource: ResolvedProjectOnly['projectSource'] = 'inferred'
+
+  if (options.projectIdArg) {
+    requestedProjectId = options.projectIdArg
+    projectOrigin = '--project'
+    projectSource = 'override'
+  } else if (fileConfig) {
+    requestedProjectId = fileConfig.project_id
+    projectOrigin = configPath ?? PROJECT_CONFIG_FILENAME
+    projectSource = 'file'
+  }
+
+  const canPrompt =
+    options.interactive && !options.jsonMode && Boolean(options.input && options.output)
+  let promptSession: PromptSession | undefined
+  const getPromptSession = (): PromptSession => {
+    if (!promptSession) {
+      promptSession = createSelectionPromptSession({
+        input: options.input!,
+        output: options.output!,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+    }
+    return promptSession
+  }
+
+  try {
+    const allProjects = await options.client.listProjects(options.signal)
+    const activeProjects = allProjects.filter((project) => !project.archived)
+    const archivedProjects = allProjects.filter((project) => project.archived === true)
+
+    let projectId: string
+
+    if (requestedProjectId) {
+      const matchedActive = activeProjects.find((project) => project.id === requestedProjectId)
+      if (matchedActive) {
+        projectId = matchedActive.id
+      } else {
+        const matchedArchived = archivedProjects.find(
+          (project) => project.id === requestedProjectId,
+        )
+        const originLabel = projectOrigin ?? 'selection'
+        const availableSection = formatAvailableProjectsSection(activeProjects)
+        if (matchedArchived) {
+          throw new Error(
+            `Project "${requestedProjectId}" (from ${originLabel}) is archived.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+          )
+        }
+        throw new Error(
+          `Project "${requestedProjectId}" (from ${originLabel}) was not found or is not accessible with the current credential.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+        )
+      }
+    } else if (activeProjects.length === 0) {
+      throw new Error('No active Supersonic projects found for the current credential.')
+    } else if (activeProjects.length === 1) {
+      projectId = activeProjects[0]!.id
+      projectSource = 'inferred'
+    } else if (canPrompt) {
+      const chosen = await promptForProject(activeProjects, getPromptSession(), options.output!)
+      projectId = chosen.id
+      projectSource = 'picker'
+    } else {
+      throw new Error(
+        `Multiple active Supersonic projects are accessible; specify one explicitly:\n${formatProjectList(activeProjects)}\nPass --project <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
+      )
+    }
+
+    return {
+      projectId,
+      projectSource,
+      ...(fileConfig?.worktree_bootstrap
+        ? { worktreeBootstrap: fileConfig.worktree_bootstrap }
+        : {}),
+    }
+  } finally {
+    promptSession?.close()
   }
 }
 

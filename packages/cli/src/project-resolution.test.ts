@@ -80,7 +80,7 @@ function mockWorkspaceMcp(params: {
         }
       }
 
-      if (name === 'list_boards') {
+      if (name === 'get_project_context') {
         const rawProjectId = args['project_id']
         const projectId = typeof rawProjectId === 'string' ? rawProjectId : ''
         const entry = params.boardsByProject[projectId] ?? { boards: [], archived_boards: [] }

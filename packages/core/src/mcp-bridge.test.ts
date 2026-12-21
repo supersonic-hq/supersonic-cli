@@ -58,7 +58,7 @@ describe('runMcpStdioBridge', () => {
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'claim_task', arguments: { task_id: 't-1' } },
+        params: { name: 'claim', arguments: { task_id: 't-1' } },
       })}\n`,
     )
     input.write('not-valid-json\n')
@@ -114,7 +114,7 @@ describe('runMcpStdioBridge', () => {
   })
 
   it('injects run_id only on lease-scoped tools and never on resume_task', async () => {
-    for (const toolName of ['claim_next', 'claim_task', 'checkpoint', 'handoff', 'renew']) {
+    for (const toolName of ['claim', 'checkpoint', 'handoff', 'renew']) {
       const injected = injectRunIdIntoMessage(
         {
           jsonrpc: '2.0',

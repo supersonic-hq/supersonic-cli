@@ -1,6 +1,6 @@
 # Supersonic
 
-A right-hand sidebar panel (`mods/supersonic`) for `herdr-app` paired with `herdr-core` (`hc`) agent templates that provides **`Board` | `Docs` | `Calendar`** workspace tabs: tracks Supersonic CLI status, displays live **Board Tasks** (`Ready`, `In progress`, `In review`) and **Human Gates** via `supersonic tui --once --json`, browses read-only **Docs** with an indented page tree and drill-down Markdown reader (`supersonic tui --view docs [--doc <id>] --once --json`), renders a day-grouped read-only **Calendar** agenda of upcoming events and `DUE` task deadlines (`supersonic tui --view calendar --once --json`), launches claimable tasks with one click, opens deep-links and human-gated approvals in the local desktop browser, lists live Supersonic-labeled terminals and Herdr agents sorted by urgency, opens the unified `supersonic tui` app, and jumps straight to blocked agents across local and remote `hc machine` spaces.
+A right-hand sidebar panel (`mods/supersonic`) for `herdr-app` paired with `herdr-core` (`hc`) agent templates that provides **`Board` | `Docs` | `Calendar`** workspace tabs: tracks Supersonic CLI status, displays live **Board Tasks** (`Ready`, `In progress`, `In review`) and **Human Gates** via `supersonic tasks list --json`, browses read-only **Docs** with an indented page tree (`supersonic docs list --json`) and drill-down Markdown reader (`supersonic docs read <id> --json`), renders a day-grouped read-only **Calendar** agenda of upcoming events and `DUE` task deadlines (`supersonic tui --view calendar --once --json`), launches claimable tasks with one click, opens deep-links and human-gated approvals in the local desktop browser, lists live Supersonic-labeled terminals and Herdr agents sorted by urgency, opens the unified `supersonic tui` app, and jumps straight to blocked agents across local and remote `hc machine` spaces.
 
 ## What you see
 
@@ -41,7 +41,7 @@ A right-hand sidebar panel (`mods/supersonic`) for `herdr-app` paired with `herd
 
 - `mods/supersonic/mod.json` (`place: "right"`, `size: 320`, `focusable: true`, `palette` entries)
 - `mods/supersonic/main.js` using `gpui-kit` (`View`, `div`, `Context.open_url`), `gpui-base` (`TextView`, `v_flex`, `h_flex`), and `herdr` (`agents`, `checking`, `exec`, `focused`, `hc`, `home`, `nextCommand`, `notify`, `panes`, `readTextFile`, `run`, `spaces`, `terminals`, `theme`, `window`)
-- `supersonic tui --once --json`, `supersonic tui --view docs [--doc <id>] --once --json`, and `supersonic tui --view calendar --once --json` machine-readable snapshots (clean JSON on `stdout`, zero ANSI codes or credentials)
+- `supersonic tasks list --json`, `supersonic docs list --json`, `supersonic docs read <id> --json`, and `supersonic tui --view calendar --once --json` machine-readable snapshots (clean JSON on `stdout`, zero ANSI codes or credentials)
 - `templates/supersonic-dev.md` and `templates/supersonic-reviewer.md` for `~/.config/herdr-core/templates/` (`hc run --bg supersonic-dev "<task>"`)
 
 ## Watch out
@@ -56,4 +56,4 @@ A right-hand sidebar panel (`mods/supersonic`) for `herdr-app` paired with `herd
 - `herdr-app check ~/.config/herdr-app/mods/supersonic` exits `0` with no errors or warnings.
 - `tsc -p plugins/herdr/tsconfig.mod.json --noEmit` exits `0` against `gpui-kit.d.ts` / `herdr`.
 - `hc templates --json` lists `supersonic-dev` and `supersonic-reviewer` once installed in `~/.config/herdr-core/templates/`.
-- `supersonic tui --once --json`, `supersonic tui --view docs --once --json`, and `supersonic tui --view calendar --once --json` output valid JSON with zero ANSI escape sequences or credentials.
+- `supersonic tasks list --json`, `supersonic docs list --json`, `supersonic docs read <id> --json`, and `supersonic tui --view calendar --once --json` output valid JSON with zero ANSI escape sequences or credentials.

@@ -1619,7 +1619,7 @@ describe('runInteractiveTuiSession', () => {
               },
             })
           }
-          if (name === 'search_links') {
+          if (name === 'search_workspace') {
             return HttpResponse.json({
               jsonrpc: '2.0',
               id: body.id,
@@ -1638,7 +1638,7 @@ describe('runInteractiveTuiSession', () => {
               },
             })
           }
-          if (name === 'list_events') {
+          if (name === 'manage_events') {
             const items = [
               {
                 id: 'ev-1',

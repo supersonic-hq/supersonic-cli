@@ -41,7 +41,7 @@ import {
   type CockpitWorkerItem,
   type HostCommandExecutor,
   type InstallChannel,
-  type McpClient,
+  type SupersonicRestClient,
   type OpenWebUrlResult,
   type ProcessKillFn,
   type SubscribeEventsOptions,
@@ -105,7 +105,10 @@ export type InteractiveAttachFn = (
 
 export interface InteractiveTuiSessionOptions {
   initialState: CockpitState
-  client: McpClient
+  client: Pick<
+    SupersonicRestClient,
+    'listTasks' | 'readDocument' | 'listPages' | 'searchLinks' | 'listEvents'
+  >
   endpoint: string
   token: string
   projectId: string

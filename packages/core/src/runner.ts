@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
-import { McpClient } from './mcp-client'
+import { SupersonicRestClient } from './rest-client'
 import {
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
@@ -164,7 +164,7 @@ export interface QueueRunnerOptions {
 
 export class AutonomousQueueRunner {
   private readonly options: QueueRunnerOptions
-  private readonly client: McpClient
+  private readonly client: SupersonicRestClient
   private readonly worktreeProvider: WorktreeProvider
   private readonly spawner: AgentSpawner
   private readonly now: () => number
@@ -176,7 +176,7 @@ export class AutonomousQueueRunner {
 
   constructor(options: QueueRunnerOptions) {
     this.options = options
-    this.client = new McpClient({ endpoint: options.endpoint, token: options.token })
+    this.client = new SupersonicRestClient({ serverUrl: options.endpoint, token: options.token })
     this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager()
     this.spawner = options.spawner ?? defaultAgentSpawner
     this.now = options.now ?? (() => Date.now())
