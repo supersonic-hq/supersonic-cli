@@ -318,7 +318,11 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(manifest.place).toBe('right')
     expect(manifest.title).toBe('Supersonic')
     expect(manifest.focusable).toBe(true)
-    expect(manifest.palette?.length).toBeGreaterThanOrEqual(7)
+    expect(manifest.palette?.length).toBe(6)
+    expect(
+      manifest.palette?.some((entry) => entry.title === 'Supersonic: Start Queue Runner'),
+    ).toBe(false)
+    expect(manifest.palette?.some((entry) => entry.title === 'Supersonic: Open TUI')).toBe(true)
 
     const toggleEntry = manifest.palette?.find(
       (entry) => entry.title === 'Supersonic: Toggle Panel',
@@ -348,6 +352,8 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(mainSource).toContain("from 'herdr'")
     expect(mainSource).not.toContain('herdr-plugin.toml')
     expect(mainSource).not.toContain('HERDR_SOCKET_PATH')
+    expect(mainSource).not.toContain('supersonic-open-runner')
+    expect(mainSource).toContain('supersonic-open-tui')
 
     const templates = loadBundledHerdrTemplates()
     expect(templates.map((t) => t.name)).toEqual(['supersonic-dev', 'supersonic-reviewer'])

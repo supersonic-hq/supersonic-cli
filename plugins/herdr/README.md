@@ -5,7 +5,7 @@ Official Supersonic integration for [Herdr](https://herdr.dev/) (`herdr-app` des
 ## Supersonic's Three Pillars
 
 1. **Web workspace (`https://gosupersonic.sh`)** — Manage projects, boards, and human-gated task approvals in the browser.
-2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so `supersonic tui`, `supersonic runner`, and the auto-wired `supersonic mcp` stdio bridge connect securely.
+2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the unified `supersonic tui` app (with built-in queue runner and Workers tab) and the auto-wired `supersonic mcp` stdio bridge connect securely.
 3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your repository so launched workers follow lease, checkpoint, and handoff discipline.
 
 ## Prerequisites & Install
@@ -57,7 +57,7 @@ npx skills add supersonic-hq/supersonic-agent-skills
 
 ### `herdr-app` GPUI Mod (`mods/supersonic/`)
 
-- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers seven command-palette entries using real `herdr-app` commands (`mod.open`, `terminal.open`, `tab.new`, `supersonic.open_web`, `supersonic.refresh`, `supersonic.jump_blocked`), including **`Supersonic: Toggle Panel`** (`command: "mod.open"`, `args: { "name": "supersonic" }`) and **`Supersonic: Open Web App`** (`command: "supersonic.open_web"`).
+- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers six command-palette entries using real `herdr-app` commands (`mod.open`, `terminal.open`, `tab.new`, `supersonic.open_web`, `supersonic.refresh`, `supersonic.jump_blocked`), including **`Supersonic: Toggle Panel`** (`command: "mod.open"`, `args: { "name": "supersonic" }`), **`Supersonic: Open TUI`**, and **`Supersonic: Open Web App`** (`command: "supersonic.open_web"`).
 - **Docking & toggling the panel:**
   - The first time `herdr-app` sees `~/.config/herdr-app/mods/supersonic/`, it auto-docks the panel on the right. After closing it or switching layouts, reopen or toggle it anytime via:
     - **Keyboard shortcut:** `Cmd+Shift+S` on macOS (`"cmd-shift-s": "mod.open:supersonic"`) or `Ctrl+Shift+S` on Linux (`"ctrl-shift-s": "mod.open:supersonic"`) under `"global"` in `~/.config/herdr-app/keys.json`. `supersonic setup herdr` merges this automatically when `keys.json` already exists, `mod.open:supersonic` is not yet bound, and the chord is free (it never creates a partial `keys.json` or overwrites existing bindings).
@@ -65,7 +65,7 @@ npx skills add supersonic-hq/supersonic-agent-skills
     - **CLI fallback:** `herdr-app do mod.open --name supersonic`
 - **`main.js`:** Native GPUI JavaScript panel using `gpui-kit`, `gpui-base`, and `herdr` (type-checked against verbatim `gpui-kit.d.ts` / `herdr` declarations and verified with `herdr-app check`):
   - Shows the active board name, space machine (`This computer` or `space.machine`), and Git branch.
-  - Opens `supersonic tui` (`Cockpit`), the Supersonic web app (`Web` / `Supersonic: Open Web App`), or `supersonic runner` (`Runner`) directly from the sidebar action bar.
+  - Opens the unified `supersonic tui` app (`Open TUI`), the Supersonic web app (`Web` / `Supersonic: Open Web App`), or jumps to blocked agents (`Blocked`) directly from the clean 3-button action bar.
   - Resolves the active space's web URL on `space.machine` via `exec("supersonic", ["open", "--print-url"], { cwd, on: space?.machine })` (falling back gracefully to `https://gosupersonic.sh/projects` with a toast if resolution fails), then opens the validated `http:`/`https:` URL **locally on the desktop host** (`on: null`) — honoring optional `web_opener` in local `~/.config/supersonic/config.json` (e.g. for community browser mods such as `herdr-web-browser`) or falling back to GPUI `Context.open_url` / local OS browser opener.
   - Polls `supersonic status` and `supersonic tui --once --json` via `exec("supersonic", ..., { cwd, on: space?.machine })`, formats a clean status summary (`Auth`, `Project`, and configured MCP client count), and pauses automatically when `window()?.visible === false`.
   - Surfaces **Human Gates** prominently with one-click **Open** (routing through the same local-client opener so human approvals and task deep-links always open on the user's laptop, even for remote `hc machine` spaces, and never spawn an agent).

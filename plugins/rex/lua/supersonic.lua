@@ -2458,16 +2458,17 @@ function M.setup(opts, api)
     end
   end
 
-  -- 1. Open shared `supersonic tui` cockpit in split / layer / window
+  -- 1. Open unified `supersonic tui` app in split / layer / window
   host.action({
     name = "supersonic_cockpit",
-    title = "Supersonic: Open Cockpit",
-    description = "Open the shared Supersonic TUI cockpit in a split, floating layer, or window",
+    title = "Supersonic: Open TUI",
+    description = "Open the unified Supersonic TUI app in a split, floating layer, or window",
     category = "Supersonic",
-    keywords = "supersonic tui board cockpit",
+    keywords = "supersonic tui board cockpit workers runner",
     args = {
       placement = "string?",
       server = "string?",
+      run = "boolean?",
     },
     run = function(ctx, args)
       local placement = (args and non_empty(args.placement))
@@ -2481,16 +2482,20 @@ function M.setup(opts, api)
       local bin = M.resolve_supersonic_bin(remote_ctx)
       local cwd = remote_ctx.cwd
         or (state.config.repo_root ~= "." and state.config.repo_root or nil)
+      local cmd = { bin, "tui" }
+      if args and args.run == true then
+        cmd[#cmd + 1] = "--run"
+      end
       local block_id, _, _, err = spawn_terminal_block({
-        command = { bin, "tui" },
-        label = "Supersonic Cockpit",
+        command = cmd,
+        label = "Supersonic TUI",
         cwd = cwd,
         placement = placement,
         server = remote_ctx.server,
         session_id = remote_ctx.session_id,
       })
       if err then
-        log_msg("error", "Failed to open Supersonic cockpit: " .. err)
+        log_msg("error", "Failed to open Supersonic TUI: " .. err)
         return nil
       end
       return { block_id = block_id }
@@ -2546,13 +2551,13 @@ function M.setup(opts, api)
     end,
   })
 
-  -- 3. Toggle the opt-in autonomous queue runner
+  -- 3. Toggle the unified Supersonic TUI with autonomous queue runner enabled (`supersonic tui --run`)
   host.action({
     name = "supersonic_toggle_runner",
     title = "Supersonic: Toggle Queue Runner",
-    description = "Start or stop the opt-in Supersonic autonomous queue runner",
+    description = "Start or stop the unified Supersonic TUI with the autonomous queue runner enabled",
     category = "Supersonic",
-    keywords = "supersonic runner queue autonomous",
+    keywords = "supersonic tui runner queue autonomous workers",
     args = {
       server = "string?",
     },
@@ -2584,15 +2589,15 @@ function M.setup(opts, api)
       local cwd = remote_ctx.cwd
         or (state.config.repo_root ~= "." and state.config.repo_root or nil)
       local block_id, _, _, err = spawn_terminal_block({
-        command = { bin, "runner" },
-        label = "Supersonic Queue Runner",
+        command = { bin, "tui", "--run" },
+        label = "Supersonic TUI",
         cwd = cwd,
-        placement = "split",
+        placement = state.config.cockpit_placement or "split",
         server = remote_ctx.server,
         session_id = remote_ctx.session_id,
       })
       if err then
-        log_msg("error", "Failed to start Supersonic queue runner: " .. err)
+        log_msg("error", "Failed to start Supersonic TUI runner: " .. err)
         return nil
       end
       state.runner_active = true

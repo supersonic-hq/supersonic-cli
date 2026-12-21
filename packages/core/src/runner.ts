@@ -7,8 +7,16 @@ import { McpClient } from './mcp-client'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
+export interface WorkerTargetInfo {
+  host: 'herdr' | 'rex' | 'standalone'
+  target: string
+  logPath?: string
+  sessionId?: string
+}
+
 export interface SpawnedAgentHandle {
   pid?: number
+  target?: WorkerTargetInfo
   waitForExit: () => Promise<{ exitCode: number | null; signal?: string | null }>
 }
 
@@ -39,12 +47,14 @@ export function defaultAgentSpawner(spec: AgentLaunchSpec): SpawnedAgentHandle {
 
 export interface RunnerSlot {
   role: string
+  agent: string
   taskId: string
   taskKey: string
   runId: string
   worktreePath: string
   inPlace: boolean
   startedAt: number
+  target?: WorkerTargetInfo
 }
 
 export interface RunnerPausedRole {
@@ -72,7 +82,9 @@ export interface QueueRunnerOptions {
   spawner?: AgentSpawner
   now?: () => number
   updateNotice?: string
+  waitForIdleOnAbort?: boolean
   onLog?: (message: string) => void
+  onStateChange?: () => void
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
 }
 
@@ -107,7 +119,12 @@ export class AutonomousQueueRunner {
   }
 
   resumeRole(role: string): boolean {
-    return this.pausedRoles.delete(role)
+    const resumed = this.pausedRoles.delete(role)
+    if (resumed) {
+      this.log(`Resumed role "${role}".`)
+      this.notifyStateChange()
+    }
+    return resumed
   }
 
   async waitForIdle(): Promise<void> {
@@ -210,6 +227,7 @@ export class AutonomousQueueRunner {
 
     const slot: RunnerSlot = {
       role,
+      agent: roleConfig.agent,
       taskId,
       taskKey,
       runId,
@@ -221,6 +239,13 @@ export class AutonomousQueueRunner {
     this.notifyStatus('working', { taskKey, role, runId })
 
     const spawned = await this.spawner(launchSpec)
+    if (spawned.target) {
+      slot.target = spawned.target
+    }
+    this.log(
+      `Claimed ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
+    )
+    this.notifyStateChange()
     const completion = this.monitorSlot(slot, spawned).finally(() => {
       this.pendingCompletions.delete(completion)
     })
@@ -251,12 +276,17 @@ export class AutonomousQueueRunner {
         this.log(`Runner stopped: ${reason}`)
       },
     })
-    await this.waitForIdle()
+    if (this.options.waitForIdleOnAbort !== false || !signal?.aborted) {
+      await this.waitForIdle()
+    }
   }
 
   private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
     try {
-      const { exitCode } = await handle.waitForExit()
+      const { exitCode, signal } = await handle.waitForExit()
+      if (signal === 'DETACHED') {
+        return
+      }
       let taskStatus: string | undefined
       let stillLeasedByUs = false
 
@@ -321,11 +351,16 @@ export class AutonomousQueueRunner {
       }
     } finally {
       this.activeSlots.delete(slot.taskId)
+      this.notifyStateChange()
     }
   }
 
   private log(message: string): void {
     this.options.onLog?.(message)
+  }
+
+  private notifyStateChange(): void {
+    this.options.onStateChange?.()
   }
 
   private notifyStatus(state: Osc7501State, meta?: Osc7501Metadata): void {

@@ -1274,8 +1274,8 @@ export default class SupersonicMod extends View {
         notify({
           title: 'Supersonic',
           body: detail
-            ? `Opened Cockpit tab for ${task.key} (hc template launch unavailable: ${detail}).`
-            : `Opened Cockpit tab for ${task.key}.`,
+            ? `Opened TUI tab for ${task.key} (hc template launch unavailable: ${detail}).`
+            : `Opened TUI tab for ${task.key}.`,
           level: 'info',
         })
       } catch (err) {
@@ -1477,14 +1477,14 @@ export default class SupersonicMod extends View {
       )
       .child(
         h_flex()
-          .gap(5)
+          .gap(6)
           .child(
             h_flex()
-              .id('supersonic-open-cockpit')
+              .id('supersonic-open-tui')
               .flex_1()
               .items_center()
               .justify_center()
-              .px(7)
+              .px(10)
               .py(6)
               .rounded(6)
               .bg(c.solid)
@@ -1494,7 +1494,7 @@ export default class SupersonicMod extends View {
               .on_click(() =>
                 this.openSupersonicTerminal('right', ['supersonic', 'tui'], 'Supersonic'),
               )
-              .child('Cockpit'),
+              .child('Open TUI'),
           )
           .child(
             h_flex()
@@ -1502,7 +1502,7 @@ export default class SupersonicMod extends View {
               .flex_shrink(0)
               .items_center()
               .justify_center()
-              .px(8)
+              .px(10)
               .py(6)
               .rounded(6)
               .bg(this.openingWeb ? c.chrome : c.raised)
@@ -1516,30 +1516,11 @@ export default class SupersonicMod extends View {
           )
           .child(
             h_flex()
-              .id('supersonic-open-runner')
-              .flex_1()
-              .items_center()
-              .justify_center()
-              .px(7)
-              .py(6)
-              .rounded(6)
-              .bg(c.raised)
-              .border(1)
-              .border_color(c.border)
-              .text_size(11.5)
-              .hover((style) => style.bg(c.hover))
-              .on_click(() =>
-                this.openSupersonicTerminal('down', ['supersonic', 'runner'], 'Supersonic Runner'),
-              )
-              .child('Runner'),
-          )
-          .child(
-            h_flex()
               .id('supersonic-focus-blocked')
               .flex_shrink(0)
               .items_center()
               .justify_center()
-              .px(8)
+              .px(10)
               .py(6)
               .rounded(6)
               .bg(blockedCount > 0 ? c.blocked : c.raised)
@@ -1909,7 +1890,7 @@ export default class SupersonicMod extends View {
                     .py(4)
                     .text_size(10.5)
                     .text_color(c.dim)
-                    .child(`+${hiddenTaskCount} more — open Cockpit for the full board.`),
+                    .child(`+${hiddenTaskCount} more — open Supersonic TUI for the full board.`),
                 ),
               ),
           )
@@ -1931,7 +1912,7 @@ export default class SupersonicMod extends View {
                     .bg(c.chrome)
                     .text_size(11.5)
                     .text_color(c.dim)
-                    .child('No active agents yet. Launch a Ready task or open Cockpit.'),
+                    .child('No active agents yet. Launch a Ready task or open TUI.'),
                 ),
               )
               .children(

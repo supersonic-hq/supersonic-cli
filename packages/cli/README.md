@@ -5,7 +5,7 @@ Official CLI, TUI task cockpit, local MCP stdio bridge, opt-in autonomous queue 
 ## Supersonic's Three Pillars
 
 1. **Web workspace ([gosupersonic.sh](https://gosupersonic.sh))** — Manage projects, boards, and human-gated task approvals in the browser.
-2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so `supersonic tui`, `supersonic runner`, and the auto-wired `supersonic mcp` stdio bridge connect securely across **Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, and **Standard MCP** clients.
+2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the unified `supersonic tui` app (board, Workers tab, and autonomous queue runner) and the auto-wired `supersonic mcp` stdio bridge connect securely across **Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, and **Standard MCP** clients.
 3. **Official agent skills ([supersonic-hq/supersonic-agent-skills](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your repository (`npx skills add supersonic-hq/supersonic-agent-skills`) so agents follow lease, checkpoint, and handoff discipline.
 
 ## Install
@@ -41,8 +41,7 @@ supersonic setup herdr --dry-run
 - `supersonic login` — Authenticate with Supersonic (OAuth browser loopback, RFC 8628 device flow, or `--api-key-stdin`).
 - `supersonic open [task-key-or-id]` (alias: `supersonic web`) — Open the Supersonic web app for the current workspace's board, project, task, documents (`--documents`), calendar (`--calendar`), activity (`--activity`), or projects directory (`--projects`). Supports `--external` and `--print-url`, and honors `web_opener` in `config.json`, Orca's embedded browser (`orca open-url`), Rex client open (`rex open`), SSH OSC 8 hyperlinks, and local system browsers.
 - `supersonic setup <herdr|orca|rex>` — Install bundled, pre-built plugin assets (`--dry-run`, `--force`).
-- `supersonic tui` — Open the live Supersonic task cockpit (`--once`, `--open-human-gates`).
-- `supersonic runner` — Run the opt-in autonomous queue runner (launches an interactive setup wizard on first run, `--configure`, `--init`, `--once`).
+- `supersonic` / `supersonic tui` — Open the unified Supersonic TUI app with board stages, Workers tab, in-place role setup (`R` / `C`), and host-native worker spawning (`--run`, `--configure-runner`, `--headless`, `--once`, `--json`, `--open-human-gates`).
 - `supersonic mcp` — Run the local MCP stdio bridge backed by stored credentials.
 - `supersonic status` — Show authentication, `.supersonic.json` resolution, and detected MCP clients.
 - `supersonic update` — Check for (`--check`) or install CLI updates (`--json` supported). Disable automatic 24h checks with `SUPERSONIC_NO_AUTO_UPDATE=1` or `"auto_update": false` in `~/.config/supersonic/config.json`.

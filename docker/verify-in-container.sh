@@ -248,7 +248,10 @@ verify_cli() {
   [[ "${mcp_resp}" == *"supersonic-mock-mcp"* && "${mcp_resp}" == *"${PROJECT_ID}"* ]] || fail "supersonic mcp bridge failed:\n${mcp_resp}"
   echo "  supersonic mcp stdio bridge round-tripped initialize + list_projects"
 
-  # Verify autonomous queue runner one-shot poll against SEP-3415 mock /mcp
+  # Verify removed supersonic runner subcommand exits non-zero with migration hint
+  assert_fails "removed supersonic runner command" supersonic runner
+
+  # Verify autonomous queue runner one-shot headless poll against SEP-3415 mock /mcp
   mkdir -p "${XDG_CONFIG_HOME}/supersonic"
   cat > "${XDG_CONFIG_HOME}/supersonic/config.json" <<EOF
 {
@@ -264,8 +267,8 @@ verify_cli() {
 }
 EOF
   local runner_out
-  runner_out="$(cd "${FIXTURE_REPO}" && supersonic runner --once)"
-  echo "  supersonic runner --once => ${runner_out}"
+  runner_out="$(cd "${FIXTURE_REPO}" && supersonic tui --run --headless --once)"
+  echo "  supersonic tui --run --headless --once => ${runner_out}"
   log "[cli] PASSED"
 }
 

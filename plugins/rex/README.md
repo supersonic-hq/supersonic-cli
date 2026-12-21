@@ -5,7 +5,7 @@ Official Supersonic Lua 5.1 plugin for Rex (`~/.config/rex/init.lua`), typed aga
 ## Supersonic's Three Pillars
 
 1. **Web workspace (`https://gosupersonic.sh`)** — Manage projects, boards, and human-gated task approvals in the browser.
-2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the shared TUI cockpit (`supersonic tui`), opt-in queue runner (`supersonic runner`), and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
+2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the unified TUI app (`supersonic tui` / `supersonic tui --run`) and auto-wired MCP stdio bridge (`supersonic mcp`) connect securely.
 3. **Official agent skills ([`supersonic-hq/supersonic-agent-skills`](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your project (`npx skills add supersonic-hq/supersonic-agent-skills`, choosing project scope so isolated Git worktrees inherit them) so connected agents follow lease, checkpoint, and handoff discipline.
 
 ## Quick Start (`@supersonic-hq/cli`)
@@ -83,10 +83,10 @@ All actions are registered via `rex.action` (visible in Rex's command palette an
 
 | Action                        | Default Keybinding | Rex API Used                                                              | Description                                                                              |
 | ----------------------------- | ------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the shared `supersonic tui` cockpit                                                 |
+| `supersonic_cockpit`          | `ctrl+alt+s`       | `rex.session.new_split` / `new_layer` / `new_window` + `rex.layout.block` | Open the unified `supersonic tui` app (pass `{ run = true }` for `--run`)                |
 | `supersonic_cockpit` (layer)  | `ctrl+alt+o`       | `rex.session.new_layer` + `rex.layout.block`                              | Open `supersonic tui` in a floating layer (`{ placement = "layer" }`)                    |
 | `supersonic_quick_launch`     | `ctrl+alt+l`       | `rex.session.new_split` / `new_layer` + `rex.layout.block`                | Launch a task into a CLI-managed Git worktree (or interactive picker)                    |
-| `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the opt-in autonomous queue runner (`supersonic runner`)                   |
+| `supersonic_toggle_runner`    | `ctrl+alt+r`       | `rex.session.new_split` / `rex.call("block.close", ...)`                  | Start or stop the unified TUI with runner ON (`supersonic tui --run`)                    |
 | `supersonic_open_human_gates` | `ctrl+alt+h`       | `rex.exec` / `rex.log` (OSC 8 fallback)                                   | Open human-gated tasks in the browser via unified opener (no shell approval credentials) |
 | `supersonic_open_web`         | `ctrl+alt+w`       | `rex.exec` (`supersonic open --print-url`, `rex open`) / `rex.log`        | Open the active workspace's Supersonic web app (pinned board, project, task, or view)    |
 | `supersonic_jump_blocked`     | `ctrl+alt+b`       | `rex.session.focus_block` / `rex.session.list_blocks` + `rex.block.call`  | Focus the Rex terminal block of a blocked Supersonic agent                               |

@@ -3,7 +3,13 @@ import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
 import { taskWebUrl } from './web'
 import type { BoardSnapshot, BoardTaskSummary, McpClient } from './mcp-client'
-import { defaultAgentSpawner, type AgentSpawner } from './runner'
+import {
+  defaultAgentSpawner,
+  type AgentSpawner,
+  type RunnerPausedRole,
+  type SpawnedAgentHandle,
+  type WorkerTargetInfo,
+} from './runner'
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
@@ -16,12 +22,50 @@ export interface CockpitTab {
   id: string
   label: string
   stage: string | null
+  kind: 'all' | 'stage' | 'workers'
   count: number
 }
 
 export interface CockpitUpdateNotice {
   kind: 'staged' | 'available'
   version: string
+}
+
+export interface CockpitWorkerItem {
+  taskId: string
+  taskKey: string
+  role: string
+  agent: string
+  runId: string
+  worktreePath: string
+  state: 'working' | 'blocked' | 'error' | 'done'
+  host: 'herdr' | 'rex' | 'standalone'
+  target: string
+  logPath?: string
+  sessionId?: string
+  startedAt: number
+}
+
+export type CockpitPausedRoleItem = RunnerPausedRole
+
+export interface CockpitRoleConcurrency {
+  role: string
+  agent: string
+  active: number
+  max: number
+}
+
+export interface CockpitRunnerActivityEntry {
+  timestamp: string
+  level: 'info' | 'warn' | 'error' | 'success'
+  message: string
+}
+
+export interface CockpitWorkerLogView {
+  taskKey: string
+  logPath: string
+  lines: string[]
+  scroll: number
 }
 
 export interface CockpitState {
@@ -40,6 +84,13 @@ export interface CockpitState {
   connectionMode: 'connecting' | 'stream' | 'poll' | 'revoked'
   statusMessage: string
   updateNotice?: CockpitUpdateNotice | null
+  workers: CockpitWorkerItem[]
+  pausedRoles: CockpitPausedRoleItem[]
+  roleSlots: CockpitRoleConcurrency[]
+  runnerActivity: CockpitRunnerActivityEntry[]
+  selectedWorkerIndex: number
+  activityLogScroll: number
+  activeWorkerLog?: CockpitWorkerLogView | null
 }
 
 export type ColorDepth = 'none' | 'ansi16' | 'ansi256' | 'truecolor'
@@ -464,20 +515,71 @@ export function getColumnTasks(snapshot: BoardSnapshot, stage: string): BoardTas
   return snapshot.tasks.filter((task) => task.status === stage)
 }
 
-export function getCockpitTabs(snapshot: BoardSnapshot): CockpitTab[] {
-  const stageTabs: CockpitTab[] = snapshot.board.stage_order.map((stage) => ({
-    id: stage,
-    label: stage,
-    stage,
-    count: getColumnTasks(snapshot, stage).length,
-  }))
-  stageTabs.push({
-    id: '__all__',
-    label: 'All',
-    stage: null,
-    count: snapshot.tasks.length,
-  })
-  return stageTabs
+export function getCockpitTabs(snapshot: BoardSnapshot, workerCount = 0): CockpitTab[] {
+  const tabs: CockpitTab[] = [
+    {
+      id: '__all__',
+      label: 'All',
+      stage: null,
+      kind: 'all',
+      count: snapshot.tasks.length,
+    },
+    ...snapshot.board.stage_order.map((stage) => ({
+      id: stage,
+      label: stage,
+      stage,
+      kind: 'stage' as const,
+      count: getColumnTasks(snapshot, stage).length,
+    })),
+    {
+      id: '__workers__',
+      label: 'Workers',
+      stage: null,
+      kind: 'workers',
+      count: workerCount,
+    },
+  ]
+  return tabs
+}
+
+export function isWorkersTabActive(state: CockpitState): boolean {
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const clamped = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
+  return tabs[clamped]?.kind === 'workers'
+}
+
+export function appendRunnerActivity(
+  state: CockpitState,
+  message: string,
+  level?: CockpitRunnerActivityEntry['level'],
+  timestamp?: string,
+): CockpitState {
+  const lower = message.toLowerCase()
+  const inferredLevel: CockpitRunnerActivityEntry['level'] =
+    level ??
+    (lower.includes('error') || lower.includes('failed') || lower.includes('revoked')
+      ? 'error'
+      : lower.includes('paused') || lower.includes('blocked') || lower.includes('warn')
+        ? 'warn'
+        : lower.includes('claimed') ||
+            lower.includes('launched') ||
+            lower.includes('started') ||
+            lower.includes('resumed') ||
+            lower.includes('removed clean')
+          ? 'success'
+          : 'info')
+
+  const now = new Date()
+  const ts =
+    timestamp ??
+    `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
+
+  const next = [...state.runnerActivity, { timestamp: ts, level: inferredLevel, message }]
+  const capped = next.length > 500 ? next.slice(next.length - 500) : next
+  return {
+    ...state,
+    runnerActivity: capped,
+  }
 }
 
 export function getAllOrderedTasks(snapshot: BoardSnapshot): BoardTaskSummary[] {
@@ -501,10 +603,13 @@ export function getAllOrderedTasks(snapshot: BoardSnapshot): BoardTaskSummary[] 
 }
 
 export function getVisibleTasks(state: CockpitState): BoardTaskSummary[] {
-  const tabs = getCockpitTabs(state.snapshot)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const clampedCol = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
   const activeTab = tabs[clampedCol]
-  if (!activeTab || activeTab.stage === null) {
+  if (!activeTab || activeTab.kind === 'workers') {
+    return []
+  }
+  if (activeTab.kind === 'all' || activeTab.stage === null) {
     return getAllOrderedTasks(state.snapshot)
   }
   return getColumnTasks(state.snapshot, activeTab.stage)
@@ -521,13 +626,10 @@ export function getSelectedTask(state: CockpitState): BoardTaskSummary | undefin
 
 export function updateCockpitSnapshot(state: CockpitState, snapshot: BoardSnapshot): CockpitState {
   const previousTaskId = getSelectedTask(state)?.id
-  const tabs = getCockpitTabs(snapshot)
+  const tabs = getCockpitTabs(snapshot, state.workers.length)
   const nextCol = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
-  const stageCount = snapshot.board.stage_order.length
-  const nextLastStage = Math.max(
-    0,
-    Math.min(Math.max(0, stageCount - 1), state.lastStageColumnIndex),
-  )
+  const maxStageCol = snapshot.board.stage_order.length
+  const nextLastStage = Math.max(0, Math.min(maxStageCol, state.lastStageColumnIndex))
 
   const nextBase: CockpitState = {
     ...state,
@@ -561,6 +663,7 @@ export function createInitialCockpitState(params: {
   boardId: string
   snapshot: BoardSnapshot
   runnerConfigured?: boolean
+  roleSlots?: CockpitRoleConcurrency[]
   updateNotice?: CockpitUpdateNotice | null
 }): CockpitState {
   return {
@@ -569,7 +672,7 @@ export function createInitialCockpitState(params: {
     boardId: params.boardId,
     snapshot: params.snapshot,
     selectedColumnIndex: 0,
-    lastStageColumnIndex: 0,
+    lastStageColumnIndex: params.snapshot.board.stage_order.length > 0 ? 1 : 0,
     selectedTaskIndex: 0,
     scrollOffset: 0,
     showDetail: false,
@@ -579,6 +682,13 @@ export function createInitialCockpitState(params: {
     connectionMode: 'connecting',
     statusMessage: 'Ready · Press ? for keyboard shortcuts',
     ...(params.updateNotice !== undefined ? { updateNotice: params.updateNotice } : {}),
+    workers: [],
+    pausedRoles: [],
+    roleSlots: params.roleSlots ?? [],
+    runnerActivity: [],
+    selectedWorkerIndex: 0,
+    activityLogScroll: 0,
+    activeWorkerLog: null,
   }
 }
 
@@ -589,6 +699,9 @@ export type CockpitAction =
   | { type: 'launch'; task: BoardTaskSummary }
   | { type: 'open_link'; url: string; task: BoardTaskSummary }
   | { type: 'toggle_runner'; enabled: boolean }
+  | { type: 'configure_runner' }
+  | { type: 'focus_worker'; worker: CockpitWorkerItem }
+  | { type: 'resume_role'; role: string }
 
 export interface HandleCockpitKeyOptions {
   pageSize?: number
@@ -603,15 +716,44 @@ function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState
   }
 }
 
-function switchTab(state: CockpitState, nextCol: number): CockpitState {
-  const stageCount = state.snapshot.board.stage_order.length
-  const nextLastStage =
-    nextCol < stageCount
-      ? nextCol
-      : Math.max(0, Math.min(Math.max(0, stageCount - 1), state.lastStageColumnIndex))
+function clampWorkerSelection(state: CockpitState, nextIdx: number): CockpitState {
+  const totalSelectable = state.workers.length + state.pausedRoles.length
+  const bounded = Math.max(0, Math.min(Math.max(0, totalSelectable - 1), nextIdx))
   return {
     ...state,
-    selectedColumnIndex: nextCol,
+    selectedWorkerIndex: bounded,
+  }
+}
+
+function clampActivityScroll(state: CockpitState, delta: number): CockpitState {
+  if (state.activeWorkerLog) {
+    const maxScroll = Math.max(0, state.activeWorkerLog.lines.length - 1)
+    const nextScroll = Math.max(0, Math.min(maxScroll, state.activeWorkerLog.scroll + delta))
+    return {
+      ...state,
+      activeWorkerLog: {
+        ...state.activeWorkerLog,
+        scroll: nextScroll,
+      },
+    }
+  }
+  const maxScroll = Math.max(0, state.runnerActivity.length - 1)
+  const nextScroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll + delta))
+  return {
+    ...state,
+    activityLogScroll: nextScroll,
+  }
+}
+
+function switchTab(state: CockpitState, nextCol: number): CockpitState {
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const clampedCol = Math.max(0, Math.min(tabs.length - 1, nextCol))
+  const targetTab = tabs[clampedCol]
+  const nextLastStage =
+    targetTab && targetTab.kind === 'stage' ? clampedCol : state.lastStageColumnIndex
+  return {
+    ...state,
+    selectedColumnIndex: clampedCol,
     lastStageColumnIndex: nextLastStage,
     selectedTaskIndex: 0,
     scrollOffset: 0,
@@ -623,10 +765,11 @@ export function handleCockpitKey(
   key: string,
   options: HandleCockpitKeyOptions = {},
 ): { state: CockpitState; action: CockpitAction } {
-  const tabs = getCockpitTabs(state.snapshot)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const tabCount = Math.max(1, tabs.length)
   const maxCol = tabCount - 1
   const pageSize = Math.max(1, options.pageSize ?? 8)
+  const onWorkersTab = isWorkersTabActive(state)
 
   if (key === 'q' || key === '\u0003') {
     return { state, action: { type: 'quit' } }
@@ -646,6 +789,12 @@ export function handleCockpitKey(
         action: { type: 'none' },
       }
     }
+    if (onWorkersTab && state.activeWorkerLog) {
+      return {
+        state: { ...state, activeWorkerLog: null, statusMessage: 'Closed worker log.' },
+        action: { type: 'none' },
+      }
+    }
     if (state.showDetail) {
       return {
         state: { ...state, showDetail: false },
@@ -659,7 +808,7 @@ export function handleCockpitKey(
     return { state, action: { type: 'none' } }
   }
 
-  // Stage tab navigation: left / right / Tab / Shift+Tab / 'a' (All)
+  // Tab navigation: left / right / Tab / Shift+Tab / 'a' (All) / 'w' (Workers)
   if (key === 'h' || key === '\u001b[D' || key === '\u001bOD') {
     const nextCol = Math.max(0, state.selectedColumnIndex - 1)
     return { state: switchTab(state, nextCol), action: { type: 'none' } }
@@ -681,15 +830,159 @@ export function handleCockpitKey(
   }
 
   if (key === 'a') {
-    const allIdx = maxCol
+    const allIdx = 0
     if (state.selectedColumnIndex === allIdx && state.snapshot.board.stage_order.length > 0) {
       const targetStage = Math.max(
-        0,
-        Math.min(state.snapshot.board.stage_order.length - 1, state.lastStageColumnIndex),
+        1,
+        Math.min(state.snapshot.board.stage_order.length, state.lastStageColumnIndex),
       )
       return { state: switchTab(state, targetStage), action: { type: 'none' } }
     }
     return { state: switchTab(state, allIdx), action: { type: 'none' } }
+  }
+
+  if (key === 'w') {
+    const workersIdx = maxCol
+    if (state.selectedColumnIndex === workersIdx) {
+      const targetBoard = Math.max(0, Math.min(maxCol - 1, state.lastStageColumnIndex))
+      return { state: switchTab(state, targetBoard), action: { type: 'none' } }
+    }
+    return { state: switchTab(state, workersIdx), action: { type: 'none' } }
+  }
+
+  // Global: Refresh board immediately
+  if (key === 'r') {
+    return {
+      state: { ...state, statusMessage: 'Refreshing board…' },
+      action: { type: 'refresh' },
+    }
+  }
+
+  // Global: Configure runner roles in-place
+  if (key === 'C') {
+    return {
+      state: { ...state, statusMessage: 'Opening runner role setup…' },
+      action: { type: 'configure_runner' },
+    }
+  }
+
+  // Global: Toggle autonomous queue runner (launches setup wizard in-place if unconfigured)
+  if (key === 'R') {
+    if (state.runnerEnabled) {
+      return {
+        state: {
+          ...state,
+          runnerEnabled: false,
+          statusMessage: 'Stopping autonomous queue runner…',
+        },
+        action: { type: 'toggle_runner', enabled: false },
+      }
+    }
+    if (!state.runnerConfigured) {
+      return {
+        state: {
+          ...state,
+          runnerEnabled: false,
+          statusMessage: 'Opening runner role setup…',
+        },
+        action: { type: 'toggle_runner', enabled: true },
+      }
+    }
+    return {
+      state: {
+        ...state,
+        runnerEnabled: true,
+        statusMessage: 'Starting autonomous queue runner…',
+      },
+      action: { type: 'toggle_runner', enabled: true },
+    }
+  }
+
+  // Workers tab controls
+  if (onWorkersTab) {
+    if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+      return {
+        state: clampWorkerSelection(state, state.selectedWorkerIndex + 1),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+      return {
+        state: clampWorkerSelection(state, state.selectedWorkerIndex - 1),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+      return {
+        state: clampWorkerSelection(state, 0),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+      const total = state.workers.length + state.pausedRoles.length
+      return {
+        state: clampWorkerSelection(state, Math.max(0, total - 1)),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === '\u001b[5~' || key === '[') {
+      return {
+        state: clampActivityScroll(state, Math.max(1, Math.floor(pageSize / 2))),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === '\u001b[6~' || key === ']') {
+      return {
+        state: clampActivityScroll(state, -Math.max(1, Math.floor(pageSize / 2))),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === '\r' || key === '\n' || key === 'f') {
+      const idx = Math.max(0, state.selectedWorkerIndex)
+      if (idx < state.workers.length) {
+        const worker = state.workers[idx]!
+        return {
+          state: { ...state, statusMessage: `Opening ${worker.taskKey} (${worker.host})…` },
+          action: { type: 'focus_worker', worker },
+        }
+      }
+      const pausedIdx = idx - state.workers.length
+      const paused = state.pausedRoles[pausedIdx]
+      if (paused) {
+        return {
+          state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
+          action: { type: 'resume_role', role: paused.role },
+        }
+      }
+      return {
+        state: { ...state, statusMessage: 'No active worker selected.' },
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'u') {
+      const pausedIdx = state.selectedWorkerIndex - state.workers.length
+      const targetPaused =
+        (pausedIdx >= 0 ? state.pausedRoles[pausedIdx] : undefined) ?? state.pausedRoles[0]
+      if (!targetPaused) {
+        return {
+          state: { ...state, statusMessage: 'No paused roles to resume.' },
+          action: { type: 'none' },
+        }
+      }
+      return {
+        state: { ...state, statusMessage: `Resuming role "${targetPaused.role}"…` },
+        action: { type: 'resume_role', role: targetPaused.role },
+      }
+    }
+
+    return { state, action: { type: 'none' } }
   }
 
   // Task list navigation
@@ -741,47 +1034,6 @@ export function handleCockpitKey(
     return {
       state: { ...state, showDetail: !state.showDetail },
       action: { type: 'none' },
-    }
-  }
-
-  // Refresh board immediately
-  if (key === 'r') {
-    return {
-      state: { ...state, statusMessage: 'Refreshing board…' },
-      action: { type: 'refresh' },
-    }
-  }
-
-  // Toggle real autonomous queue runner
-  if (key === 'R') {
-    if (state.runnerEnabled) {
-      return {
-        state: {
-          ...state,
-          runnerEnabled: false,
-          statusMessage: 'Stopping autonomous queue runner…',
-        },
-        action: { type: 'toggle_runner', enabled: false },
-      }
-    }
-    if (!state.runnerConfigured) {
-      return {
-        state: {
-          ...state,
-          runnerEnabled: false,
-          statusMessage:
-            'Runner unconfigured: add runner.roles in ~/.config/supersonic/config.json or run "supersonic runner".',
-        },
-        action: { type: 'toggle_runner', enabled: true },
-      }
-    }
-    return {
-      state: {
-        ...state,
-        runnerEnabled: true,
-        statusMessage: 'Starting autonomous queue runner…',
-      },
-      action: { type: 'toggle_runner', enabled: true },
     }
   }
 
@@ -1534,24 +1786,32 @@ function renderBrandMasthead(
 }
 
 function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
-  const tabs = getCockpitTabs(state.snapshot)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const activeIdx = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
 
   const formattedTabs = tabs.map((tab, idx) => {
     const isActive = idx === activeIdx
+    const hasPausedBadge = tab.kind === 'workers' && state.pausedRoles.length > 0
     if (!palette.enabled) {
+      const pauseSuffix = hasPausedBadge ? `!${String(state.pausedRoles.length)}` : ''
       const plain = isActive
-        ? `[${tab.label} (${String(tab.count)})]`
-        : `${tab.label} (${String(tab.count)})`
+        ? `[${tab.label} (${String(tab.count)}${pauseSuffix})]`
+        : `${tab.label} (${String(tab.count)}${pauseSuffix})`
       return { plain, styled: plain, width: visibleLength(plain), isActive }
     }
     if (isActive) {
-      const plain = `▸ ${tab.label} ${String(tab.count)}`
-      const styled = `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(tab.label))} ${palette.boldOrange(String(tab.count))}`
+      const pauseSuffix = hasPausedBadge ? ` ▲${String(state.pausedRoles.length)}` : ''
+      const plain = `▸ ${tab.label} ${String(tab.count)}${pauseSuffix}`
+      const styled = `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(tab.label))} ${palette.boldOrange(String(tab.count))}${hasPausedBadge ? ` ${palette.boldAmber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
       return { plain, styled, width: visibleLength(plain), isActive }
     }
-    const plain = `${tab.label} ${String(tab.count)}`
-    const styled = `${palette.slate(tab.label)} ${palette.border(String(tab.count))}`
+    const pauseSuffix = hasPausedBadge ? ` ▲${String(state.pausedRoles.length)}` : ''
+    const plain = `${tab.label} ${String(tab.count)}${pauseSuffix}`
+    const countStyled =
+      tab.kind === 'workers' && tab.count > 0
+        ? palette.teal(String(tab.count))
+        : palette.border(String(tab.count))
+    const styled = `${palette.slate(tab.label)} ${countStyled}${hasPausedBadge ? ` ${palette.amber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
     return { plain, styled, width: visibleLength(plain), isActive }
   })
 
@@ -1796,9 +2056,9 @@ function renderTaskListLines(params: {
 }): { lines: string[]; scrollLabel: string } {
   const { state, width, height, palette } = params
   const tasks = getVisibleTasks(state)
-  const tabs = getCockpitTabs(state.snapshot)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
-  const showStageBadge = activeTab?.stage === null
+  const showStageBadge = activeTab?.kind === 'all'
 
   if (height <= 0) {
     return { lines: [], scrollLabel: '' }
@@ -2003,21 +2263,21 @@ function renderDetailLines(params: {
 }
 
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
-  ['← / →, h / l', 'Switch stage tabs'],
-  ['Tab / S-Tab', 'Cycle stages (+ All)'],
-  ['↑ / ↓, j / k', 'Move task selection'],
-  ['PgUp/Dn, g/G', 'Page / first / last task'],
-  ['a', 'Toggle All view'],
-  ['Enter / Space', 'Toggle detail panel'],
+  ['← / →, h / l', 'Switch tabs (+ Workers)'],
+  ['Tab / S-Tab', 'Cycle all tabs'],
+  ['↑ / ↓, j / k', 'Move task / worker selection'],
+  ['PgUp/Dn, [/]', 'Page list / scroll log'],
+  ['a / w', 'Toggle All / Workers tab'],
+  ['Enter / f', 'Detail / focus worker or log'],
 ]
 
 const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['x', 'Launch task in worktree'],
   ['o', 'Open browser deep-link'],
   ['r', 'Refresh board immediately'],
-  ['R', 'Toggle autonomous runner'],
-  ['? / Esc', 'Help / close overlay'],
-  ['q / Ctrl+C', 'Quit cockpit'],
+  ['R / C', 'Toggle runner / setup roles'],
+  ['u', 'Resume paused role'],
+  ['? / Esc / q', 'Help / close / quit'],
 ]
 
 const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
@@ -2166,30 +2426,514 @@ function renderStatusToast(
   return `${left}${' '.repeat(gap)}${badge}`
 }
 
-function renderKeyHintsBar(width: number, palette: AnsiPalette): string {
-  const pairs: ReadonlyArray<readonly [string, string]> =
-    width >= 114
+function formatWorkerLocation(worker: CockpitWorkerItem): string {
+  if (worker.host === 'herdr') {
+    return `hc:${worker.target}`
+  }
+  if (worker.host === 'rex') {
+    return `rex:${worker.target}`
+  }
+  const log = worker.logPath ?? worker.target
+  const marker = '.supersonic/runs/'
+  const idx = log.indexOf(marker)
+  return idx >= 0 ? log.slice(idx) : log
+}
+
+function renderRunnerHeaderStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
+  const statusPlain = state.runnerEnabled
+    ? palette.enabled
+      ? '● Runner ON'
+      : '[ON] Runner'
+    : palette.enabled
+      ? '○ Runner OFF'
+      : '[OFF] Runner'
+  const statusStyled = state.runnerEnabled
+    ? palette.boldTeal(statusPlain)
+    : palette.slate(statusPlain)
+
+  const pausedSet = new Set(state.pausedRoles.map((p) => p.role))
+
+  let slotsStyled = ''
+  if (state.roleSlots.length > 0) {
+    const parts = state.roleSlots.map((slot) => {
+      const activeCount = state.workers.filter(
+        (w) => w.role === slot.role && w.state === 'working',
+      ).length
+      const effectiveActive = Math.max(slot.active, activeCount)
+      const isPaused = pausedSet.has(slot.role)
+      const ratio = `${String(effectiveActive)}/${String(slot.max)}`
+      if (!palette.enabled) {
+        return isPaused ? `${slot.role} ${ratio} [PAUSED]` : `${slot.role} ${ratio}`
+      }
+      const roleStyled = isPaused
+        ? palette.boldAmber(`${slot.role} ${ratio} ▲`)
+        : effectiveActive > 0
+          ? `${palette.paper(slot.role)} ${palette.tealHi(ratio)}`
+          : `${palette.slate(slot.role)} ${palette.slate(ratio)}`
+      return roleStyled
+    })
+    slotsStyled = `${palette.border(' · ')}${parts.join(palette.border(' · '))}`
+  } else if (!state.runnerConfigured) {
+    const hint = width >= 72 ? 'No roles configured — press R or C' : 'Unconfigured (R/C)'
+    slotsStyled = `${palette.border(' · ')}${palette.amber(hint)}`
+  }
+
+  const rightHints =
+    width >= 82
+      ? palette.enabled
+        ? `${palette.boldPaper('R')} ${palette.slate('toggle')}  ${palette.boldPaper('C')} ${palette.slate('config')}`
+        : '[R] toggle  [C] config'
+      : width >= 54
+        ? palette.enabled
+          ? `${palette.boldPaper('R')}/${palette.boldPaper('C')}`
+          : '[R/C]'
+        : ''
+
+  const leftFull = `${statusStyled}${slotsStyled}`
+  if (rightHints && visibleLength(leftFull) + 2 + visibleLength(rightHints) <= width) {
+    const gap = width - visibleLength(leftFull) - visibleLength(rightHints)
+    return `${leftFull}${' '.repeat(gap)}${rightHints}`
+  }
+
+  return padRightVisible(truncateText(leftFull, width), width)
+}
+
+function renderActiveWorkerRow(params: {
+  worker: CockpitWorkerItem
+  selected: boolean
+  width: number
+  palette: AnsiPalette
+}): string {
+  const { worker, selected, width, palette } = params
+  const compact = width < 58
+  const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
+  const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
+
+  const dotStyled = !palette.enabled
+    ? worker.state === 'working'
+      ? '*'
+      : worker.state === 'blocked'
+        ? '!'
+        : worker.state === 'error'
+          ? 'x'
+          : '+'
+    : worker.state === 'working'
+      ? palette.teal('●')
+      : worker.state === 'blocked'
+        ? palette.boldAmber('▲')
+        : worker.state === 'error'
+          ? palette.boldCoral('✖')
+          : palette.slate('✓')
+
+  const keyStyled = !palette.enabled
+    ? worker.taskKey
+    : selected
+      ? palette.boldOrange(worker.taskKey)
+      : palette.boldPaper(worker.taskKey)
+
+  const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
+  const leftBase = `${markerStyled}${dotStyled} ${keyStyled} ${palette.slate(roleAgent)}`
+
+  const location = formatWorkerLocation(worker)
+  const rightPad = palette.enabled ? 1 : 0
+  const maxRightBudget = Math.max(0, width - visibleLength(leftBase) - 2 - rightPad)
+
+  let line: string
+  if (maxRightBudget >= 10) {
+    const clippedLoc = truncateText(location, maxRightBudget)
+    const locStyled =
+      worker.host === 'standalone' ? palette.slate(clippedLoc) : palette.tealHi(clippedLoc)
+    const gap = Math.max(1, width - visibleLength(leftBase) - visibleLength(clippedLoc) - rightPad)
+    line = `${leftBase}${' '.repeat(gap)}${locStyled}${' '.repeat(rightPad)}`
+  } else {
+    line = truncateText(leftBase, width)
+  }
+
+  if (selected && palette.enabled) {
+    return palette.paintRowSurface(line, width)
+  }
+  return padRightVisible(line, width)
+}
+
+function renderPausedRoleRow(params: {
+  paused: CockpitPausedRoleItem
+  selected: boolean
+  width: number
+  palette: AnsiPalette
+}): string {
+  const { paused, selected, width, palette } = params
+  const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
+  const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
+  const icon = palette.enabled ? palette.boldAmber('▲') : '!'
+  const roleStyled = palette.boldAmber(paused.role)
+  const reasonLabel = paused.reason.replaceAll('_', ' ')
+  const actionPlain = '[u] resume'
+  const actionStyled = palette.enabled
+    ? `${palette.amber('[')}${palette.boldPaper('u')}${palette.amber('] resume')}`
+    : actionPlain
+  const rightPad = palette.enabled ? 1 : 0
+
+  const headBody = `${icon} ${roleStyled} ${palette.slate(`· ${paused.taskKey} · ${reasonLabel}`)}`
+  const markerWidth = visibleLength(markerPlain)
+  const wtBudget =
+    width - markerWidth - visibleLength(headBody) - visibleLength(actionPlain) - 4 - rightPad
+
+  let leftFull: string
+  if (wtBudget >= 14) {
+    leftFull = `${markerStyled}${headBody} ${palette.slate(truncateText(paused.worktreePath, wtBudget))}`
+  } else {
+    const bodyBudget = Math.max(1, width - markerWidth - visibleLength(actionPlain) - 2 - rightPad)
+    leftFull = `${markerStyled}${truncateText(headBody, bodyBudget)}`
+  }
+
+  let line: string
+  if (visibleLength(leftFull) + 1 + visibleLength(actionPlain) + rightPad <= width) {
+    const gap = width - visibleLength(leftFull) - visibleLength(actionPlain) - rightPad
+    line = `${leftFull}${' '.repeat(gap)}${actionStyled}${' '.repeat(rightPad)}`
+  } else {
+    line = truncateText(leftFull, width)
+  }
+
+  if (palette.enabled) {
+    return selected ? palette.paintRowSurface(line, width) : palette.paintAmberSurface(line, width)
+  }
+  return padRightVisible(line, width)
+}
+
+function renderActivityLogPane(params: {
+  state: CockpitState
+  width: number
+  height: number
+  palette: AnsiPalette
+}): { title: string; meta: string; lines: string[] } {
+  const { state, width, height, palette } = params
+  const lines: string[] = []
+  if (height <= 0) {
+    return { title: 'Activity Log', meta: '', lines }
+  }
+
+  if (state.activeWorkerLog) {
+    const view = state.activeWorkerLog
+    const total = view.lines.length
+    const maxScroll = Math.max(0, total - height)
+    const scroll = Math.max(0, Math.min(maxScroll, view.scroll))
+    const end = Math.max(0, total - scroll)
+    const start = Math.max(0, end - height)
+    const visible = view.lines.slice(start, end)
+
+    if (visible.length === 0) {
+      lines.push(
+        padRightVisible(
+          `  ${palette.slate(truncateText('Waiting for worker log output… (Esc to close)', width - 2))}`,
+          width,
+        ),
+      )
+    } else {
+      for (const rawLine of visible) {
+        lines.push(padRightVisible(palette.paper(truncateText(rawLine, width)), width))
+      }
+    }
+    while (lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+    const meta = scroll > 0 ? `-${String(scroll)} · Esc close` : 'live · Esc close'
+    return { title: `Log · ${view.taskKey}`, meta, lines }
+  }
+
+  const entries = state.runnerActivity
+  const total = entries.length
+  const maxScroll = Math.max(0, total - height)
+  const scroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll))
+  const end = Math.max(0, total - scroll)
+  const start = Math.max(0, end - height)
+  const visible = entries.slice(start, end)
+
+  if (visible.length === 0) {
+    const emptyMsg =
+      width >= 48
+        ? 'Runner activity (claims, handoffs, blocks, pauses) appears here.'
+        : 'No runner activity yet.'
+    const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
+    for (const wLine of wrapped) {
+      lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
+    }
+  } else {
+    for (const entry of visible) {
+      const icon = !palette.enabled
+        ? entry.level === 'error'
+          ? 'x'
+          : entry.level === 'warn'
+            ? '!'
+            : entry.level === 'success'
+              ? '*'
+              : '-'
+        : entry.level === 'error'
+          ? palette.boldCoral('✖')
+          : entry.level === 'warn'
+            ? palette.boldAmber('▲')
+            : entry.level === 'success'
+              ? palette.teal('●')
+              : palette.slate('·')
+      const prefixPlain = `${entry.timestamp}  x `
+      const msgBudget = Math.max(1, width - prefixPlain.length)
+      const clipped = truncateText(entry.message, msgBudget)
+      const msgStyled =
+        entry.level === 'error'
+          ? palette.coral(clipped)
+          : entry.level === 'warn'
+            ? palette.amber(clipped)
+            : entry.level === 'success'
+              ? palette.paper(clipped)
+              : palette.slate(clipped)
+      const formatted = `${palette.slate(entry.timestamp)}  ${icon} ${msgStyled}`
+      lines.push(padRightVisible(formatted, width))
+    }
+  }
+
+  while (lines.length < height) {
+    lines.push(' '.repeat(width))
+  }
+
+  const scrollArrows = `${start > 0 ? '▲' : ''}${end < total ? '▼' : ''}`
+  const meta = total === 0 ? '0' : `${String(total)}${scrollArrows ? ` ${scrollArrows}` : ''}`
+  return { title: 'Activity Log', meta, lines }
+}
+
+function renderWorkersLeftColumn(params: {
+  state: CockpitState
+  width: number
+  height: number
+  palette: AnsiPalette
+}): string[] {
+  const { state, width, height, palette } = params
+  const lines: string[] = []
+  if (height <= 0) {
+    return lines
+  }
+
+  const workers = state.workers
+  const paused = state.pausedRoles
+  const selectedIdx = Math.max(
+    0,
+    Math.min(Math.max(0, workers.length + paused.length - 1), state.selectedWorkerIndex),
+  )
+
+  const pausedReserve =
+    paused.length > 0 ? Math.min(paused.length + 1, Math.max(2, Math.floor(height / 2))) : 0
+  const workersAreaHeight = Math.max(1, height - pausedReserve)
+
+  // Active workers header + rows
+  const workerMeta =
+    workers.length > 0
+      ? `${String(workers.length)} active${width >= 48 ? ' · ⏎/f focus' : ''}`
+      : '0'
+  lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
+
+  const workerRowsBudget = Math.max(0, workersAreaHeight - 1)
+  if (workerRowsBudget > 0) {
+    if (workers.length === 0) {
+      const emptyMsg = state.runnerConfigured
+        ? 'No active workers. Press R to start runner or x on a task.'
+        : 'No active workers. Press R or C to configure runner roles.'
+      const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), workerRowsBudget)
+      for (const wLine of wrapped) {
+        lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
+      }
+      for (let i = wrapped.length; i < workerRowsBudget; i++) {
+        lines.push(' '.repeat(width))
+      }
+    } else {
+      const selectedWorkerOffset = selectedIdx < workers.length ? selectedIdx : 0
+      let start = 0
+      if (selectedWorkerOffset >= workerRowsBudget) {
+        start = selectedWorkerOffset - workerRowsBudget + 1
+      }
+      const slice = workers.slice(start, start + workerRowsBudget)
+      for (let i = 0; i < slice.length; i++) {
+        const w = slice[i]!
+        lines.push(
+          renderActiveWorkerRow({
+            worker: w,
+            selected: start + i === selectedIdx,
+            width,
+            palette,
+          }),
+        )
+      }
+      for (let i = slice.length; i < workerRowsBudget; i++) {
+        lines.push(' '.repeat(width))
+      }
+    }
+  }
+
+  // Paused roles section (always visible when paused roles exist)
+  if (pausedReserve > 0 && lines.length < height) {
+    lines.push(renderRule(width, palette, 'Paused Roles', `${String(paused.length)} · u resume`))
+    const pausedRowsBudget = Math.max(0, height - lines.length)
+    for (let i = 0; i < Math.min(paused.length, pausedRowsBudget); i++) {
+      const p = paused[i]!
+      lines.push(
+        renderPausedRoleRow({
+          paused: p,
+          selected: workers.length + i === selectedIdx,
+          width,
+          palette,
+        }),
+      )
+    }
+  }
+
+  while (lines.length < height) {
+    lines.push(' '.repeat(width))
+  }
+  return lines.slice(0, height)
+}
+
+function renderWorkersView(params: {
+  state: CockpitState
+  width: number
+  height: number
+  palette: AnsiPalette
+}): string[] {
+  const { state, width, height, palette } = params
+  const lines: string[] = []
+  if (height <= 0) {
+    return lines
+  }
+
+  // 1. Runner ON/OFF + per-role concurrency header strip
+  lines.push(renderRunnerHeaderStrip(state, width, palette))
+  const remaining = Math.max(1, height - 1)
+
+  if (width >= 110 && remaining >= 4) {
+    // Wide layout (e.g. 140x40): side-by-side Active Workers / Paused Roles (left) + Activity / Worker Log (right)
+    const leftWidth = Math.floor(width * 0.54)
+    const rightInnerWidth = width - leftWidth - 3
+
+    const leftLines = renderWorkersLeftColumn({
+      state,
+      width: leftWidth,
+      height: remaining,
+      palette,
+    })
+
+    const logBodyHeight = Math.max(1, remaining - 1)
+    const logPane = renderActivityLogPane({
+      state,
+      width: rightInnerWidth,
+      height: logBodyHeight,
+      palette,
+    })
+    const rightHeader = renderRule(rightInnerWidth, palette, logPane.title, logPane.meta)
+    const rightLines = [rightHeader, ...logPane.lines]
+
+    for (let i = 0; i < remaining; i++) {
+      const lRow = leftLines[i] ?? ' '.repeat(leftWidth)
+      const rRow = rightLines[i] ?? ' '.repeat(rightInnerWidth)
+      const sep = i === 0 ? palette.border('─┬─') : ` ${palette.border('│')} `
+      lines.push(`${lRow}${sep}${rRow}`)
+    }
+    return lines.slice(0, height)
+  }
+
+  // Medium (90x28) & Narrow (60x20): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
+  const minLogHeight = remaining >= 6 ? 3 : 2
+  const topDesired = Math.max(
+    2,
+    Math.min(
+      remaining - minLogHeight,
+      Math.max(
+        Math.floor(remaining * 0.48),
+        1 +
+          Math.max(1, state.workers.length) +
+          (state.pausedRoles.length > 0 ? 1 + state.pausedRoles.length : 0),
+      ),
+    ),
+  )
+  const topHeight = Math.max(2, Math.min(remaining - 2, topDesired))
+  const bottomHeight = Math.max(2, remaining - topHeight)
+
+  lines.push(
+    ...renderWorkersLeftColumn({
+      state,
+      width,
+      height: topHeight,
+      palette,
+    }),
+  )
+
+  const logPane = renderActivityLogPane({
+    state,
+    width,
+    height: Math.max(1, bottomHeight - 1),
+    palette,
+  })
+  lines.push(renderRule(width, palette, logPane.title, logPane.meta))
+  lines.push(...logPane.lines)
+
+  while (lines.length < height) {
+    lines.push(' '.repeat(width))
+  }
+  return lines.slice(0, height)
+}
+
+function renderKeyHintsBar(width: number, palette: AnsiPalette, onWorkersTab = false): string {
+  const pairs: ReadonlyArray<readonly [string, string]> = onWorkersTab
+    ? width >= 110
       ? [
-          ['←/→/Tab', 'stage'],
+          ['←/→/Tab', 'tab'],
+          ['↑/↓', 'select'],
+          ['⏎/f', 'focus/log'],
+          ['u', 'resume'],
+          ['[/]', 'scroll log'],
+          ['R', 'runner'],
+          ['C', 'config'],
+          ['w', 'board'],
+          ['?', 'help'],
+          ['q', 'quit'],
+        ]
+      : width >= 82
+        ? [
+            ['↑↓', 'select'],
+            ['⏎/f', 'focus/log'],
+            ['u', 'resume'],
+            ['[/]', 'log'],
+            ['R', 'runner'],
+            ['C', 'config'],
+            ['?', 'help'],
+            ['q', 'quit'],
+          ]
+        : [
+            ['⏎/f', 'focus'],
+            ['u', 'resume'],
+            ['R', 'run'],
+            ['C', 'cfg'],
+            ['?', 'help'],
+            ['q', 'quit'],
+          ]
+    : width >= 114
+      ? [
+          ['←/→/Tab', 'tab'],
           ['↑/↓/jk', 'move'],
           ['⏎', 'detail'],
           ['x', 'launch'],
           ['o', 'open'],
           ['r', 'refresh'],
           ['R', 'runner'],
-          ['a', 'all'],
+          ['C', 'config'],
+          ['w', 'workers'],
           ['?', 'help'],
           ['q', 'quit'],
         ]
       : width >= 88
         ? [
-            ['←→/Tab', 'stage'],
+            ['←→/Tab', 'tab'],
             ['↑↓', 'move'],
             ['⏎', 'detail'],
             ['x', 'run'],
             ['o', 'open'],
-            ['r', 'sync'],
             ['R', 'runner'],
+            ['w', 'workers'],
             ['?', 'help'],
             ['q', 'quit'],
           ]
@@ -2198,8 +2942,8 @@ function renderKeyHintsBar(width: number, palette: AnsiPalette): string {
             ['↑↓', 'nav'],
             ['⏎', 'info'],
             ['x', 'run'],
-            ['o', 'open'],
-            ['?', 'help'],
+            ['R', 'runner'],
+            ['w', 'wrk'],
             ['q', 'quit'],
           ]
 
@@ -2260,10 +3004,21 @@ function renderInteractiveCockpit(
   const footerHeight = showSeparateHints ? 3 : 2
   const bodyHeight = Math.max(3, safeHeight - lines.length - footerHeight)
 
+  const onWorkersTab = isWorkersTabActive(state)
+
   if (state.showHelp) {
     lines.push(...renderHelpOverlay(safeWidth, bodyHeight, palette))
+  } else if (onWorkersTab) {
+    lines.push(
+      ...renderWorkersView({
+        state,
+        width: safeWidth,
+        height: bodyHeight,
+        palette,
+      }),
+    )
   } else {
-    const tabs = getCockpitTabs(state.snapshot)
+    const tabs = getCockpitTabs(state.snapshot, state.workers.length)
     const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
     const tabTitle = activeTab ? activeTab.label : 'Tasks'
 
@@ -2343,7 +3098,7 @@ function renderInteractiveCockpit(
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   if (showSeparateHints) {
-    lines.push(renderKeyHintsBar(safeWidth, palette))
+    lines.push(renderKeyHintsBar(safeWidth, palette, onWorkersTab))
   }
 
   return lines.slice(0, safeHeight).join('\n')
@@ -2460,9 +3215,13 @@ export interface LaunchTaskFromCockpitOptions {
   spawner?: AgentSpawner
 }
 
-export async function launchTaskFromCockpit(
-  options: LaunchTaskFromCockpitOptions,
-): Promise<{ runId: string; worktreePath: string; autoWiredBridge: boolean }> {
+export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOptions): Promise<{
+  runId: string
+  worktreePath: string
+  autoWiredBridge: boolean
+  target?: WorkerTargetInfo
+  handle?: SpawnedAgentHandle
+}> {
   const runId = randomUUID()
   const claimed = await options.client.claimTask(
     options.projectId,
@@ -2499,11 +3258,13 @@ export async function launchTaskFromCockpit(
   })
 
   const spawner = options.spawner ?? defaultAgentSpawner
-  await spawner(spec)
+  const handle = await spawner(spec)
 
   return {
     runId,
     worktreePath: wt.path,
     autoWiredBridge: spec.autoWiredBridge,
+    ...(handle.target ? { target: handle.target } : {}),
+    handle,
   }
 }
