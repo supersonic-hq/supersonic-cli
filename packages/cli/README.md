@@ -41,7 +41,7 @@ supersonic setup herdr --dry-run
 - `supersonic login` — Authenticate with Supersonic (OAuth browser loopback, RFC 8628 device flow, or `--api-key-stdin`).
 - `supersonic setup <herdr|orca|rex>` — Install bundled, pre-built plugin assets (`--dry-run`, `--force`).
 - `supersonic tui` — Open the live Supersonic task cockpit (`--once`, `--open-human-gates`).
-- `supersonic runner` — Run the opt-in autonomous queue runner (`--once`).
+- `supersonic runner` — Run the opt-in autonomous queue runner (launches an interactive setup wizard on first run, `--configure`, `--init`, `--once`).
 - `supersonic mcp` — Run the local MCP stdio bridge backed by stored credentials.
 - `supersonic status` — Show authentication, `.supersonic.json` resolution, and detected MCP clients.
 

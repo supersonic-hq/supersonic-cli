@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
 import {
@@ -39,6 +40,11 @@ import {
   type SupersonicProjectConfig,
   type WorktreeProvider,
 } from '@supersonic/core'
+import {
+  isInteractiveTty,
+  runRunnerSetupWizard,
+  type BinaryInstalledChecker,
+} from './runner-wizard'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
 
 export const TuiBoardTaskJsonSchema = z.object({
@@ -111,6 +117,7 @@ export interface CliRuntimeContext {
   signal?: AbortSignal
   setupAssetsDir?: string
   setupRunCommand?: SetupCommandRunner
+  isBinaryInstalled?: BinaryInstalledChecker
 }
 
 const HELP_TEXT = `supersonic ${SUPERSONIC_VERSION}
@@ -123,12 +130,32 @@ Commands:
   setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
   tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
-  runner   Run the opt-in autonomous queue runner (--once)
+  runner   Run the opt-in autonomous queue runner (interactive setup wizard on first run, --configure, --init, --once)
   status   Show authentication, project config, and detected MCP clients
 
 Options:
   -h, --help     Show help
   -v, --version  Show version
+`
+
+const RUNNER_HELP_TEXT = `Usage:
+  supersonic runner [options]
+
+Description:
+  Run the opt-in autonomous queue runner for configured board roles.
+  On first run in an interactive TTY (when runner.roles is empty), launches
+  an interactive setup wizard to map board roles to installed coding agents
+  and save ~/.config/supersonic/config.json (0600).
+
+Options:
+  --configure    Launch the interactive runner setup wizard (even if roles are already configured)
+  --init         Alias for --configure
+  --once         Run a single non-interactive poll cycle (exits 1 if runner.roles is unconfigured)
+  --project ID   Override project ID
+  --board ID     Override board ID
+  --server URL   Override Supersonic server URL
+  --osc-7501     Emit OSC 7501 terminal status sequences
+  -h, --help     Show help for runner
 `
 
 export function parseFlagValue(args: readonly string[], flag: string): string | undefined {
@@ -818,6 +845,10 @@ async function runRunnerCommand(
     platform: NodeJS.Platform
   },
 ): Promise<CliResult> {
+  if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
+    return { exitCode: 0, stdout: RUNNER_HELP_TEXT, stderr: '' }
+  }
+
   const cred = loadCredential(ctx.configDir)
   if (!cred) {
     return {
@@ -827,18 +858,31 @@ async function runRunnerCommand(
     }
   }
 
-  const userConfig = loadUserConfig(ctx.configDir)
-  if (Object.keys(userConfig.runner.roles).length === 0) {
+  let userConfig = loadUserConfig(ctx.configDir)
+  const configureRequested = hasFlag(args, '--configure') || hasFlag(args, '--init')
+  const runOnce = hasFlag(args, '--once')
+  const hasRoles = Object.keys(userConfig.runner.roles).length > 0
+  const needsWizard = configureRequested || !hasRoles
+
+  const input = ctx.stdin ?? process.stdin
+  const output = ctx.stdout ?? process.stdout
+  const interactive = isInteractiveTty(input, output)
+  const configPath = join(ctx.configDir, 'config.json')
+
+  if (needsWizard && (!interactive || runOnce)) {
+    if (configureRequested) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Interactive TTY is required for "supersonic runner --configure". Run in an interactive terminal without --once, or edit ${configPath} directly.\n`,
+      }
+    }
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `No runner roles configured in ${ctx.configDir}/config.json.\n`,
+      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic runner" in an interactive terminal to launch the setup wizard (or "supersonic runner --configure"), or add runner.roles to ${configPath}.\n`,
     }
   }
-
-  const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
-  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
-  const oscOutput = ctx.stdout ?? process.stdout
 
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
@@ -850,7 +894,39 @@ async function runRunnerCommand(
     ctx.pickProjectBoard,
   )
 
+  if (needsWizard) {
+    const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
+    const wizardResult = await runRunnerSetupWizard({
+      board: snapshot.board,
+      userConfig,
+      configDir: ctx.configDir,
+      workspaceDir: ctx.cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      env: ctx.env,
+      platform: ctx.platform,
+      input,
+      output,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
+    })
+
+    if (wizardResult.status !== 'saved' || !wizardResult.startRunner) {
+      return {
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+      }
+    }
+
+    userConfig = wizardResult.config
+    output.write('Starting autonomous queue runner...\n')
+  }
+
+  const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
+  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
+
   const logs: string[] = []
+  const streamLogsLive = interactive && !runOnce
   const runner = new AutonomousQueueRunner({
     endpoint,
     token: cred.access_token,
@@ -866,18 +942,29 @@ async function runRunnerCommand(
     ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
     onLog: (msg) => {
       logs.push(msg)
+      if (streamLogsLive) {
+        output.write(`${msg}\n`)
+      }
     },
     ...(emitOscStatus
       ? {
           onStatusChange: (status, meta) => {
-            emitOsc7501(oscOutput, status, meta)
+            emitOsc7501(output, status, meta)
           },
         }
       : {}),
   })
 
-  const maxPolls = hasFlag(args, '--once') ? 1 : undefined
+  const maxPolls = runOnce ? 1 : undefined
   await runner.run(ctx.signal, maxPolls)
+
+  if (streamLogsLive) {
+    return {
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+    }
+  }
 
   return {
     exitCode: 0,

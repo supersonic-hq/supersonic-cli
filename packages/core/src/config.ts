@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
@@ -100,6 +100,9 @@ export function saveUserConfig(
     encoding: 'utf8',
     mode: 0o600,
   })
+  if (process.platform !== 'win32') {
+    chmodSync(configPath, 0o600)
+  }
   return configPath
 }
 
