@@ -12,6 +12,7 @@ import {
   parseSupersonicProjectConfig,
   resolveConfigDir,
   type LinkSearchKind,
+  type PageRecord,
 } from '@supersonic/core'
 import { resolveProjectAndBoard, resolveProjectOnly } from './project-resolution'
 import { isInteractiveTty } from './runner-wizard'
@@ -317,6 +318,70 @@ function createAuthenticatedRestClient(
   }
 }
 
+function parseTaskAssigneeArgs(
+  rawAssignee: string | undefined,
+  explicitAssigneeKind: string | undefined,
+): { assignee_kind?: 'role' | 'human'; assignee_handle?: string } {
+  let assigneeKind: 'role' | 'human' | undefined
+  let assigneeHandle: string | undefined
+
+  if (explicitAssigneeKind !== undefined) {
+    if (explicitAssigneeKind !== 'role' && explicitAssigneeKind !== 'human') {
+      throw new CliInputError(
+        'invalid_assignee_kind',
+        `Invalid --assignee-kind "${explicitAssigneeKind}". Expected "role" or "human".`,
+      )
+    }
+    assigneeKind = explicitAssigneeKind
+  }
+
+  if (rawAssignee !== undefined) {
+    const trimmed = rawAssignee.trim()
+    if (trimmed === 'role' || trimmed === 'human') {
+      assigneeKind = trimmed
+    } else if (trimmed.length > 0) {
+      assigneeKind = 'human'
+      assigneeHandle = trimmed.replace(/^@/, '')
+    }
+  }
+
+  return {
+    ...(assigneeKind !== undefined ? { assignee_kind: assigneeKind } : {}),
+    ...(assigneeHandle !== undefined ? { assignee_handle: assigneeHandle } : {}),
+  }
+}
+
+function collectActiveSubtreeIds(pages: readonly PageRecord[], rootId: string): string[] {
+  const activePages = pages.filter((page) => !page.archive_root_id)
+  const childrenByParent = new Map<string, string[]>()
+  for (const page of activePages) {
+    if (page.parent_id) {
+      const siblings = childrenByParent.get(page.parent_id)
+      if (siblings) {
+        siblings.push(page.id)
+      } else {
+        childrenByParent.set(page.parent_id, [page.id])
+      }
+    }
+  }
+  const result: string[] = []
+  const visited = new Set<string>()
+  const queue: string[] = [rootId]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    if (visited.has(current)) {
+      continue
+    }
+    visited.add(current)
+    result.push(current)
+    const children = childrenByParent.get(current)
+    if (children) {
+      queue.push(...children)
+    }
+  }
+  return result
+}
+
 function resolveRunId(parsed: ParsedCliArgs, env: NodeJS.ProcessEnv): string {
   const explicit = parsed.values.get('--run-id')?.trim()
   if (explicit) {
@@ -533,26 +598,9 @@ export async function runTasksCommand(
         format = rawFormat
       }
 
-      let assigneeKind: 'role' | 'human' | undefined
-      let assigneeHandleFilter: string | undefined
-      if (explicitAssigneeKind !== undefined) {
-        if (explicitAssigneeKind !== 'role' && explicitAssigneeKind !== 'human') {
-          throw new CliInputError(
-            'invalid_assignee_kind',
-            `Invalid --assignee-kind "${explicitAssigneeKind}". Expected "role" or "human".`,
-          )
-        }
-        assigneeKind = explicitAssigneeKind
-      }
-      if (rawAssignee !== undefined) {
-        const trimmed = rawAssignee.trim()
-        if (trimmed === 'role' || trimmed === 'human') {
-          assigneeKind = trimmed
-        } else {
-          assigneeKind = 'human'
-          assigneeHandleFilter = trimmed.replace(/^@/, '').toLowerCase()
-        }
-      }
+      const parsedAssignee = parseTaskAssigneeArgs(rawAssignee, explicitAssigneeKind)
+      const assigneeKind = parsedAssignee.assignee_kind
+      const assigneeHandleFilter = parsedAssignee.assignee_handle?.toLowerCase()
 
       const listOptions = {
         ...(stage !== undefined ? { stage } : {}),
@@ -678,6 +726,7 @@ export async function runTasksCommand(
       const role = parsed.values.get('--role')
       const assignee = parsed.values.get('--assignee')
       const assigneeKind = parsed.values.get('--assignee-kind')
+      const parsedAssignee = parseTaskAssigneeArgs(assignee, assigneeKind)
       const dueDate = parsed.values.get('--due-date')
       const runId = parsed.values.get('--run-id')
 
@@ -689,12 +738,7 @@ export async function runTasksCommand(
           ...(description !== undefined ? { description } : {}),
           ...(stage !== undefined ? { status: stage } : {}),
           ...(role !== undefined ? { role } : {}),
-          ...(assigneeKind === 'role' || assigneeKind === 'human'
-            ? { assignee_kind: assigneeKind }
-            : assignee !== undefined
-              ? { assignee_kind: 'human' }
-              : {}),
-          ...(assignee !== undefined ? { assignee_handle: assignee } : {}),
+          ...parsedAssignee,
           ...(dueDate !== undefined ? { due_date: dueDate } : {}),
           ...(runId !== undefined ? { run_id: runId } : {}),
         },
@@ -719,6 +763,7 @@ export async function runTasksCommand(
       const role = parsed.values.get('--role')
       const assignee = parsed.values.get('--assignee')
       const assigneeKind = parsed.values.get('--assignee-kind')
+      const parsedAssignee = parseTaskAssigneeArgs(assignee, assigneeKind)
       const dueDate = parsed.values.get('--due-date')
       const runId = parsed.values.get('--run-id')
 
@@ -748,12 +793,7 @@ export async function runTasksCommand(
             ...(description !== undefined ? { description } : {}),
             ...(stage !== undefined ? { status: stage } : {}),
             ...(role !== undefined ? { role } : {}),
-            ...(assigneeKind === 'role' || assigneeKind === 'human'
-              ? { assignee_kind: assigneeKind }
-              : assignee !== undefined
-                ? { assignee_kind: 'human' }
-                : {}),
-            ...(assignee !== undefined ? { assignee_handle: assignee } : {}),
+            ...parsedAssignee,
             ...(runId !== undefined ? { run_id: runId } : {}),
           },
           ctx.signal,
@@ -871,6 +911,7 @@ export async function runTasksCommand(
       const role = parsed.values.get('--role')
       const assignee = parsed.values.get('--assignee')
       const assigneeKind = parsed.values.get('--assignee-kind')
+      const parsedAssignee = parseTaskAssigneeArgs(assignee, assigneeKind)
 
       const result = await client.handoffTask(
         resolved.projectId,
@@ -882,12 +923,7 @@ export async function runTasksCommand(
           status: stage,
           checkpoint: message,
           ...(role !== undefined ? { role } : {}),
-          ...(assigneeKind === 'role' || assigneeKind === 'human'
-            ? { assignee_kind: assigneeKind }
-            : assignee !== undefined
-              ? { assignee_kind: 'human' }
-              : {}),
-          ...(assignee !== undefined ? { assignee_handle: assignee } : {}),
+          ...parsedAssignee,
         },
         ctx.signal,
       )
@@ -1167,10 +1203,12 @@ export async function runDocsCommand(
             'Archiving a page subtree requires --confirm.',
           )
         }
+        const pages = await client.listPages(resolved.projectId, ctx.signal)
+        const confirmedIds = collectActiveSubtreeIds(pages, docId)
         const result = await client.archivePage(
           resolved.projectId,
           docId,
-          { confirmed: true, ...(runId !== undefined ? { run_id: runId } : {}) },
+          { confirmed: confirmedIds, ...(runId !== undefined ? { run_id: runId } : {}) },
           ctx.signal,
         )
         if (jsonMode) {

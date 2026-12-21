@@ -191,4 +191,48 @@ describe('supersonic agent setup', () => {
       error: { code: 'unknown_client' },
     })
   })
+
+  it('updates board_id via --board without --project when .supersonic.json already exists', async () => {
+    const { cwd, homeDir } = makeWorkspace()
+    const NEXT_BOARD_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    writeFileSync(
+      join(cwd, PROJECT_CONFIG_FILENAME),
+      JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
+      'utf8',
+    )
+
+    const dryRes = await runAgentSetupCommand({
+      args: ['pi', '--board', NEXT_BOARD_ID, '--skip-skills', '--dry-run', '--json'],
+      cwd,
+      homeDir,
+    })
+    expect(dryRes.exitCode).toBe(0)
+    expect(JSON.parse(dryRes.stdout)).toMatchObject({
+      project_config: {
+        status: 'dry-run',
+        config: { project_id: PROJECT_ID, board_id: NEXT_BOARD_ID },
+      },
+    })
+    expect(JSON.parse(readFileSync(join(cwd, PROJECT_CONFIG_FILENAME), 'utf8'))).toEqual({
+      project_id: PROJECT_ID,
+      board_id: BOARD_ID,
+    })
+
+    const writeRes = await runAgentSetupCommand({
+      args: ['pi', '--board', NEXT_BOARD_ID, '--skip-skills', '--json'],
+      cwd,
+      homeDir,
+    })
+    expect(writeRes.exitCode).toBe(0)
+    expect(JSON.parse(writeRes.stdout)).toMatchObject({
+      project_config: {
+        status: 'updated',
+        config: { project_id: PROJECT_ID, board_id: NEXT_BOARD_ID },
+      },
+    })
+    expect(JSON.parse(readFileSync(join(cwd, PROJECT_CONFIG_FILENAME), 'utf8'))).toEqual({
+      project_id: PROJECT_ID,
+      board_id: NEXT_BOARD_ID,
+    })
+  })
 })

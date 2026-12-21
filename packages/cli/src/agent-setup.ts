@@ -556,10 +556,32 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
     } else if (existingConfigPath) {
       try {
         const parsed = parseSupersonicProjectConfig(readFileSync(existingConfigPath, 'utf8'))
-        projectConfigReport = {
-          path: existingConfigPath,
-          status: 'valid',
-          config: parsed,
+        if (boardIdArg !== undefined) {
+          const nextConfig = SupersonicProjectConfigSchema.parse({
+            ...parsed,
+            board_id: boardIdArg,
+            ...(serverUrlArg !== undefined ? { server_url: serverUrl } : {}),
+          })
+          if (dryRun) {
+            projectConfigReport = {
+              path: existingConfigPath,
+              status: 'dry-run',
+              config: nextConfig,
+            }
+          } else {
+            writeFileSync(existingConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8')
+            projectConfigReport = {
+              path: existingConfigPath,
+              status: 'updated',
+              config: nextConfig,
+            }
+          }
+        } else {
+          projectConfigReport = {
+            path: existingConfigPath,
+            status: 'valid',
+            config: parsed,
+          }
         }
       } catch (err) {
         projectConfigReport = {

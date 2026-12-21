@@ -218,6 +218,7 @@ describe('SupersonicRestClient (MSW)', () => {
   })
 
   it('handles documents, passages, pages, search, events, and structured RestApiError', async () => {
+    const capturedArchiveBodies: Record<string, unknown>[] = []
     server.use(
       ...createRestHandlers(
         {
@@ -243,7 +244,10 @@ describe('SupersonicRestClient (MSW)', () => {
             parent_id: 'doc-1',
             position: 0,
           }),
-          archivePage: (_projectId, pageId) => ({ id: pageId }),
+          archivePage: (_projectId, pageId, body) => {
+            capturedArchiveBodies.push(body)
+            return { id: pageId }
+          },
           restorePage: (_projectId, pageId) => ({ id: pageId }),
           readDocument: (_projectId, docId) => ({
             id: docId,
@@ -297,7 +301,10 @@ describe('SupersonicRestClient (MSW)', () => {
       (await client.movePage('proj-1', 'doc-2', { base_location: 'root:1', parent_id: 'doc-1' }))
         .parent_id,
     ).toBe('doc-1')
-    expect((await client.archivePage('proj-1', 'doc-2', { confirmed: true })).id).toBe('doc-2')
+    expect(
+      (await client.archivePage('proj-1', 'doc-2', { confirmed: ['doc-2', 'doc-2-child'] })).id,
+    ).toBe('doc-2')
+    expect(capturedArchiveBodies).toEqual([{ confirmed: ['doc-2', 'doc-2-child'] }])
     expect((await client.restorePage('proj-1', 'doc-2')).id).toBe('doc-2')
     expect((await client.readDocument('proj-1', 'doc-1')).revision).toBe(3)
     expect((await client.readDocumentPassage('proj-1', 'doc-1', 1, 2)).lines).toEqual([

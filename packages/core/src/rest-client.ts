@@ -156,7 +156,7 @@ export interface MovePageInput {
 }
 
 export interface ArchivePageInput {
-  confirmed: boolean
+  confirmed: string[]
   run_id?: string
 }
 

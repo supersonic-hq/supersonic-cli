@@ -343,13 +343,31 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
   it('supports docs list|read|create|patch|update (including --first/--last) and search', async () => {
     const { cwd, configDir } = makeEnv()
     const { stdin, stdout } = makeNonTtyStreams()
+    const capturedArchiveBodies: Record<string, unknown>[] = []
 
     server.use(
       ...createRestHandlers(
         {
           listProjects: () => ({ projects: [{ id: PROJECT_ID, name: 'Supersonic' }] }),
           listPages: () => ({
-            items: [{ id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 }],
+            items: [
+              { id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 },
+              { id: 'doc-2', title: 'Handbook', parent_id: null, position: 1 },
+              { id: 'doc-2-child', title: 'Child', parent_id: 'doc-2', position: 0 },
+              {
+                id: 'doc-2-grandchild',
+                title: 'Grandchild',
+                parent_id: 'doc-2-child',
+                position: 0,
+              },
+              {
+                id: 'doc-2-archived',
+                title: 'Already Archived',
+                parent_id: 'doc-2',
+                position: 1,
+                archive_root_id: 'doc-2-archived',
+              },
+            ],
             next: null,
           }),
           readDocument: () => ({
@@ -383,7 +401,10 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
             parent_id: null,
             position: 1,
           }),
-          archivePage: (_projectId, pageId) => ({ id: pageId }),
+          archivePage: (_projectId, pageId, body) => {
+            capturedArchiveBodies.push(body)
+            return { id: pageId }
+          },
           restorePage: (_projectId, pageId) => ({ id: pageId }),
           searchLinks: (_projectId, url) => ({
             items: [
@@ -405,7 +426,15 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
       JSON.parse(
         (await runCli(['docs', 'list', '--json'], { cwd, configDir, stdin, stdout })).stdout,
       ),
-    ).toMatchObject({ items: [{ id: 'doc-1' }] })
+    ).toMatchObject({
+      items: [
+        { id: 'doc-1' },
+        { id: 'doc-2' },
+        { id: 'doc-2-child' },
+        { id: 'doc-2-grandchild' },
+        { id: 'doc-2-archived' },
+      ],
+    })
 
     expect(
       JSON.parse(
@@ -485,6 +514,9 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
         })
       ).exitCode,
     ).toBe(0)
+    expect(capturedArchiveBodies).toEqual([
+      { confirmed: ['doc-2', 'doc-2-child', 'doc-2-grandchild'] },
+    ])
 
     expect(
       (
@@ -559,5 +591,130 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
     expect(JSON.parse(conflict.stderr)).toMatchObject({
       error: { code: 'task_locked', status: 409 },
     })
+  })
+
+  it('routes --assignee human to Any human and rejects invalid --assignee-kind across create, update, and handoff', async () => {
+    const { cwd, configDir } = makeEnv()
+    const { stdin, stdout } = makeNonTtyStreams()
+    const createBodies: Record<string, unknown>[] = []
+    const editBodies: Record<string, unknown>[] = []
+    const handoffBodies: Record<string, unknown>[] = []
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listProjects: () => ({ projects: [{ id: PROJECT_ID, name: 'Supersonic' }] }),
+          listBoards: () => ({ boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }] }),
+          createTask: (_projectId, body) => {
+            createBodies.push(body)
+            return {
+              task: { id: 't-10', key: 'ENG-10', title: String(body['title']), status: 'Ready' },
+            }
+          },
+          editTask: (_projectId, taskId, body) => {
+            editBodies.push(body)
+            return { task: { id: taskId, key: 'ENG-10', title: 'Updated', status: 'Ready' } }
+          },
+          handoffTask: (_projectId, taskId, body) => {
+            handoffBodies.push(body)
+            return { task_id: taskId, outcome: 'handed_off', status: body['status'] }
+          },
+        },
+        SERVER_URL,
+      ),
+    )
+
+    // --assignee human -> assignee_kind: 'human', no assignee_handle
+    expect(
+      (
+        await runCli(
+          ['tasks', 'create', '--title', 'Human approval', '--assignee', 'human', '--json'],
+          {
+            cwd,
+            configDir,
+            stdin,
+            stdout,
+          },
+        )
+      ).exitCode,
+    ).toBe(0)
+    expect(createBodies[0]).toMatchObject({ assignee_kind: 'human' })
+    expect(createBodies[0]).not.toHaveProperty('assignee_handle')
+
+    expect(
+      (
+        await runCli(['tasks', 'update', 't-10', '--assignee', 'human', '--json'], {
+          cwd,
+          configDir,
+          stdin,
+          stdout,
+        })
+      ).exitCode,
+    ).toBe(0)
+    expect(editBodies[0]).toMatchObject({ assignee_kind: 'human' })
+    expect(editBodies[0]).not.toHaveProperty('assignee_handle')
+
+    expect(
+      (
+        await runCli(
+          [
+            'tasks',
+            'handoff',
+            't-10',
+            '--lease-id',
+            'lease-1',
+            '--run-id',
+            'run-1',
+            '--stage',
+            'Approval',
+            '--assignee',
+            'human',
+            '--message',
+            'Needs human review',
+            '--json',
+          ],
+          { cwd, configDir, stdin, stdout },
+        )
+      ).exitCode,
+    ).toBe(0)
+    expect(handoffBodies[0]).toMatchObject({ assignee_kind: 'human' })
+    expect(handoffBodies[0]).not.toHaveProperty('assignee_handle')
+
+    // --assignee @alice strips @ and sets assignee_kind: 'human'
+    expect(
+      (
+        await runCli(['tasks', 'update', 't-10', '--assignee', '@alice', '--json'], {
+          cwd,
+          configDir,
+          stdin,
+          stdout,
+        })
+      ).exitCode,
+    ).toBe(0)
+    expect(editBodies[1]).toMatchObject({ assignee_kind: 'human', assignee_handle: 'alice' })
+
+    // Invalid --assignee-kind throws invalid_assignee_kind on create, update, handoff
+    for (const args of [
+      ['tasks', 'create', '--title', 'Bad', '--assignee-kind', 'bot', '--json'],
+      ['tasks', 'update', 't-10', '--assignee-kind', 'bot', '--json'],
+      [
+        'tasks',
+        'handoff',
+        't-10',
+        '--lease-id',
+        'lease-1',
+        '--stage',
+        'Ready',
+        '--assignee-kind',
+        'bot',
+        '--json',
+      ],
+    ]) {
+      const res = await runCli(args, { cwd, configDir, stdin, stdout })
+      expect(res.exitCode).toBe(1)
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: 'invalid_assignee_kind' },
+      })
+    }
   })
 })
