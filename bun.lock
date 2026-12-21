@@ -21,7 +21,7 @@
     },
     "packages/cli": {
       "name": "@supersonic-hq/cli",
-      "version": "0.24.1",
+      "version": "0.24.2",
       "bin": {
         "supersonic": "dist/index.js",
       },
@@ -31,7 +31,7 @@
     },
     "packages/core": {
       "name": "@supersonic/core",
-      "version": "0.24.1",
+      "version": "0.24.2",
       "dependencies": {
         "@earendil-works/pi-tui": "^1.10.0",
         "ajv": "^8.20.0",
@@ -41,7 +41,7 @@
     },
     "plugins/herdr": {
       "name": "@supersonic/plugin-herdr",
-      "version": "0.24.1",
+      "version": "0.24.2",
       "dependencies": {
         "@supersonic/core": "workspace:*",
         "zod": "^4.6.7",
@@ -49,7 +49,7 @@
     },
     "plugins/orca": {
       "name": "@supersonic/plugin-orca",
-      "version": "0.24.1",
+      "version": "0.24.2",
       "dependencies": {
         "@supersonic/core": "workspace:*",
         "zod": "^4.6.7",
@@ -57,7 +57,7 @@
     },
     "plugins/rex": {
       "name": "@supersonic/plugin-rex",
-      "version": "0.24.1",
+      "version": "0.24.2",
     },
   },
   "packages": {
