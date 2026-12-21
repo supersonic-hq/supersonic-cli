@@ -2199,6 +2199,14 @@ export const SUPERSONIC_JET_GRID_COMPACT: readonly string[] = [
   '..W.......M..',
 ]
 
+/** Compact 9x4 pixel-art Supersonic origami jet (2 terminal rows x 9 cols). */
+export const SUPERSONIC_JET_GRID_COMPACT2: readonly string[] = [
+  '..WW..HHO',
+  '.OMMHHOD.',
+  'O.W.SMDMW',
+  '.W.....M.',
+]
+
 function parsePixelToken(ch: string | undefined): PixelColorToken | null {
   if (!ch || ch === '.' || ch === ' ') {
     return null
@@ -2317,7 +2325,7 @@ export function renderHalfBlockPixelArt(grid: readonly string[], depth: ColorDep
   return rows
 }
 
-type MastheadLayout = 'full' | 'compact3' | 'single'
+type MastheadLayout = 'full' | 'compact3' | 'compact2' | 'single'
 
 function selectMastheadLayout(
   width: number,
@@ -2330,10 +2338,13 @@ function selectMastheadLayout(
   if (!color) {
     return 'full'
   }
-  if (height === undefined || height >= 18) {
+  if (height === undefined || height >= 28) {
     return 'full'
   }
-  return 'compact3'
+  if (height >= 27) {
+    return 'compact3'
+  }
+  return 'compact2'
 }
 
 function joinBalancedMastheadRow(left: string, right: string, width: number): string {
@@ -2531,8 +2542,25 @@ function renderBrandMasthead(
     }
   }
 
-  const grid = layout === 'compact3' ? SUPERSONIC_JET_GRID_COMPACT : SUPERSONIC_JET_GRID_FULL
+  const grid =
+    layout === 'compact2'
+      ? SUPERSONIC_JET_GRID_COMPACT2
+      : layout === 'compact3'
+        ? SUPERSONIC_JET_GRID_COMPACT
+        : SUPERSONIC_JET_GRID_FULL
   const jetRows = renderHalfBlockPixelArt(grid, palette.depth)
+
+  if (layout === 'compact2') {
+    const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
+    const left1 = `${jetRows[1] ?? ''}  ${palette.slate(subtitlePlain)}`
+    return {
+      lines: [
+        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left1, rightStatusRow, width),
+      ],
+      renderedUpdateBadge: false,
+    }
+  }
 
   if (layout === 'compact3') {
     const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
@@ -3671,11 +3699,12 @@ function renderWorkersLeftColumn(params: {
   height: number
   palette: AnsiPalette
   originY?: number
-}): { lines: string[]; workerRows: CockpitWorkerRowHitTarget[] } {
+}): { lines: string[]; workerRows: CockpitWorkerRowHitTarget[]; pausedRuleRowIndex?: number } {
   const { state, width, height, palette } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const workerRows: CockpitWorkerRowHitTarget[] = []
+  let pausedRuleRowIndex: number | undefined
   if (height <= 0) {
     return { lines, workerRows }
   }
@@ -3741,11 +3770,23 @@ function renderWorkersLeftColumn(params: {
     }
   }
 
-  // Paused roles section (always visible when paused roles exist)
+  // Paused roles section (always visible when paused roles exist, vertically windowed around selection)
   if (pausedReserve > 0 && lines.length < height) {
-    lines.push(renderRule(width, palette, 'Paused Roles', `${String(paused.length)} · u resume`))
-    const pausedRowsBudget = Math.max(0, height - lines.length)
-    for (let i = 0; i < Math.min(paused.length, pausedRowsBudget); i++) {
+    const pausedRowsBudget = Math.max(0, height - lines.length - 1)
+    const selectedPausedOffset = selectedIdx >= workers.length ? selectedIdx - workers.length : 0
+    let pausedStart = 0
+    if (pausedRowsBudget > 0 && selectedPausedOffset >= pausedRowsBudget) {
+      pausedStart = Math.min(
+        Math.max(0, paused.length - pausedRowsBudget),
+        selectedPausedOffset - pausedRowsBudget + 1,
+      )
+    }
+    const pausedEnd = Math.min(paused.length, pausedStart + pausedRowsBudget)
+    const pausedScrollArrows = `${pausedStart > 0 ? '▲' : ''}${pausedEnd < paused.length ? '▼' : ''}`
+    const pausedMeta = `${String(paused.length)} · u resume${pausedScrollArrows ? ` ${pausedScrollArrows}` : ''}`
+    pausedRuleRowIndex = lines.length
+    lines.push(renderRule(width, palette, 'Paused Roles', pausedMeta))
+    for (let i = pausedStart; i < pausedEnd; i++) {
       const p = paused[i]!
       const rowY = originY + lines.length
       const rendered = renderPausedRoleRow({
@@ -3769,7 +3810,11 @@ function renderWorkersLeftColumn(params: {
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return { lines: lines.slice(0, height), workerRows }
+  return {
+    lines: lines.slice(0, height),
+    workerRows,
+    ...(pausedRuleRowIndex !== undefined ? { pausedRuleRowIndex } : {}),
+  }
 }
 
 function renderWorkersViewWithLayout(params: {
@@ -3818,7 +3863,12 @@ function renderWorkersViewWithLayout(params: {
     for (let i = 0; i < remaining; i++) {
       const lRow = leftCol.lines[i] ?? ' '.repeat(leftWidth)
       const rRow = rightLines[i] ?? ' '.repeat(rightInnerWidth)
-      const sep = i === 0 ? palette.border('─┬─') : ` ${palette.border('│')} `
+      const sep =
+        i === 0
+          ? palette.border('─┬─')
+          : i === leftCol.pausedRuleRowIndex
+            ? `${palette.border('─┤')} `
+            : ` ${palette.border('│')} `
       lines.push(`${lRow}${sep}${rRow}`)
     }
     panes.push(
@@ -3918,6 +3968,10 @@ function renderWorkersView(params: {
   palette: AnsiPalette
 }): string[] {
   return renderWorkersViewWithLayout(params).lines
+}
+
+function keyHintPairWidth([key, label]: readonly [string, string]): number {
+  return visibleLength(key) + 1 + visibleLength(label)
 }
 
 function renderKeyHintsBar(
@@ -4072,9 +4126,10 @@ function renderKeyHintsBar(
                   ]
                 : [
                     ['jk', 'task'],
-                    ['J/K', 'scroll'],
                     ['Esc', 'close'],
+                    ['J/K', 'scroll'],
                     ['o', 'open'],
+                    ['?', 'help'],
                     ['q', 'quit'],
                   ]
             : width >= 114
@@ -4112,31 +4167,56 @@ function renderKeyHintsBar(
                     ['q', 'quit'],
                   ]
 
+  // Always pin critical session exits (`? help`, `q quit`) at the trailing end so
+  // secondary shortcuts drop cleanly before session controls at any terminal width.
+  const secondaryPairs = pairs.filter(([k]) => k !== '?' && k !== 'q')
+  const pinnedCandidates: ReadonlyArray<readonly [string, string]> = [
+    ['?', 'help'],
+    ['q', 'quit'],
+  ]
+  const sepPlain = ' · '
+  const sepW = sepPlain.length
+
+  const pinnedPairs: Array<readonly [string, string]> = []
+  const helpQuitWidth =
+    keyHintPairWidth(pinnedCandidates[0]!) + sepW + keyHintPairWidth(pinnedCandidates[1]!)
+  const quitOnlyWidth = keyHintPairWidth(pinnedCandidates[1]!)
+  if (helpQuitWidth <= width) {
+    pinnedPairs.push(pinnedCandidates[0]!, pinnedCandidates[1]!)
+  } else if (quitOnlyWidth <= width) {
+    pinnedPairs.push(pinnedCandidates[1]!)
+  }
+
+  const pinnedWidth =
+    pinnedPairs.length === 0
+      ? 0
+      : pinnedPairs.reduce((sum, p, idx) => sum + (idx > 0 ? sepW : 0) + keyHintPairWidth(p), 0)
+
+  const selectedPairs: Array<readonly [string, string]> = []
+  let used = 0
+  for (const pair of secondaryPairs) {
+    const itemW = keyHintPairWidth(pair)
+    const leadingW = used + (used > 0 ? sepW : 0) + itemW
+    const totalWithPinned = leadingW + (pinnedWidth > 0 ? sepW + pinnedWidth : 0)
+    if (totalWithPinned > width) {
+      break
+    }
+    selectedPairs.push(pair)
+    used = leadingW
+  }
+  selectedPairs.push(...pinnedPairs)
+
   if (!palette.enabled) {
-    const plain = pairs.map(([k, label]) => `${k} ${label}`).join(' · ')
+    const plain = selectedPairs.map(([k, label]) => `${k} ${label}`).join(sepPlain)
     return truncateText(plain, width)
   }
 
   const sep = ` ${palette.border('·')} `
-  const sepW = 3
-  let out = ''
-  let used = 0
-
-  for (const [key, label] of pairs) {
-    const itemPlainW = visibleLength(key) + 1 + visibleLength(label)
-    const addW = (used > 0 ? sepW : 0) + itemPlainW
-    if (used + addW > width) {
-      break
-    }
-    if (used > 0) {
-      out += sep
-      used += sepW
-    }
-    out += `${palette.boldPaper(key)} ${palette.slate(label)}`
-    used += itemPlainW
-  }
-
-  return out || truncateText(pairs.map(([k, l]) => `${k} ${l}`).join(' · '), width)
+  return (
+    selectedPairs
+      .map(([key, label]) => `${palette.boldPaper(key)} ${palette.slate(label)}`)
+      .join(sep) || truncateText(pairs.map(([k, l]) => `${k} ${l}`).join(sepPlain), width)
+  )
 }
 
 function renderInteractiveCockpitFrame(
@@ -4197,7 +4277,7 @@ function renderInteractiveCockpitFrame(
   const showSeparateHints = safeHeight >= 12
   const footerHeight = showSeparateHints ? 3 : 2
   const bodyStartY = lines.length
-  const bodyHeight = Math.max(3, safeHeight - bodyStartY - footerHeight)
+  const bodyHeight = Math.max(1, safeHeight - bodyStartY - footerHeight)
 
   const onWorkersTab = isWorkersTabActive(state)
 
@@ -4308,56 +4388,80 @@ function renderInteractiveCockpitFrame(
         },
       )
     } else if (state.showDetail) {
-      // Medium / narrow terminal: stacked list + bottom detail drawer
-      const listAreaHeight = Math.max(2, Math.floor((bodyHeight - 2) * 0.45))
-      const detailAreaHeight = Math.max(2, bodyHeight - listAreaHeight - 2)
-      const {
-        lines: listLines,
-        scrollLabel,
-        rows: listRows,
-      } = renderTaskListLines({
-        state,
-        width: safeWidth,
-        height: listAreaHeight,
-        palette,
-        originY: bodyStartY + 1,
-      })
-      lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
-      lines.push(...listLines)
-      const detailStartY = lines.length
+      // Medium / narrow terminal: fall back to detail-only view with `← Esc` back cue when
+      // vertical budget cannot fit both panes cleanly (`bodyHeight < 6`), otherwise stacked split.
       const selectedTask = getSelectedTask(state)
-      const {
-        lines: detailLines,
-        scrollLabel: detailScrollLabel,
-        maxScrollOffset: detailMaxScrollOffset,
-      } = renderDetailLines({
-        state,
-        width: safeWidth,
-        height: detailAreaHeight,
-        palette,
-        hyperlink,
-      })
-      lines.push(
-        renderRule(
-          safeWidth,
-          palette,
-          selectedTask ? `Detail · ${selectedTask.key}` : 'Detail',
-          detailScrollLabel || undefined,
-        ),
-      )
-      lines.push(...detailLines)
-      panes.push(
-        {
-          kind: 'board_list',
-          rect: { x: 0, y: bodyStartY, width: safeWidth, height: listAreaHeight + 1 },
-          rows: listRows,
-        },
-        {
-          kind: 'board_detail',
-          rect: { x: 0, y: detailStartY, width: safeWidth, height: detailAreaHeight + 1 },
+      const detailTitle = selectedTask ? `Detail · ${selectedTask.key}` : 'Detail'
+
+      if (bodyHeight < 6) {
+        const detailAreaHeight = Math.max(1, bodyHeight - 1)
+        const {
+          lines: detailLines,
+          scrollLabel: detailScrollLabel,
           maxScrollOffset: detailMaxScrollOffset,
-        },
-      )
+        } = renderDetailLines({
+          state,
+          width: safeWidth,
+          height: detailAreaHeight,
+          palette,
+          hyperlink,
+        })
+        const fullBackMeta = detailScrollLabel ? `← Esc · ${detailScrollLabel}` : '← Esc'
+        const detailBackMeta =
+          visibleLength(`${detailTitle} · ${fullBackMeta}`) <= Math.max(1, safeWidth - 5)
+            ? fullBackMeta
+            : '← Esc'
+        lines.push(renderRule(safeWidth, palette, detailTitle, detailBackMeta))
+        lines.push(...detailLines)
+        panes.push({
+          kind: 'board_detail',
+          rect: { x: 0, y: bodyStartY, width: safeWidth, height: bodyHeight },
+          maxScrollOffset: detailMaxScrollOffset,
+        })
+      } else {
+        const available = bodyHeight - 2
+        const listAreaHeight = Math.max(2, Math.min(available - 2, Math.floor(available * 0.45)))
+        const detailAreaHeight = available - listAreaHeight
+        const {
+          lines: listLines,
+          scrollLabel,
+          rows: listRows,
+        } = renderTaskListLines({
+          state,
+          width: safeWidth,
+          height: listAreaHeight,
+          palette,
+          originY: bodyStartY + 1,
+        })
+        lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
+        lines.push(...listLines)
+        const detailStartY = lines.length
+        const {
+          lines: detailLines,
+          scrollLabel: detailScrollLabel,
+          maxScrollOffset: detailMaxScrollOffset,
+        } = renderDetailLines({
+          state,
+          width: safeWidth,
+          height: detailAreaHeight,
+          palette,
+          hyperlink,
+        })
+        lines.push(renderRule(safeWidth, palette, detailTitle, detailScrollLabel || undefined))
+        lines.push(...detailLines)
+        panes.push(
+          {
+            kind: 'board_list',
+            rect: { x: 0, y: bodyStartY, width: safeWidth, height: listAreaHeight + 1 },
+            rows: listRows,
+          },
+          {
+            kind: 'board_detail',
+            rect: { x: 0, y: detailStartY, width: safeWidth, height: detailAreaHeight + 1 },
+            maxScrollOffset: detailMaxScrollOffset,
+          },
+        )
+      }
     } else {
       // Full-width scrollable task list
       const listInnerHeight = Math.max(1, bodyHeight - 1)

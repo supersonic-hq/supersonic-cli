@@ -3,6 +3,7 @@ import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-clie
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
+  type CockpitState,
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
   appendRunnerActivity,
@@ -741,10 +742,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(detectColorDepth({ env: { TERM: 'xterm' }, isTTY: true })).toBe('ansi16')
 
-    // 2. Wide & Medium (>= 80 cols, >= 18 rows) render 4-row half-block pixel-art origami jet + centered SUPERSONIC lockup
+    // 2. Wide & Medium (>= 80 cols, >= 28 rows) render 4-row half-block pixel-art origami jet + centered SUPERSONIC lockup
     for (const [w, h] of [
-      [80, 24],
       [90, 28],
+      [120, 36],
       [140, 40],
     ] as const) {
       const rendered = renderCockpit(state, {
@@ -791,18 +792,39 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(stripAnsi(rendered)).toContain('[o] open')
     }
 
-    // 2b. Compact wide/short viewport (80x16) renders 3-row (13x6) pixel-art origami jet
-    const compactWide = renderCockpit(state, {
+    // 2b. Compact wide/standard viewports (80x24, 90x24, 80x16; height <= 26) render 2-row (9x4) pixel-art origami jet
+    for (const [w, h] of [
+      [80, 16],
+      [80, 24],
+      [90, 24],
+    ] as const) {
+      const compactWide = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+      })
+      const compactWideLines = assertFitsViewport(compactWide, w, h)
+      expect(stripAnsi(compactWideLines[0] ?? '')).toMatch(/[▀▄█]/)
+      expect(stripAnsi(compactWideLines[0] ?? '')).toContain(
+        w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC',
+      )
+      expect(stripAnsi(compactWideLines[1] ?? '')).toMatch(/[▀▄█]/)
+      expect(stripAnsi(compactWideLines[1] ?? '')).toContain('● stream')
+      expect(stripAnsi(compactWideLines[2] ?? '')).toMatch(/^─+$/)
+    }
+
+    // 2c. Intermediate height (80x27) renders 3-row (13x6) pixel-art origami jet
+    const compact3Wide = renderCockpit(state, {
       width: 80,
-      height: 16,
+      height: 27,
       color: 'truecolor',
       interactive: true,
     })
-    const compactWideLines = assertFitsViewport(compactWide, 80, 16)
-    expect(stripAnsi(compactWideLines[0] ?? '')).toMatch(/[▀▄█]/)
-    expect(stripAnsi(compactWideLines[0] ?? '')).toContain('SUPERSONIC')
-    expect(stripAnsi(compactWideLines[2] ?? '')).toMatch(/[▀▄█]/)
-    expect(stripAnsi(compactWideLines[3] ?? '')).toMatch(/^─+$/)
+    const compact3Lines = assertFitsViewport(compact3Wide, 80, 27)
+    expect(stripAnsi(compact3Lines[0] ?? '')).toMatch(/[▀▄█]/)
+    expect(stripAnsi(compact3Lines[2] ?? '')).toMatch(/[▀▄█]/)
+    expect(stripAnsi(compact3Lines[3] ?? '')).toMatch(/^─+$/)
 
     // 3. Narrow / phone (< 80 cols) and short splits (< 16 rows): omit jet mark completely and render crisp single-row SUPERSONIC · ENG lockup
     for (const [w, h] of [
@@ -2351,5 +2373,227 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(narrowWheelDown.handled).toBe(true)
     expect(narrowWheelDown.state.activeWorkerLog?.scroll).toBe(0)
     expect(narrowWheelDown.state.activeWorkerLog?.followBottom).toBe(true)
+  })
+
+  it('preserves footer integrity, pins ? help / q quit at 48..140 cols, compacts 80x24 masthead, and scrolls Paused Roles with aligned wide divider (ENG-244)', () => {
+    const large = makeLargeBoardSnapshot()
+    const baseState = createInitialCockpitState({
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      boardId: 'b-large',
+      snapshot: large,
+      runnerConfigured: true,
+      roleSlots: [
+        { role: 'developer', agent: 'claude-code', active: 1, max: 2 },
+        { role: 'reviewer', agent: 'codex', active: 0, max: 1 },
+      ],
+    })
+
+    const detailState: CockpitState = {
+      ...handleCockpitKey(handleCockpitKey(baseState, 'l').state, 'l').state,
+      connectionMode: 'stream',
+      runnerEnabled: true,
+      showDetail: true,
+      statusMessage: 'Board refreshed (25 tasks).',
+    }
+
+    // 1. Stacked Board+Detail never clips footer across height = 10..15 and falls back to detail-only with ← Esc when bodyHeight < 6
+    for (const width of [36, 48, 80, 90] as const) {
+      for (const height of [10, 11, 12, 13, 14, 15] as const) {
+        const frame = renderCockpitFrame(detailState, {
+          width,
+          height,
+          color: 'truecolor',
+        })
+        const lines = assertFitsViewport(frame.lines.join('\n'), width, height)
+        const plainLines = lines.map(stripAnsi)
+
+        // Status toast is always intact (never clipped)
+        const toastLine = height >= 12 ? plainLines[height - 2]! : plainLines[height - 1]!
+        expect(toastLine).toContain('Board refreshed')
+
+        // Key-hints bar is intact at height >= 12 with pinned q quit
+        if (height >= 12) {
+          const hintsLine = plainLines[height - 1]!
+          expect(hintsLine).toContain('q quit')
+          expect(hintsLine).toContain('? help')
+        }
+
+        // At height 10..12, bodyHeight is 4..5 (< 6) -> detail-only fallback with ← Esc back cue
+        if (height <= 12) {
+          const bodyPlain = plainLines.slice(4, height - (height >= 12 ? 3 : 2)).join('\n')
+          expect(bodyPlain).toContain('Detail ·')
+          expect(bodyPlain).toContain('← Esc')
+          expect(frame.hitMap.panes.map((p) => p.kind)).toEqual(['board_detail'])
+        } else {
+          // At height 13..15, bodyHeight >= 6 -> stacked list + detail panes fit cleanly
+          expect(frame.hitMap.panes.map((p) => p.kind)).toEqual(['board_list', 'board_detail'])
+        }
+      }
+    }
+
+    // 2. Deterministic matrix across all canonical viewports: exact frame height, zero overflow, intact footer, pinned ? help & q quit
+    const viewStates: ReadonlyArray<{ name: string; state: CockpitState }> = [
+      { name: 'board', state: { ...detailState, activeView: 'board', showDetail: false } },
+      { name: 'board+detail', state: { ...detailState, activeView: 'board', showDetail: true } },
+      { name: 'docs', state: { ...detailState, activeView: 'docs', showDetail: false } },
+      { name: 'calendar', state: { ...detailState, activeView: 'calendar', showDetail: false } },
+      { name: 'workers', state: { ...detailState, activeView: 'workers', showDetail: false } },
+      {
+        name: 'workers+output',
+        state: {
+          ...detailState,
+          activeView: 'workers',
+          showDetail: false,
+          activeWorkerLog: {
+            taskId: 't-19',
+            taskKey: 'ENG-119',
+            logPath: '/tmp/run.log',
+            lines: ['line 1', 'line 2'],
+            scroll: 0,
+            followBottom: true,
+            loading: false,
+            live: true,
+          },
+        },
+      },
+    ]
+
+    const canonicalViewports: ReadonlyArray<readonly [number, number]> = [
+      [36, 12],
+      [48, 12],
+      [48, 16],
+      [60, 20],
+      [80, 24],
+      [90, 28],
+      [120, 36],
+      [140, 40],
+    ]
+
+    for (const [w, h] of canonicalViewports) {
+      for (const { state: viewState } of viewStates) {
+        for (const color of ['truecolor', 'none'] as const) {
+          const rendered = renderCockpit(viewState, {
+            width: w,
+            height: h,
+            color,
+            interactive: true,
+          })
+          const lines = assertFitsViewport(rendered, w, h)
+          const plainLines = lines.map(stripAnsi)
+
+          // Footer rule + status toast + key hints bar are all intact
+          expect(plainLines[h - 3]).toMatch(/^─+$/)
+          expect(plainLines[h - 2]).toContain('Board refreshed')
+          expect(plainLines[h - 1]).toContain('q quit')
+          expect(plainLines[h - 1]).toContain('? help')
+        }
+      }
+    }
+
+    // 3. 80x24 & 90x24 reclaim vertical space via compact 2-row masthead while >= 28 keeps 4-row origami jet
+    const frame80x24 = renderCockpitFrame(detailState, {
+      width: 80,
+      height: 24,
+      color: 'truecolor',
+    })
+    const plain80x24 = frame80x24.lines.map(stripAnsi)
+    expect(plain80x24[2]).toMatch(/^─+$/) // 2-row masthead followed by rule on row index 2
+    const detailPane80x24 = frame80x24.hitMap.panes.find((p) => p.kind === 'board_detail')
+    expect(detailPane80x24).toBeDefined()
+    // Reclaimed 2 rows yield at least 6 total detail pane rows (1 header + 5 Markdown body lines)
+    expect(detailPane80x24!.rect.height).toBeGreaterThanOrEqual(6)
+
+    const frame90x28 = renderCockpitFrame(detailState, {
+      width: 90,
+      height: 28,
+      color: 'truecolor',
+    })
+    expect(stripAnsi(frame90x28.lines[4] ?? '')).toMatch(/^─+$/) // 4-row masthead followed by rule on row index 4
+
+    // 4. Workers Paused Roles vertical scroll windowing (5+ paused roles) & aligned wide-mode ─┤ junction
+    const pausedRoles = Array.from({ length: 6 }, (_, idx) => ({
+      role: `role-${String(idx + 1)}`,
+      taskId: `t-p-${String(idx + 1)}`,
+      taskKey: `ENG-20${String(idx + 1)}`,
+      runId: `run-p-${String(idx + 1)}`,
+      worktreePath: `/repo/.supersonic/worktrees/eng-20${String(idx + 1)}`,
+      reason: 'crash_without_handoff' as const,
+      pausedAt: Date.now() - idx * 60_000,
+    }))
+    const workersWithManyPaused: CockpitState = {
+      ...detailState,
+      activeView: 'workers',
+      showDetail: false,
+      workers: [
+        {
+          taskId: 't-1',
+          taskKey: 'ENG-101',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-1',
+          worktreePath: '/repo/.supersonic/worktrees/eng-101',
+          state: 'working',
+          host: 'standalone',
+          target: '/repo/.supersonic/runs/eng-101-run-1.log',
+          startedAt: Date.now() - 10_000,
+        },
+      ],
+      pausedRoles,
+      selectedWorkerIndex: 0,
+    }
+
+    // Verify every paused role (index 1..6) is visible in-viewport when selected across short & wide viewports
+    for (const [w, h] of [
+      [48, 16],
+      [60, 20],
+      [80, 24],
+      [120, 36],
+      [140, 40],
+    ] as const) {
+      for (let pausedIdx = 0; pausedIdx < pausedRoles.length; pausedIdx++) {
+        const selectedState: CockpitState = {
+          ...workersWithManyPaused,
+          selectedWorkerIndex: workersWithManyPaused.workers.length + pausedIdx,
+        }
+        const frame = renderCockpitFrame(selectedState, {
+          width: w,
+          height: h,
+          color: 'truecolor',
+        })
+        const lines = assertFitsViewport(frame.lines.join('\n'), w, h)
+        const plain = lines.map(stripAnsi).join('\n')
+        const targetRole = pausedRoles[pausedIdx]!.role
+        expect(plain).toContain(targetRole)
+
+        const listPane = frame.hitMap.panes.find((p) => p.kind === 'workers_list')
+        expect(
+          listPane?.workerRows?.some((row) => row.kind === 'paused' && row.role === targetRole),
+        ).toBe(true)
+      }
+    }
+
+    // Verify wide-mode Paused Roles divider emits ─┤ aligned directly under ─┬─ and │
+    for (const [w, h] of [
+      [120, 36],
+      [140, 40],
+    ] as const) {
+      const wideFrame = renderCockpitFrame(workersWithManyPaused, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+      })
+      const plainLines = assertFitsViewport(wideFrame.lines.join('\n'), w, h).map(stripAnsi)
+      const topRuleLine = plainLines.find((line) => line.includes('Active Workers'))
+      const pausedRuleLine = plainLines.find((line) => line.includes('Paused Roles'))
+      expect(topRuleLine).toBeDefined()
+      expect(pausedRuleLine).toBeDefined()
+
+      const topJunctionCol = topRuleLine!.indexOf('┬')
+      const pausedJunctionCol = pausedRuleLine!.indexOf('┤')
+      expect(topJunctionCol).toBeGreaterThan(0)
+      expect(pausedJunctionCol).toBe(topJunctionCol)
+      expect(pausedRuleLine!.slice(pausedJunctionCol - 1, pausedJunctionCol + 2)).toBe('─┤ ')
+    }
   })
 })
