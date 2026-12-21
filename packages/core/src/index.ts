@@ -162,10 +162,13 @@ export {
 export {
   AutonomousQueueRunner,
   defaultAgentSpawner,
+  extractLastStderrLine,
+  redactStderrSecrets,
   type AgentSpawner,
   type QueueRunnerOptions,
   type RunnerPausedRole,
   type RunnerSlot,
+  type SpawnedAgentExit,
   type SpawnedAgentHandle,
   type WorkerTargetInfo,
 } from './runner'

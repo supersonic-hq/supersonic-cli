@@ -577,7 +577,10 @@ export function appendRunnerActivity(
   const lower = message.toLowerCase()
   const inferredLevel: CockpitRunnerActivityEntry['level'] =
     level ??
-    (lower.includes('error') || lower.includes('failed') || lower.includes('revoked')
+    (lower.includes('error') ||
+    lower.includes('failed') ||
+    lower.includes('revoked') ||
+    lower.includes('crash_without_handoff')
       ? 'error'
       : lower.includes('paused') || lower.includes('blocked') || lower.includes('warn')
         ? 'warn'
@@ -3221,7 +3224,12 @@ function renderPausedRoleRow(params: {
   const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
   const icon = palette.enabled ? palette.boldAmber('▲') : '!'
   const roleStyled = palette.boldAmber(paused.role)
-  const reasonLabel = paused.reason.replaceAll('_', ' ')
+  const reasonLabel =
+    paused.reason === 'crash_without_handoff' &&
+    paused.exitCode !== undefined &&
+    paused.exitCode !== null
+      ? `crash (exit ${String(paused.exitCode)})`
+      : paused.reason.replaceAll('_', ' ')
   const actionPlain = '[u] resume'
   const actionStyled = palette.enabled
     ? `${palette.amber('[')}${palette.boldPaper('u')}${palette.amber('] resume')}`
@@ -3235,7 +3243,11 @@ function renderPausedRoleRow(params: {
 
   let leftFull: string
   if (wtBudget >= 14) {
-    leftFull = `${markerStyled}${headBody} ${palette.slate(truncateText(paused.worktreePath, wtBudget))}`
+    const detailText = paused.lastStderrLine ?? paused.worktreePath
+    const detailStyled = paused.lastStderrLine
+      ? palette.coral(truncateText(detailText, wtBudget))
+      : palette.slate(truncateText(detailText, wtBudget))
+    leftFull = `${markerStyled}${headBody} ${detailStyled}`
   } else {
     const bodyBudget = Math.max(1, width - markerWidth - visibleLength(actionPlain) - 2 - rightPad)
     leftFull = `${markerStyled}${truncateText(headBody, bodyBudget)}`

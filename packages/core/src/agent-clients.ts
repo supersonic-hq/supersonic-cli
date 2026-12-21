@@ -339,7 +339,12 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
         return {
           agent: options.agent,
           command: 'claude',
-          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), '--print', prompt],
+          args: [
+            '--dangerously-skip-permissions',
+            ...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []),
+            '--print',
+            prompt,
+          ],
           cwd: options.task.worktreePath,
           env,
           prompt,
@@ -352,12 +357,14 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
           command: 'codex',
           args: [
             'exec',
+            '--sandbox',
+            'workspace-write',
             ...(autoWiredBridge
               ? [
                   '-c',
-                  `mcp_servers.supersonic.command="${supersonicBin}"`,
+                  `mcp_servers.supersonic.command=${JSON.stringify(supersonicBin)}`,
                   '-c',
-                  `mcp_servers.supersonic.args=["mcp","--run-id","${options.task.runId}"]`,
+                  `mcp_servers.supersonic.args=${JSON.stringify(['mcp', '--run-id', options.task.runId])}`,
                 ]
               : []),
             prompt,
@@ -372,7 +379,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
         return {
           agent: options.agent,
           command: 'agy',
-          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), 'run', prompt],
+          args: ['--dangerously-skip-permissions', '--mode', 'auto', '--print', prompt],
           cwd: options.task.worktreePath,
           env,
           prompt,
@@ -383,7 +390,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
         return {
           agent: options.agent,
           command: 'pi',
-          args: [...(autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []), '-p', prompt],
+          args: ['--approve', '-p', '--', prompt],
           cwd: options.task.worktreePath,
           env,
           prompt,
