@@ -35,33 +35,65 @@ const boardFixture = {
 const tasksFixture = [
   {
     id: TASK_DEV_ID,
+    board_id: BOARD_ID,
+    number: 101,
     key: 'ENG-101',
     title: 'Verify real-host plugin integration',
     status: 'Ready',
+    position: 0,
     role: 'developer',
     assignee_kind: 'role',
     assignee_handle: null,
     assignee_account_id: null,
+    due_date: null,
     leased: false,
     lease_run: null,
+    expires_at: null,
+    completed_at: null,
+    recurring_task_id: null,
     checkpoint: null,
     description: 'Fixture claimable developer task for Docker verification.',
+    blockers: [],
+    prerequisites: [],
   },
   {
     id: TASK_HUMAN_ID,
+    board_id: BOARD_ID,
+    number: 102,
     key: 'ENG-102',
     title: 'Approve release checklist',
     status: 'In review',
+    position: 1,
     role: null,
     assignee_kind: 'human',
     assignee_handle: 'victor',
     assignee_account_id: '44444444-4444-4444-8444-444444444444',
+    due_date: null,
     leased: false,
     lease_run: null,
+    expires_at: null,
+    completed_at: null,
+    recurring_task_id: null,
     checkpoint: 'Awaiting human approval in web app.',
     description: 'Fixture human-gated task for browser deep-link verification.',
+    blockers: [],
+    prerequisites: [],
   },
 ]
+
+function formatCompactTask(task) {
+  return {
+    id: task.id,
+    board_id: task.board_id,
+    key: task.key,
+    title: task.title,
+    role: task.role,
+    assignee_kind: task.assignee_kind,
+    assignee_account_id: task.assignee_account_id,
+    assignee_handle: task.assignee_handle,
+    status: task.status,
+  }
+}
 
 function wrapToolResult(payload) {
   return {
@@ -78,26 +110,71 @@ function handleToolCall(name, args) {
       })
     case 'list_boards':
       return wrapToolResult({
+        project_id: PROJECT_ID,
         boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG' }],
+        archived_boards: [],
       })
     case 'open_board':
       return wrapToolResult({
-        board: boardFixture,
-        tasks: tasksFixture,
+        ...boardFixture,
+        archived: false,
+        role_guidance: {
+          developer: 'Run verification cleanly and open a PR.',
+        },
       })
+    case 'list_tasks': {
+      const includeCompleted = args?.include_completed === true
+      const format = args?.format === 'full' ? 'full' : 'compact'
+      const filtered = includeCompleted
+        ? tasksFixture
+        : tasksFixture.filter((task) => boardFixture.statuses[task.status]?.kind !== 'completed')
+      const items = format === 'full' ? filtered : filtered.map(formatCompactTask)
+      return wrapToolResult({
+        board: boardFixture,
+        project: {
+          id: PROJECT_ID,
+          name: 'Supersonic Verify',
+          roles: boardFixture.roles,
+          statuses: boardFixture.statuses,
+          stage_order: boardFixture.stage_order,
+        },
+        items,
+        next: null,
+        total: filtered.length,
+      })
+    }
     case 'read_task': {
       const taskId = typeof args?.task_id === 'string' ? args.task_id : TASK_DEV_ID
       const task = tasksFixture.find((item) => item.id === taskId) ?? tasksFixture[0]
-      return wrapToolResult({ task })
+      return wrapToolResult({
+        archived: false,
+        board: {
+          ...boardFixture,
+          archived: false,
+          card_revision: '1',
+          stage_revisions: {},
+        },
+        task,
+        prerequisites: [],
+        prerequisite_tasks: [],
+        has_unfinished_dependents: false,
+        history: { items: [], next: null },
+        cursor: 1,
+      })
     }
     case 'claim_task':
     case 'claim_next': {
       const runId = typeof args?.run_id === 'string' ? args.run_id : 'run-verify-1'
       return wrapToolResult({
+        outcome: 'claimed',
         lease_id: '55555555-5555-4555-8555-555555555555',
-        run_id: runId,
-        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-        task: { ...tasksFixture[0], status: 'In progress', leased: true, lease_run: runId },
+        task: {
+          ...tasksFixture[0],
+          status: 'In progress',
+          leased: true,
+          lease_run: runId,
+          expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        },
         role_guidance: 'Run verification cleanly and open a PR.',
       })
     }
@@ -117,8 +194,12 @@ function handleRpc(body) {
         serverInfo: { name: 'supersonic-mock-mcp', version: '0.1.0' },
         capabilities: {
           tools: {},
-          'io.modelcontextprotocol/events': {
-            modes: ['poll', 'stream', 'webhook'],
+          resources: {},
+          events: {},
+          extensions: {
+            'io.modelcontextprotocol/events': {
+              deliveryModes: ['poll', 'stream', 'webhook'],
+            },
           },
         },
       },
@@ -137,7 +218,8 @@ function handleRpc(body) {
         tools: [
           { name: 'list_projects', description: 'List accessible Supersonic projects' },
           { name: 'list_boards', description: 'List boards in a project' },
-          { name: 'open_board', description: 'Read board metadata and tasks' },
+          { name: 'open_board', description: 'Read board metadata and workflow' },
+          { name: 'list_tasks', description: 'List non-archived tasks on a board' },
           { name: 'read_task', description: 'Read a task' },
           { name: 'claim_task', description: 'Claim a specific task' },
           { name: 'claim_next', description: 'Claim next task for a role' },
@@ -166,12 +248,13 @@ function handleRpc(body) {
       jsonrpc: '2.0',
       id,
       result: {
+        deliveryModes: ['poll', 'stream', 'webhook'],
         events: [
-          { name: 'task.claimable', modes: ['poll', 'stream', 'webhook'] },
-          { name: 'task.human_gated', modes: ['poll', 'stream', 'webhook'] },
-          { name: 'board.updated', modes: ['poll', 'stream', 'webhook'] },
-          { name: 'document.updated', modes: ['poll', 'stream', 'webhook'] },
-          { name: 'calendar.event_changed', modes: ['poll', 'stream', 'webhook'] },
+          { name: 'task.claimable', deliveryModes: ['poll', 'stream', 'webhook'] },
+          { name: 'task.human_gated', deliveryModes: ['poll', 'stream', 'webhook'] },
+          { name: 'board.updated', deliveryModes: ['poll', 'stream', 'webhook'] },
+          { name: 'document.updated', deliveryModes: ['poll', 'stream', 'webhook'] },
+          { name: 'calendar.event_changed', deliveryModes: ['poll', 'stream', 'webhook'] },
         ],
       },
     }
@@ -184,7 +267,8 @@ function handleRpc(body) {
       result: {
         cursor: 'cursor-verify-1',
         events: [],
-        has_more: false,
+        hasMore: false,
+        nextPollMs: 5000,
       },
     }
   }

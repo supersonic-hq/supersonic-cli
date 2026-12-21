@@ -317,6 +317,10 @@ async function runLoginCommand(
     ...(opts.signal ? { signal: opts.signal } : {}),
     onAuthorizeUrl: async (url, info) => {
       if (resolved.environment.canOpenLocalBrowser) {
+        emitNote(`Opening browser for Supersonic sign-in: ${url}`)
+        emitNote(
+          'If a browser did not open (for example in a remote or SSH shell), run "supersonic login --device".',
+        )
         await opts.openBrowser(url)
       } else {
         if (resolved.environment.isSsh) {
