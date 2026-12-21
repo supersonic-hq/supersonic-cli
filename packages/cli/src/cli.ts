@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
+import { z } from 'zod'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
@@ -15,6 +16,7 @@ import {
   formatTerminalLinkLine,
   getHumanGatedTasks,
   handleCockpitKey,
+  isHumanGatedTask,
   launchTaskFromCockpit,
   loadCredential,
   loadUserConfig,
@@ -29,12 +31,64 @@ import {
   resolveProjectContext,
   runMcpStdioBridge,
   subscribeSep3415Events,
+  taskDeepLinkUrl,
   validateCallbackPort,
   type AgentSpawner,
+  type BoardSnapshot,
+  type StoredCredential,
   type SupersonicProjectConfig,
   type WorktreeProvider,
 } from '@supersonic/core'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
+
+export const TuiBoardTaskJsonSchema = z.object({
+  id: z.string(),
+  key: z.string(),
+  title: z.string(),
+  status: z.string(),
+  stage_kind: z.string().nullable(),
+  role: z.string().nullable(),
+  assignee_kind: z.string().nullable(),
+  assignee_handle: z.string().nullable(),
+  leased: z.boolean(),
+  human_gated: z.boolean(),
+  claimable: z.boolean(),
+  url: z.string(),
+  human_gate_url: z.string().nullable(),
+})
+
+export type TuiBoardTaskJson = z.infer<typeof TuiBoardTaskJsonSchema>
+
+export const TuiBoardSnapshotJsonSchema = z.object({
+  schema_version: z.literal(1),
+  server_url: z.string(),
+  auth: z.object({
+    signed_in: z.literal(true),
+    kind: z.enum(['oauth', 'api_key']),
+    server_url: z.string(),
+  }),
+  project: z.object({
+    id: z.string(),
+    source: z.string(),
+  }),
+  board: z.object({
+    id: z.string(),
+    name: z.string(),
+    key: z.string(),
+    roles: z.array(z.string()),
+    stage_order: z.array(z.string()),
+    statuses: z.record(
+      z.string(),
+      z.object({
+        kind: z.string(),
+        role: z.string().nullable(),
+      }),
+    ),
+  }),
+  tasks: z.array(TuiBoardTaskJsonSchema),
+})
+
+export type TuiBoardSnapshotJson = z.infer<typeof TuiBoardSnapshotJsonSchema>
 
 export interface CliResult {
   exitCode: number
@@ -68,7 +122,7 @@ Commands:
   login    Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
   setup    Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--write-init])
   mcp      Run the local MCP stdio bridge backed by stored credentials
-  tui      Open the live Supersonic task cockpit (--once, --open-human-gates)
+  tui      Open the live Supersonic task cockpit (--once, --once --json, --open-human-gates)
   runner   Run the opt-in autonomous queue runner (--once)
   status   Show authentication, project config, and detected MCP clients
 
@@ -424,7 +478,12 @@ async function resolveProjectAndBoard(
   client: McpClient,
   cwd: string,
   pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>,
-): Promise<{ projectId: string; boardId: string; worktreeBootstrap?: string }> {
+): Promise<{
+  projectId: string
+  boardId: string
+  projectSource: string
+  worktreeBootstrap?: string
+}> {
   const projectIdArg = parseFlagValue(args, '--project')
   const boardIdArg = parseFlagValue(args, '--board')
   const serverUrlArg = parseFlagValue(args, '--server')
@@ -464,10 +523,75 @@ async function resolveProjectAndBoard(
   return {
     projectId: resolved.config.project_id,
     boardId,
+    projectSource: resolved.source,
     ...(resolved.config.worktree_bootstrap
       ? { worktreeBootstrap: resolved.config.worktree_bootstrap }
       : {}),
   }
+}
+
+export function buildTuiBoardSnapshotJson(params: {
+  serverUrl: string
+  credentialKind: StoredCredential['kind']
+  projectId: string
+  projectSource: string
+  boardId: string
+  snapshot: BoardSnapshot
+}): TuiBoardSnapshotJson {
+  const statuses: Record<string, { kind: string; role: string | null }> = {}
+  for (const [stageName, stageMeta] of Object.entries(params.snapshot.board.statuses)) {
+    statuses[stageName] = {
+      kind: stageMeta.kind,
+      role: stageMeta.role ?? null,
+    }
+  }
+
+  const tasks: TuiBoardTaskJson[] = params.snapshot.tasks.map((task) => {
+    const stageKind = params.snapshot.board.statuses[task.status]?.kind ?? null
+    const humanGated = isHumanGatedTask(task, params.snapshot)
+    const leased = Boolean(task.leased)
+    const claimable = !humanGated && !leased && stageKind === 'claimable'
+    const url = taskDeepLinkUrl(params.serverUrl, params.projectId, params.boardId, task.id)
+
+    return {
+      id: task.id,
+      key: task.key,
+      title: task.title,
+      status: task.status,
+      stage_kind: stageKind,
+      role: task.role ?? null,
+      assignee_kind: task.assignee_kind ?? null,
+      assignee_handle: task.assignee_handle ?? null,
+      leased,
+      human_gated: humanGated,
+      claimable,
+      url,
+      human_gate_url: humanGated ? url : null,
+    }
+  })
+
+  return TuiBoardSnapshotJsonSchema.parse({
+    schema_version: 1,
+    server_url: params.serverUrl,
+    auth: {
+      signed_in: true,
+      kind: params.credentialKind,
+      server_url: params.serverUrl,
+    },
+    project: {
+      id: params.projectId,
+      source: params.projectSource,
+    },
+    board: {
+      id: params.snapshot.board.id,
+      name: params.snapshot.board.name,
+      key: params.snapshot.board.key,
+      roles: [...params.snapshot.board.roles],
+      stage_order: [...params.snapshot.board.stage_order],
+      statuses,
+    },
+    tasks,
+  })
 }
 
 async function runTuiCommand(
@@ -494,7 +618,7 @@ async function runTuiCommand(
   const endpoint = mcpEndpointForServer(serverUrl)
   const client = new McpClient({ endpoint, token: cred.access_token })
   const userConfig = loadUserConfig(ctx.configDir)
-  const { projectId, boardId, worktreeBootstrap } = await resolveProjectAndBoard(
+  const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard(
     args,
     client,
     ctx.cwd,
@@ -503,6 +627,22 @@ async function runTuiCommand(
 
   const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
   let state = createInitialCockpitState({ serverUrl, projectId, boardId, snapshot })
+
+  if (hasFlag(args, '--json')) {
+    const payload = buildTuiBoardSnapshotJson({
+      serverUrl: state.serverUrl,
+      credentialKind: cred.kind,
+      projectId,
+      projectSource,
+      boardId,
+      snapshot,
+    })
+    return {
+      exitCode: 0,
+      stdout: `${JSON.stringify(payload, null, 2)}\n`,
+      stderr: '',
+    }
+  }
 
   if (hasFlag(args, '--open-human-gates')) {
     const humanGated = getHumanGatedTasks(state)
