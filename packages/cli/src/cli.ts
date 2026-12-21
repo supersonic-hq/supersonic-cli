@@ -73,6 +73,7 @@ import {
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
+import { resolveProjectAndBoard } from './project-resolution'
 import {
   isInteractiveTty,
   runRunnerSetupWizard,
@@ -1129,63 +1130,6 @@ async function runMcpCommand(
   return { exitCode: 0, stdout: '', stderr: '' }
 }
 
-async function resolveProjectAndBoard(
-  args: readonly string[],
-  client: McpClient,
-  cwd: string,
-  pickProjectBoard?: (client: McpClient) => Promise<SupersonicProjectConfig>,
-): Promise<{
-  projectId: string
-  boardId: string
-  projectSource: string
-  worktreeBootstrap?: string
-}> {
-  const projectIdArg = parseFlagValue(args, '--project')
-  const boardIdArg = parseFlagValue(args, '--board')
-  const serverUrlArg = parseFlagValue(args, '--server')
-
-  const resolved = await resolveProjectContext({
-    cwd,
-    ...(projectIdArg ? { projectId: projectIdArg } : {}),
-    ...(boardIdArg ? { boardId: boardIdArg } : {}),
-    ...(serverUrlArg ? { serverUrl: serverUrlArg } : {}),
-    pickProjectBoard: async () => {
-      if (pickProjectBoard) {
-        return pickProjectBoard(client)
-      }
-      const projects = await client.listProjects()
-      const firstProject = projects[0]
-      if (!firstProject) {
-        throw new Error('No accessible Supersonic projects found.')
-      }
-      const boards = await client.listBoards(firstProject.id)
-      const firstBoard = boards[0]
-      return {
-        project_id: firstProject.id,
-        ...(firstBoard ? { board_id: firstBoard.id } : {}),
-      }
-    },
-  })
-
-  let boardId = resolved.config.board_id
-  if (!boardId) {
-    const boards = await client.listBoards(resolved.config.project_id)
-    boardId = boards[0]?.id
-  }
-  if (!boardId) {
-    throw new Error(`No boards found in project ${resolved.config.project_id}.`)
-  }
-
-  return {
-    projectId: resolved.config.project_id,
-    boardId,
-    projectSource: resolved.source,
-    ...(resolved.config.worktree_bootstrap
-      ? { worktreeBootstrap: resolved.config.worktree_bootstrap }
-      : {}),
-  }
-}
-
 export function buildTuiBoardSnapshotJson(params: {
   serverUrl: string
   credentialKind: StoredCredential['kind']
@@ -1448,12 +1392,20 @@ async function runTuiCommand(
   const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
   const client = new McpClient({ endpoint, token: cred.access_token })
-  const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard(
-    args,
+  const projectIdArg = parseFlagValue(args, '--project')
+  const boardIdArg = parseFlagValue(args, '--board')
+  const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard({
     client,
-    ctx.cwd,
-    ctx.pickProjectBoard,
-  )
+    cwd: ctx.cwd,
+    ...(projectIdArg ? { projectIdArg } : {}),
+    ...(boardIdArg ? { boardIdArg } : {}),
+    interactive: interactive && !headlessRequested,
+    jsonMode: jsonRequested,
+    input,
+    output,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.pickProjectBoard ? { pickProjectBoard: ctx.pickProjectBoard } : {}),
+  })
 
   const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
 

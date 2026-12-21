@@ -257,6 +257,58 @@ describe('McpClient', () => {
     expect(claimed.role_guidance).toBe('Ship cleanly.')
   })
 
+  it('partitions active and archived boards in listBoardOptions for object and array responses', async () => {
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
+          const rawArgs = body.params['arguments']
+          const projectId =
+            rawArgs && typeof rawArgs === 'object' && 'project_id' in rawArgs
+              ? rawArgs.project_id
+              : undefined
+          if (projectId === 'p-obj') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    project_id: 'p-obj',
+                    boards: [
+                      { id: 'b-active', name: 'Engineering', key: 'ENG', archived: false },
+                      { id: 'b-flag-arch', name: 'Inline Archived', key: 'INL', archived: true },
+                    ],
+                    archived_boards: [{ id: 'b-arch', name: 'Legacy', key: 'LEG', archived: true }],
+                  }),
+                },
+              ],
+            }
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify([
+                  { id: 'b-arr-active', name: 'Core', key: 'COR' },
+                  { id: 'b-arr-arch', name: 'Old', key: 'OLD', archived: true },
+                ]),
+              },
+            ],
+          }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const objResult = await client.listBoardOptions('p-obj')
+    expect(objResult.boards.map((b) => b.id)).toEqual(['b-active'])
+    expect(objResult.archivedBoards.map((b) => b.id)).toEqual(['b-arch', 'b-flag-arch'])
+
+    const arrResult = await client.listBoardOptions('p-arr')
+    expect(arrResult.boards.map((b) => b.id)).toEqual(['b-arr-active'])
+    expect(arrResult.archivedBoards.map((b) => b.id)).toEqual(['b-arr-arch'])
+  })
+
   it('paginates list_tasks next cursors in openBoard until exhausted', async () => {
     const seenCursors: Array<string | undefined> = []
     const boardMeta = {

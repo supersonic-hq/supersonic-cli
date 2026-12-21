@@ -32,7 +32,7 @@ import {
   McpJsonRpcBodySchema,
 } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   TuiBoardSnapshotJsonSchema,
@@ -50,6 +50,42 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-cli-'))
   tempDirs.push(dir)
   return dir
+}
+
+function resolveDefaultProjectBoardTool(
+  body: { method: string; params?: Record<string, unknown> | undefined },
+  projectId: string,
+  boardId: string,
+): Record<string, unknown> | undefined {
+  if (body.method !== 'tools/call') {
+    return undefined
+  }
+  const name = body.params?.['name']
+  if (name === 'list_projects') {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ projects: [{ id: projectId, name: 'Supersonic' }] }),
+        },
+      ],
+    }
+  }
+  if (name === 'list_boards') {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            project_id: projectId,
+            boards: [{ id: boardId, name: 'Engineering', key: 'ENG', archived: false }],
+            archived_boards: [],
+          }),
+        },
+      ],
+    }
+  }
+  return undefined
 }
 
 function makeMockTty(columns: number, rows: number) {
@@ -154,6 +190,14 @@ describe('runCli', () => {
         if (body.method === 'initialize') {
           return { protocolVersion: '2025-03-26', capabilities: {} }
         }
+        const meta = resolveDefaultProjectBoardTool(
+          body,
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        )
+        if (meta) {
+          return meta
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
@@ -255,6 +299,14 @@ describe('runCli', () => {
     server.use(
       http.post(TEST_MCP, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
+        const meta = resolveDefaultProjectBoardTool(
+          body,
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        )
+        if (meta) {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+        }
         if (body.method === 'events/stream') {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
@@ -583,6 +635,14 @@ describe('runCli', () => {
 
     server.use(
       createMcpHandler((body) => {
+        const meta = resolveDefaultProjectBoardTool(
+          body,
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        )
+        if (meta) {
+          return meta
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
@@ -699,6 +759,14 @@ describe('runCli', () => {
             id: body.id,
             result: { events: [], cursor: 'c-1', hasMore: false },
           })
+        }
+        const meta = resolveDefaultProjectBoardTool(
+          body,
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        )
+        if (meta) {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
         }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return HttpResponse.json({
@@ -823,6 +891,10 @@ describe('runCli', () => {
 
     server.use(
       createMcpHandler((body) => {
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return meta
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
@@ -1170,6 +1242,10 @@ describe('runCli', () => {
     server.use(
       http.post(TEST_MCP, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return HttpResponse.json({
             jsonrpc: '2.0',
@@ -1359,6 +1435,10 @@ describe('runCli', () => {
             result: { events: [], cursor: 'c-1', hasMore: false },
           })
         }
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: meta })
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           listTasksCalls += 1
           const items = [
@@ -1436,8 +1516,9 @@ describe('runCli', () => {
       stdout: s1.ttyOut,
     })
 
-    await new Promise((r) => setTimeout(r, 25))
-    expect(s1.rawCalls).toEqual([true])
+    await vi.waitFor(() => {
+      expect(s1.rawCalls).toEqual([true])
+    })
 
     // Resize to wide 140x40 and open detail panel
     s1.ttyOut.columns = 140
@@ -1907,6 +1988,10 @@ describe('runCli', () => {
     )
     server.use(
       createMcpHandler((body) => {
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return meta
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
@@ -2243,6 +2328,14 @@ describe('supersonic update & hybrid auto-update', () => {
         if (body.method === 'initialize') {
           return { protocolVersion: '2025-03-26', capabilities: {} }
         }
+        const meta = resolveDefaultProjectBoardTool(
+          body,
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        )
+        if (meta) {
+          return meta
+        }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
           return {
             content: [
@@ -2434,6 +2527,10 @@ describe('supersonic update & hybrid auto-update', () => {
           return {}
         }
         const name = body.params?.['name']
+        const meta = resolveDefaultProjectBoardTool(body, projectId, boardId)
+        if (meta) {
+          return meta
+        }
         const parsedArgs = z.record(z.string(), z.unknown()).safeParse(body.params?.['arguments'])
         const args = parsedArgs.success ? parsedArgs.data : {}
         if (name === 'list_tasks') {
@@ -2567,5 +2664,90 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(invalidRes.exitCode).toBe(1)
     expect(invalidRes.stderr).toContain('Invalid --view')
+  })
+
+  it('refuses ambiguous multi-project/board workspaces in non-TTY and --json modes without corrupting stdout', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const projectA = '11111111-1111-4111-8111-111111111111'
+    const projectB = '22222222-2222-4222-8222-222222222222'
+    const boardEng = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const boardPrd = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_resolve_tok_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = body.params?.['name']
+        if (name === 'list_projects') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  projects: [
+                    { id: projectA, name: 'Supersonic' },
+                    { id: projectB, name: 'Docs' },
+                  ],
+                }),
+              },
+            ],
+          }
+        }
+        if (name === 'list_boards') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  project_id: projectA,
+                  boards: [
+                    { id: boardEng, name: 'Engineering', key: 'ENG', archived: false },
+                    { id: boardPrd, name: 'Product', key: 'PRD', archived: false },
+                  ],
+                  archived_boards: [],
+                }),
+              },
+            ],
+          }
+        }
+        return {}
+      }, TEST_MCP),
+    )
+
+    const multiProjectJson = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(multiProjectJson.exitCode).toBe(1)
+    expect(multiProjectJson.stdout).toBe('')
+    expect(multiProjectJson.stderr).toContain(`Supersonic (${projectA})`)
+    expect(multiProjectJson.stderr).toContain(`Docs (${projectB})`)
+    expect(multiProjectJson.stderr).toContain('--project')
+
+    const multiBoardNonTty = await runCli(['tui', '--once', '--project', projectA], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(multiBoardNonTty.exitCode).toBe(1)
+    expect(multiBoardNonTty.stdout).toBe('')
+    expect(multiBoardNonTty.stderr).toContain(`Engineering [ENG] (${boardEng})`)
+    expect(multiBoardNonTty.stderr).toContain(`Product [PRD] (${boardPrd})`)
+    expect(multiBoardNonTty.stderr).toContain('--board')
   })
 })
