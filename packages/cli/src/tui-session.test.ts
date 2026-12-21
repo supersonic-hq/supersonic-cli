@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -402,8 +402,8 @@ describe('runInteractiveTuiSession', () => {
           const rawEvents = body.params?.['events']
           if (
             Array.isArray(rawEvents) &&
-            rawEvents.length === 1 &&
-            rawEvents[0] === 'task.claimable'
+            rawEvents.includes('task.claimable') &&
+            !rawEvents.includes('document.updated')
           ) {
             runnerEventStreams += 1
           }
@@ -676,6 +676,8 @@ describe('runInteractiveTuiSession', () => {
     const bgSpawner = createTuiBackgroundSpawner(fakeSpawn)
     const handle = await bgSpawner({
       agent: 'codex',
+      mode: 'headless',
+      permissions: 'auto',
       command: 'codex',
       args: ['--prompt', 'hello'],
       cwd: '/tmp/worktree',
@@ -691,6 +693,8 @@ describe('runInteractiveTuiSession', () => {
     // Real process spawned via createTuiBackgroundSpawner() does not leak stdout/stderr
     const realHandle = await createTuiBackgroundSpawner()({
       agent: 'custom',
+      mode: 'headless',
+      permissions: 'auto',
       command: process.execPath,
       args: ['-e', 'process.stdout.write("NOISE"); process.stderr.write("ERR");'],
       cwd: tmpdir(),
@@ -724,7 +728,9 @@ describe('runInteractiveTuiSession', () => {
         if (body.method === 'events/poll') {
           const rawEvents = body.params?.['events']
           const isRunnerPoll =
-            Array.isArray(rawEvents) && rawEvents.length === 1 && rawEvents[0] === 'task.claimable'
+            Array.isArray(rawEvents) &&
+            rawEvents.includes('task.claimable') &&
+            !rawEvents.includes('document.updated')
           if (isRunnerPoll && !deliveredClaimable) {
             deliveredClaimable = true
             return HttpResponse.json({
@@ -1124,7 +1130,7 @@ describe('runInteractiveTuiSession', () => {
         removeWorktree: async () => ({ removed: false, reason: 'in_place' }),
       },
       spawner: () => ({
-        target: { host: 'herdr', target: 't7' },
+        target: { host: 'pty', target: 'ENG-1-run1' },
         waitForExit: () => new Promise(() => {}),
       }),
       signalTarget,
@@ -1137,14 +1143,14 @@ describe('runInteractiveTuiSession', () => {
     input.write('w')
     await new Promise((r) => setTimeout(r, 20))
     expect(output.allText()).toContain('ENG-1')
-    expect(output.allText()).toContain('hc:t7')
+    expect(output.allText()).toContain('pty:ENG-1-run1')
 
     input.write('q')
     await sessionPromise
     expect(output.allText()).toContain(
       'Stopped claiming new tasks. 1 in-flight worker remains running:',
     )
-    expect(output.allText()).toContain('ENG-1 (developer · claude-code) → Herdr pane t7')
+    expect(output.allText()).toContain('ENG-1 (developer · claude-code) → PTY ENG-1-run1')
   })
 
   it('displays accurate live connectionMode transitions (connecting -> stream -> reconnecting -> stream) and refreshes after reconnect', async () => {
@@ -1932,7 +1938,6 @@ describe('runInteractiveTuiSession', () => {
   it('opens live inline worker output via hc read --lines 200 on Enter, auto-refreshes, attaches via a with TUI suspend/resume, and stops via X with y/N confirmation across hosts', async () => {
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
-    let openBoardCalls = 0
 
     server.use(
       http.post(TEST_MCP, async ({ request }) => {
@@ -1941,7 +1946,6 @@ describe('runInteractiveTuiSession', () => {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
         if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
-          openBoardCalls += 1
           return HttpResponse.json({
             jsonrpc: '2.0',
             id: body.id,
@@ -1958,8 +1962,6 @@ describe('runInteractiveTuiSession', () => {
       }),
     )
 
-    let readCount = 0
-    const hostCalls: Array<{ bin: string; args: readonly string[] }> = []
     const killedPids: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
     const attachCalls: Array<{ command: string; args: readonly string[]; stdio: string }> = []
 
@@ -1983,45 +1985,40 @@ describe('runInteractiveTuiSession', () => {
       snapshot: sampleSnapshot,
       initialView: 'workers',
     })
+    const ptyLogPath = join(repoDir, '.supersonic', 'runs', 'ENG-228.log')
+    const headlessLogPath = join(repoDir, '.supersonic', 'runs', 'ENG-230.log')
+    mkdirSync(join(repoDir, '.supersonic', 'runs'), { recursive: true })
+    writeFileSync(ptyLogPath, 'Initial worker line 1\nLive refreshed line 2\n', 'utf8')
+    writeFileSync(headlessLogPath, 'Headless line 1\n', 'utf8')
+
     const initialState = {
       ...baseState,
       workers: [
         {
-          taskId: 't-herdr',
+          taskId: 't-pty',
           taskKey: 'ENG-228',
           role: 'developer',
           agent: 'claude-code',
-          runId: 'run-herdr-1',
+          runId: 'run-pty-1',
           worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-228'),
           state: 'working' as const,
-          host: 'herdr' as const,
-          target: 'mac-mini/t7',
+          host: 'pty' as const,
+          target: 'ENG-228-run1',
+          logPath: ptyLogPath,
+          pid: 44444,
           startedAt: Date.now(),
         },
         {
-          taskId: 't-rex',
-          taskKey: 'ENG-229',
-          role: 'reviewer',
-          agent: 'codex',
-          runId: 'run-rex-1',
-          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-229'),
-          state: 'working' as const,
-          host: 'rex' as const,
-          target: 'blk-42',
-          sessionId: 'sess-1',
-          startedAt: Date.now(),
-        },
-        {
-          taskId: 't-standalone',
+          taskId: 't-headless',
           taskKey: 'ENG-230',
           role: 'developer',
           agent: 'opencode',
-          runId: 'run-standalone-1',
+          runId: 'run-headless-1',
           worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-230'),
           state: 'working' as const,
-          host: 'standalone' as const,
-          target: join(repoDir, '.supersonic', 'runs', 'ENG-230.log'),
-          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-230.log'),
+          host: 'headless' as const,
+          target: headlessLogPath,
+          logPath: headlessLogPath,
           pid: 55555,
           startedAt: Date.now(),
         },
@@ -2044,20 +2041,6 @@ describe('runInteractiveTuiSession', () => {
       output,
       attachProcess: attachFn,
       workerOutputRefreshMs: 50,
-      hostExecutor: async (bin, args) => {
-        hostCalls.push({ bin, args })
-        if (bin === 'hc' && args[0] === 'read') {
-          readCount += 1
-          return {
-            stdout:
-              readCount === 1
-                ? 'Initial worker line 1\n'
-                : 'Initial worker line 1\nLive refreshed line 2\n',
-            stderr: '',
-          }
-        }
-        return { stdout: '{}', stderr: '' }
-      },
       killProcess: (pid, sig) => {
         killedPids.push({ pid, signal: sig })
       },
@@ -2066,19 +2049,9 @@ describe('runInteractiveTuiSession', () => {
 
     await new Promise((r) => setTimeout(r, 20))
 
-    // 1. Press Enter on Herdr worker -> opens live inline output via `hc read --lines 200` and auto-refreshes
+    // 1. Press Enter on PTY worker -> opens live inline output and refreshes from log
     input.write('\r')
     await new Promise((r) => setTimeout(r, 90))
-    expect(
-      hostCalls.some(
-        (c) =>
-          c.bin === 'hc' &&
-          c.args[0] === 'read' &&
-          c.args[2] === '200' &&
-          c.args[3] === 'mac-mini/t7',
-      ),
-    ).toBe(true)
-    expect(hostCalls.some((c) => c.bin === 'herdr-app')).toBe(false)
     expect(stripAnsi(output.allText())).toContain('Worker Output · ENG-228')
     expect(stripAnsi(output.allText())).toContain('Live refreshed line 2')
 
@@ -2086,55 +2059,30 @@ describe('runInteractiveTuiSession', () => {
     input.write('\u001b')
     await new Promise((r) => setTimeout(r, 20))
 
-    // 2. Press 'a' on Herdr worker -> suspends TuiAltScreen, prints Ctrl+\ banner, spawns `hc attach`, restores TUI & refreshes board
-    const chunksBeforeAttach = output.chunks.length
-    const openBoardBeforeAttach = openBoardCalls
-    input.write('a')
-    await new Promise((r) => setTimeout(r, 50))
-    expect(attachCalls).toEqual([
-      { command: 'hc', args: ['attach', 'mac-mini/t7'], stdio: 'inherit' },
-    ])
-    const attachStream = output.chunks.slice(chunksBeforeAttach).join('')
-    expect(attachStream).toContain(LEAVE_ALT_SCREEN)
-    expect(attachStream).toContain('Attaching to hc:mac-mini/t7 (ENG-228)')
-    expect(attachStream).toContain('Ctrl+\\')
-    expect(attachStream).toContain(ENTER_ALT_SCREEN)
-    expect(openBoardCalls).toBeGreaterThan(openBoardBeforeAttach)
-
-    // 3. Press 'X' then 'n' -> cancels stop without calling hc kill
+    // 2. Press 'X' then 'n' -> cancels stop without killing PID 44444
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
-    expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228 (herdr:mac-mini/t7)? [y/N]')
+    expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228 (pty:ENG-228-run1)? [y/N]')
     input.write('n')
     await new Promise((r) => setTimeout(r, 15))
-    expect(hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill')).toBe(false)
+    expect(killedPids).toEqual([])
 
-    // 4. Press 'X' then 'y' -> calls `hc kill mac-mini/t7`
+    // 3. Press 'X' then 'y' -> sends SIGTERM to PID 44444
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
-    expect(
-      hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill' && c.args[1] === 'mac-mini/t7'),
-    ).toBe(true)
+    expect(killedPids).toEqual([{ pid: 44444, signal: 'SIGTERM' }])
 
-    // 5. After Herdr worker is removed, index 0 is now Rex -> 'a' calls `session.focus_block`, 'X' + 'y' calls `block.close`
-    input.write('a')
-    await new Promise((r) => setTimeout(r, 25))
-    expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'session.focus_block')).toBe(true)
-
+    // 4. After PTY worker is removed, index 0 is now headless -> 'X' + 'y' sends SIGTERM to PID 55555
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
-    expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'block.close')).toBe(true)
-
-    // 6. After Rex worker is removed, index 0 is now standalone -> 'X' + 'y' sends SIGTERM to PID 55555
-    input.write('X')
-    await new Promise((r) => setTimeout(r, 15))
-    input.write('y')
-    await new Promise((r) => setTimeout(r, 25))
-    expect(killedPids).toEqual([{ pid: 55555, signal: 'SIGTERM' }])
+    expect(killedPids).toEqual([
+      { pid: 44444, signal: 'SIGTERM' },
+      { pid: 55555, signal: 'SIGTERM' },
+    ])
 
     input.write('q')
     await sessionPromise

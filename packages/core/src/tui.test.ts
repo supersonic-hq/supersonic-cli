@@ -1332,6 +1332,29 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(spawnedSpec?.prompt).toContain('task_locked')
     expect(spawnedSpec?.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
     expect(result.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-1')
+
+    // Forwarding mode and permissions through launchTaskFromCockpit
+    let headlessSpec: { mode: string; permissions: string; args: string[] } | undefined
+    await launchTaskFromCockpit({
+      client,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      task: sampleSnapshot.tasks[0]!,
+      agent: 'claude-code',
+      mode: 'headless',
+      permissions: 'prompt',
+      repoRoot: '/tmp/repo',
+      homeDir: '/tmp/no-home',
+      worktreeProvider: wtProvider,
+      spawner: (spec) => {
+        headlessSpec = { mode: spec.mode, permissions: spec.permissions, args: spec.args }
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(headlessSpec?.mode).toBe('headless')
+    expect(headlessSpec?.permissions).toBe('prompt')
+    expect(headlessSpec?.args).toContain('--print')
+    expect(headlessSpec?.args).not.toContain('--dangerously-skip-permissions')
   })
 
   it('renders passive update badges without line overflow across 60/90/140 cols and NO_COLOR', () => {
@@ -1439,7 +1462,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-12345678-abcd',
           worktreePath: '/repo/.supersonic/worktrees/eng-119',
           state: 'working',
-          host: 'herdr',
+          host: 'pty',
           target: 'vps/t7',
           startedAt: Date.now() - 45_000,
         },
@@ -1451,7 +1474,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-87654321-efgh',
           worktreePath: '/repo/.supersonic/worktrees/eng-120',
           state: 'working',
-          host: 'standalone',
+          host: 'headless',
           target: '/repo/.supersonic/runs/eng-120-run87654321.log',
           logPath: '/repo/.supersonic/runs/eng-120-run87654321.log',
           startedAt: Date.now() - 15_000,
@@ -1586,7 +1609,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       activeWorkerLog: {
         taskId: 't-120',
         taskKey: 'ENG-120',
-        host: 'standalone' as const,
+        host: 'headless' as const,
         target: '/repo/.supersonic/runs/eng-120-run87654321.log',
         logPath: '/repo/.supersonic/runs/eng-120-run87654321.log',
         lines: ['[09:14:03] Starting codex worker...', '[09:14:05] Running bun test...'],
@@ -1647,7 +1670,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const attachHerdr = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'a')
     expect(attachHerdr.action.type).toBe('attach_worker')
     if (attachHerdr.action.type === 'attach_worker') {
-      expect(attachHerdr.action.worker.host).toBe('herdr')
+      expect(attachHerdr.action.worker.host).toBe('pty')
       expect(attachHerdr.action.worker.target).toBe('vps/t7')
     }
     const attachStandalone = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, 'a')
@@ -1660,7 +1683,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const promptStop = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'X')
     expect(promptStop.action.type).toBe('none')
     expect(promptStop.state.confirmStopWorker?.taskKey).toBe('ENG-119')
-    expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119 (herdr:vps/t7)? [y/N]')
+    expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119 (pty:vps/t7)? [y/N]')
 
     const cancelledStop = handleCockpitKey(promptStop.state, 'n')
     expect(cancelledStop.action.type).toBe('none')
@@ -1697,7 +1720,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-245-1',
           worktreePath: '/repo/.supersonic/worktrees/eng-245',
           state: 'working' as const,
-          host: 'standalone' as const,
+          host: 'headless' as const,
           target: '/repo/.supersonic/runs/eng-245.log',
           startedAt: Date.now() - 30_000,
         },
@@ -1709,7 +1732,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-245-2',
           worktreePath: '/repo/.supersonic/worktrees/eng-246',
           state: 'working' as const,
-          host: 'herdr' as const,
+          host: 'pty' as const,
           target: 'vps/t8',
           startedAt: Date.now() - 15_000,
         },
@@ -1755,7 +1778,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       activeWorkerLog: {
         taskId: 't-245-1',
         taskKey: 'ENG-245',
-        host: 'standalone' as const,
+        host: 'headless' as const,
         target: '/repo/.supersonic/runs/eng-245.log',
         logPath: '/repo/.supersonic/runs/eng-245.log',
         lines: Array.from({ length: 40 }, (_, i) => `worker log line ${String(i + 1)}`),
@@ -2262,7 +2285,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         runId: `run-${String(i + 1)}`,
         worktreePath: `/tmp/wt-${String(i + 1)}`,
         state: 'working' as const,
-        host: 'standalone' as const,
+        host: 'headless' as const,
         target: `/tmp/log-${String(i + 1)}`,
         startedAt: Date.now(),
       })),
@@ -2572,7 +2595,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       activeWorkerLog: {
         taskId: 't-herdr',
         taskKey: 'ENG-228',
-        host: 'herdr' as const,
+        host: 'pty' as const,
         target: 'mac-mini/t7',
         logPath: 'mac-mini/t7',
         lines: Array.from({ length: 40 }, (_, i) => `output line ${String(i + 1)}`),
@@ -2828,7 +2851,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-1',
           worktreePath: '/repo/.supersonic/worktrees/eng-101',
           state: 'working',
-          host: 'standalone',
+          host: 'headless',
           target: '/repo/.supersonic/runs/eng-101-run-1.log',
           startedAt: Date.now() - 10_000,
         },
@@ -3094,7 +3117,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-1',
           worktreePath: '/tmp/wt/ENG-401',
           state: 'working',
-          host: 'standalone',
+          host: 'headless',
           target: '/tmp/wt/ENG-401',
           startedAt: Date.now(),
         },
@@ -3165,7 +3188,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-local-1',
           worktreePath: '/tmp/wt/ENG-501',
           state: 'working',
-          host: 'standalone',
+          host: 'headless',
           target: '/tmp/wt/ENG-501',
           startedAt: Date.now(),
         },
@@ -3478,7 +3501,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       runId: 'run-243',
       worktreePath: '/repo/.supersonic/worktrees/ENG-243',
       state: 'working' as const,
-      host: 'herdr' as const,
+      host: 'pty' as const,
       target: 'mac-mini/t7',
       startedAt: Date.now(),
     }

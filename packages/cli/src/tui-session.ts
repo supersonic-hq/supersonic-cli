@@ -11,12 +11,11 @@ import {
   TuiAltScreen,
   appendRunnerActivity,
   buildDocsTreeNodes,
-  createHostNativeSpawner,
+  createUniversalPtySpawner,
   deriveCockpitOsc7501State,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
-  focusWorkerTarget,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   handleCockpitKey,
@@ -32,6 +31,7 @@ import {
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
+  type AgentLaunchMode,
   type AgentLaunchSpec,
   type AgentSpawner,
   type CockpitAction,
@@ -39,7 +39,6 @@ import {
   type CockpitRoleConcurrency,
   type CockpitState,
   type CockpitWorkerItem,
-  type HostCommandExecutor,
   type InstallChannel,
   type SupersonicRestClient,
   type OpenWebUrlResult,
@@ -48,6 +47,7 @@ import {
   type SupersonicUserConfig,
   type Terminal,
   type TerminalEnvironment,
+  type UniversalPtySpawner,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   type TuiThemePreference,
@@ -131,7 +131,6 @@ export interface InteractiveTuiSessionOptions {
   spawner?: AgentSpawner
   spawnProcess?: BackgroundSpawnFn
   attachProcess?: InteractiveAttachFn
-  hostExecutor?: HostCommandExecutor
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
   docLoadDebounceMs?: number
@@ -216,12 +215,7 @@ function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): string 
     `Stopped claiming new tasks. ${String(workers.length)} in-flight ${workers.length === 1 ? 'worker remains' : 'workers remain'} running:`,
   ]
   for (const w of workers) {
-    const targetDesc =
-      w.host === 'herdr'
-        ? `Herdr pane ${w.target}`
-        : w.host === 'rex'
-          ? `Rex block ${w.target}`
-          : `log ${w.logPath ?? w.target}`
+    const targetDesc = w.host === 'pty' ? `PTY ${w.target}` : `log ${w.logPath ?? w.target}`
     lines.push(`  - ${w.taskKey} (${w.role} · ${w.agent}) → ${targetDesc}`)
   }
   return `${lines.join('\n')}\n`
@@ -266,20 +260,28 @@ export async function runInteractiveTuiSession(
 
   const signalTarget = options.signalTarget ?? process
   const controller = new AbortController()
-  const effectiveSpawner: AgentSpawner =
-    spawner ??
-    (options.spawnProcess
-      ? createTuiBackgroundSpawner(options.spawnProcess)
-      : createHostNativeSpawner({
-          repoRoot: cwd,
-          env,
-          stopPollingSignal: controller.signal,
-          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
-        }))
-
   const isRawCapable = Boolean(input.isTTY && typeof input.setRawMode === 'function')
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
+  const ptySpawner: UniversalPtySpawner | null =
+    !spawner && !options.spawnProcess
+      ? createUniversalPtySpawner({
+          repoRoot: cwd,
+          env,
+          platform,
+          isTty: useAltScreen,
+          ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+        })
+      : null
+  const effectiveSpawner: AgentSpawner =
+    spawner ??
+    (options.spawnProcess ? createTuiBackgroundSpawner(options.spawnProcess) : ptySpawner!.spawn)
+  const effectiveLaunchMode: AgentLaunchMode = ptySpawner
+    ? ptySpawner.resolveLaunchMode()
+    : useAltScreen
+      ? 'interactive'
+      : 'headless'
+
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
   const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
   const useHyperlink = environment.isHeadless || isOutputTty
@@ -402,10 +404,10 @@ export async function runInteractiveTuiSession(
         runId: slot.runId,
         worktreePath: slot.worktreePath,
         state: 'working',
-        host: slot.target?.host ?? 'standalone',
+        host: slot.target?.host ?? 'headless',
         target: slot.target?.target ?? slot.worktreePath,
         ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
-        ...(slot.target?.sessionId ? { sessionId: slot.target.sessionId } : {}),
+        ...(slot.target?.backend ? { backend: slot.target.backend } : {}),
         ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
         startedAt: slot.startedAt,
       }),
@@ -497,23 +499,18 @@ export async function runInteractiveTuiSession(
     workerOutputRefreshInFlight = true
     const targetKey = view.taskKey
     const targetId = view.taskId
-    const host = view.host ?? 'standalone'
+    const host = view.host ?? 'headless'
     const target = view.target ?? view.logPath
 
     try {
-      const result = await readWorkerOutput(
-        {
-          host,
-          target,
-          ...(view.logPath ? { logPath: view.logPath } : {}),
-          ...(view.sessionId ? { sessionId: view.sessionId } : {}),
-        },
-        {
-          maxLines: 200,
-          env,
-          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
-        },
-      )
+      const targetInfo = {
+        host,
+        target,
+        ...(view.logPath ? { logPath: view.logPath } : {}),
+      }
+      const result = ptySpawner
+        ? ptySpawner.readOutput(targetInfo, 200)
+        : readWorkerOutput(targetInfo, { maxLines: 200 })
       if (controller.signal.aborted || cleanedUp) {
         return
       }
@@ -569,69 +566,6 @@ export async function runInteractiveTuiSession(
     }, intervalMs)
     if (typeof workerOutputTimer.unref === 'function') {
       workerOutputTimer.unref()
-    }
-  }
-
-  const attachToHerdrWorker = async (worker: CockpitWorkerItem) => {
-    if (attachInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
-      return
-    }
-    attachInProgress = true
-    if (tuiRunning) {
-      tuiRunning = false
-      tui.stop({ preserveScreen: true })
-    }
-
-    const hcBin = env['HC_BIN']?.trim() || 'hc'
-    const attachFn: InteractiveAttachFn = options.attachProcess ?? spawn
-    let attachError: string | null = null
-
-    try {
-      output.write(
-        `Attaching to hc:${worker.target} (${worker.taskKey}) — press Ctrl+\\ to return to Supersonic TUI\n`,
-      )
-      await new Promise<void>((resolveAttach) => {
-        const child = attachFn(hcBin, ['attach', worker.target], {
-          env: { ...env },
-          stdio: 'inherit',
-        })
-        child.once('exit', () => {
-          resolveAttach()
-        })
-        child.once('error', (err) => {
-          attachError = err instanceof Error ? err.message : String(err)
-          resolveAttach()
-        })
-      })
-    } catch (err) {
-      attachError = err instanceof Error ? err.message : String(err)
-    } finally {
-      attachInProgress = false
-      if (!cleanedUp && !controller.signal.aborted) {
-        viewComponent.invalidate()
-        tui.start()
-        tui.setFocus(viewComponent)
-        tuiRunning = true
-      }
-    }
-
-    if (cleanedUp || controller.signal.aborted) {
-      return
-    }
-
-    const statusMsg = attachError
-      ? `Attach failed (${worker.taskKey}): ${attachError}`
-      : `Returned from hc:${worker.target} (${worker.taskKey}).`
-    state = appendRunnerActivity(
-      { ...state, statusMessage: statusMsg },
-      statusMsg,
-      attachError ? 'warn' : 'info',
-    )
-    syncWorkersState()
-    redraw(true)
-    scheduleBoardRefresh()
-    if (state.activeWorkerLog) {
-      void refreshActiveWorkerOutput()
     }
   }
 
@@ -967,6 +901,9 @@ export async function runInteractiveTuiSession(
       ...(homeDir ? { homeDir } : {}),
       roles: latestConfig.runner.roles,
       cooldownMs: latestConfig.runner.cooldown_ms,
+      permissions: latestConfig.runner.permissions,
+      headless: effectiveLaunchMode === 'headless',
+      launchMode: effectiveLaunchMode,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
@@ -1249,7 +1186,6 @@ export async function runInteractiveTuiSession(
           host: worker.host,
           target: worker.target,
           logPath: worker.logPath ?? worker.target,
-          ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
           lines: [],
           scroll: 0,
           followBottom: true,
@@ -1266,45 +1202,6 @@ export async function runInteractiveTuiSession(
     }
 
     if (action.type === 'attach_worker') {
-      const worker = action.worker
-      if (worker.host === 'herdr') {
-        void attachToHerdrWorker(worker)
-        return
-      }
-      if (worker.host === 'rex') {
-        void focusWorkerTarget(
-          {
-            host: 'rex',
-            target: worker.target,
-            ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
-          },
-          {
-            env,
-            ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
-          },
-        )
-          .then((res) => {
-            if (controller.signal.aborted) {
-              return
-            }
-            state = appendRunnerActivity(
-              { ...state, statusMessage: res.message },
-              res.message,
-              res.focused ? 'info' : 'warn',
-            )
-            redraw()
-          })
-          .catch((err: unknown) => {
-            if (controller.signal.aborted) {
-              return
-            }
-            const msg = err instanceof Error ? err.message : String(err)
-            state = { ...state, statusMessage: `Rex focus failed: ${msg}` }
-            redraw()
-          })
-        redraw()
-        return
-      }
       state = {
         ...state,
         statusMessage: 'Live output is shown inline (press Enter); press X to stop.',
@@ -1319,67 +1216,48 @@ export async function runInteractiveTuiSession(
       if (manualWorkers.has(worker.taskId)) {
         operatorStoppedManualTaskIds.add(worker.taskId)
       }
-      void stopWorkerTarget(
-        {
-          host: worker.host,
-          target: worker.target,
-          ...(worker.logPath ? { logPath: worker.logPath } : {}),
-          ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
-          ...(worker.pid !== undefined ? { pid: worker.pid } : {}),
-        },
-        {
-          env,
-          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
-          ...(options.killProcess ? { killProcess: options.killProcess } : {}),
-        },
-      )
-        .then((res) => {
-          if (controller.signal.aborted) {
-            return
-          }
-          if (res.stopped) {
-            manualWorkers.delete(worker.taskId)
-            if (
-              state.activeWorkerLog &&
-              (state.activeWorkerLog.taskId === worker.taskId ||
-                state.activeWorkerLog.taskKey === worker.taskKey)
-            ) {
-              state = {
-                ...state,
-                activeWorkerLog: {
-                  ...state.activeWorkerLog,
-                  live: false,
-                },
-              }
+      const targetInfo = {
+        host: worker.host,
+        target: worker.target,
+        ...(worker.logPath ? { logPath: worker.logPath } : {}),
+        ...(worker.pid !== undefined ? { pid: worker.pid } : {}),
+      }
+      const res = ptySpawner
+        ? ptySpawner.stopTarget(targetInfo)
+        : stopWorkerTarget(
+            targetInfo,
+            options.killProcess ? { killProcess: options.killProcess } : undefined,
+          )
+      if (!controller.signal.aborted) {
+        if (res.stopped) {
+          manualWorkers.delete(worker.taskId)
+          if (
+            state.activeWorkerLog &&
+            (state.activeWorkerLog.taskId === worker.taskId ||
+              state.activeWorkerLog.taskKey === worker.taskKey)
+          ) {
+            state = {
+              ...state,
+              activeWorkerLog: {
+                ...state.activeWorkerLog,
+                live: false,
+              },
             }
-          } else {
-            operatorStoppedManualTaskIds.delete(worker.taskId)
           }
-          const logMsg = res.stopped
-            ? `Stopped worker ${worker.taskKey} (${worker.host}:${worker.target}): ${res.message}`
-            : res.message
-          state = appendRunnerActivity(
-            { ...state, statusMessage: res.message },
-            logMsg,
-            res.stopped ? 'info' : 'warn',
-          )
-          syncWorkersState()
-          redraw()
-        })
-        .catch((err: unknown) => {
+        } else {
           operatorStoppedManualTaskIds.delete(worker.taskId)
-          if (controller.signal.aborted) {
-            return
-          }
-          const msg = err instanceof Error ? err.message : String(err)
-          state = appendRunnerActivity(
-            { ...state, statusMessage: `Stop failed: ${msg}` },
-            `Failed to stop worker ${worker.taskKey}: ${msg}`,
-            'warn',
-          )
-          redraw()
-        })
-      redraw()
+        }
+        const logMsg = res.stopped
+          ? `Stopped worker ${worker.taskKey} (${worker.host}:${worker.target}): ${res.message}`
+          : res.message
+        state = appendRunnerActivity(
+          { ...state, statusMessage: res.message },
+          logMsg,
+          res.stopped ? 'info' : 'warn',
+        )
+        syncWorkersState()
+        redraw()
+      }
       return
     }
 
@@ -1458,16 +1336,20 @@ export async function runInteractiveTuiSession(
         })
       }
       const latestConfig = loadUserConfig(configDir)
-      const roleAgent = taskToLaunch.role
-        ? latestConfig.runner.roles[taskToLaunch.role]?.agent
+      const roleConfig = taskToLaunch.role
+        ? latestConfig.runner.roles[taskToLaunch.role]
         : undefined
+      const roleAgent = roleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
+      const resolvedPermissions = roleConfig?.permissions ?? latestConfig.runner.permissions
       void launchTaskFromCockpit({
         client,
         projectId,
         boardId,
         task: taskToLaunch,
         agent: resolvedAgent,
+        mode: effectiveLaunchMode,
+        ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
         repoRoot: cwd,
         ...(homeDir ? { homeDir } : {}),
         ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
@@ -1488,10 +1370,10 @@ export async function runInteractiveTuiSession(
             runId: res.runId,
             worktreePath: res.worktreePath,
             state: 'working',
-            host: res.target?.host ?? 'standalone',
+            host: res.target?.host ?? 'headless',
             target: res.target?.target ?? res.worktreePath,
             ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
-            ...(res.target?.sessionId ? { sessionId: res.target.sessionId } : {}),
+            ...(res.target?.backend ? { backend: res.target.backend } : {}),
             ...(workerPid !== undefined ? { pid: workerPid } : {}),
             startedAt: Date.now(),
           }
