@@ -466,7 +466,7 @@ describe('runCli', () => {
         sshOpened.push(url)
       },
     })
-    const expectedUrl = `${TEST_SERVER}/projects/1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7/boards/c4a60829-f2ef-41bc-a26e-80e4ba66c873/tasks/t-gate-1`
+    const expectedUrl = `${TEST_SERVER}/projects/1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7/tasks/t-gate-1`
     expect(sshRes.exitCode).toBe(0)
     expect(sshOpened).toEqual([])
     expect(sshRes.stdout).toContain(

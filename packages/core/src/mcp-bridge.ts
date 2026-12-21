@@ -8,7 +8,6 @@ const RUN_ID_INJECTED_TOOLS = new Set([
   'checkpoint',
   'handoff',
   'renew',
-  'resume_task',
 ])
 
 const IncomingJsonRpcSchema = z.object({
