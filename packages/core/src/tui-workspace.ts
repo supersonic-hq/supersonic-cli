@@ -1197,12 +1197,23 @@ export function renderMiniMonthGrid(params: {
     const key = `${String(year)}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
     const dayStr = String(day).padStart(2, ' ')
     const isToday = key === todayKey
+    const isFocused = focusDateKey !== undefined && key === focusDateKey
     const hasItems = datesWithItems.has(key)
 
     let cell: string
     if (isToday) {
-      const bracketed = `[${String(day).padStart(2, ' ')}]`
-      cell = palette.enabled ? palette.boldOrange(bracketed) : bracketed
+      const bracketed = `[${dayStr}]`
+      if (palette.enabled) {
+        cell = isFocused
+          ? palette.underline(palette.boldOrange(bracketed))
+          : palette.boldOrange(bracketed)
+      } else {
+        cell = bracketed
+      }
+    } else if (isFocused) {
+      cell = palette.enabled
+        ? `${palette.teal('‹')}${palette.underline(palette.boldTeal(dayStr))}${palette.teal('›')}`
+        : `<${dayStr}>`
     } else if (hasItems) {
       const mark = palette.enabled ? palette.teal('•') : '*'
       cell = ` ${palette.boldPaper(dayStr)}${mark}`
@@ -1434,20 +1445,37 @@ function renderCalendarDetailPane(params: {
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
-}): { lines: string[]; maxScrollOffset: number } {
-  const { calendar, item, pages, tasks, serverUrl, projectId, width, height, palette, hyperlink } =
-    params
-  const lines: string[] = []
+  originY: number
+}): { lines: string[]; maxScrollOffset: number; rows: WorkspaceRowHitTarget[] } {
+  const {
+    calendar,
+    item,
+    pages,
+    tasks,
+    serverUrl,
+    projectId,
+    width,
+    height,
+    palette,
+    hyperlink,
+    originY,
+  } = params
+  const rows: WorkspaceRowHitTarget[] = []
   if (height <= 0) {
-    return { lines, maxScrollOffset: 0 }
+    return { lines: [], maxScrollOffset: 0, rows }
   }
 
   if (!item) {
-    lines.push(fitLine(palette.slate('Select an event or deadline to inspect.'), width))
-    while (lines.length < height) {
-      lines.push(' '.repeat(width))
+    const emptyLines = [fitLine(palette.slate('Select an event or deadline to inspect.'), width)]
+    while (emptyLines.length < height) {
+      emptyLines.push(' '.repeat(width))
     }
-    return { lines, maxScrollOffset: 0 }
+    return { lines: emptyLines, maxScrollOffset: 0, rows }
+  }
+
+  const displayRows: { line: string; linkIndex: number | null }[] = []
+  const pushRow = (line: string, linkIndex: number | null = null): void => {
+    displayRows.push({ line, linkIndex })
   }
 
   const links = getCalendarItemLinks(item, pages, tasks)
@@ -1461,12 +1489,12 @@ function renderCalendarDetailPane(params: {
       ? item.event.starts_at
       : `${WEEKDAY_SHORT[start.getDay()]!} ${MONTH_SHORT[start.getMonth()]!} ${String(start.getDate())}, ${formatLocalTime(start)}–${formatLocalTime(end)} (${formatDuration(start, end)})`
 
-    lines.push(fitLine(`${palette.teal('●')} ${palette.boldPaper(item.event.title)}`, width))
-    lines.push(fitLine(`${palette.slate('When: ')}${palette.paper(dateLabel)}`, width))
+    pushRow(fitLine(`${palette.teal('●')} ${palette.boldPaper(item.event.title)}`, width))
+    pushRow(fitLine(`${palette.slate('When: ')}${palette.paper(dateLabel)}`, width))
 
     const url = calendarEventWebUrl(serverUrl, projectId, item.event.id)
     const visibleUrl = truncateToWidth(url, Math.max(8, width - 6), '…')
-    lines.push(
+    pushRow(
       fitLine(
         `${palette.slate('Web:  ')}${palette.tealHi(hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl)}`,
         width,
@@ -1474,29 +1502,30 @@ function renderCalendarDetailPane(params: {
     )
 
     if (links.length > 0) {
-      lines.push(' '.repeat(width))
-      lines.push(fitLine(palette.boldPaper('Linked items (Enter/g to jump):'), width))
+      pushRow(' '.repeat(width))
+      pushRow(fitLine(palette.boldPaper('Linked items (Enter or click):'), width))
       for (let i = 0; i < links.length; i++) {
         const link = links[i]!
         const isTarget = i === activeLinkIdx
         const marker = isTarget ? (palette.enabled ? palette.boldOrange('▸ ') : '> ') : '  '
         const badge = link.kind === 'document' ? palette.tealHi('Doc') : palette.amber(link.key)
-        lines.push(fitLine(`${marker}${badge} ${palette.paper(link.title)}`, width))
+        pushRow(fitLine(`${marker}${badge} ${palette.paper(link.title)}`, width), i)
       }
     } else {
-      lines.push(' '.repeat(width))
-      lines.push(fitLine(palette.slate('No linked documents or tasks.'), width))
+      pushRow(' '.repeat(width))
+      pushRow(fitLine(palette.slate('No linked documents or tasks.'), width))
     }
   } else {
     const task = item.task
-    lines.push(
+    pushRow(
       fitLine(
         `${palette.boldAmber('DUE')} ${palette.boldOrange(task.key)} ${palette.boldPaper(task.title)}`,
         width,
       ),
+      0,
     )
-    lines.push(fitLine(`${palette.slate('Due:   ')}${palette.amber(task.due_date ?? '')}`, width))
-    lines.push(
+    pushRow(fitLine(`${palette.slate('Due:   ')}${palette.amber(task.due_date ?? '')}`, width))
+    pushRow(
       fitLine(
         `${palette.slate('Stage: ')}${palette.paper(task.status)}${task.role ? palette.slate(` · ${task.role}`) : ''}`,
         width,
@@ -1504,25 +1533,31 @@ function renderCalendarDetailPane(params: {
     )
     const url = taskWebUrl(serverUrl, projectId, task.id)
     const visibleUrl = truncateToWidth(url, Math.max(8, width - 6), '…')
-    lines.push(
+    pushRow(
       fitLine(
         `${palette.slate('Web:   ')}${palette.tealHi(hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl)}`,
         width,
       ),
     )
-    lines.push(' '.repeat(width))
-    lines.push(
-      fitLine(palette.slate('Press Enter or g to open in 1 Board · o to open in web.'), width),
-    )
+    pushRow(' '.repeat(width))
+    pushRow(fitLine(palette.slate('Press Enter to open in 1 Board · o to open in web.'), width), 0)
   }
 
-  const maxScrollOffset = Math.max(0, lines.length - height)
+  const maxScrollOffset = Math.max(0, displayRows.length - height)
   const scroll = Math.max(0, Math.min(maxScrollOffset, calendar.detailScrollOffset))
-  const sliced = lines.slice(scroll, scroll + height)
+  const slice = displayRows.slice(scroll, scroll + height)
+  const sliced: string[] = []
+  for (let i = 0; i < slice.length; i++) {
+    const row = slice[i]!
+    if (row.linkIndex !== null) {
+      rows.push({ y: originY + i, index: row.linkIndex })
+    }
+    sliced.push(row.line)
+  }
   while (sliced.length < height) {
     sliced.push(' '.repeat(width))
   }
-  return { lines: sliced, maxScrollOffset }
+  return { lines: sliced, maxScrollOffset, rows }
 }
 
 export function renderCalendarViewWithLayout(params: {
@@ -1595,6 +1630,7 @@ export function renderCalendarViewWithLayout(params: {
       height: detailBudget,
       palette,
       hyperlink,
+      originY: contentOriginY + rightLines.length,
     })
     rightLines.push(...detail.lines)
 
@@ -1620,6 +1656,7 @@ export function renderCalendarViewWithLayout(params: {
         kind: 'calendar_detail',
         rect: { x: leftWidth + 3, y: originY, width: rightWidth, height },
         maxScrollOffset: detail.maxScrollOffset,
+        rows: detail.rows,
       },
     )
     return {
@@ -1656,6 +1693,7 @@ export function renderCalendarViewWithLayout(params: {
     height: detailHeight,
     palette,
     hyperlink,
+    originY: detailStartY + 1,
   })
   lines.push(...detail.lines)
   panes.push(
@@ -1668,6 +1706,7 @@ export function renderCalendarViewWithLayout(params: {
       kind: 'calendar_detail',
       rect: { x: 0, y: detailStartY, width, height: detailHeight + 1 },
       maxScrollOffset: detail.maxScrollOffset,
+      rows: detail.rows,
     },
   )
   return {

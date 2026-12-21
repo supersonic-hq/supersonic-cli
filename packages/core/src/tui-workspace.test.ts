@@ -3,15 +3,19 @@ import type { BoardSnapshot, CalendarEvent, DocumentSnapshot, PageRecord } from 
 import {
   createInitialCockpitState,
   handleCockpitKey,
+  handleCockpitMouse,
   renderCockpit,
+  renderCockpitFrame,
   stripAnsi,
   visibleLength,
 } from './tui'
+import { createTuiPalette } from './tui-theme'
 import {
   buildCalendarAgenda,
   buildDocsTreeNodes,
   getCalendarItemLinks,
   getDocsBreadcrumb,
+  renderMiniMonthGrid,
 } from './tui-workspace'
 
 const SAMPLE_BOARD: BoardSnapshot = {
@@ -133,6 +137,23 @@ function assertFitsViewport(rendered: string, width: number, height: number): st
     expect(visibleLength(line)).toBeLessThanOrEqual(width)
   }
   return lines
+}
+
+function makeClick(x: number, y: number, width: number, height: number) {
+  return {
+    type: 'click' as const,
+    button: 'left' as const,
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    clickCount: 1,
+  }
 }
 
 describe('Docs & Calendar TUI views (tui-workspace)', () => {
@@ -353,12 +374,25 @@ describe('Docs & Calendar TUI views (tui-workspace)', () => {
     expect(jumpTask.state.showDetail).toBe(true)
     expect(jumpTask.state.statusMessage).toContain('ENG-215')
 
-    // Second item is event:ev-today -> Enter jumps directly to 2 Docs & requests load_document
+    // Second item is event:ev-today -> Enter (and l / →) jumps directly to 2 Docs & requests load_document
     state = handleCockpitKey(state, 'j').state
-    const jumpDoc = handleCockpitKey(state, 'g')
+    const jumpDoc = handleCockpitKey(state, '\r')
     expect(jumpDoc.state.activeView).toBe('docs')
     expect(jumpDoc.state.docs.activeDocumentId).toBe('doc-adr1')
     expect(jumpDoc.action).toEqual({ type: 'load_document', documentId: 'doc-adr1' })
+
+    const jumpDocViaL = handleCockpitKey(state, 'l')
+    expect(jumpDocViaL.state.activeView).toBe('docs')
+    expect(jumpDocViaL.state.docs.activeDocumentId).toBe('doc-adr1')
+
+    // G jumps to last agenda item and g jumps back to first (matching Board/Docs/Workers)
+    const atBottom = handleCockpitKey(state, 'G')
+    expect(atBottom.state.activeView).toBe('calendar')
+    expect(atBottom.state.calendar.selectedItemIndex).toBe(agendaUpcoming.items.length - 1)
+
+    const atTop = handleCockpitKey(atBottom.state, 'g')
+    expect(atTop.state.activeView).toBe('calendar')
+    expect(atTop.state.calendar.selectedItemIndex).toBe(0)
 
     // Press 'o' on event opens calendar event deep-link
     const openEv = handleCockpitKey(state, 'o')
@@ -444,5 +478,142 @@ describe('Docs & Calendar TUI views (tui-workspace)', () => {
       renderCockpit(emptyState, { width: 100, height: 24, color: 'none', interactive: true }),
     )
     expect(emptyPlain).toContain('No scheduled events or deadlines')
+  })
+
+  it('highlights focusDateKey distinctly from todayKey and ordinary days in renderMiniMonthGrid (including NO_COLOR) (ENG-249)', () => {
+    const colorPalette = createTuiPalette('truecolor')
+    const plainPalette = createTuiPalette('none')
+
+    const datesWithItems = new Set(['2026-12-21', '2026-12-22', '2026-12-24'])
+
+    // Color mode: today=[21], focused=‹22› (underlined), hasItems=24•, ordinary=25
+    const colorLines = renderMiniMonthGrid({
+      todayKey: '2026-12-21',
+      focusDateKey: '2026-12-22',
+      datesWithItems,
+      width: 34,
+      palette: colorPalette,
+    })
+    for (const line of colorLines) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(34)
+    }
+    const colorJoined = colorLines.join('\n')
+    const colorPlain = stripAnsi(colorJoined)
+    expect(colorPlain).toContain('[21]')
+    expect(colorPlain).toContain('‹22›')
+    expect(colorPlain).toContain(' 24•')
+    expect(colorPlain).toContain(' 25 ')
+    expect(colorJoined).toContain('\u001b[4m')
+
+    // NO_COLOR mode: today=[21], focused=<22>, hasItems=24*, ordinary=25
+    const noColorLines = renderMiniMonthGrid({
+      todayKey: '2026-12-21',
+      focusDateKey: '2026-12-22',
+      datesWithItems,
+      width: 34,
+      palette: plainPalette,
+    })
+    const noColorJoined = noColorLines.join('\n')
+    expect(noColorJoined).not.toContain('\u001b[')
+    expect(noColorJoined).toContain('[21]')
+    expect(noColorJoined).toContain('<22>')
+    expect(noColorJoined).toContain(' 24*')
+    expect(noColorJoined).toContain(' 25 ')
+
+    // When focusDateKey === todayKey, today's [21] gets underlined in color mode
+    const focusTodayColor = renderMiniMonthGrid({
+      todayKey: '2026-12-21',
+      focusDateKey: '2026-12-21',
+      datesWithItems,
+      width: 34,
+      palette: colorPalette,
+    }).join('\n')
+    expect(focusTodayColor).toContain('\u001b[4m')
+    expect(stripAnsi(focusTodayColor)).toContain('[21]')
+  })
+
+  it('registers clickable hit-targets for linked docs/tasks in calendar_detail across wide, medium, and narrow layouts (ENG-249)', () => {
+    const state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-eng',
+      snapshot: SAMPLE_BOARD,
+      initialView: 'calendar',
+      docs: { pages: SAMPLE_PAGES, loaded: true },
+      calendar: {
+        events: SAMPLE_EVENTS,
+        loaded: true,
+        selectedItemIndex: 1, // event:ev-today (linked to doc-adr1 and ENG-215)
+        nowIso: '2026-12-21T12:00:00Z',
+      },
+    })
+
+    for (const [w, h] of [
+      [140, 40],
+      [100, 28],
+    ] as const) {
+      const frame = renderCockpitFrame(state, { width: w, height: h, color: 'none' })
+      const detailPane = frame.hitMap.panes.find((p) => p.kind === 'calendar_detail')
+      expect(detailPane).toBeDefined()
+      expect(detailPane!.rows?.length).toBe(2)
+
+      const docRow = detailPane!.rows!.find((r) => r.index === 0)!
+      const taskRow = detailPane!.rows!.find((r) => r.index === 1)!
+      expect(stripAnsi(frame.lines[docRow.y] ?? '')).toContain('ADR-001')
+      expect(stripAnsi(frame.lines[taskRow.y] ?? '')).toContain('ENG-215')
+
+      // Click linked doc row -> opens Docs view and requests load_document
+      const docClick = handleCockpitMouse(
+        state,
+        makeClick(detailPane!.rect.x + 2, docRow.y, w, h),
+        frame.hitMap,
+      )
+      expect(docClick.handled).toBe(true)
+      expect(docClick.state.activeView).toBe('docs')
+      expect(docClick.state.docs.activeDocumentId).toBe('doc-adr1')
+      expect(docClick.action).toEqual({ type: 'load_document', documentId: 'doc-adr1' })
+
+      // Click linked task row -> jumps to Board task with detail open
+      const taskClick = handleCockpitMouse(
+        state,
+        makeClick(detailPane!.rect.x + 2, taskRow.y, w, h),
+        frame.hitMap,
+      )
+      expect(taskClick.handled).toBe(true)
+      expect(taskClick.state.activeView).toBe('board')
+      expect(taskClick.state.showDetail).toBe(true)
+      expect(taskClick.state.statusMessage).toContain('ENG-215')
+
+      // Click non-link row inside calendar_detail -> unhandled
+      const nonLinkClick = handleCockpitMouse(
+        state,
+        makeClick(detailPane!.rect.x + 2, detailPane!.rect.y, w, h),
+        frame.hitMap,
+      )
+      expect(nonLinkClick.handled).toBe(false)
+    }
+
+    // Narrow (< 90 cols) stacked layout: scrolled event links and deadline link are clickable
+    const narrowScrolledState = {
+      ...state,
+      calendar: { ...state.calendar, detailScrollOffset: 2 },
+    }
+    const narrowFrame = renderCockpitFrame(narrowScrolledState, {
+      width: 72,
+      height: 24,
+      color: 'none',
+    })
+    const narrowDetail = narrowFrame.hitMap.panes.find((p) => p.kind === 'calendar_detail')
+    expect(narrowDetail).toBeDefined()
+    const narrowDocRow = narrowDetail!.rows?.find((r) => r.index === 0)
+    expect(narrowDocRow).toBeDefined()
+    expect(stripAnsi(narrowFrame.lines[narrowDocRow!.y] ?? '')).toContain('ADR-001')
+    const narrowClick = handleCockpitMouse(
+      narrowScrolledState,
+      makeClick(narrowDetail!.rect.x + 2, narrowDocRow!.y, 72, 24),
+      narrowFrame.hitMap,
+    )
+    expect(narrowClick.handled).toBe(true)
+    expect(narrowClick.state.activeView).toBe('docs')
+    expect(narrowClick.action).toEqual({ type: 'load_document', documentId: 'doc-adr1' })
   })
 })

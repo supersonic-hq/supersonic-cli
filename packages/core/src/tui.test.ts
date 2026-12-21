@@ -3604,4 +3604,83 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     state = handleCockpitKey(state, '\u0015').state
     expect(state.docs.searchQuery).toBe('')
   })
+
+  it('snapshot mode (--once) omits false active stage marker on All tab and highlights the matching stage when selectedColumnIndex > 0 (ENG-249)', () => {
+    const snapshotWithBacklog: BoardSnapshot = {
+      ...sampleSnapshot,
+      board: {
+        ...sampleSnapshot.board,
+        stage_order: ['Backlog', ...sampleSnapshot.board.stage_order],
+        statuses: {
+          Backlog: { kind: 'waiting', role: null },
+          ...sampleSnapshot.board.statuses,
+        },
+      },
+      tasks: [
+        {
+          ...sampleSnapshot.tasks[0]!,
+          id: 't-0',
+          key: 'ENG-0',
+          title: 'Backlog item',
+          status: 'Backlog',
+        },
+        ...sampleSnapshot.tasks,
+      ],
+    }
+
+    const allTabState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: snapshotWithBacklog,
+    })
+    expect(allTabState.selectedColumnIndex).toBe(0)
+
+    const allSnapshot = renderCockpit(allTabState, { width: 100, color: 'none' })
+    expect(allSnapshot).not.toContain('* [Backlog]')
+    expect(allSnapshot).not.toContain('* [Ready]')
+    expect(allSnapshot).not.toContain('> ENG-0')
+    expect(allSnapshot).not.toContain('> ENG-1')
+    expect(allSnapshot).toContain('  [Backlog] (1)')
+    expect(allSnapshot).toContain('  [Ready] (1)')
+
+    // Index 1 corresponds to stage_order[0] = Backlog
+    const backlogState: CockpitState = {
+      ...allTabState,
+      selectedColumnIndex: 1,
+      selectedTaskIndex: 0,
+    }
+    const backlogSnapshot = renderCockpit(backlogState, { width: 100, color: 'none' })
+    expect(backlogSnapshot).toContain('* [Backlog] (1)')
+    expect(backlogSnapshot).toContain('> ENG-0')
+    expect(backlogSnapshot).not.toContain('* [Ready]')
+
+    // Index 2 corresponds to stage_order[1] = Ready
+    const readyState: CockpitState = {
+      ...allTabState,
+      selectedColumnIndex: 2,
+      selectedTaskIndex: 0,
+    }
+    const readySnapshot = renderCockpit(readyState, { width: 100, color: 'none' })
+    expect(readySnapshot).toContain('* [Ready] (1)')
+    expect(readySnapshot).toContain('> ENG-1')
+    expect(readySnapshot).not.toContain('* [Backlog]')
+    expect(readySnapshot).not.toContain('> ENG-0')
+
+    // Help overlay and Calendar key hints bar advertise g/G for top/bottom, not Enter/g for jump
+    const helpPlain = stripAnsi(
+      renderCockpit({ ...allTabState, showHelp: true }, { width: 120, height: 28, color: 'none' }),
+    )
+    expect(helpPlain).not.toContain('Enter / g')
+    expect(helpPlain).not.toContain('Space / g')
+    expect(helpPlain).toContain('g/G')
+
+    const calPlain = stripAnsi(
+      renderCockpit(
+        { ...allTabState, activeView: 'calendar' },
+        { width: 120, height: 28, color: 'none' },
+      ),
+    )
+    expect(calPlain).not.toContain('⏎/g')
+    expect(calPlain).toContain('⏎ jump doc/task')
+  })
 })
