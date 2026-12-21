@@ -38,63 +38,20 @@ export {
   type TuiMouseEventType,
   type WheelScrollLines,
 }
-import type { CockpitLayoutHitMap, CockpitRenderedFrame, ColorDepth } from './tui'
-
-function createSgrHelpers(depth: ColorDepth): {
-  enabled: boolean
-  bold: (s: string) => string
-  italic: (s: string) => string
-  strikethrough: (s: string) => string
-  underline: (s: string) => string
-  orange: (s: string) => string
-  boldOrange: (s: string) => string
-  teal: (s: string) => string
-  tealHi: (s: string) => string
-  paper: (s: string) => string
-  boldPaper: (s: string) => string
-  slate: (s: string) => string
-  border: (s: string) => string
-} {
-  const enabled = depth !== 'none'
-  const wrap = (code: string) => (text: string) =>
-    enabled && text.length > 0 ? `\u001b[${code}m${text}\u001b[0m` : text
-
-  const fg = (rgb: string, ansi256: string, ansi16: string, prefix = '') => {
-    const pre = prefix ? `${prefix};` : ''
-    if (depth === 'truecolor') {
-      return wrap(`${pre}38;2;${rgb}`)
-    }
-    if (depth === 'ansi256') {
-      return wrap(`${pre}38;5;${ansi256}`)
-    }
-    return wrap(`${pre}${ansi16}`)
-  }
-
-  return {
-    enabled,
-    bold: wrap('1'),
-    italic: wrap('3'),
-    strikethrough: wrap('9'),
-    underline: wrap('4'),
-    orange: fg('245;106;59', '209', '91'),
-    boldOrange: fg('245;106;59', '209', '91', '1'),
-    teal: fg('45;212;191', '43', '36'),
-    tealHi: fg('94;234;212', '80', '96'),
-    paper: fg('243;239;230', '255', '97'),
-    boldPaper: fg('243;239;230', '255', '97', '1'),
-    slate: fg('155;168;184', '247', '90'),
-    border: fg('58;72;89', '239', '90'),
-  }
-}
+import type { CockpitLayoutHitMap, CockpitRenderedFrame } from './tui'
+import { createTuiPalette, type ColorDepth, type TuiTheme } from './tui-theme'
 
 const identityText = (text: string): string => text
 
 /**
  * Builds a `@earendil-works/pi-tui` `MarkdownTheme` aligned with Supersonic's
- * official dark-mode palette (`apps/web/DESIGN.md`) and `NO_COLOR` fallback.
+ * dark and light palettes (`apps/web/DESIGN.md`) and `NO_COLOR` fallback.
  */
-export function createSupersonicMarkdownTheme(depth: ColorDepth): MarkdownTheme {
-  const s = createSgrHelpers(depth)
+export function createSupersonicMarkdownTheme(
+  depth: ColorDepth,
+  theme: TuiTheme = 'dark',
+): MarkdownTheme {
+  const s = createTuiPalette(depth, theme)
   if (!s.enabled) {
     return {
       heading: identityText,
@@ -134,8 +91,11 @@ export function createSupersonicMarkdownTheme(depth: ColorDepth): MarkdownTheme 
   }
 }
 
-export function createSupersonicMarkdownDefaultStyle(depth: ColorDepth): DefaultTextStyle {
-  const s = createSgrHelpers(depth)
+export function createSupersonicMarkdownDefaultStyle(
+  depth: ColorDepth,
+  theme: TuiTheme = 'dark',
+): DefaultTextStyle {
+  const s = createTuiPalette(depth, theme)
   if (!s.enabled) {
     return {}
   }
@@ -154,6 +114,7 @@ export function renderMarkdownLines(
   width: number,
   depth: ColorDepth,
   hyperlink: boolean,
+  theme: TuiTheme = 'dark',
 ): readonly string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const trimmed = markdown.trim()
@@ -161,15 +122,15 @@ export function renderMarkdownLines(
     return []
   }
 
-  const cacheKey = `${depth}|${hyperlink ? '1' : '0'}|${String(safeWidth)}|${trimmed}`
+  const cacheKey = `${depth}|${theme}|${hyperlink ? '1' : '0'}|${String(safeWidth)}|${trimmed}`
   const cached = markdownRenderCache.get(cacheKey)
   if (cached) {
     return cached
   }
 
-  const theme = createSupersonicMarkdownTheme(depth)
-  const defaultStyle = createSupersonicMarkdownDefaultStyle(depth)
-  const md = new Markdown(trimmed, 0, 0, theme, defaultStyle)
+  const mdTheme = createSupersonicMarkdownTheme(depth, theme)
+  const defaultStyle = createSupersonicMarkdownDefaultStyle(depth, theme)
+  const md = new Markdown(trimmed, 0, 0, mdTheme, defaultStyle)
 
   const prevCaps = getCapabilities()
   const needsCapOverride = prevCaps.hyperlinks !== hyperlink
@@ -225,22 +186,29 @@ export interface ScrollableMarkdownResult {
 export class SupersonicMarkdownScrollPane implements Component {
   private markdownText = ''
   private depth: ColorDepth = 'none'
+  private theme: TuiTheme = 'dark'
   private hyperlink = false
   private markdownComponent: Markdown
   private scrollView: ScrollView
   private cachedKey = ''
   private cachedLines: readonly string[] = []
 
-  constructor(markdown = '', depth: ColorDepth = 'none', hyperlink = false) {
+  constructor(
+    markdown = '',
+    depth: ColorDepth = 'none',
+    hyperlink = false,
+    theme: TuiTheme = 'dark',
+  ) {
     this.markdownText = markdown
     this.depth = depth
+    this.theme = theme
     this.hyperlink = hyperlink
     this.markdownComponent = new Markdown(
       markdown,
       0,
       0,
-      createSupersonicMarkdownTheme(depth),
-      createSupersonicMarkdownDefaultStyle(depth),
+      createSupersonicMarkdownTheme(depth, theme),
+      createSupersonicMarkdownDefaultStyle(depth, theme),
     )
     this.scrollView = new ScrollView(this.markdownComponent, {
       follow: 'none',
@@ -248,21 +216,32 @@ export class SupersonicMarkdownScrollPane implements Component {
     })
   }
 
-  setContent(markdown: string, depth: ColorDepth, hyperlink: boolean): void {
-    if (markdown === this.markdownText && depth === this.depth && hyperlink === this.hyperlink) {
+  setContent(
+    markdown: string,
+    depth: ColorDepth,
+    hyperlink: boolean,
+    theme: TuiTheme = 'dark',
+  ): void {
+    if (
+      markdown === this.markdownText &&
+      depth === this.depth &&
+      theme === this.theme &&
+      hyperlink === this.hyperlink
+    ) {
       return
     }
-    const themeChanged = depth !== this.depth
+    const themeChanged = depth !== this.depth || theme !== this.theme
     this.markdownText = markdown
     this.depth = depth
+    this.theme = theme
     this.hyperlink = hyperlink
     if (themeChanged) {
       this.markdownComponent = new Markdown(
         markdown,
         0,
         0,
-        createSupersonicMarkdownTheme(depth),
-        createSupersonicMarkdownDefaultStyle(depth),
+        createSupersonicMarkdownTheme(depth, theme),
+        createSupersonicMarkdownDefaultStyle(depth, theme),
       )
       this.scrollView = new ScrollView(this.markdownComponent, {
         follow: 'none',
@@ -295,11 +274,17 @@ export class SupersonicMarkdownScrollPane implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    const key = `${this.depth}|${this.hyperlink ? '1' : '0'}|${String(safeWidth)}|${this.markdownText}`
+    const key = `${this.depth}|${this.theme}|${this.hyperlink ? '1' : '0'}|${String(safeWidth)}|${this.markdownText}`
     if (this.cachedKey === key) {
       return this.cachedLines
     }
-    this.cachedLines = renderMarkdownLines(this.markdownText, safeWidth, this.depth, this.hyperlink)
+    this.cachedLines = renderMarkdownLines(
+      this.markdownText,
+      safeWidth,
+      this.depth,
+      this.hyperlink,
+      this.theme,
+    )
     this.cachedKey = key
     return this.cachedLines
   }

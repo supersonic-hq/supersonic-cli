@@ -28,6 +28,7 @@ import {
   readWorkerOutput,
   renderCockpitFrame,
   resolvePassiveUpdateNotice,
+  resolveTuiTheme,
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
@@ -49,6 +50,7 @@ import {
   type TerminalEnvironment,
   type TuiMouseEvent,
   type TuiMouseEventResult,
+  type TuiThemePreference,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -115,6 +117,7 @@ export interface InteractiveTuiSessionOptions {
   platform?: NodeJS.Platform
   environment: TerminalEnvironment
   emitOscStatus: boolean
+  theme?: TuiThemePreference
   input: TtyReadable
   output: TtyWritable
   autoStartRunner?: boolean
@@ -273,6 +276,7 @@ export async function runInteractiveTuiSession(
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
+  const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
   const useHyperlink = environment.isHeadless || isOutputTty
 
   const initialUserConfig = loadUserConfig(configDir)
@@ -1474,6 +1478,7 @@ export async function runInteractiveTuiSession(
         width,
         height,
         color: colorDepth,
+        theme: resolvedTheme,
         hyperlink: useHyperlink,
         interactive: true,
       }),

@@ -77,6 +77,12 @@ describe('pi-tui Markdown & ScrollPane components', () => {
     expect(joinedNoColor).toContain('https://gosupersonic.sh/docs')
     expect(createSupersonicMarkdownDefaultStyle('none')).toEqual({})
     expect(createSupersonicMarkdownTheme('none').heading('Hi')).toBe('Hi')
+
+    const lightColored = renderMarkdownLines(sample, 60, 'truecolor', true, 'light')
+    const joinedLight = lightColored.join('\n')
+    expect(joinedLight).toContain('\u001b[1;38;2;173;54;23m') // Light Deep Signal Orange heading
+    expect(joinedLight).toContain('\u001b[38;2;17;34;58m') // Light Deep Navy body
+    expect(joinedLight).not.toContain('38;2;243;239;230') // No dark warm-paper ink on light
   })
 
   it('scrolls long Markdown content cleanly and reports overflow indicators', () => {
@@ -104,6 +110,10 @@ describe('pi-tui Markdown & ScrollPane components', () => {
     expect(bottom.hasAbove).toBe(true)
     expect(bottom.hasBelow).toBe(false)
     expect(bottom.scrollLabel).toContain('▲')
+
+    pane.setContent('Short note', 'truecolor', false, 'light')
+    const lightView = pane.renderViewport(50, 6, 0)
+    expect(lightView.lines.join('\n')).toContain('\u001b[38;2;17;34;58m')
 
     pane.setContent('Short note', 'none', false)
     pane.scrollToTop()

@@ -3,7 +3,6 @@ import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-clie
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
-  type CockpitState,
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
   appendRunnerActivity,
@@ -1005,6 +1004,54 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(noColorWideLines[0]).toContain('\\__//>')
     expect(noColorWideLines[1]).toContain('//===\\/')
     expect(noColorWideLines[0]).toContain('S U P E R S O N I C')
+
+    // 6. Inactive stage tab counts use slate (WCAG AA) instead of border in dark & light themes
+    const darkWide = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: 'truecolor',
+      theme: 'dark',
+      interactive: true,
+    })
+    expect(darkWide).toContain(
+      '\u001b[38;2;155;168;184mIn progress\u001b[0m \u001b[38;2;155;168;184m4\u001b[0m',
+    )
+    expect(darkWide).not.toContain('\u001b[38;2;58;72;89m4\u001b[0m')
+
+    // 7. Light theme renders cleanly across 60, 90, and 140 columns with WCAG AA light tokens
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+      [140, 40],
+    ] as const) {
+      const lightFrame = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        theme: 'light',
+        interactive: true,
+      })
+      assertFitsViewport(lightFrame, w, h)
+      expect(lightFrame).toContain('\u001b[1;38;2;17;34;58m') // Light Deep Navy #11223a
+      expect(lightFrame).toContain('\u001b[38;2;70;86;107m') // Light Slate #46566b
+      expect(lightFrame).toContain('\u001b[1;38;2;173;54;23m') // Light Deep Orange #ad3617
+      expect(lightFrame).toContain('\u001b[38;2;15;118;110m') // Light Teal #0f766e
+      expect(lightFrame).not.toContain('38;2;243;239;230') // No dark warm-paper foreground
+    }
+
+    const lightWide = renderCockpit(state, {
+      width: 90,
+      height: 28,
+      color: 'truecolor',
+      theme: 'light',
+      interactive: true,
+    })
+    expect(lightWide).toContain(
+      '\u001b[38;2;70;86;107mIn progress\u001b[0m \u001b[38;2;70;86;107m4\u001b[0m',
+    )
+    expect(lightWide).toContain('38;2;232;74;27') // Light origami jet Signal Orange #e84a1b
+    expect(lightWide).toContain('\u001b[48;2;239;234;224m') // Light selection row #efeae0
+    expect(lightWide).toContain('\u001b[48;2;248;234;210m') // Light amber banner #f8ead2
 
     const noColorNarrow = renderCockpit(state, {
       width: 60,

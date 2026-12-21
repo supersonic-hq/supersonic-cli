@@ -261,6 +261,28 @@ export {
 } from './tui'
 
 export {
+  TUI_TEXT_TOKEN_NAMES,
+  TUI_THEME_TOKENS,
+  contrastRatio,
+  createTuiPalette,
+  detectThemeFromColorFgBg,
+  getPixelColorSpec,
+  parseTuiThemePreference,
+  relativeLuminance,
+  resolveColorDepth,
+  resolveTuiTheme,
+  type PixelColorSpec,
+  type ThemeResolutionOptions,
+  type TuiColorTokenSpec,
+  type TuiPalette,
+  type TuiSurfaceTokenSpec,
+  type TuiTextTokenName,
+  type TuiTheme,
+  type TuiThemePreference,
+  type TuiThemeTokenSet,
+} from './tui-theme'
+
+export {
   CockpitViewComponent,
   ProcessTerminal,
   StreamTerminal,

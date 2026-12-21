@@ -20,6 +20,26 @@ import {
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
 import { SupersonicMarkdownScrollPane } from './tui-components'
 import {
+  createTuiPalette,
+  detectColorDepth,
+  getPixelColorSpec,
+  resolveColorDepth,
+  shouldUseColor,
+  type ColorDepth,
+  type ColorSupportOptions,
+  type PixelColorToken,
+  type TuiPalette,
+  type TuiTheme,
+} from './tui-theme'
+
+export {
+  detectColorDepth,
+  shouldUseColor,
+  type ColorDepth,
+  type ColorSupportOptions,
+  type PixelColorToken,
+}
+import {
   buildCalendarAgenda,
   buildDocsTreeNodes,
   createInitialCalendarState,
@@ -133,62 +153,6 @@ export interface CockpitState {
   activityLogScroll: number
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
-}
-
-export type ColorDepth = 'none' | 'ansi16' | 'ansi256' | 'truecolor'
-
-export interface ColorSupportOptions {
-  env?: NodeJS.ProcessEnv
-  isTTY?: boolean
-}
-
-export function shouldUseColor(options: ColorSupportOptions = {}): boolean {
-  const env = options.env ?? process.env
-  if (options.isTTY === false) {
-    return false
-  }
-  const noColor = env['NO_COLOR']
-  if (noColor !== undefined && noColor !== '') {
-    return false
-  }
-  if (env['TERM'] === 'dumb') {
-    return false
-  }
-  return Boolean(options.isTTY)
-}
-
-export function detectColorDepth(options: ColorSupportOptions = {}): ColorDepth {
-  if (!shouldUseColor(options)) {
-    return 'none'
-  }
-  const env = options.env ?? process.env
-  const colorterm = (env['COLORTERM'] ?? '').toLowerCase()
-  if (colorterm.includes('truecolor') || colorterm.includes('24bit')) {
-    return 'truecolor'
-  }
-  const termProgram = (env['TERM_PROGRAM'] ?? '').toLowerCase()
-  if (
-    env['WT_SESSION'] ||
-    env['KITTY_WINDOW_ID'] ||
-    env['GHOSTTY_RESOURCES_DIR'] ||
-    termProgram === 'iterm.app' ||
-    termProgram === 'wezterm' ||
-    termProgram === 'ghostty' ||
-    termProgram === 'vscode' ||
-    termProgram === 'hyper' ||
-    termProgram === 'warp' ||
-    termProgram === 'kitty'
-  ) {
-    return 'truecolor'
-  }
-  const term = (env['TERM'] ?? '').toLowerCase()
-  if (term.includes('direct') || term.includes('truecolor') || term.includes('24bit')) {
-    return 'truecolor'
-  }
-  if (term.includes('256color') || termProgram === 'apple_terminal') {
-    return 'ansi256'
-  }
-  return 'ansi16'
 }
 
 export function stripAnsi(input: string): string {
@@ -1977,6 +1941,7 @@ export interface CockpitRenderOptions {
   width?: number
   height?: number
   color?: boolean | ColorDepth
+  theme?: TuiTheme
   hyperlink?: boolean
   interactive?: boolean
 }
@@ -2020,112 +1985,7 @@ export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501St
   return { state: 'idle' }
 }
 
-interface AnsiPalette {
-  enabled: boolean
-  depth: ColorDepth
-  bold: (s: string) => string
-  dim: (s: string) => string
-  underline: (s: string) => string
-  /** Brand Signal Orange (#f56a3b) — primary origami jet facet, active accents */
-  orange: (s: string) => string
-  boldOrange: (s: string) => string
-  /** Brand Signal Orange highlight (#ff9d70) — lit jet facet */
-  orangeHi: (s: string) => string
-  /** Brand Signal Orange deep (#c94922) — shaded jet crease */
-  orangeLo: (s: string) => string
-  /** Brand Teal (#2dd4bf / #5eead4) — live SEP-3415 stream, working/leased, healthy */
-  teal: (s: string) => string
-  boldTeal: (s: string) => string
-  tealHi: (s: string) => string
-  /** Warm Paper Ink (#f3efe6) — SUPERSONIC wordmark & primary task titles */
-  paper: (s: string) => string
-  boldPaper: (s: string) => string
-  /** Origami jet neutral wing facets (#c0c3c3 / #76808b) */
-  jetMid: (s: string) => string
-  jetDeep: (s: string) => string
-  /** Muted Slate Ink (#9ba8b8) — metadata, inactive tabs, keycap descriptions */
-  slate: (s: string) => string
-  /** Subtle hairline border ink (#3a4859) — crisp framing without visual clutter */
-  border: (s: string) => string
-  /** Attention Amber (#f4c77b) — human-gated callouts & badges */
-  amber: (s: string) => string
-  boldAmber: (s: string) => string
-  /** Blocked / Error Coral (#f87171) — revoked / failed / error indicators */
-  coral: (s: string) => string
-  boldCoral: (s: string) => string
-  /** Subtle surface tinting (active selection row #1b2a3d, human-gated amber #352815) */
-  paintRowSurface: (line: string, width: number) => string
-  paintAmberSurface: (line: string, width: number) => string
-}
-
-function resolveColorDepth(color: boolean | ColorDepth | undefined): ColorDepth {
-  if (color === undefined || color === false || color === 'none') {
-    return 'none'
-  }
-  if (color === true) {
-    return 'truecolor'
-  }
-  return color
-}
-
-function paintSurface(line: string, bgSgr: string, width: number): string {
-  const padded = padRightVisible(line, width)
-  if (!bgSgr) {
-    return padded
-  }
-  const preserved = padded.replaceAll('\u001b[0m', `\u001b[0m${bgSgr}`)
-  return `${bgSgr}${preserved}\u001b[0m`
-}
-
-function createPalette(depth: ColorDepth): AnsiPalette {
-  const enabled = depth !== 'none'
-  const wrap = (code: string) => (text: string) =>
-    enabled && text.length > 0 ? `\u001b[${code}m${text}\u001b[0m` : text
-
-  const fg = (rgb: string, ansi256: string, ansi16: string, prefix = '') => {
-    const pre = prefix ? `${prefix};` : ''
-    if (depth === 'truecolor') {
-      return wrap(`${pre}38;2;${rgb}`)
-    }
-    if (depth === 'ansi256') {
-      return wrap(`${pre}38;5;${ansi256}`)
-    }
-    return wrap(`${pre}${ansi16}`)
-  }
-
-  const rowBgSgr =
-    depth === 'truecolor' ? '\u001b[48;2;27;42;61m' : depth === 'ansi256' ? '\u001b[48;5;236m' : ''
-
-  const amberBgSgr =
-    depth === 'truecolor' ? '\u001b[48;2;53;40;21m' : depth === 'ansi256' ? '\u001b[48;5;236m' : ''
-
-  return {
-    enabled,
-    depth,
-    bold: wrap('1'),
-    dim: wrap('2'),
-    underline: wrap('4'),
-    orange: fg('245;106;59', '209', '91'),
-    boldOrange: fg('245;106;59', '209', '91', '1'),
-    orangeHi: fg('255;157;112', '216', '91'),
-    orangeLo: fg('201;73;34', '166', '31'),
-    teal: fg('45;212;191', '43', '36'),
-    boldTeal: fg('94;234;212', '80', '96', '1'),
-    tealHi: fg('94;234;212', '80', '96'),
-    paper: fg('243;239;230', '255', '97'),
-    boldPaper: fg('243;239;230', '255', '97', '1'),
-    jetMid: fg('192;195;195', '250', '37'),
-    jetDeep: fg('118;128;139', '244', '90'),
-    slate: fg('155;168;184', '247', '90'),
-    border: fg('58;72;89', '239', '90'),
-    amber: fg('244;199;123', '222', '33'),
-    boldAmber: fg('244;199;123', '222', '93', '1'),
-    coral: fg('248;113;113', '210', '31'),
-    boldCoral: fg('248;113;113', '210', '91', '1'),
-    paintRowSurface: (line, width) => paintSurface(line, rowBgSgr, width),
-    paintAmberSurface: (line, width) => paintSurface(line, amberBgSgr, width),
-  }
-}
+type AnsiPalette = TuiPalette
 
 function truncateTitle(input: string, maxWidth: number): string {
   const clean = sanitizeSingleLine(input)
@@ -2211,34 +2071,6 @@ function renderConnectionBadge(
   }
 }
 
-export type PixelColorToken = 'H' | 'O' | 'D' | 'W' | 'M' | 'S'
-
-interface PixelColorSpec {
-  readonly rgb: string
-  readonly ansi256: string
-  readonly ansi16Fg: string
-  readonly ansi16Bg: string
-}
-
-/**
- * Official dark-mode Supersonic origami jet facet palette (`apps/web/src/theme.css`
- * & `apps/web/src/components/brand-mark.tsx`):
- * - H: brand-jet-accent-light (#ff9d70) — lit upper fuselage ridge
- * - O: primary (#f56a3b) — Signal Orange fuselage & upper exhaust trail
- * - D: brand-jet-accent-dark (#c94922) — shaded fuselage underside crease
- * - W: brand-jet-light / foreground (#f3efe6) — Warm Paper lit wing facets & lower trail
- * - M: brand-jet-mid (#c0c3c3) — Silver-Slate folded wing mid-tone
- * - S: brand-jet-deep (#76808b) — Deep Slate wing inner shadow
- */
-const PIXEL_COLOR_SPECS: Record<PixelColorToken, PixelColorSpec> = {
-  H: { rgb: '255;157;112', ansi256: '216', ansi16Fg: '33', ansi16Bg: '43' },
-  O: { rgb: '245;106;59', ansi256: '209', ansi16Fg: '91', ansi16Bg: '101' },
-  D: { rgb: '201;73;34', ansi256: '166', ansi16Fg: '31', ansi16Bg: '41' },
-  W: { rgb: '243;239;230', ansi256: '255', ansi16Fg: '97', ansi16Bg: '107' },
-  M: { rgb: '192;195;195', ansi256: '250', ansi16Fg: '37', ansi16Bg: '47' },
-  S: { rgb: '118;128;139', ansi256: '244', ansi16Fg: '90', ansi16Bg: '100' },
-}
-
 /** Full 15x8 pixel-art Supersonic origami jet (4 terminal rows x 15 cols). */
 export const SUPERSONIC_JET_GRID_FULL: readonly string[] = [
   '.....WWWW...HHO',
@@ -2279,8 +2111,12 @@ function parsePixelToken(ch: string | undefined): PixelColorToken | null {
   return null
 }
 
-function pixelFgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>): string {
-  const spec = PIXEL_COLOR_SPECS[token]
+function pixelFgSgr(
+  token: PixelColorToken,
+  depth: Exclude<ColorDepth, 'none'>,
+  theme: TuiTheme,
+): string {
+  const spec = getPixelColorSpec(token, theme)
   if (depth === 'truecolor') {
     return `38;2;${spec.rgb}`
   }
@@ -2290,8 +2126,12 @@ function pixelFgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>):
   return spec.ansi16Fg
 }
 
-function pixelBgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>): string {
-  const spec = PIXEL_COLOR_SPECS[token]
+function pixelBgSgr(
+  token: PixelColorToken,
+  depth: Exclude<ColorDepth, 'none'>,
+  theme: TuiTheme,
+): string {
+  const spec = getPixelColorSpec(token, theme)
   if (depth === 'truecolor') {
     return `48;2;${spec.rgb}`
   }
@@ -2306,7 +2146,11 @@ function pixelBgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>):
  * rows packing 2 vertical pixels per terminal row. Empty pixels stay transparent
  * (`\u001b[49m` / default background) so the mark floats cleanly on any terminal theme.
  */
-export function renderHalfBlockPixelArt(grid: readonly string[], depth: ColorDepth): string[] {
+export function renderHalfBlockPixelArt(
+  grid: readonly string[],
+  depth: ColorDepth,
+  theme: TuiTheme = 'dark',
+): string[] {
   if (grid.length === 0) {
     return []
   }
@@ -2363,11 +2207,11 @@ export function renderHalfBlockPixelArt(grid: readonly string[], depth: ColorDep
           curBg = null
         }
         if (nextFg !== curFg) {
-          params.push(pixelFgSgr(nextFg, depth))
+          params.push(pixelFgSgr(nextFg, depth, theme))
           curFg = nextFg
         }
         if (nextBg !== null && nextBg !== curBg) {
-          params.push(pixelBgSgr(nextBg, depth))
+          params.push(pixelBgSgr(nextBg, depth, theme))
           curBg = nextBg
         }
         if (params.length > 0) {
@@ -2610,7 +2454,7 @@ function renderBrandMasthead(
       : layout === 'compact3'
         ? SUPERSONIC_JET_GRID_COMPACT
         : SUPERSONIC_JET_GRID_FULL
-  const jetRows = renderHalfBlockPixelArt(grid, palette.depth)
+  const jetRows = renderHalfBlockPixelArt(grid, palette.depth, palette.theme)
 
   if (layout === 'compact2') {
     const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
@@ -2775,7 +2619,7 @@ function renderTabStripWithLayout(
     const countStyled =
       tab.kind === 'workers' && tab.count > 0
         ? palette.teal(String(tab.count))
-        : palette.border(String(tab.count))
+        : palette.slate(String(tab.count))
     const styled = `${palette.slate(tab.label)} ${countStyled}${hasPausedBadge ? ` ${palette.amber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
     return { plain, styled, width: visibleLength(plain), isActive }
   })
@@ -3226,7 +3070,12 @@ function renderDetailLines(params: {
   let maxScrollOffset = 0
   if (bodyBudget > 0) {
     const markdownSource = buildTaskDetailMarkdown(task)
-    const pane = new SupersonicMarkdownScrollPane(markdownSource, palette.depth, hyperlink)
+    const pane = new SupersonicMarkdownScrollPane(
+      markdownSource,
+      palette.depth,
+      hyperlink,
+      palette.theme,
+    )
     const viewport = pane.renderViewport(width, bodyBudget, state.detailScrollOffset)
     scrollLabel = viewport.scrollLabel
     maxScrollOffset = viewport.maxOffset
@@ -4135,9 +3984,9 @@ function renderKeyHintsBar(
                 : [
                     ['Esc', 'back'],
                     ['jk/^D/^U', 'scroll'],
+                    ['X', 'stop'],
                     ['G', 'bottom'],
                     ['a', 'attach'],
-                    ['X', 'stop'],
                   ]
             : width >= 110
               ? [
@@ -4762,7 +4611,7 @@ export function renderCockpitFrame(
   state: CockpitState,
   options: CockpitRenderOptions = {},
 ): CockpitRenderedFrame {
-  const palette = createPalette(resolveColorDepth(options.color))
+  const palette = createTuiPalette(resolveColorDepth(options.color), options.theme ?? 'dark')
   const hyperlink = options.hyperlink ?? false
   const width = options.width ?? 90
   const height = options.height ?? 28
@@ -5139,7 +4988,7 @@ export function handleCockpitMouse(
 }
 
 export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {
-  const palette = createPalette(resolveColorDepth(options.color))
+  const palette = createTuiPalette(resolveColorDepth(options.color), options.theme ?? 'dark')
   const hyperlink = options.hyperlink ?? false
   const width = options.width ?? 90
 
