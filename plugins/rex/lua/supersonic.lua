@@ -667,10 +667,7 @@ local function sanitize_diagnostic_text(text)
     end
     return tok
   end)
-  cleaned = cleaned:gsub(
-    "([Aa]ccess_[Tt]oken[\"']?%s*[:=]%s*[\"']?)([^%s\"',}]+)",
-    "%1[redacted]"
-  )
+  cleaned = cleaned:gsub("([Aa]ccess_[Tt]oken[\"']?%s*[:=]%s*[\"']?)([^%s\"',}]+)", "%1[redacted]")
   cleaned = cleaned:gsub("([Aa]pi_[Kk]ey[\"']?%s*[:=]%s*[\"']?)([^%s\"',}]+)", "%1[redacted]")
   return cleaned
 end
