@@ -88,6 +88,14 @@ export interface ParsedSemver {
 }
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+const RELEASE_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+export function assertValidReleaseTag(tag: string): string {
+  if (!RELEASE_TAG_RE.test(tag)) {
+    throw new Error(`Invalid release tag "${tag}": expected strict semver tag (e.g. v0.13.0)`)
+  }
+  return tag
+}
 
 export function normalizeVersion(raw: string): string | null {
   const trimmed = raw.trim()
@@ -800,7 +808,7 @@ export function verifySha256Hex(actualHex: string, expectedHex: string): boolean
 }
 
 export function isBinaryDirWritable(binaryPath: string): boolean {
-  const parentDir = dirname(resolve(binaryPath))
+  const parentDir = dirname(safeRealpath(resolve(binaryPath)))
   try {
     accessSync(parentDir, fsConstants.W_OK | fsConstants.X_OK)
     return true
@@ -886,6 +894,7 @@ export type SelfUpdateStandaloneResult =
 export async function selfUpdateStandaloneBinary(
   options: SelfUpdateStandaloneOptions,
 ): Promise<SelfUpdateStandaloneResult> {
+  const tag = assertValidReleaseTag(options.tag)
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
   const assetName = resolveReleaseAssetName(platform, arch)
@@ -898,12 +907,12 @@ export async function selfUpdateStandaloneBinary(
     }
   }
 
-  const targetPath = resolve(options.binaryPath)
+  const targetPath = safeRealpath(resolve(options.binaryPath))
   const binDir = dirname(targetPath)
 
   if (!isBinaryDirWritable(targetPath)) {
     const base = (options.downloadBaseUrl ?? GITHUB_RELEASES_DOWNLOAD_BASE).replace(/\/+$/, '')
-    const assetUrl = `${base}/${options.tag}/${assetName}`
+    const assetUrl = `${base}/${tag}/${assetName}`
     return {
       status: 'unwritable',
       binaryPath: targetPath,
@@ -919,20 +928,23 @@ export async function selfUpdateStandaloneBinary(
   })
 
   const base = (options.downloadBaseUrl ?? GITHUB_RELEASES_DOWNLOAD_BASE).replace(/\/+$/, '')
-  const sumsUrl = `${base}/${options.tag}/SHA256SUMS.txt`
-  const assetUrl = `${base}/${options.tag}/${assetName}`
+  const sumsUrl = `${base}/${tag}/SHA256SUMS.txt`
+  const assetUrl = `${base}/${tag}/${assetName}`
   assertHttpsDownloadUrl(sumsUrl)
   assertHttpsDownloadUrl(assetUrl)
 
   const fetchFn = options.fetchImpl ?? globalThis.fetch
   const timeoutMs = options.timeoutMs ?? UPDATE_DOWNLOAD_TIMEOUT_MS
 
-  // 1. Download & parse SHA256SUMS.txt
+  // 1. Download & parse SHA256SUMS.txt (enforce HTTPS on post-redirect URL)
   const sumsResponse = await fetchFn(sumsUrl, {
     method: 'GET',
     signal: AbortSignal.timeout(Math.min(timeoutMs, 15_000)),
     headers: { 'user-agent': `supersonic-cli/${SUPERSONIC_VERSION}` },
   })
+  if (sumsResponse.url) {
+    assertHttpsDownloadUrl(sumsResponse.url)
+  }
   if (!sumsResponse.ok) {
     throw new Error(
       `Failed to download SHA256SUMS.txt (${sumsUrl}): HTTP ${String(sumsResponse.status)}`,
@@ -942,39 +954,40 @@ export async function selfUpdateStandaloneBinary(
   const checksums = parseSha256Sums(sumsText)
   const expectedSha256 = checksums.get(assetName)
   if (!expectedSha256) {
-    throw new Error(`SHA256SUMS.txt for ${options.tag} does not contain an entry for ${assetName}`)
+    throw new Error(`SHA256SUMS.txt for ${tag} does not contain an entry for ${assetName}`)
   }
 
-  // 2. Download binary into same directory (<binDir>/.supersonic.update.<pid>.tmp) to avoid EXDEV
+  // 2. Download binary & strictly verify SHA-256 in memory BEFORE touching disk
+  const binResponse = await fetchFn(assetUrl, {
+    method: 'GET',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { 'user-agent': `supersonic-cli/${SUPERSONIC_VERSION}` },
+  })
+  if (binResponse.url) {
+    assertHttpsDownloadUrl(binResponse.url)
+  }
+  if (!binResponse.ok) {
+    throw new Error(
+      `Failed to download ${assetName} (${assetUrl}): HTTP ${String(binResponse.status)}`,
+    )
+  }
+  const bytes = new Uint8Array(await binResponse.arrayBuffer())
+  if (bytes.byteLength === 0) {
+    throw new Error(`Downloaded ${assetName} is empty (0 bytes)`)
+  }
+
+  const actualSha256 = computeBufferSha256(bytes)
+  if (!verifySha256Hex(actualSha256, expectedSha256)) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}`,
+    )
+  }
+
+  // 3. Create temp file exclusively (O_EXCL, mode 0o600) in same dir to avoid EXDEV, then chmod 0o755 & rename
   const tempPath = join(binDir, `${UPDATE_TEMP_PREFIX}${String(pid)}${UPDATE_TEMP_SUFFIX}`)
   try {
-    const binResponse = await fetchFn(assetUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { 'user-agent': `supersonic-cli/${SUPERSONIC_VERSION}` },
-    })
-    if (!binResponse.ok) {
-      throw new Error(
-        `Failed to download ${assetName} (${assetUrl}): HTTP ${String(binResponse.status)}`,
-      )
-    }
-    const bytes = new Uint8Array(await binResponse.arrayBuffer())
-    if (bytes.byteLength === 0) {
-      throw new Error(`Downloaded ${assetName} is empty (0 bytes)`)
-    }
-
-    writeFileSync(tempPath, bytes, { mode: 0o755 })
-
-    // 3. Strictly verify SHA-256 digest before swapping
-    const actualSha256 = computeBufferSha256(bytes)
-    if (!verifySha256Hex(actualSha256, expectedSha256)) {
-      throw new Error(
-        `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}`,
-      )
-    }
-
-    // 4. Mark executable and atomically rename into place
-    if (platform !== 'win32') {
+    writeFileSync(tempPath, bytes, { mode: 0o600, flag: 'wx' })
+    if (platform !== 'win32' && process.platform !== 'win32') {
       chmodSync(tempPath, 0o755)
     }
     renameSync(tempPath, targetPath)
@@ -986,7 +999,9 @@ export async function selfUpdateStandaloneBinary(
       sha256: actualSha256,
     }
   } catch (err) {
-    rmSync(tempPath, { force: true })
+    if (getErrorCode(err) !== 'EEXIST') {
+      rmSync(tempPath, { force: true })
+    }
     throw err
   }
 }
@@ -1037,7 +1052,7 @@ export function defaultPackageManagerCommandRunner(
   args: readonly string[],
 ): Promise<PackageManagerCommandResult> {
   return new Promise((resolveCmd) => {
-    execFile(bin, [...args], { encoding: 'utf8' }, (err, stdout, stderr) => {
+    execFile(bin, [...args], { encoding: 'utf8', shell: false }, (err, stdout, stderr) => {
       if (!err) {
         resolveCmd({ ok: true, exitCode: 0, stdout, stderr })
         return
@@ -1140,6 +1155,10 @@ export function defaultBackgroundUpdateSpawner(spec: BackgroundUpdateSpawnSpec):
     detached: true,
     stdio: 'ignore',
     env: spec.env,
+    shell: false,
+  })
+  child.on('error', () => {
+    // Fail-open: suppress async ENOENT/EACCES spawn errors so foreground CLI sessions never crash
   })
   child.unref()
 }

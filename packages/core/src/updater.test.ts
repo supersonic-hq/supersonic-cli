@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -24,9 +25,11 @@ import {
   UPDATE_LOCK_STALE_MS,
   acquireUpdateLock,
   assertHttpsDownloadUrl,
+  assertValidReleaseTag,
   cleanupStaleUpdateTempFiles,
   compareSemver,
   computeBufferSha256,
+  defaultBackgroundUpdateSpawner,
   detectInstallChannel,
   detectInstalledPlugins,
   discoverLatestVersion,
@@ -408,7 +411,7 @@ describe('standalone binary self-update', () => {
 
     expect(result).toEqual({
       status: 'updated',
-      binaryPath: binPath,
+      binaryPath: realpathSync(binPath),
       assetName: 'supersonic-darwin-arm64',
       sha256: expectedHash,
     })
@@ -420,7 +423,7 @@ describe('standalone binary self-update', () => {
     expect(readdirSync(binDir)).toEqual(['supersonic'])
   })
 
-  it('aborts and unlinks temp file on SHA-256 mismatch without touching existing binary', async () => {
+  it('verifies SHA-256 in memory before touching disk and leaves zero temp files on mismatch', async () => {
     const binDir = makeTempDir()
     const binPath = join(binDir, 'supersonic')
     const original = Buffer.from('original-binary-v0.12.0')
@@ -451,6 +454,222 @@ describe('standalone binary self-update', () => {
 
     expect(readFileSync(binPath).equals(original)).toBe(true)
     expect(readdirSync(binDir)).toEqual(['supersonic'])
+
+    // Pre-create tempPath for current PID: mismatch MUST reject before writeFileSync('wx') is attempted
+    const sentinelTmp = join(binDir, '.supersonic.update.8888.tmp')
+    writeFileSync(sentinelTmp, 'sentinel-untouched', { mode: 0o600 })
+    await expect(
+      selfUpdateStandaloneBinary({
+        binaryPath: binPath,
+        tag: 'v0.13.0',
+        platform: 'linux',
+        arch: 'x64',
+        pid: 8888,
+      }),
+    ).rejects.toThrow(/SHA-256 checksum mismatch/)
+    expect(readFileSync(sentinelTmp, 'utf8')).toBe('sentinel-untouched')
+  })
+
+  it('enforces O_EXCL (flag wx) on tempPath and cleans tempPath on rename error', async () => {
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    const original = Buffer.from('original-binary-v0.12.0')
+    writeFileSync(binPath, original, { mode: 0o755 })
+
+    const newPayload = Buffer.from('#!/bin/sh\necho "v0.13.0"\n', 'utf8')
+    const expectedHash = computeBufferSha256(newPayload)
+
+    server.use(
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${expectedHash}  supersonic-darwin-arm64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
+        () => new HttpResponse(newPayload, { status: 200 }),
+      ),
+    )
+
+    // Pre-existing file at tempPath for current PID must trigger EEXIST and not be overwritten or unlinked
+    const preExistingTmp = join(binDir, '.supersonic.update.8889.tmp')
+    writeFileSync(preExistingTmp, 'do-not-clobber', { mode: 0o600 })
+
+    await expect(
+      selfUpdateStandaloneBinary({
+        binaryPath: binPath,
+        tag: 'v0.13.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        pid: 8889,
+      }),
+    ).rejects.toThrow(/EEXIST/)
+    expect(readFileSync(preExistingTmp, 'utf8')).toBe('do-not-clobber')
+    expect(readFileSync(binPath).equals(original)).toBe(true)
+
+    // Remove sentinel and verify rename failure (target is a directory) unlinks tempPath cleanly
+    rmSync(preExistingTmp)
+    const dirTarget = join(binDir, 'target-dir')
+    mkdirSync(dirTarget)
+    await expect(
+      selfUpdateStandaloneBinary({
+        binaryPath: dirTarget,
+        tag: 'v0.13.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        pid: 8890,
+      }),
+    ).rejects.toThrow()
+    expect(existsSync(join(binDir, '.supersonic.update.8890.tmp'))).toBe(false)
+  })
+
+  it('rejects post-redirect HTTP downgrade for SHA256SUMS.txt and binary downloads', async () => {
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    const original = Buffer.from('original-binary-v0.12.0')
+    writeFileSync(binPath, original, { mode: 0o755 })
+
+    const payload = Buffer.from('downgraded-binary')
+    const hash = computeBufferSha256(payload)
+
+    // Case 1: SHA256SUMS.txt redirects HTTPS -> HTTP
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: { location: 'http://insecure.example.test/SHA256SUMS.txt' },
+          }),
+      ),
+      http.get('http://insecure.example.test/SHA256SUMS.txt', () =>
+        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
+      ),
+    )
+
+    await expect(
+      selfUpdateStandaloneBinary({
+        binaryPath: binPath,
+        tag: 'v0.13.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        pid: 8891,
+      }),
+    ).rejects.toThrow(/HTTPS is required/)
+
+    // Case 2: Binary download redirects HTTPS -> HTTP
+    server.resetHandlers()
+    server.use(
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: { location: 'http://insecure.example.test/supersonic-darwin-arm64' },
+          }),
+      ),
+      http.get(
+        'http://insecure.example.test/supersonic-darwin-arm64',
+        () => new HttpResponse(payload, { status: 200 }),
+      ),
+    )
+
+    await expect(
+      selfUpdateStandaloneBinary({
+        binaryPath: binPath,
+        tag: 'v0.13.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        pid: 8892,
+      }),
+    ).rejects.toThrow(/HTTPS is required/)
+
+    expect(readFileSync(binPath).equals(original)).toBe(true)
+    expect(readdirSync(binDir)).toEqual(['supersonic'])
+  })
+
+  it('rejects invalid release tags before making any network requests', async () => {
+    expect(assertValidReleaseTag('v0.13.0')).toBe('v0.13.0')
+    expect(assertValidReleaseTag('0.13.0')).toBe('0.13.0')
+    expect(assertValidReleaseTag('v0.13.0-rc.1')).toBe('v0.13.0-rc.1')
+
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, 'original', { mode: 0o755 })
+
+    const invalidTags = [
+      '',
+      'latest',
+      '../v0.13.0',
+      'v0.13.0/../../evil',
+      'v0.13.0?foo=bar',
+      'v0.13.0#frag',
+      'v0.13.0-..',
+      'v0.13.0%2f..',
+    ]
+
+    let fetched = false
+    for (const tag of invalidTags) {
+      await expect(
+        selfUpdateStandaloneBinary({
+          binaryPath: binPath,
+          tag,
+          platform: 'darwin',
+          arch: 'arm64',
+          fetchImpl: async () => {
+            fetched = true
+            return new Response('should not run')
+          },
+        }),
+      ).rejects.toThrow(/Invalid release tag/)
+    }
+    expect(fetched).toBe(false)
+  })
+
+  it('resolves symlinked binaryPath and atomically updates the real target binary', async () => {
+    const realDir = makeTempDir()
+    const linkDir = makeTempDir()
+    const realBin = join(realDir, 'supersonic-real')
+    const linkBin = join(linkDir, 'supersonic')
+    writeFileSync(realBin, 'old-real-binary', { mode: 0o755 })
+    symlinkSync(realBin, linkBin)
+
+    const newPayload = Buffer.from('#!/bin/sh\necho "updated-real-binary"\n', 'utf8')
+    const expectedHash = computeBufferSha256(newPayload)
+
+    server.use(
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${expectedHash}  supersonic-darwin-arm64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
+        () => new HttpResponse(newPayload, { status: 200 }),
+      ),
+    )
+
+    const result = await selfUpdateStandaloneBinary({
+      binaryPath: linkBin,
+      tag: 'v0.13.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      pid: 8893,
+    })
+
+    expect(result).toEqual({
+      status: 'updated',
+      binaryPath: realpathSync(realBin),
+      assetName: 'supersonic-darwin-arm64',
+      sha256: expectedHash,
+    })
+    expect(lstatSync(linkBin).isSymbolicLink()).toBe(true)
+    expect(readFileSync(realBin).equals(newPayload)).toBe(true)
+    expect(readFileSync(linkBin).equals(newPayload)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(statSync(realBin).mode & 0o777).toBe(0o755)
+    }
+    expect(readdirSync(linkDir)).toEqual(['supersonic'])
+    expect(readdirSync(realDir)).toEqual(['supersonic-real'])
   })
 
   it('falls back cleanly without downloading when binary parent dir is unwritable', async () => {
@@ -659,5 +878,28 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
         channel: 'standalone',
       }),
     ).toBeNull()
+  })
+
+  it('suppresses async ENOENT errors in defaultBackgroundUpdateSpawner without crashing', async () => {
+    const missingBin = join(makeTempDir(), 'nonexistent-supersonic-binary')
+    const uncaught: Error[] = []
+    const onUncaught = (err: Error): void => {
+      uncaught.push(err)
+    }
+    process.on('uncaughtException', onUncaught)
+    try {
+      expect(() => {
+        defaultBackgroundUpdateSpawner({
+          command: missingBin,
+          args: ['update', '--background'],
+          env: {},
+        })
+      }).not.toThrow()
+
+      await new Promise((resolveTimer) => setTimeout(resolveTimer, 150))
+      expect(uncaught).toEqual([])
+    } finally {
+      process.off('uncaughtException', onUncaught)
+    }
   })
 })

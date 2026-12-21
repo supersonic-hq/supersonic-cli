@@ -275,6 +275,7 @@ export {
   UpdateStateSchema,
   acquireUpdateLock,
   assertHttpsDownloadUrl,
+  assertValidReleaseTag,
   cleanupStaleUpdateTempFiles,
   compareSemver,
   computeBufferSha256,
