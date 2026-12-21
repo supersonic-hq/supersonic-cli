@@ -213,6 +213,12 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+}
+
+.header-open-web-btn {
+  min-height: 28px;
+  padding: 0 8px;
 }
 
 .status-pill {
@@ -753,6 +759,11 @@ body {
   border-color: var(--border-strong);
 }
 
+.btn:active:not(:disabled),
+.icon-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -907,6 +918,7 @@ button:focus-visible {
   font-size: 0.75rem;
   font-weight: 500;
   border: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .toast-ok {

@@ -1,9 +1,11 @@
 import {
   parseActionResult,
   parseFocusHumanGatesEvent,
+  parseOpenWebResult,
   parseSidebarState,
   type ActionResult,
   type FocusHumanGatesEvent,
+  type OpenWebResult,
   type OrcaAlert,
   type SidebarBoardSnapshot,
   type SidebarState,
@@ -24,6 +26,21 @@ function buildTaskDeepLink(serverUrl: string, projectId: string, taskId: string)
   return `${base}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`
 }
 
+export function resolveWebAppUrl(
+  state: Pick<SidebarState, 'serverUrl' | 'projectId' | 'boardId'>,
+): string {
+  const base = (state.serverUrl || 'https://gosupersonic.sh').trim().replace(/\/+$/, '')
+  const projectId = state.projectId.trim()
+  const boardId = state.boardId.trim()
+  if (projectId && boardId) {
+    return `${base}/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}`
+  }
+  if (projectId) {
+    return `${base}/projects/${encodeURIComponent(projectId)}`
+  }
+  return `${base}/projects`
+}
+
 /**
  * Narrow panel adapter backed by real `window.orca` (`OrcaFrameApi`):
  * - `request` -> `window.orca.plugin.request(name, input)`
@@ -42,6 +59,7 @@ export interface SidebarPanelClient {
   toggleRunner(input: { enabled: boolean }): Promise<ActionResult>
   resumeRole(input: { role: string }): Promise<ActionResult>
   openWorkspace(input: { workspaceId: string }): Promise<ActionResult>
+  openWeb(input: { url: string | null }): Promise<OpenWebResult>
   dismissAlert(input: { alertId: string }): Promise<SidebarState>
   openExternal(url: string): Promise<{ opened: boolean; reason?: string }>
   onStateChanged(listener: (state: SidebarState) => void): () => void
@@ -104,6 +122,7 @@ export function createLoadingSidebarState(): SidebarState {
     serverUrl: 'https://gosupersonic.sh',
     projectId: '',
     boardId: '',
+    openWebIn: 'embedded',
     focusedWorkspaceId: null,
     focusedWorkspaceHostId: null,
     snapshot: null,
@@ -254,6 +273,10 @@ function renderHumanGatedSection(state: SidebarState, ui: SidebarUiState): strin
   const rows = state.humanGated
     .map((item) => {
       const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
+      const reviewTitle =
+        state.openWebIn === 'external'
+          ? `Review ${item.task.key} in system browser`
+          : `Review ${item.task.key} in Orca browser`
       return `
         <li class="gate-row">
           <div class="gate-row-info">
@@ -270,6 +293,7 @@ function renderHumanGatedSection(state: SidebarState, ui: SidebarUiState): strin
             data-action="open-link"
             data-task-id="${escapeHtml(item.task.id)}"
             data-url="${escapeHtml(item.deepLink)}"
+            title="${escapeHtml(reviewTitle)}"
           >${ICONS.external}<span>Review</span></button>
         </li>`
     })
@@ -357,8 +381,13 @@ function renderTaskRow(
     )
   }
 
+  const openLinkTitle =
+    state.openWebIn === 'external'
+      ? `Open ${task.key} in system browser`
+      : `Open ${task.key} in Orca browser`
+
   const primaryAction = humanGated
-    ? `<button type="button" class="btn btn-warning btn-xs" data-action="open-link" data-task-id="${escapeHtml(task.id)}" data-url="${escapeHtml(deepLink)}">${ICONS.external}<span>Open web</span></button>`
+    ? `<button type="button" class="btn btn-warning btn-xs" data-action="open-link" data-task-id="${escapeHtml(task.id)}" data-url="${escapeHtml(deepLink)}" title="${escapeHtml(openLinkTitle)}">${ICONS.external}<span>Open web</span></button>`
     : `<button type="button" class="btn btn-primary btn-xs" data-action="launch-task" data-task-id="${escapeHtml(task.id)}" ${isLaunching ? 'disabled' : ''}>${ICONS.play}<span>${isLaunching ? 'Launching…' : 'Launch'}</span></button>`
 
   const checkpointMarkup = isExpanded
@@ -392,8 +421,8 @@ function renderTaskRow(
             data-action="open-link"
             data-task-id="${escapeHtml(task.id)}"
             data-url="${escapeHtml(deepLink)}"
-            aria-label="Open ${escapeHtml(task.key)} in browser"
-            title="Open in web app"
+            aria-label="${escapeHtml(openLinkTitle)}"
+            title="${escapeHtml(openLinkTitle)}"
           >${ICONS.external}</button>
           ${primaryAction}
         </div>
@@ -553,6 +582,11 @@ export function renderSidebarMarkup(
   const conn = connectionLabel(state.connectionMode)
   const boardName = state.snapshot?.board.name ?? 'Supersonic'
   const boardKey = state.snapshot?.board.key
+  const webAppUrl = resolveWebAppUrl(state)
+  const openWebTitle =
+    state.openWebIn === 'external'
+      ? 'Open Supersonic web app in system browser'
+      : 'Open Supersonic web app in Orca browser'
 
   const errorBanner =
     state.errorMessage && state.snapshot
@@ -577,6 +611,13 @@ export function renderSidebarMarkup(
           <span class="status-pill status-${conn.tone}">
             <span class="status-dot"></span>${escapeHtml(conn.label)}
           </span>
+          <button
+            type="button"
+            class="btn btn-subtle btn-xs header-open-web-btn"
+            data-action="open-web"
+            data-url="${escapeHtml(webAppUrl)}"
+            title="${escapeHtml(openWebTitle)}"
+          >${ICONS.external}<span>Open Web</span></button>
           <button type="button" class="icon-btn" data-action="refresh-board" aria-label="Refresh board" title="Refresh board">${ICONS.refresh}</button>
         </div>
       </header>
@@ -654,6 +695,48 @@ export function mountSidebarPanel(
     render()
   }
 
+  const openUrlWithStrategy = (url: string) => {
+    ui.highlightHumanGates = false
+    const openExternalFallback = (targetUrl: string, embeddedReason?: string | null) => {
+      void client.openExternal(targetUrl).then((res) => {
+        applyResult({
+          ok: res.opened,
+          message: res.opened
+            ? `Opened in system browser: ${targetUrl}`
+            : embeddedReason
+              ? `Orca browser unavailable (${embeddedReason}); system browser was not opened (${res.reason ?? 'cancelled'}).`
+              : `Browser link was not opened (${res.reason ?? 'cancelled'}).`,
+        })
+      }, reportError)
+    }
+
+    // When configured for external system browser, invoke openExternal directly
+    // inside the click event to guarantee Orca panel user activation.
+    if (state.openWebIn === 'external') {
+      openExternalFallback(url)
+      return
+    }
+
+    void client.openWeb({ url }).then(
+      (raw) => {
+        const parsed = parseOpenWebResult(raw)
+        if (parsed?.opened) {
+          applyResult({ ok: true, message: parsed.message })
+          return
+        }
+        if (parsed?.method === 'rejected') {
+          applyResult({ ok: false, message: parsed.message })
+          return
+        }
+        openExternalFallback(parsed?.url || url, parsed?.fallbackReason)
+      },
+      (err) => {
+        const reason = err instanceof Error ? err.message : String(err)
+        openExternalFallback(url, reason)
+      },
+    )
+  }
+
   const onClick = (event: SidebarClickEvent) => {
     if (!hasClosest(event.target)) {
       return
@@ -687,18 +770,15 @@ export function mountSidebarPanel(
       void client.launchTask({ taskId, agent: null, inPlace: false }).then(applyResult, reportError)
       return
     }
+    if (action === 'open-web') {
+      const url = button.dataset['url'] || resolveWebAppUrl(state)
+      openUrlWithStrategy(url)
+      return
+    }
     if (action === 'open-link') {
       const url = button.dataset['url']
       if (!url) return
-      ui.highlightHumanGates = false
-      void client.openExternal(url).then((res) => {
-        applyResult({
-          ok: res.opened,
-          message: res.opened
-            ? `Opened ${url}`
-            : `Browser link was not opened (${res.reason ?? 'cancelled'}).`,
-        })
-      }, reportError)
+      openUrlWithStrategy(url)
       return
     }
     if (action === 'toggle-runner') {

@@ -21,6 +21,7 @@ export function createOrcaFrameClient(frame: OrcaFrameApi): SidebarPanelClient {
     toggleRunner: (input) => frame.plugin.request('supersonic.toggleRunner', input),
     resumeRole: (input) => frame.plugin.request('supersonic.resumeRole', input),
     openWorkspace: (input) => frame.plugin.request('supersonic.openWorkspace', input),
+    openWeb: (input) => frame.plugin.request('supersonic.openWeb', input),
     dismissAlert: (input) => frame.plugin.request('supersonic.dismissAlert', input),
     openExternal: async (url) => {
       if (frame.shell) {
@@ -62,6 +63,15 @@ export function resolveSidebarClient(win: OrcaPanelWindow): SidebarPanelClient {
     toggleRunner: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
     resumeRole: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
     openWorkspace: () => Promise.resolve({ ok: false, message: 'Orca frame API unavailable.' }),
+    openWeb: (input) =>
+      Promise.resolve({
+        ok: false,
+        opened: false,
+        method: 'external_required',
+        url: input.url ?? 'https://gosupersonic.sh/projects',
+        message: 'Orca frame API unavailable.',
+        fallbackReason: 'Orca frame API unavailable',
+      }),
     dismissAlert: () => Promise.resolve(fallbackState),
     openExternal: () => Promise.resolve({ opened: false, reason: 'consent-unavailable' }),
     onStateChanged: () => () => undefined,

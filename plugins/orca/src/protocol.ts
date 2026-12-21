@@ -44,6 +44,10 @@ export type OrcaAgentState = z.infer<typeof OrcaAgentStateSchema>
 
 export const ConnectionModeSchema = z.enum(['connecting', 'stream', 'poll', 'revoked', 'error'])
 
+export const OpenWebInSchema = z.enum(['embedded', 'external'])
+
+export type OpenWebIn = z.infer<typeof OpenWebInSchema>
+
 export const WorkspaceBindingSchema = z.object({
   taskId: z.string().nullable(),
   taskKey: z.string(),
@@ -99,6 +103,7 @@ export const SidebarStateSchema = z.object({
   serverUrl: z.string(),
   projectId: z.string(),
   boardId: z.string(),
+  openWebIn: OpenWebInSchema.default('embedded'),
   focusedWorkspaceId: z.string().nullable(),
   focusedWorkspaceHostId: z.string().nullable(),
   snapshot: SidebarBoardSnapshotSchema.nullable(),
@@ -153,6 +158,25 @@ export const OpenWorkspaceInputSchema = z.object({
 
 export type OpenWorkspaceInput = z.infer<typeof OpenWorkspaceInputSchema>
 
+export const OpenWebInputSchema = z.object({
+  url: z.string().min(1).nullable().optional(),
+})
+
+export type OpenWebInput = {
+  url: string | null
+}
+
+export const OpenWebResultSchema = z.object({
+  ok: z.boolean(),
+  opened: z.boolean(),
+  method: z.enum(['web_opener', 'orca', 'external_required', 'rejected']),
+  url: z.string(),
+  message: z.string(),
+  fallbackReason: z.string().nullable(),
+})
+
+export type OpenWebResult = z.infer<typeof OpenWebResultSchema>
+
 export const DismissAlertInputSchema = z.object({
   alertId: z.string().min(1),
 })
@@ -181,6 +205,11 @@ export function parseFocusHumanGatesEvent(raw: unknown): FocusHumanGatesEvent | 
   return parsed.success ? parsed.data : null
 }
 
+export function parseOpenWebResult(raw: unknown): OpenWebResult | null {
+  const parsed = OpenWebResultSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging requires interface
   interface PluginRequests {
@@ -201,6 +230,10 @@ declare module 'orca' {
     'supersonic.openWorkspace': {
       input: { workspaceId: string }
       output: ActionResult
+    }
+    'supersonic.openWeb': {
+      input: { url: string | null }
+      output: OpenWebResult
     }
     'supersonic.dismissAlert': {
       input: { alertId: string }

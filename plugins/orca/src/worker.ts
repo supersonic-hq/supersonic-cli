@@ -5,6 +5,8 @@ import {
   McpClient,
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
+  buildWebAppUrl,
+  defaultWebOpenerCommandRunner,
   isHumanGatedTask,
   launchTaskFromCockpit,
   loadCredential,
@@ -12,8 +14,10 @@ import {
   mcpEndpointForServer,
   normalizeServerUrl,
   resolveProjectContext,
+  resolveWebOpenerCommand,
   subscribeSep3415Events,
   taskDeepLinkUrl,
+  validateSafeWebUrl,
   type AgentLaunchSpec,
   type AgentSpawner,
   type BoardSnapshot,
@@ -22,6 +26,8 @@ import {
   type RoleRunnerConfig,
   type SpawnedAgentHandle,
   type SupersonicProjectConfig,
+  type WebOpenerCommandRunner,
+  type WebOpenerConfig,
   type WorkspaceEvent,
 } from '@supersonic/core'
 import type { Disposable, OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -37,12 +43,16 @@ import {
 import {
   DismissAlertInputSchema,
   LaunchTaskInputSchema,
+  OpenWebInSchema,
+  OpenWebInputSchema,
   OpenWorkspaceInputSchema,
   ResumeRoleInputSchema,
   ToggleRunnerInputSchema,
   type ActionResult,
   type FocusHumanGatesEvent,
   type HumanGatedSummary,
+  type OpenWebIn,
+  type OpenWebResult,
   type OrcaAgentState,
   type OrcaAlert,
   type PausedRoleSummary,
@@ -61,6 +71,10 @@ export interface OrcaWorkerOptions {
   readonly projectId?: string
   readonly boardId?: string
   readonly defaultAgent?: string
+  readonly openWebIn?: OpenWebIn
+  readonly webOpener?: WebOpenerConfig
+  readonly runCommand?: WebOpenerCommandRunner
+  readonly env?: NodeJS.ProcessEnv
   readonly worktreeBootstrap?: string
   readonly runnerRoles?: Record<string, RoleRunnerConfig>
   readonly runnerCooldownMs?: number
@@ -156,6 +170,8 @@ export class OrcaSupersonicWorker {
   private projectId = ''
   private boardId = ''
   private defaultAgent = 'claude-code'
+  private openWebIn: OpenWebIn = 'embedded'
+  private webOpener: WebOpenerConfig | undefined
   private worktreeBootstrap: string | undefined
   private runnerRoles: Record<string, RoleRunnerConfig> = {}
   private runnerCooldownMs = 30_000
@@ -220,6 +236,7 @@ export class OrcaSupersonicWorker {
       serverUrl: this.serverUrl,
       projectId: this.projectId,
       boardId: this.boardId,
+      openWebIn: this.openWebIn,
       focusedWorkspaceId: this.focusedWorkspaceId,
       focusedWorkspaceHostId: this.focusedWorkspaceHostId,
       snapshot: sidebarSnapshot,
@@ -366,6 +383,10 @@ export class OrcaSupersonicWorker {
         const input = OpenWorkspaceInputSchema.parse(rawInput)
         return this.openWorkspace(input.workspaceId)
       }),
+      this.orca.panels.handle('supersonic.openWeb', async (rawInput) => {
+        const input = OpenWebInputSchema.parse(rawInput ?? {})
+        return this.openWebUrl(input.url ?? null, 'panel')
+      }),
       this.orca.panels.handle('supersonic.dismissAlert', (rawInput) => {
         const input = DismissAlertInputSchema.parse(rawInput)
         this.alerts = this.alerts.filter((alert) => alert.id !== input.alertId)
@@ -388,6 +409,10 @@ export class OrcaSupersonicWorker {
       }),
       this.orca.commands.register('supersonic.openHumanGates', async () => {
         const result = await this.openHumanGates()
+        return result.message
+      }),
+      this.orca.commands.register('supersonic.openWeb', async () => {
+        const result = await this.openWebUrl(null, 'command')
         return result.message
       }),
       this.orca.events.on('workspace.created', (payload) => {
@@ -430,9 +455,14 @@ export class OrcaSupersonicWorker {
     const prevProjectId = this.projectId
     const prevBoardId = this.boardId
     const prevToken = this.token
+    const prevOpenWebIn = this.openWebIn
 
     try {
       await this.resolveRuntimeConfig()
+
+      if (prevOpenWebIn !== this.openWebIn) {
+        this.postState()
+      }
 
       const targetChanged =
         prevEndpoint !== this.endpoint ||
@@ -525,6 +555,19 @@ export class OrcaSupersonicWorker {
     const userConfig = loadUserConfig(this.options.configDir)
     const credential = loadCredential(this.options.configDir)
     const settings = await this.readPluginSettings()
+
+    // Apply user/plugin preferences before project resolution so Open Web
+    // and openWebIn work even before a project/board is pinned.
+    this.openWebIn = this.options.openWebIn ?? settings.openWebIn ?? 'embedded'
+    this.webOpener = this.options.webOpener ?? userConfig.web_opener
+    this.serverUrl = normalizeServerUrl(
+      this.options.serverUrl ??
+        settings.serverUrl ??
+        userConfig.server_url ??
+        credential?.server_url ??
+        DEFAULT_SERVER_URL,
+    )
+
     const projectConfig = await this.resolveProjectConfig(settings)
 
     const resolvedServerUrl = normalizeServerUrl(
@@ -575,6 +618,7 @@ export class OrcaSupersonicWorker {
     projectId?: string
     boardId?: string
     defaultAgent?: string
+    openWebIn?: OpenWebIn
   }> {
     try {
       const all = await this.orca.settings.get()
@@ -582,11 +626,14 @@ export class OrcaSupersonicWorker {
       const projectId = readStringSetting(all['projectId'])
       const boardId = readStringSetting(all['boardId'])
       const defaultAgent = readStringSetting(all['defaultAgent'])
+      const parsedOpenWebIn = OpenWebInSchema.safeParse(readStringSetting(all['openWebIn']))
+      const openWebIn = parsedOpenWebIn.success ? parsedOpenWebIn.data : undefined
       return {
         ...(serverUrl ? { serverUrl } : {}),
         ...(projectId ? { projectId } : {}),
         ...(boardId ? { boardId } : {}),
         ...(defaultAgent ? { defaultAgent } : {}),
+        ...(openWebIn ? { openWebIn } : {}),
       }
     } catch {
       return {}
@@ -993,6 +1040,176 @@ export class OrcaSupersonicWorker {
         }
     this.postActionResult(result)
     return result
+  }
+
+  private resolveTargetWebUrl(rawUrl: string | null): string {
+    if (rawUrl && rawUrl.trim().length > 0) {
+      return validateSafeWebUrl(rawUrl)
+    }
+    return buildWebAppUrl({
+      serverUrl: this.serverUrl,
+      ...(this.projectId ? { projectId: this.projectId } : {}),
+      ...(this.boardId ? { boardId: this.boardId } : {}),
+    })
+  }
+
+  /**
+   * Opens a Supersonic web URL using the configured `openWebIn` strategy:
+   * - `embedded` (default): user-configured `web_opener` (if set), then Orca's native
+   *   embedded Chromium browser via `orca open-url --url <url> [--worktree <selector>]`
+   *   (verified against stablyai/orca v1.4.316 `src/cli/specs/browser-basic.ts` and
+   *   `src/cli/browser/browser-tab.ts`), retrying once without `--worktree` on non-zero exit.
+   * - `external` or embedded failure: signals panel callers to fall back to
+   *   `window.orca.shell.openExternal(url)` (preserving user activation), or shows a
+   *   desktop notification with the validated URL when invoked from the command palette.
+   */
+  private async openWebUrl(
+    rawUrl: string | null,
+    source: 'panel' | 'command',
+  ): Promise<OpenWebResult> {
+    let safeUrl: string
+    try {
+      safeUrl = this.resolveTargetWebUrl(rawUrl)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      const rejected: OpenWebResult = {
+        ok: false,
+        opened: false,
+        method: 'rejected',
+        url: '',
+        message,
+        fallbackReason: message,
+      }
+      if (source === 'command') {
+        this.postActionResult({ ok: false, message })
+      }
+      return rejected
+    }
+
+    if (this.openWebIn === 'external') {
+      const message = `Open Supersonic in your system browser: ${safeUrl}`
+      if (source === 'command') {
+        this.showDesktopNotification(
+          'Supersonic: Open Web App',
+          `${safeUrl} — Open the Supersonic sidebar and click Open Web to launch in your system browser.`,
+        )
+        this.postActionResult({ ok: true, message })
+      }
+      return {
+        ok: source === 'command',
+        opened: false,
+        method: 'external_required',
+        url: safeUrl,
+        message,
+        fallbackReason: 'openWebIn setting is external',
+      }
+    }
+
+    const runCommand = this.options.runCommand ?? defaultWebOpenerCommandRunner
+    const env = this.options.env ?? process.env
+    const failures: string[] = []
+
+    const configuredOpener =
+      this.options.webOpener ?? loadUserConfig(this.options.configDir).web_opener ?? this.webOpener
+    if (configuredOpener) {
+      try {
+        const spec = resolveWebOpenerCommand(configuredOpener, safeUrl)
+        const openerRes = await runCommand(spec.command, spec.args, { env })
+        if (openerRes.exitCode === 0) {
+          const message = `Opened via ${spec.command}: ${safeUrl}`
+          if (source === 'command') {
+            this.postActionResult({ ok: true, message })
+          }
+          return {
+            ok: true,
+            opened: true,
+            method: 'web_opener',
+            url: safeUrl,
+            message,
+            fallbackReason: null,
+          }
+        }
+        failures.push(
+          openerRes.error
+            ? `web_opener (${spec.command}) failed: ${openerRes.error}`
+            : `web_opener (${spec.command}) exited with code ${String(openerRes.exitCode ?? 'unknown')}`,
+        )
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        failures.push(`web_opener failed: ${msg}`)
+      }
+    }
+
+    const primaryArgs = this.focusedWorkspaceId
+      ? ['open-url', '--url', safeUrl, '--worktree', this.focusedWorkspaceId]
+      : ['open-url', '--url', safeUrl]
+    const primaryRes = await runCommand('orca', primaryArgs, { env })
+    if (primaryRes.exitCode === 0) {
+      const message = `Opened in Orca browser: ${safeUrl}`
+      if (source === 'command') {
+        this.postActionResult({ ok: true, message })
+      }
+      return {
+        ok: true,
+        opened: true,
+        method: 'orca',
+        url: safeUrl,
+        message,
+        fallbackReason: null,
+      }
+    }
+
+    if (primaryRes.exitCode !== null && primaryRes.exitCode !== 0 && this.focusedWorkspaceId) {
+      const retryRes = await runCommand('orca', ['open-url', '--url', safeUrl], { env })
+      if (retryRes.exitCode === 0) {
+        const message = `Opened in Orca browser: ${safeUrl}`
+        if (source === 'command') {
+          this.postActionResult({ ok: true, message })
+        }
+        return {
+          ok: true,
+          opened: true,
+          method: 'orca',
+          url: safeUrl,
+          message,
+          fallbackReason: null,
+        }
+      }
+      failures.push(
+        retryRes.error
+          ? `orca open-url failed: ${retryRes.error}`
+          : `orca open-url exited with code ${String(retryRes.exitCode ?? 'unknown')}`,
+      )
+    } else {
+      failures.push(
+        primaryRes.error
+          ? `orca open-url failed: ${primaryRes.error}`
+          : `orca open-url exited with code ${String(primaryRes.exitCode ?? 'unknown')}`,
+      )
+    }
+
+    const fallbackReason = failures.join('; ')
+    const message =
+      source === 'command'
+        ? `Orca embedded browser unavailable (${fallbackReason}). Open ${safeUrl} in your browser or click Open Web in the Supersonic sidebar.`
+        : `Orca embedded browser unavailable (${fallbackReason}); falling back to system browser.`
+
+    if (source === 'command') {
+      this.showDesktopNotification(
+        'Supersonic: Open Web App',
+        `Embedded browser unavailable. Open ${safeUrl} or click Open Web in the Supersonic sidebar.`,
+      )
+      this.postActionResult({ ok: false, message })
+    }
+
+    return {
+      ok: false,
+      opened: false,
+      method: 'external_required',
+      url: safeUrl,
+      message,
+      fallbackReason,
+    }
   }
 
   private findFirstBlockedTarget(): {

@@ -3,12 +3,16 @@ import {
   DismissAlertInputSchema,
   FocusHumanGatesEventSchema,
   LaunchTaskInputSchema,
+  OpenWebInSchema,
+  OpenWebInputSchema,
+  OpenWebResultSchema,
   OpenWorkspaceInputSchema,
   OrcaAgentStateSchema,
   ResumeRoleInputSchema,
   ToggleRunnerInputSchema,
   parseActionResult,
   parseFocusHumanGatesEvent,
+  parseOpenWebResult,
   parseSidebarState,
 } from './protocol'
 
@@ -27,6 +31,35 @@ describe('Orca panel <-> worker protocol', () => {
     expect(ToggleRunnerInputSchema.parse({ enabled: true }).enabled).toBe(true)
     expect(ResumeRoleInputSchema.parse({ role: 'developer' }).role).toBe('developer')
     expect(OpenWorkspaceInputSchema.parse({ workspaceId: 'ws-1' }).workspaceId).toBe('ws-1')
+    expect(OpenWebInSchema.parse('embedded')).toBe('embedded')
+    expect(OpenWebInSchema.parse('external')).toBe('external')
+    expect(() => OpenWebInSchema.parse('iframe')).toThrow()
+    expect(OpenWebInputSchema.parse({ url: 'https://gosupersonic.sh/projects' }).url).toBe(
+      'https://gosupersonic.sh/projects',
+    )
+    expect(OpenWebInputSchema.parse({ url: null }).url).toBeNull()
+    expect(OpenWebInputSchema.parse({}).url).toBeUndefined()
+    expect(
+      OpenWebResultSchema.parse({
+        ok: true,
+        opened: true,
+        method: 'orca',
+        url: 'https://gosupersonic.sh/projects',
+        message: 'Opened in Orca browser',
+        fallbackReason: null,
+      }).method,
+    ).toBe('orca')
+    expect(
+      parseOpenWebResult({
+        ok: false,
+        opened: false,
+        method: 'external_required',
+        url: 'https://gosupersonic.sh/projects',
+        message: 'Fallback',
+        fallbackReason: 'ENOENT',
+      })?.method,
+    ).toBe('external_required')
+    expect(parseOpenWebResult({ invalid: true })).toBeNull()
     expect(DismissAlertInputSchema.parse({ alertId: 'alert-1' }).alertId).toBe('alert-1')
 
     expect(parseActionResult({ ok: true, message: 'Launched ENG-1' })).toEqual({
@@ -63,6 +96,7 @@ describe('Orca panel <-> worker protocol', () => {
       lastUpdatedAt: '2026-12-20T15:00:00.000Z',
     })
     expect(state?.connectionMode).toBe('stream')
+    expect(state?.openWebIn).toBe('embedded')
     expect(parseSidebarState({ invalid: true })).toBeNull()
   })
 })
