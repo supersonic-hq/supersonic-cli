@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { SUPERSONIC_VERSION } from './config'
 
 export interface McpRequestOptions {
   endpoint: string
@@ -215,7 +216,10 @@ export class McpClient {
     })
   }
 
-  async initialize(clientName = 'supersonic-cli', clientVersion = '0.1.0'): Promise<unknown> {
+  async initialize(
+    clientName = 'supersonic-cli',
+    clientVersion = SUPERSONIC_VERSION,
+  ): Promise<unknown> {
     return this.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},

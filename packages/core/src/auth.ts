@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import {
   DEFAULT_SERVER_URL,
+  SUPERSONIC_VERSION,
   mcpEndpointForServer,
   normalizeServerUrl,
   resolveConfigDir,
@@ -210,7 +211,7 @@ export async function loginWithApiKey(options: ApiKeyLoginOptions): Promise<Reda
     params: {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'supersonic-cli', version: '0.1.0' },
+      clientInfo: { name: 'supersonic-cli', version: SUPERSONIC_VERSION },
     },
     ...(options.signal ? { signal: options.signal } : {}),
   })

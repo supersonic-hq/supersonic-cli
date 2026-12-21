@@ -45,7 +45,7 @@ describe('CLI main entrypoint', () => {
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
     const code = await main(['--version'])
     expect(code).toBe(0)
-    expect(stdoutSpy).toHaveBeenCalledWith('0.1.0\n')
+    expect(stdoutSpy).toHaveBeenCalledWith('0.1.1\n')
   })
 
   it('writes stderr and returns 1 on unknown command', async () => {

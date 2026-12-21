@@ -34,7 +34,7 @@ describe('sendMcpRequest', () => {
       endpoint: DEFAULT_MCP_ENDPOINT,
       token: 'sup_test_token',
       method: 'initialize',
-      params: { clientInfo: { name: 'supersonic-cli', version: '0.1.0' } },
+      params: { clientInfo: { name: 'supersonic-cli', version: '0.1.1' } },
     })
 
     expect(receivedAuth).toBe('Bearer sup_test_token')

@@ -46,7 +46,7 @@ describe('runCli', () => {
   it('prints help text for --help and empty args', async () => {
     const result = await runCli([])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toContain('supersonic 0.1.0')
+    expect(result.stdout).toContain('supersonic 0.1.1')
     expect(result.stdout).toContain('login')
     expect(result.stdout).toContain('mcp')
     expect(result.stdout).toContain('tui')
@@ -56,7 +56,7 @@ describe('runCli', () => {
   it('prints version for --version', async () => {
     const result = await runCli(['--version'])
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toBe('0.1.0\n')
+    expect(result.stdout).toBe('0.1.1\n')
   })
 
   it('returns exitCode 1 for unknown commands', async () => {
