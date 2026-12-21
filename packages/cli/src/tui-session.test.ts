@@ -1928,7 +1928,7 @@ describe('runInteractiveTuiSession', () => {
     await sessionPromise
   })
 
-  it('opens live inline worker output via hc read --lines 200 on Enter, auto-refreshes, attaches via a with TUI suspend/resume, and stops via K with y/N confirmation across hosts', async () => {
+  it('opens live inline worker output via hc read --lines 200 on Enter, auto-refreshes, attaches via a with TUI suspend/resume, and stops via X with y/N confirmation across hosts', async () => {
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
     let openBoardCalls = 0
@@ -2100,16 +2100,16 @@ describe('runInteractiveTuiSession', () => {
     expect(attachStream).toContain(ENTER_ALT_SCREEN)
     expect(openBoardCalls).toBeGreaterThan(openBoardBeforeAttach)
 
-    // 3. Press 'K' then 'n' -> cancels stop without calling hc kill
-    input.write('K')
+    // 3. Press 'X' then 'n' -> cancels stop without calling hc kill
+    input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228 (herdr:mac-mini/t7)? [y/N]')
     input.write('n')
     await new Promise((r) => setTimeout(r, 15))
     expect(hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill')).toBe(false)
 
-    // 4. Press 'K' then 'y' -> calls `hc kill mac-mini/t7`
-    input.write('K')
+    // 4. Press 'X' then 'y' -> calls `hc kill mac-mini/t7`
+    input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
@@ -2117,19 +2117,19 @@ describe('runInteractiveTuiSession', () => {
       hostCalls.some((c) => c.bin === 'hc' && c.args[0] === 'kill' && c.args[1] === 'mac-mini/t7'),
     ).toBe(true)
 
-    // 5. After Herdr worker is removed, index 0 is now Rex -> 'a' calls `session.focus_block`, 'K' + 'y' calls `block.close`
+    // 5. After Herdr worker is removed, index 0 is now Rex -> 'a' calls `session.focus_block`, 'X' + 'y' calls `block.close`
     input.write('a')
     await new Promise((r) => setTimeout(r, 25))
     expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'session.focus_block')).toBe(true)
 
-    input.write('K')
+    input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
     expect(hostCalls.some((c) => c.bin === 'rex' && c.args[2] === 'block.close')).toBe(true)
 
-    // 6. After Rex worker is removed, index 0 is now standalone -> 'K' + 'y' sends SIGTERM to PID 55555
-    input.write('K')
+    // 6. After Rex worker is removed, index 0 is now standalone -> 'X' + 'y' sends SIGTERM to PID 55555
+    input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))

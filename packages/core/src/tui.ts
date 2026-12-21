@@ -760,6 +760,7 @@ export type CockpitAction =
 
 export interface HandleCockpitKeyOptions {
   pageSize?: number
+  width?: number
 }
 
 function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState {
@@ -1617,7 +1618,17 @@ export function handleCockpitKey(
 
   // Workers tab controls
   if (onWorkersTab) {
+    const halfPage = Math.max(1, Math.floor(pageSize / 2))
+    const isNarrowWorkerOutput =
+      Boolean(state.activeWorkerLog) && options.width !== undefined && options.width < 80
+
     if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+      if (isNarrowWorkerOutput) {
+        return {
+          state: clampActivityScroll(state, -1),
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampWorkerSelection(state, state.selectedWorkerIndex + 1),
         action: { type: 'none' },
@@ -1625,6 +1636,12 @@ export function handleCockpitKey(
     }
 
     if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+      if (isNarrowWorkerOutput) {
+        return {
+          state: clampActivityScroll(state, 1),
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampWorkerSelection(state, state.selectedWorkerIndex - 1),
         action: { type: 'none' },
@@ -1632,6 +1649,20 @@ export function handleCockpitKey(
     }
 
     if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+      if (isNarrowWorkerOutput && state.activeWorkerLog) {
+        const maxScroll = Math.max(0, state.activeWorkerLog.lines.length - 1)
+        return {
+          state: {
+            ...state,
+            activeWorkerLog: {
+              ...state.activeWorkerLog,
+              scroll: maxScroll,
+              followBottom: maxScroll === 0,
+            },
+          },
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampWorkerSelection(state, 0),
         action: { type: 'none' },
@@ -1655,21 +1686,52 @@ export function handleCockpitKey(
       }
       const total = state.workers.length + state.pausedRoles.length
       return {
-        state: clampWorkerSelection(state, Math.max(0, total - 1)),
+        state: {
+          ...clampWorkerSelection(state, Math.max(0, total - 1)),
+          activityLogScroll: 0,
+        },
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'J') {
+      return {
+        state: clampActivityScroll(state, -1),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === 'K') {
+      return {
+        state: clampActivityScroll(state, 1),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === '\u0004') {
+      return {
+        state: clampActivityScroll(state, -halfPage),
+        action: { type: 'none' },
+      }
+    }
+
+    if (key === '\u0015') {
+      return {
+        state: clampActivityScroll(state, halfPage),
         action: { type: 'none' },
       }
     }
 
     if (key === '\u001b[5~' || key === '[') {
       return {
-        state: clampActivityScroll(state, Math.max(1, Math.floor(pageSize / 2))),
+        state: clampActivityScroll(state, halfPage),
         action: { type: 'none' },
       }
     }
 
     if (key === '\u001b[6~' || key === ']') {
       return {
-        state: clampActivityScroll(state, -Math.max(1, Math.floor(pageSize / 2))),
+        state: clampActivityScroll(state, -halfPage),
         action: { type: 'none' },
       }
     }
@@ -1713,7 +1775,7 @@ export function handleCockpitKey(
         return {
           state: {
             ...state,
-            statusMessage: 'Live output is shown inline (press Enter); press K to stop.',
+            statusMessage: 'Live output is shown inline (press Enter); press X to stop.',
           },
           action: { type: 'none' },
         }
@@ -1730,7 +1792,7 @@ export function handleCockpitKey(
       }
     }
 
-    if (key === 'K') {
+    if (key === 'X') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       const worker = idx < state.workers.length ? state.workers[idx] : undefined
       if (!worker) {
@@ -3154,8 +3216,8 @@ function renderDetailLines(params: {
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['1 / 2 / 3 / 4', 'Board / Docs / Calendar / Workers'],
   ['← / →, h / l', 'Stage tabs / fold Docs tree'],
-  ['↑ / ↓, j / k', 'Move selection'],
-  ['J/K, ^D/^U', 'Scroll reader / detail pane'],
+  ['↑ / ↓, j / k', 'Move / scroll narrow log'],
+  ['J/K, ^D/^U', 'Scroll detail / log pane'],
   ['/ , t', 'Docs search / toggle sidebar'],
   ['a / w', 'All stages or past / Workers'],
   ['Enter / g', 'Open detail / jump doc or task'],
@@ -3166,8 +3228,8 @@ const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['o', 'Open doc/event/task in web'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['⏎/f, a, K', 'Worker output / attach / stop'],
-  ['u / G', 'Resume role / output bottom'],
+  ['⏎/f, a, X', 'Worker output / attach / stop'],
+  ['u / G / [/]', 'Resume role / tail / page log'],
   ['? / Esc / q', 'Help / back or close / quit'],
 ]
 
@@ -3694,7 +3756,7 @@ function renderWorkersLeftColumn(params: {
   // Active workers header + rows
   const workerMeta =
     workers.length > 0
-      ? `${String(workers.length)} active${width >= 56 ? ' · ⏎/f output · a attach · K stop' : width >= 42 ? ' · ⏎/f output' : ''}`
+      ? `${String(workers.length)} active${width >= 56 ? ' · ⏎/f output · a attach · X stop' : width >= 42 ? ' · ⏎/f output' : ''}`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
@@ -3995,33 +4057,43 @@ function renderKeyHintsBar(
               ]
         : onWorkersTab
           ? hasActiveWorkerOutput
-            ? width >= 82
+            ? width >= 110
               ? [
                   ['Esc', 'back'],
-                  ['[/]', 'scroll'],
+                  ['J/K/^D/^U', 'scroll'],
                   ['PgUp/Dn', 'page'],
                   ['G', 'bottom'],
                   ['a', 'attach'],
-                  ['K', 'stop'],
+                  ['X', 'stop'],
                   ['?', 'help'],
                   ['q', 'quit'],
                 ]
-              : [
-                  ['Esc', 'back'],
-                  ['[/]', 'scroll'],
-                  ['G', 'bottom'],
-                  ['a', 'attach'],
-                  ['K', 'stop'],
-                ]
+              : width >= 80
+                ? [
+                    ['Esc', 'back'],
+                    ['J/K/^D/^U', 'scroll'],
+                    ['G', 'bottom'],
+                    ['a', 'attach'],
+                    ['X', 'stop'],
+                    ['?', 'help'],
+                    ['q', 'quit'],
+                  ]
+                : [
+                    ['Esc', 'back'],
+                    ['jk/^D/^U', 'scroll'],
+                    ['G', 'bottom'],
+                    ['a', 'attach'],
+                    ['X', 'stop'],
+                  ]
             : width >= 110
               ? [
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
                   ['⏎/f', 'output'],
                   ['a', 'attach'],
-                  ['K', 'stop'],
+                  ['X', 'stop'],
                   ['u', 'resume'],
-                  ['[/]', 'scroll'],
+                  ['J/K/^D/^U', 'scroll'],
                   ['R', 'runner'],
                   ['C', 'config'],
                   ['?', 'help'],
@@ -4032,8 +4104,9 @@ function renderKeyHintsBar(
                     ['↑↓', 'select'],
                     ['⏎/f', 'output'],
                     ['a', 'attach'],
-                    ['K', 'stop'],
+                    ['X', 'stop'],
                     ['u', 'resume'],
+                    ['J/K', 'scroll'],
                     ['R', 'runner'],
                     ['?', 'help'],
                     ['q', 'quit'],
@@ -4041,8 +4114,9 @@ function renderKeyHintsBar(
                 : [
                     ['⏎/f', 'output'],
                     ['a', 'attach'],
-                    ['K', 'stop'],
+                    ['X', 'stop'],
                     ['u', 'resume'],
+                    ['J/K', 'scroll'],
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
@@ -4506,7 +4580,9 @@ function renderSnapshotCockpit(
       !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
     lines.push(renderRule(safeWidth, palette))
     lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
-    lines.push(renderKeyHintsBar(safeWidth, palette, 'workers'))
+    lines.push(
+      renderKeyHintsBar(safeWidth, palette, 'workers', false, Boolean(state.activeWorkerLog)),
+    )
     return `${lines.join('\n')}\n`
   }
 
