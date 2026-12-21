@@ -1055,20 +1055,239 @@ function renderConnectionBadge(
   }
 }
 
+export type PixelColorToken = 'H' | 'O' | 'D' | 'W' | 'M' | 'S'
+
+interface PixelColorSpec {
+  readonly rgb: string
+  readonly ansi256: string
+  readonly ansi16Fg: string
+  readonly ansi16Bg: string
+}
+
+/**
+ * Official dark-mode Supersonic origami jet facet palette (`apps/web/src/theme.css`
+ * & `apps/web/src/components/brand-mark.tsx`):
+ * - H: brand-jet-accent-light (#ff9d70) — lit upper fuselage ridge
+ * - O: primary (#f56a3b) — Signal Orange fuselage & upper exhaust trail
+ * - D: brand-jet-accent-dark (#c94922) — shaded fuselage underside crease
+ * - W: brand-jet-light / foreground (#f3efe6) — Warm Paper lit wing facets & lower trail
+ * - M: brand-jet-mid (#c0c3c3) — Silver-Slate folded wing mid-tone
+ * - S: brand-jet-deep (#76808b) — Deep Slate wing inner shadow
+ */
+const PIXEL_COLOR_SPECS: Record<PixelColorToken, PixelColorSpec> = {
+  H: { rgb: '255;157;112', ansi256: '216', ansi16Fg: '33', ansi16Bg: '43' },
+  O: { rgb: '245;106;59', ansi256: '209', ansi16Fg: '91', ansi16Bg: '101' },
+  D: { rgb: '201;73;34', ansi256: '166', ansi16Fg: '31', ansi16Bg: '41' },
+  W: { rgb: '243;239;230', ansi256: '255', ansi16Fg: '97', ansi16Bg: '107' },
+  M: { rgb: '192;195;195', ansi256: '250', ansi16Fg: '37', ansi16Bg: '47' },
+  S: { rgb: '118;128;139', ansi256: '244', ansi16Fg: '90', ansi16Bg: '100' },
+}
+
+/** Full 15x8 pixel-art Supersonic origami jet (4 terminal rows x 15 cols). */
+export const SUPERSONIC_JET_GRID_FULL: readonly string[] = [
+  '.....WWWW...HHO',
+  '....O.MMWWHHHO.',
+  '....OMMMHHHHO..',
+  '.....MMHHHOOD..',
+  '..OO.HHODDMW...',
+  '.OO..SMDD.SMW..',
+  'O..WW..SW..MW..',
+  '..W........M...',
+]
+
+/** Compact 13x6 pixel-art Supersonic origami jet (3 terminal rows x 13 cols). */
+export const SUPERSONIC_JET_GRID_COMPACT: readonly string[] = [
+  '....WWW...HHO',
+  '...OMMWWHHHO.',
+  '..OO.MHHHOOD.',
+  '.OO..SMDD.MW.',
+  'O..WW..S.SMW.',
+  '..W.......M..',
+]
+
+/** Narrow 10x4 pixel-art Supersonic origami jet (2 terminal rows x 10 cols). */
+export const SUPERSONIC_JET_GRID_NARROW: readonly string[] = [
+  '...WWW..HO',
+  '..OMMHHHO.',
+  '.OO.HODMW.',
+  'O.WW...M..',
+]
+
+/** Micro 6x2 pixel-art Supersonic origami jet (1 terminal row x 6 cols). */
+export const SUPERSONIC_JET_GRID_MICRO: readonly string[] = ['..W.HO', 'OWODW.']
+
+function parsePixelToken(ch: string | undefined): PixelColorToken | null {
+  if (!ch || ch === '.' || ch === ' ') {
+    return null
+  }
+  if (ch === 'H' || ch === 'O' || ch === 'D' || ch === 'W' || ch === 'M' || ch === 'S') {
+    return ch
+  }
+  return null
+}
+
+function pixelFgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>): string {
+  const spec = PIXEL_COLOR_SPECS[token]
+  if (depth === 'truecolor') {
+    return `38;2;${spec.rgb}`
+  }
+  if (depth === 'ansi256') {
+    return `38;5;${spec.ansi256}`
+  }
+  return spec.ansi16Fg
+}
+
+function pixelBgSgr(token: PixelColorToken, depth: Exclude<ColorDepth, 'none'>): string {
+  const spec = PIXEL_COLOR_SPECS[token]
+  if (depth === 'truecolor') {
+    return `48;2;${spec.rgb}`
+  }
+  if (depth === 'ansi256') {
+    return `48;5;${spec.ansi256}`
+  }
+  return spec.ansi16Bg
+}
+
+/**
+ * Renders a 2D pixel grid into Unicode half-block (`▀`, `▄`, `█`, space) terminal
+ * rows packing 2 vertical pixels per terminal row. Empty pixels stay transparent
+ * (`\u001b[49m` / default background) so the mark floats cleanly on any terminal theme.
+ */
+export function renderHalfBlockPixelArt(grid: readonly string[], depth: ColorDepth): string[] {
+  if (grid.length === 0) {
+    return []
+  }
+  const cols = grid.reduce((max, row) => Math.max(max, row.length), 0)
+  const rows: string[] = []
+
+  for (let r = 0; r < grid.length; r += 2) {
+    const topRow = grid[r] ?? ''
+    const botRow = grid[r + 1] ?? ''
+    let line = ''
+    let curFg: PixelColorToken | null = null
+    let curBg: PixelColorToken | null = null
+
+    for (let c = 0; c < cols; c++) {
+      const top = parsePixelToken(topRow[c])
+      const bot = parsePixelToken(botRow[c])
+
+      if (top === null && bot === null) {
+        if (depth !== 'none' && (curFg !== null || curBg !== null)) {
+          line += '\u001b[0m'
+          curFg = null
+          curBg = null
+        }
+        line += ' '
+        continue
+      }
+
+      let glyph: string
+      let nextFg: PixelColorToken
+      let nextBg: PixelColorToken | null
+
+      if (top !== null && bot === null) {
+        glyph = '▀'
+        nextFg = top
+        nextBg = null
+      } else if (top === null && bot !== null) {
+        glyph = '▄'
+        nextFg = bot
+        nextBg = null
+      } else if (top === bot) {
+        glyph = '█'
+        nextFg = top!
+        nextBg = null
+      } else {
+        glyph = '▀'
+        nextFg = top!
+        nextBg = bot!
+      }
+
+      if (depth !== 'none') {
+        const params: string[] = []
+        if (nextBg === null && curBg !== null) {
+          params.push('49')
+          curBg = null
+        }
+        if (nextFg !== curFg) {
+          params.push(pixelFgSgr(nextFg, depth))
+          curFg = nextFg
+        }
+        if (nextBg !== null && nextBg !== curBg) {
+          params.push(pixelBgSgr(nextBg, depth))
+          curBg = nextBg
+        }
+        if (params.length > 0) {
+          line += `\u001b[${params.join(';')}m`
+        }
+      }
+
+      line += glyph
+    }
+
+    if (depth !== 'none' && (curFg !== null || curBg !== null)) {
+      line += '\u001b[0m'
+    }
+    rows.push(line)
+  }
+
+  return rows
+}
+
+type MastheadLayout = 'full' | 'compact3' | 'narrow2' | 'micro1'
+
+function selectMastheadLayout(
+  width: number,
+  height: number | undefined,
+  color: boolean,
+): MastheadLayout {
+  if (!color) {
+    return width >= 80 && (height === undefined || height >= 16) ? 'full' : 'micro1'
+  }
+  if (width >= 80) {
+    if (height === undefined || height >= 18) {
+      return 'full'
+    }
+    if (height >= 16) {
+      return 'compact3'
+    }
+    return 'micro1'
+  }
+  if (width >= 52 && (height === undefined || height >= 18)) {
+    return 'narrow2'
+  }
+  return 'micro1'
+}
+
+function joinBalancedMastheadRow(left: string, right: string, width: number): string {
+  const lw = visibleLength(left)
+  const rw = visibleLength(right)
+  if (lw + 2 + rw <= width) {
+    return `${left}${' '.repeat(width - lw - rw)}${right}`
+  }
+  if (lw + 1 + rw <= width) {
+    return `${left} ${right}`
+  }
+  if (lw <= width) {
+    return left
+  }
+  return truncateText(left, width)
+}
+
 function renderBrandMasthead(
   state: CockpitState,
   width: number,
   palette: AnsiPalette,
-  multiLine: boolean,
+  layout: MastheadLayout,
 ): string[] {
   const board = state.snapshot.board
   const humanGatedCount = getHumanGatedTasks(state).length
   const taskCount = state.snapshot.tasks.length
 
-  if (!multiLine) {
-    // Narrow (< 80 cols) or ultra-short split: compact single-line jet + SUPERSONIC + board key + live status
+  if (layout === 'micro1') {
+    // Ultra-narrow (< 52 cols), short split, or NO_COLOR narrow: 1-row pixel jet (or ASCII) + SUPERSONIC · ENG + status
     const jet = palette.enabled
-      ? `${palette.orange('╱')}${palette.paper('╱')}${palette.orangeHi('◢')}${palette.orange('◤')}`
+      ? (renderHalfBlockPixelArt(SUPERSONIC_JET_GRID_MICRO, palette.depth)[0] ?? '')
       : '//>>'
     const connFull = renderConnectionBadge(state.connectionMode, false, palette)
     const connDot = renderConnectionBadge(state.connectionMode, true, palette)
@@ -1104,36 +1323,60 @@ function renderBrandMasthead(
       }
     }
 
-    return [truncateText(`${jet} ${palette.boldPaper('SUPERSONIC')} · ${board.key}`, width)]
+    const textBudget = Math.max(0, width - visibleLength(jet) - 1)
+    if (textBudget === 0) {
+      return [visibleLength(jet) <= width ? jet : truncateText(jet, width)]
+    }
+    return [
+      `${jet} ${truncateText(`${palette.boldPaper('SUPERSONIC')} · ${board.key}`, textBudget)}`,
+    ]
   }
 
-  // Wide & Medium (>= 80 cols): crisp 2-row origami jet + upright SUPERSONIC wordmark lockup
-  const jetRow0 = palette.enabled
-    ? `  ${palette.paper('◥')}${palette.jetMid('◣')}${palette.orangeHi('◢')}${palette.orange('█')}${palette.orange('█')}${palette.orange('◤')}`
-    : '  \\__//>'
-  const jetRow1 = palette.enabled
-    ? `${palette.orange('╱')}${palette.paper('╱')}${palette.orangeHi('◢')}${palette.orange('█')}${palette.orangeLo('◤')}${palette.paper('◥')}${palette.jetMid('◣')} `
-    : '//===\\/ '
+  if (layout === 'narrow2') {
+    // Narrow standard (52..79 cols, >= 18 rows): 2-row half-block pixel jet (10x4) + crisp 2-row metadata block
+    const jetRows = renderHalfBlockPixelArt(SUPERSONIC_JET_GRID_NARROW, palette.depth)
+    const jet0 = jetRows[0] ?? ''
+    const jet1 = jetRows[1] ?? ''
 
+    const connFull = renderConnectionBadge(state.connectionMode, false, palette)
+    const connDot = renderConnectionBadge(state.connectionMode, true, palette)
+    const runnerBadge = state.runnerEnabled ? palette.boldTeal('R:ON') : palette.slate('R:OFF')
+    const gateBadge = humanGatedCount > 0 ? palette.boldAmber(`▲${String(humanGatedCount)}`) : ''
+
+    const leftRow0 = `${jet0}  ${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
+    const rightRow0 =
+      visibleLength(leftRow0) + 2 + visibleLength(connFull) <= width ? connFull : connDot
+
+    const subtitleFull = `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}`
+    const rightRow1Full = [runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
+    const rightRow1Compact = [runnerBadge, ...(gateBadge ? [gateBadge] : [])].join(' ')
+
+    const leftRow1Full = `${jet1}  ${palette.slate(subtitleFull)}`
+    const leftRow1Compact = `${jet1}  ${palette.slate('Cockpit')}`
+
+    let row1: string
+    if (visibleLength(leftRow1Full) + 2 + visibleLength(rightRow1Full) <= width) {
+      row1 = joinBalancedMastheadRow(leftRow1Full, rightRow1Full, width)
+    } else if (visibleLength(leftRow1Full) + 1 + visibleLength(rightRow1Compact) <= width) {
+      row1 = joinBalancedMastheadRow(leftRow1Full, rightRow1Compact, width)
+    } else {
+      row1 = joinBalancedMastheadRow(leftRow1Compact, rightRow1Compact, width)
+    }
+
+    return [joinBalancedMastheadRow(leftRow0, rightRow0, width), row1]
+  }
+
+  // Wide & Medium (>= 80 cols):
+  // - NO_COLOR / non-TTY: clean 2-row plain ASCII origami jet with zero ANSI SGR escapes
+  // - Color terminals: 4-row (15x8) or compact 3-row (13x6) Unicode half-block pixel-art origami jet
   const wordmark =
     width >= 88 ? palette.boldPaper('S U P E R S O N I C') : palette.boldPaper('SUPERSONIC')
-  const leftRow0 = `${jetRow0}  ${wordmark}`
-
   const subtitlePlain =
-    width >= 96 ? `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}` : 'Cockpit'
-  const leftRow1 = `${jetRow1}  ${palette.slate(subtitlePlain)}`
+    width >= 90 ? `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}` : 'Cockpit'
 
-  // Row 0 right: Board Name · KEY
   const keyBadge = palette.boldOrange(board.key)
   const sepDot = palette.slate(' · ')
-  const maxBoardNameWidth = Math.max(
-    6,
-    width - visibleLength(leftRow0) - visibleLength(keyBadge) - 5,
-  )
-  const boardNameStyled = palette.boldPaper(truncateText(board.name, maxBoardNameWidth))
-  const rightRow0 = `${boardNameStyled}${sepDot}${keyBadge}`
 
-  // Row 1 right: Live SEP-3415 stream indicator + Runner badge + Human-gate count
   const connBadge = renderConnectionBadge(state.connectionMode, false, palette)
   const runnerBadge = state.runnerEnabled
     ? palette.boldTeal('Runner:ON')
@@ -1147,21 +1390,50 @@ function renderBrandMasthead(
         )
       : ''
 
-  const rightRow1 = [connBadge, runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
+  const rightStatusRow = [connBadge, runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
 
-  const joinBalanced = (left: string, right: string): string => {
-    const lw = visibleLength(left)
-    const rw = visibleLength(right)
-    if (lw + 2 + rw <= width) {
-      return `${left}${' '.repeat(width - lw - rw)}${right}`
-    }
-    if (lw + 1 + rw <= width) {
-      return `${left} ${right}`
-    }
-    return truncateText(left, width)
+  const buildRightTitleRow = (leftRow: string): string => {
+    const maxBoardNameWidth = Math.max(
+      6,
+      width - visibleLength(leftRow) - visibleLength(keyBadge) - 5,
+    )
+    const boardNameStyled = palette.boldPaper(truncateText(board.name, maxBoardNameWidth))
+    return `${boardNameStyled}${sepDot}${keyBadge}`
   }
 
-  return [joinBalanced(leftRow0, rightRow0), joinBalanced(leftRow1, rightRow1)]
+  if (!palette.enabled) {
+    const asciiRow0 = '  \\__//>'
+    const asciiRow1 = '//===\\/ '
+    const left0 = `${asciiRow0}  ${wordmark}`
+    const left1 = `${asciiRow1}  ${subtitlePlain}`
+    return [
+      joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+      joinBalancedMastheadRow(left1, rightStatusRow, width),
+    ]
+  }
+
+  const grid = layout === 'compact3' ? SUPERSONIC_JET_GRID_COMPACT : SUPERSONIC_JET_GRID_FULL
+  const jetRows = renderHalfBlockPixelArt(grid, palette.depth)
+
+  if (layout === 'compact3') {
+    const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
+    const left1 = `${jetRows[1] ?? ''}  ${palette.slate(subtitlePlain)}`
+    return [
+      joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+      joinBalancedMastheadRow(left1, rightStatusRow, width),
+      jetRows[2] ?? '',
+    ]
+  }
+
+  // Full 4-row masthead: 15x8 pixel-art origami jet on the left with vertically centered wordmark & status on rows 1..2
+  const left1 = `${jetRows[1] ?? ''}  ${wordmark}`
+  const left2 = `${jetRows[2] ?? ''}  ${palette.slate(subtitlePlain)}`
+  return [
+    jetRows[0] ?? '',
+    joinBalancedMastheadRow(left1, buildRightTitleRow(left1), width),
+    joinBalancedMastheadRow(left2, rightStatusRow, width),
+    jetRows[3] ?? '',
+  ]
 }
 
 function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
@@ -1850,9 +2122,9 @@ function renderInteractiveCockpit(
   const safeHeight = Math.max(10, Math.floor(height))
   const lines: string[] = []
 
-  // Top chrome: brand masthead (2 rows on >=80x16, 1 row on narrow/short) + hairline rule + tab strip
-  const multiLineMasthead = safeWidth >= 80 && safeHeight >= 16
-  lines.push(...renderBrandMasthead(state, safeWidth, palette, multiLineMasthead))
+  // Top chrome: brand masthead (4/3-row pixel jet on >=80x16, 2/1-row on narrow/short) + hairline rule + tab strip
+  const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
+  lines.push(...renderBrandMasthead(state, safeWidth, palette, mastheadLayout))
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
 
@@ -1966,7 +2238,8 @@ function renderSnapshotCockpit(
   const board = state.snapshot.board
   const formatLink = (url: string) => (hyperlink ? formatOsc8Hyperlink(url) : url)
 
-  lines.push(...renderBrandMasthead(state, safeWidth, palette, safeWidth >= 80))
+  const mastheadLayout = selectMastheadLayout(safeWidth, undefined, palette.enabled)
+  lines.push(...renderBrandMasthead(state, safeWidth, palette, mastheadLayout))
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
   lines.push(renderRule(safeWidth, palette))

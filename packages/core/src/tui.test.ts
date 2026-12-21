@@ -4,6 +4,10 @@ import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-clie
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import {
+  SUPERSONIC_JET_GRID_COMPACT,
+  SUPERSONIC_JET_GRID_FULL,
+  SUPERSONIC_JET_GRID_MICRO,
+  SUPERSONIC_JET_GRID_NARROW,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -15,6 +19,7 @@ import {
   launchTaskFromCockpit,
   parseCockpitKeys,
   renderCockpit,
+  renderHalfBlockPixelArt,
   shouldUseColor,
   stripAnsi,
   taskDeepLinkUrl,
@@ -542,7 +547,83 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(snapshot.endsWith('\n')).toBe(true)
   })
 
-  it('renders the Supersonic origami jet masthead, official palette, color-depth fallbacks, and NO_COLOR ASCII fallback within strict bounds', () => {
+  it('packs 2 vertical pixels per terminal row with transparent background across TrueColor, 256, 16, and NO_COLOR', () => {
+    const sampleGrid = ['.H.O.', '..DO.', 'W.M.S']
+
+    // TrueColor: packs 3 pixel rows into 2 terminal rows, preserving leading/empty spaces and restoring default bg (49)
+    const tc = renderHalfBlockPixelArt(sampleGrid, 'truecolor')
+    expect(tc).toHaveLength(2)
+    for (const line of tc) {
+      assertBalancedEscapes(line)
+      expect(visibleLength(line)).toBe(5)
+    }
+    expect(stripAnsi(tc[0]!)).toBe(' ▀▄█ ')
+    expect(stripAnsi(tc[1]!)).toBe('▀ ▀ ▀')
+    // Leading empty space must NOT have any ANSI background painted before it
+    expect(tc[0]!.startsWith(' \u001b[')).toBe(true)
+    // Exact Supersonic brand RGB values
+    expect(tc[0]).toContain('38;2;255;157;112') // H #ff9d70
+    expect(tc[0]).toContain('38;2;201;73;34') // D #c94922
+    expect(tc[0]).toContain('38;2;245;106;59') // O #f56a3b
+    expect(tc[1]).toContain('38;2;243;239;230') // W #f3efe6
+    expect(tc[1]).toContain('38;2;192;195;195') // M #c0c3c3
+    expect(tc[1]).toContain('38;2;118;128;139') // S #76808b
+
+    // Dual-color top+bottom pixel emits both FG and BG, then restores transparent BG (\u001b[49m) on next single-half pixel
+    const dualGrid = ['HO', 'D.']
+    const dualTc = renderHalfBlockPixelArt(dualGrid, 'truecolor')
+    expect(dualTc).toHaveLength(1)
+    assertBalancedEscapes(dualTc[0]!)
+    expect(stripAnsi(dualTc[0]!)).toBe('▀▀')
+    expect(dualTc[0]).toContain('38;2;255;157;112;48;2;201;73;34')
+    expect(dualTc[0]).toContain('\u001b[49;38;2;245;106;59m')
+    expect(dualTc[0]!.endsWith('\u001b[0m')).toBe(true)
+
+    // 256-color quantization: uses 38;5; / 48;5; and never 24-bit codes
+    const dual256 = renderHalfBlockPixelArt(dualGrid, 'ansi256')
+    assertBalancedEscapes(dual256[0]!)
+    expect(dual256[0]).toContain('38;5;216;48;5;166')
+    expect(dual256[0]).toContain('49;38;5;209')
+    expect(dual256[0]).not.toContain('38;2;')
+    expect(dual256[0]).not.toContain('48;2;')
+
+    // 16-color quantization: uses standard 16-color SGR codes and never 256/truecolor codes
+    const dual16 = renderHalfBlockPixelArt(dualGrid, 'ansi16')
+    assertBalancedEscapes(dual16[0]!)
+    expect(dual16[0]).toContain('\u001b[33;41m')
+    expect(dual16[0]).toContain('\u001b[49;91m')
+    expect(dual16[0]).not.toContain('38;2;')
+    expect(dual16[0]).not.toContain('38;5;')
+    expect(dual16[0]).not.toContain('48;2;')
+    expect(dual16[0]).not.toContain('48;5;')
+
+    // NO_COLOR ('none') emits zero ANSI escapes
+    const dualNone = renderHalfBlockPixelArt(dualGrid, 'none')
+    expect(dualNone).toEqual(['▀▀'])
+    expect(renderHalfBlockPixelArt([], 'truecolor')).toEqual([])
+
+    // Official Supersonic jet grids maintain exact rectangular widths and balanced escapes across every color depth
+    for (const [grid, expectedRows, expectedCols] of [
+      [SUPERSONIC_JET_GRID_FULL, 4, 15],
+      [SUPERSONIC_JET_GRID_COMPACT, 3, 13],
+      [SUPERSONIC_JET_GRID_NARROW, 2, 10],
+      [SUPERSONIC_JET_GRID_MICRO, 1, 6],
+    ] as const) {
+      for (const depth of ['truecolor', 'ansi256', 'ansi16', 'none'] as ColorDepth[]) {
+        const rendered = renderHalfBlockPixelArt(grid, depth)
+        expect(rendered).toHaveLength(expectedRows)
+        for (const row of rendered) {
+          assertBalancedEscapes(row)
+          expect(visibleLength(row)).toBe(expectedCols)
+          if (depth === 'none') {
+            expect(row).not.toContain('\u001b')
+          }
+        }
+      }
+    }
+  })
+
+  it('renders the Supersonic pixel-art origami jet masthead, official palette, color-depth fallbacks, and NO_COLOR ASCII fallback within strict bounds', () => {
     const large = makeLargeBoardSnapshot()
     let state = createInitialCockpitState({
       serverUrl: 'https://gosupersonic.sh',
@@ -577,7 +658,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(detectColorDepth({ env: { TERM: 'xterm' }, isTTY: true })).toBe('ansi16')
 
-    // 2. Wide & Medium (>= 80 cols) render 2-row origami jet + upright SUPERSONIC lockup & balanced metadata
+    // 2. Wide & Medium (>= 80 cols, >= 18 rows) render 4-row half-block pixel-art origami jet + centered SUPERSONIC lockup
     for (const [w, h] of [
       [80, 24],
       [90, 28],
@@ -592,18 +673,32 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       const lines = assertFitsViewport(rendered, w, h)
       const top0 = stripAnsi(lines[0] ?? '')
       const top1 = stripAnsi(lines[1] ?? '')
-      expect(top0).toContain('◥◣◢██◤')
-      expect(top1).toContain('╱╱◢█◤◥◣')
-      expect(top0).toContain('ENG')
-      expect(top1).toContain('● stream')
-      expect(top1).toContain('Runner:ON')
-      expect(top1).toContain('▲ 3 gates')
-      expect(top0).toContain(w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC')
+      const top2 = stripAnsi(lines[2] ?? '')
+      const top3 = stripAnsi(lines[3] ?? '')
+      const rule4 = stripAnsi(lines[4] ?? '')
 
-      // Official dark-mode brand TrueColor SGR values
+      // 4-row pixel-art origami jet uses Unicode half-blocks (▀/▄/█), preserves leading transparent spaces, never old ASCII/triangle art
+      const mastheadPlain = [top0, top1, top2, top3].join('\n')
+      expect(mastheadPlain).toMatch(/[▀▄█]/)
+      expect(mastheadPlain).not.toContain('◥◣◢██◤')
+      expect(mastheadPlain).not.toContain('\\__//>')
+      expect(top0.startsWith('    ')).toBe(true) // leading transparent space preserved (never trimmed!)
+      expect(top3.startsWith('▀')).toBe(true)
+      expect(rule4).toMatch(/^─+$/)
+
+      // Vertically centered wordmark + metadata on rows 1 & 2
+      expect(top1).toContain(w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC')
+      expect(top1).toContain('ENG')
+      expect(top2).toContain('● stream')
+      expect(top2).toContain('Runner:ON')
+      expect(top2).toContain('▲ 3 gates')
+
+      // Official dark-mode brand TrueColor SGR values (both FG and half-block BG + transparent bg reset 49)
       expect(rendered).toContain('\u001b[1;38;2;245;106;59m') // Signal Orange #f56a3b
-      expect(rendered).toContain('\u001b[38;2;255;157;112m') // Signal Orange highlight #ff9d70
-      expect(rendered).toContain('\u001b[38;2;201;73;34m') // Signal Orange deep #c94922
+      expect(rendered).toContain('38;2;255;157;112') // Signal Orange highlight #ff9d70
+      expect(rendered).toContain('38;2;201;73;34') // Signal Orange deep #c94922
+      expect(rendered).toContain('48;2;245;106;59') // Half-block paired pixel BG
+      expect(rendered).toContain('49;') // Transparent terminal background restoration
       expect(rendered).toContain('\u001b[38;2;45;212;191m') // Teal #2dd4bf
       expect(rendered).toContain('\u001b[1;38;2;243;239;230m') // Warm Paper #f3efe6
       expect(rendered).toContain('\u001b[38;2;155;168;184m') // Muted Slate #9ba8b8
@@ -613,30 +708,66 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(stripAnsi(rendered)).toContain('[o] open')
     }
 
-    // 3. Narrow (< 80 cols) renders compact 1-line jet + SUPERSONIC + board key + live status
+    // 2b. Compact wide/short viewport (80x16) renders 3-row (13x6) pixel-art origami jet
+    const compactWide = renderCockpit(state, {
+      width: 80,
+      height: 16,
+      color: 'truecolor',
+      interactive: true,
+    })
+    const compactWideLines = assertFitsViewport(compactWide, 80, 16)
+    expect(stripAnsi(compactWideLines[0] ?? '')).toMatch(/[▀▄█]/)
+    expect(stripAnsi(compactWideLines[0] ?? '')).toContain('SUPERSONIC')
+    expect(stripAnsi(compactWideLines[2] ?? '')).toMatch(/[▀▄█]/)
+    expect(stripAnsi(compactWideLines[3] ?? '')).toMatch(/^─+$/)
+
+    // 3. Narrow (< 80 cols): 2-row compact pixel-art jet (10x4) at >= 52x18, 1-row micro pixel jet (6x2) on tighter splits
     for (const [w, h] of [
-      [30, 12],
-      [48, 16],
       [60, 20],
       [79, 22],
     ] as const) {
-      const narrow = renderCockpit(state, {
+      const narrow2 = renderCockpit(state, {
         width: w,
         height: h,
         color: 'truecolor',
         interactive: true,
       })
-      const lines = assertFitsViewport(narrow, w, h)
+      const lines = assertFitsViewport(narrow2, w, h)
+      const top0 = stripAnsi(lines[0] ?? '')
+      const top1 = stripAnsi(lines[1] ?? '')
+      const rule2 = stripAnsi(lines[2] ?? '')
+      expect(top0).toMatch(/[▀▄█]/)
+      expect(top1).toMatch(/[▀▄█]/)
+      expect(top0).toContain('SUPERSONIC')
+      expect(top0).toContain('ENG')
+      expect(top0).toContain('● stream')
+      expect(top1).toContain('R:ON')
+      expect(top1).toContain('▲3')
+      expect(rule2).toMatch(/^─+$/)
+      expect(stripAnsi(narrow2)).toContain('[o]')
+    }
+
+    for (const [w, h] of [
+      [30, 12],
+      [48, 16],
+    ] as const) {
+      const narrow1 = renderCockpit(state, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+      })
+      const lines = assertFitsViewport(narrow1, w, h)
       const top0 = stripAnsi(lines[0] ?? '')
       const rule1 = stripAnsi(lines[1] ?? '')
-      expect(top0).toContain('╱╱◢◤')
+      expect(top0).toMatch(/[▀▄█]/)
       expect(top0).toContain('ENG')
       expect(rule1).toMatch(/^─+$/)
       if (w >= 48) {
         expect(top0).toContain('SUPERSONIC')
       }
       if (h >= 16) {
-        expect(stripAnsi(narrow)).toContain('[o]')
+        expect(stripAnsi(narrow1)).toContain('[o]')
       }
     }
 
@@ -661,8 +792,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       color: 'ansi256',
       interactive: true,
     })
-    assertFitsViewport(ansi256, 90, 28)
+    const ansi256Lines = assertFitsViewport(ansi256, 90, 28)
+    expect(stripAnsi(ansi256Lines[0] ?? '')).toMatch(/[▀▄█]/)
     expect(ansi256).toContain('\u001b[38;5;')
+    expect(ansi256).toContain('48;5;')
     expect(ansi256).not.toContain('38;2;')
     expect(ansi256).not.toContain('48;2;')
 
@@ -672,7 +805,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       color: 'ansi16',
       interactive: true,
     })
-    assertFitsViewport(ansi16, 90, 28)
+    const ansi16Lines = assertFitsViewport(ansi16, 90, 28)
+    expect(stripAnsi(ansi16Lines[0] ?? '')).toMatch(/[▀▄█]/)
     expect(ansi16).toContain('\u001b[')
     expect(ansi16).not.toContain('38;2;')
     expect(ansi16).not.toContain('38;5;')
@@ -688,6 +822,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const noColorWideLines = assertFitsViewport(noColorWide, 90, 28)
     expect(noColorWide).not.toContain('\u001b')
+    expect(noColorWide).not.toMatch(/[▀▄█]/)
     expect(noColorWideLines[0]).toContain('\\__//>')
     expect(noColorWideLines[1]).toContain('//===\\/')
     expect(noColorWideLines[0]).toContain('S U P E R S O N I C')
@@ -700,13 +835,19 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const noColorNarrowLines = assertFitsViewport(noColorNarrow, 60, 20)
     expect(noColorNarrow).not.toContain('\u001b')
+    expect(noColorNarrow).not.toMatch(/[▀▄█]/)
     expect(noColorNarrowLines[0]).toContain('//>> SUPERSONIC · ENG')
 
-    // 6. All tab + Detail + Help overlay remain strictly bounded across every color depth
+    // 6. All tab + Detail + Help overlay remain strictly bounded across every color depth & viewport
     const allState = { ...handleCockpitKey(state, 'a').state, showDetail: true }
     for (const depth of ['none', 'ansi16', 'ansi256', 'truecolor'] as ColorDepth[]) {
       for (const [w, h] of [
+        [30, 12],
+        [48, 16],
         [60, 20],
+        [79, 22],
+        [80, 16],
+        [80, 24],
         [90, 28],
         [140, 40],
       ] as const) {

@@ -149,6 +149,10 @@ export {
 } from './runner'
 
 export {
+  SUPERSONIC_JET_GRID_COMPACT,
+  SUPERSONIC_JET_GRID_FULL,
+  SUPERSONIC_JET_GRID_MICRO,
+  SUPERSONIC_JET_GRID_NARROW,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -163,6 +167,7 @@ export {
   launchTaskFromCockpit,
   parseCockpitKeys,
   renderCockpit,
+  renderHalfBlockPixelArt,
   shouldUseColor,
   stripAnsi,
   taskDeepLinkUrl,
@@ -180,6 +185,7 @@ export {
   type HandleCockpitKeyOptions,
   type HumanGatedItem,
   type LaunchTaskFromCockpitOptions,
+  type PixelColorToken,
 } from './tui'
 
 export {
