@@ -1475,8 +1475,11 @@ describe('runCli', () => {
     expect(sBare.chunks.join('')).toContain('S U P E R S O N I C')
     expect(res1.exitCode).toBe(0)
     expect(s1.rawCalls).toEqual([true, false])
-    expect(rendered1).toContain('\u001b[?1049h\u001b[?25l')
-    expect(rendered1).toContain('\u001b[?25h\u001b[?1049l')
+    expect(rendered1).toContain('\u001b[?1049h')
+    expect(rendered1).toContain('\u001b[?25l')
+    expect(rendered1).toContain('\u001b[?2026h')
+    expect(rendered1).toContain('\u001b[?1049l')
+    expect(rendered1).toContain('\u001b[?25h')
     expect(rendered1).toContain('ENG-2')
     expect(stripAnsi(rendered1)).toContain(' │ ')
 
@@ -1494,7 +1497,8 @@ describe('runCli', () => {
     const res2 = await p2
     expect(res2.exitCode).toBe(0)
     expect(s2.rawCalls).toEqual([true, false])
-    expect(s2.chunks.join('')).toContain('\u001b[?25h\u001b[?1049l')
+    expect(s2.chunks.join('')).toContain('\u001b[?1049l')
+    expect(s2.chunks.join('')).toContain('\u001b[?25h')
 
     // 3. Stdin stream error restores terminal state cleanly and returns exitCode 1
     const s3 = makeMockTty(90, 28)
@@ -1511,7 +1515,8 @@ describe('runCli', () => {
     expect(res3.exitCode).toBe(1)
     expect(res3.stderr).toContain('tty disconnect')
     expect(s3.rawCalls).toEqual([true, false])
-    expect(s3.chunks.join('')).toContain('\u001b[?25h\u001b[?1049l')
+    expect(s3.chunks.join('')).toContain('\u001b[?1049l')
+    expect(s3.chunks.join('')).toContain('\u001b[?25h')
   })
 
   it('supports supersonic open / web URL resolution, sub-views, task-key lookup, and validation', async () => {

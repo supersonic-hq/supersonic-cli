@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
 import type { EventEmitter } from 'node:events'
+import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
+  CockpitViewComponent,
+  ProcessTerminal,
   SUPERSONIC_VERSION,
+  StreamTerminal,
+  TuiAltScreen,
   appendRunnerActivity,
   createHostNativeSpawner,
   deriveCockpitOsc7501State,
@@ -12,15 +16,15 @@ import {
   emitOsc7501,
   encodeOsc7501,
   focusWorkerTarget,
+  formatOsc8Hyperlink,
   formatTerminalLinkLine,
   handleCockpitKey,
   launchTaskFromCockpit,
   loadUpdateState,
   loadUserConfig,
   openWebUrl,
-  parseCockpitKeys,
   readWorkerLogTail,
-  renderCockpit,
+  renderCockpitLines,
   resolvePassiveUpdateNotice,
   subscribeSep3415Events,
   updateCockpitSnapshot,
@@ -35,6 +39,7 @@ import {
   type OpenWebUrlResult,
   type SubscribeEventsOptions,
   type SupersonicUserConfig,
+  type Terminal,
   type TerminalEnvironment,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
@@ -49,7 +54,8 @@ export const ENTER_ALT_SCREEN = '\u001b[?1049h'
 export const LEAVE_ALT_SCREEN = '\u001b[?1049l'
 export const HIDE_CURSOR = '\u001b[?25l'
 export const SHOW_CURSOR = '\u001b[?25h'
-export const CLEAR_HOME = '\u001b[2J\u001b[H'
+export const BEGIN_SYNC_OUTPUT = '\u001b[?2026h'
+export const END_SYNC_OUTPUT = '\u001b[?2026l'
 
 export type TtyReadable = Readable & {
   isTTY?: boolean
@@ -196,6 +202,17 @@ function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): string 
   return `${lines.join('\n')}\n`
 }
 
+function createTerminalForSession(
+  input: TtyReadable,
+  output: TtyWritable,
+  env: NodeJS.ProcessEnv,
+): Terminal {
+  if (input === process.stdin && output === process.stdout) {
+    return new ProcessTerminal()
+  }
+  return new StreamTerminal(input, output, env)
+}
+
 export async function runInteractiveTuiSession(
   options: InteractiveTuiSessionOptions,
 ): Promise<void> {
@@ -269,10 +286,76 @@ export async function runInteractiveTuiSession(
   let refreshDirty = false
   let refreshReportStatus = false
   let wizardInProgress = false
-  let enteredAltScreen = false
-  let enabledRawMode = false
+  let tuiRunning = false
   let cleanedUp = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
+  let resolveSessionLoop: (() => void) | null = null
+  let rejectSessionLoop: ((err: Error) => void) | null = null
+
+  const terminal = createTerminalForSession(input, output, env)
+
+  const formatOpenedStatus = (res: OpenWebUrlResult, taskKey: string): string => {
+    if (!res.opened) {
+      if (res.copiedToClipboard) {
+        const clickable = useHyperlink ? formatOsc8Hyperlink(res.url, 'Cmd+Click to open') : res.url
+        return `Copied ${taskKey} URL to clipboard · ${clickable}`
+      }
+      const linkText = useHyperlink
+        ? formatTerminalLinkLine(res.url, taskKey)
+        : `${taskKey} (${res.url})`
+      return `Open in browser: ${linkText}`
+    }
+    if (res.method === 'orca') {
+      return `Opened ${taskKey} in Orca browser: ${res.url}`
+    }
+    if (res.method === 'rex') {
+      return `Opened ${taskKey} via Rex: ${res.url}`
+    }
+    if (res.method === 'web_opener' && res.command) {
+      return `Opened ${taskKey} via ${res.command}: ${res.url}`
+    }
+    return `Opened ${taskKey}: ${res.url}`
+  }
+
+  const openTaskUrl = (url: string, taskKey: string) => {
+    const latestConfig = loadUserConfig(configDir)
+    void openWebUrl(url, {
+      env,
+      platform,
+      environment,
+      isTty: useHyperlink,
+      label: taskKey,
+      oscOutput: terminal,
+      ...(latestConfig.web_opener ? { webOpener: latestConfig.web_opener } : {}),
+      ...(runOpenerCommand ? { runCommand: runOpenerCommand } : {}),
+      ...(openBrowser ? { openSystemBrowser: openBrowser } : {}),
+    })
+      .then((res) => {
+        if (controller.signal.aborted) {
+          return
+        }
+        state = {
+          ...state,
+          statusMessage: formatOpenedStatus(res, taskKey),
+        }
+        redraw()
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) {
+          return
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        state = { ...state, statusMessage: `Open failed: ${msg}` }
+        redraw()
+      })
+  }
+
+  const tui = new TuiAltScreen(terminal, false, undefined, {
+    mouse: true,
+    openUrl: (url) => {
+      openTaskUrl(url, 'link')
+    },
+  })
 
   const syncWorkersState = (configOverride?: SupersonicUserConfig) => {
     const cfg = configOverride ?? loadUserConfig(configDir)
@@ -344,19 +427,11 @@ export async function runInteractiveTuiSession(
     }
   }
 
-  const redraw = () => {
-    if (cleanedUp || wizardInProgress) {
+  const redraw = (force = false) => {
+    if (cleanedUp || wizardInProgress || !tuiRunning) {
       return
     }
-    const { width, height } = readViewportSize(output)
-    const frame = renderCockpit(state, {
-      width,
-      height,
-      color: colorDepth,
-      hyperlink: useHyperlink,
-      interactive: true,
-    })
-    output.write(`${CLEAR_HOME}${frame}`)
+    tui.renderNow(force)
     syncOsc7501()
   }
 
@@ -365,60 +440,6 @@ export async function runInteractiveTuiSession(
       const abortCtrl = activeRunnerAbort
       activeRunnerAbort = null
       abortCtrl.abort()
-    }
-  }
-
-  const onExternalAbort = () => {
-    controller.abort()
-  }
-  const onTerminateSignal = () => {
-    controller.abort()
-  }
-  const onResize = () => {
-    redraw()
-  }
-
-  const cleanup = () => {
-    if (cleanedUp) {
-      return
-    }
-    cleanedUp = true
-    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
-    stopActiveRunner()
-    controller.abort()
-    signal?.removeEventListener('abort', onExternalAbort)
-    signalTarget.off('SIGINT', onTerminateSignal)
-    signalTarget.off('SIGTERM', onTerminateSignal)
-    output.off('resize', onResize)
-
-    if (enteredAltScreen) {
-      enteredAltScreen = false
-      try {
-        output.write(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
-      } catch {
-        // Ignore write errors during terminal teardown
-      }
-    }
-    if (enabledRawMode) {
-      enabledRawMode = false
-      try {
-        input.setRawMode?.(false)
-      } catch {
-        // Ignore raw-mode restore errors on already-closed TTY
-      }
-      try {
-        input.pause?.()
-      } catch {
-        // Ignore pause errors during teardown
-      }
-    }
-
-    if (remainingWorkersOnExit.length > 0) {
-      try {
-        output.write(formatWorkerExitSummary(remainingWorkersOnExit))
-      } catch {
-        // Ignore write errors during terminal teardown
-      }
     }
   }
 
@@ -472,9 +493,6 @@ export async function runInteractiveTuiSession(
   const triggerRefresh = () => {
     scheduleBoardRefresh({ reportStatus: true })
   }
-
-  let detachCurrentInput: (() => void) | null = null
-  let attachCurrentInput: (() => void) | null = null
 
   const startRunnerWithConfig = (latestConfig: SupersonicUserConfig) => {
     const roleNames = Object.keys(latestConfig.runner.roles)
@@ -593,23 +611,9 @@ export async function runInteractiveTuiSession(
     }
 
     wizardInProgress = true
-    detachCurrentInput?.()
-
-    if (enabledRawMode) {
-      enabledRawMode = false
-      try {
-        input.setRawMode?.(false)
-      } catch {
-        // Ignore raw-mode restore errors
-      }
-    }
-    if (enteredAltScreen) {
-      enteredAltScreen = false
-      try {
-        output.write(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
-      } catch {
-        // Ignore alt-screen leave errors
-      }
+    if (tuiRunning) {
+      tuiRunning = false
+      tui.stop({ preserveScreen: true })
     }
 
     let wizardResult: Awaited<ReturnType<typeof runRunnerSetupWizard>> | null = null
@@ -635,16 +639,10 @@ export async function runInteractiveTuiSession(
     } finally {
       wizardInProgress = false
       if (!cleanedUp && !controller.signal.aborted) {
-        if (useAltScreen) {
-          output.write(`${ENTER_ALT_SCREEN}${HIDE_CURSOR}`)
-          enteredAltScreen = true
-        }
-        if (isRawCapable) {
-          input.setRawMode!(true)
-          enabledRawMode = true
-          input.resume?.()
-        }
-        attachCurrentInput?.()
+        viewComponent.invalidate()
+        tui.start()
+        tui.setFocus(viewComponent)
+        tuiRunning = true
       }
     }
 
@@ -661,7 +659,7 @@ export async function runInteractiveTuiSession(
         `Runner setup failed: ${wizardError}`,
         'error',
       )
-      redraw()
+      redraw(true)
       return
     }
 
@@ -682,7 +680,7 @@ export async function runInteractiveTuiSession(
       state = { ...state, statusMessage: 'No runner roles enabled.' }
     }
 
-    redraw()
+    redraw(true)
   }
 
   const triggerRunnerToggle = (requestedEnable: boolean) => {
@@ -712,26 +710,272 @@ export async function runInteractiveTuiSession(
     startRunnerWithConfig(latestConfig)
   }
 
+  const handleKey = (key: string) => {
+    if (wizardInProgress || cleanedUp) {
+      return
+    }
+    const pageSize = Math.max(1, terminal.rows - 8)
+    const next = handleCockpitKey(state, key, { pageSize })
+    state = next.state
+
+    if (next.action.type === 'quit') {
+      if (emitOscStatus) {
+        emitOsc7501(output, 'done')
+      }
+      controller.abort()
+      resolveSessionLoop?.()
+      return
+    }
+
+    if (next.action.type === 'refresh') {
+      redraw()
+      triggerRefresh()
+      return
+    }
+
+    if (next.action.type === 'toggle_runner') {
+      triggerRunnerToggle(next.action.enabled)
+      return
+    }
+
+    if (next.action.type === 'configure_runner') {
+      void runWizardInPlace()
+      return
+    }
+
+    if (next.action.type === 'focus_worker') {
+      const worker = next.action.worker
+      void focusWorkerTarget(
+        {
+          host: worker.host,
+          target: worker.target,
+          ...(worker.logPath ? { logPath: worker.logPath } : {}),
+          ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+        },
+        {
+          env,
+          ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
+        },
+      )
+        .then((res) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          if (res.action === 'tail_log' && res.logPath) {
+            const lines = readWorkerLogTail(res.logPath)
+            state = {
+              ...state,
+              activeWorkerLog: {
+                taskKey: worker.taskKey,
+                logPath: res.logPath,
+                lines,
+                scroll: 0,
+              },
+              statusMessage: res.message,
+            }
+          } else {
+            state = appendRunnerActivity(
+              { ...state, statusMessage: res.message },
+              res.message,
+              res.focused ? 'info' : 'warn',
+            )
+          }
+          redraw()
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          const msg = err instanceof Error ? err.message : String(err)
+          state = { ...state, statusMessage: `Focus failed: ${msg}` }
+          redraw()
+        })
+      redraw()
+      return
+    }
+
+    if (next.action.type === 'resume_role') {
+      const role = next.action.role
+      const resumedInRunner = activeRunner?.resumeRole(role) ?? false
+      const nextPaused = state.pausedRoles.filter((p) => p.role !== role)
+      const msg = resumedInRunner ? `Resumed role "${role}".` : `Cleared paused role "${role}".`
+      state = appendRunnerActivity(
+        {
+          ...state,
+          pausedRoles: nextPaused,
+          statusMessage: msg,
+        },
+        msg,
+        'success',
+      )
+      syncWorkersState()
+      redraw()
+      return
+    }
+
+    if (next.action.type === 'open_link') {
+      const { url, task } = next.action
+      openTaskUrl(url, task.key)
+      redraw()
+      return
+    }
+
+    if (next.action.type === 'launch') {
+      const taskToLaunch = next.action.task
+      if (emitOscStatus) {
+        lastOscSequence = emitOsc7501(output, 'working', {
+          taskKey: taskToLaunch.key,
+          ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
+        })
+      }
+      const latestConfig = loadUserConfig(configDir)
+      const defaultAgent = latestConfig.default_agent ?? 'claude-code'
+      void launchTaskFromCockpit({
+        client,
+        projectId,
+        boardId,
+        task: taskToLaunch,
+        agent: defaultAgent,
+        repoRoot: cwd,
+        ...(homeDir ? { homeDir } : {}),
+        ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
+        customTemplates: latestConfig.custom_templates,
+        ...(worktreeProvider ? { worktreeProvider } : {}),
+        spawner: effectiveSpawner,
+      })
+        .then((res) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          const workerEntry: CockpitWorkerItem = {
+            taskId: taskToLaunch.id,
+            taskKey: taskToLaunch.key,
+            role: taskToLaunch.role ?? 'worker',
+            agent: defaultAgent,
+            runId: res.runId,
+            worktreePath: res.worktreePath,
+            state: 'working',
+            host: res.target?.host ?? 'standalone',
+            target: res.target?.target ?? res.worktreePath,
+            ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
+            ...(res.target?.sessionId ? { sessionId: res.target.sessionId } : {}),
+            startedAt: Date.now(),
+          }
+          manualWorkers.set(taskToLaunch.id, workerEntry)
+
+          if (res.handle) {
+            void res.handle.waitForExit().then(({ signal: exitSig }) => {
+              if (exitSig === 'DETACHED') {
+                return
+              }
+              manualWorkers.delete(taskToLaunch.id)
+              if (!controller.signal.aborted) {
+                state = appendRunnerActivity(
+                  state,
+                  `Worker finished for ${taskToLaunch.key}.`,
+                  'info',
+                )
+                syncWorkersState()
+                redraw()
+              }
+            })
+          }
+
+          const launchMsg = `Launched ${taskToLaunch.key} in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
+          state = appendRunnerActivity({ ...state, statusMessage: launchMsg }, launchMsg, 'success')
+          syncWorkersState(latestConfig)
+          redraw()
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          const msg = err instanceof Error ? err.message : String(err)
+          state = appendRunnerActivity(
+            { ...state, statusMessage: `Launch failed: ${msg}` },
+            `Launch failed (${taskToLaunch.key}): ${msg}`,
+            'error',
+          )
+          redraw()
+        })
+      redraw()
+      return
+    }
+
+    redraw()
+  }
+
+  const viewComponent = new CockpitViewComponent({
+    getState: () => state,
+    getHeight: () => terminal.rows,
+    renderLines: (width, height) =>
+      renderCockpitLines(state, {
+        width,
+        height,
+        color: colorDepth,
+        hyperlink: useHyperlink,
+        interactive: true,
+      }),
+    onKey: handleKey,
+  })
+
+  tui.setLayoutRoot(viewComponent)
+  tui.setFocus(viewComponent)
+
+  const onExternalAbort = () => {
+    controller.abort()
+  }
+  const onTerminateSignal = () => {
+    controller.abort()
+  }
+  const onInputError = (err: Error) => {
+    rejectSessionLoop?.(err)
+    controller.abort()
+  }
+
+  const cleanup = () => {
+    if (cleanedUp) {
+      return
+    }
+    cleanedUp = true
+    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
+    stopActiveRunner()
+    controller.abort()
+    signal?.removeEventListener('abort', onExternalAbort)
+    signalTarget.off('SIGINT', onTerminateSignal)
+    signalTarget.off('SIGTERM', onTerminateSignal)
+    input.off('error', onInputError)
+
+    if (tuiRunning) {
+      tuiRunning = false
+      try {
+        tui.stop({ preserveScreen: true })
+      } catch {
+        // Ignore write errors during terminal teardown
+      }
+    }
+
+    if (remainingWorkersOnExit.length > 0) {
+      try {
+        output.write(formatWorkerExitSummary(remainingWorkersOnExit))
+      } catch {
+        // Ignore write errors during terminal teardown
+      }
+    }
+  }
+
   let eventsTask: Promise<unknown> | null = null
 
   try {
     signal?.addEventListener('abort', onExternalAbort, { once: true })
     signalTarget.on('SIGINT', onTerminateSignal)
     signalTarget.on('SIGTERM', onTerminateSignal)
-    output.on('resize', onResize)
+    input.once('error', onInputError)
 
-    if (useAltScreen) {
-      output.write(`${ENTER_ALT_SCREEN}${HIDE_CURSOR}`)
-      enteredAltScreen = true
-    }
-
-    if (isRawCapable) {
-      input.setRawMode!(true)
-      enabledRawMode = true
-      input.resume?.()
-    }
-
-    redraw()
+    tui.start()
+    tui.setFocus(viewComponent)
+    tuiRunning = true
+    redraw(true)
 
     if (options.onBeforeLoop) {
       await options.onBeforeLoop()
@@ -791,278 +1035,17 @@ export async function runInteractiveTuiSession(
     }).catch(() => {})
 
     await new Promise<void>((resolveLoop, rejectLoop) => {
-      const onInputError = (err: Error) => {
-        detachInput()
-        rejectLoop(err)
-        controller.abort()
+      resolveSessionLoop = resolveLoop
+      rejectSessionLoop = rejectLoop
+
+      if (controller.signal.aborted) {
+        resolveLoop()
+        return
       }
-
-      const onData = (chunk: Buffer | string) => {
-        if (wizardInProgress) {
-          return
-        }
-        const raw = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-        const keys = parseCockpitKeys(raw)
-        const { height } = readViewportSize(output)
-        const pageSize = Math.max(1, height - 8)
-
-        for (const key of keys) {
-          const next = handleCockpitKey(state, key, { pageSize })
-          state = next.state
-
-          if (next.action.type === 'quit') {
-            if (emitOscStatus) {
-              emitOsc7501(output, 'done')
-            }
-            detachInput()
-            controller.abort()
-            resolveLoop()
-            return
-          }
-
-          if (next.action.type === 'refresh') {
-            redraw()
-            triggerRefresh()
-            continue
-          }
-
-          if (next.action.type === 'toggle_runner') {
-            triggerRunnerToggle(next.action.enabled)
-            continue
-          }
-
-          if (next.action.type === 'configure_runner') {
-            void runWizardInPlace()
-            return
-          }
-
-          if (next.action.type === 'focus_worker') {
-            const worker = next.action.worker
-            void focusWorkerTarget(
-              {
-                host: worker.host,
-                target: worker.target,
-                ...(worker.logPath ? { logPath: worker.logPath } : {}),
-                ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
-              },
-              {
-                env,
-                ...(options.hostExecutor ? { executor: options.hostExecutor } : {}),
-              },
-            )
-              .then((res) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                if (res.action === 'tail_log' && res.logPath) {
-                  const lines = readWorkerLogTail(res.logPath)
-                  state = {
-                    ...state,
-                    activeWorkerLog: {
-                      taskKey: worker.taskKey,
-                      logPath: res.logPath,
-                      lines,
-                      scroll: 0,
-                    },
-                    statusMessage: res.message,
-                  }
-                } else {
-                  state = appendRunnerActivity(
-                    { ...state, statusMessage: res.message },
-                    res.message,
-                    res.focused ? 'info' : 'warn',
-                  )
-                }
-                redraw()
-              })
-              .catch((err: unknown) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                const msg = err instanceof Error ? err.message : String(err)
-                state = { ...state, statusMessage: `Focus failed: ${msg}` }
-                redraw()
-              })
-            redraw()
-            continue
-          }
-
-          if (next.action.type === 'resume_role') {
-            const role = next.action.role
-            const resumedInRunner = activeRunner?.resumeRole(role) ?? false
-            const nextPaused = state.pausedRoles.filter((p) => p.role !== role)
-            const msg = resumedInRunner
-              ? `Resumed role "${role}".`
-              : `Cleared paused role "${role}".`
-            state = appendRunnerActivity(
-              {
-                ...state,
-                pausedRoles: nextPaused,
-                statusMessage: msg,
-              },
-              msg,
-              'success',
-            )
-            syncWorkersState()
-            redraw()
-            continue
-          }
-
-          if (next.action.type === 'open_link') {
-            const { url, task } = next.action
-            const latestConfig = loadUserConfig(configDir)
-            const formatOpenedStatus = (res: OpenWebUrlResult): string => {
-              if (!res.opened) {
-                const linkText = useHyperlink
-                  ? formatTerminalLinkLine(res.url, task.key)
-                  : `${task.key} (${res.url})`
-                return `Open in browser: ${linkText}`
-              }
-              if (res.method === 'orca') {
-                return `Opened ${task.key} in Orca browser: ${res.url}`
-              }
-              if (res.method === 'rex') {
-                return `Opened ${task.key} via Rex: ${res.url}`
-              }
-              if (res.method === 'web_opener' && res.command) {
-                return `Opened ${task.key} via ${res.command}: ${res.url}`
-              }
-              return `Opened ${task.key}: ${res.url}`
-            }
-
-            void openWebUrl(url, {
-              env,
-              platform,
-              environment,
-              isTty: useHyperlink,
-              label: task.key,
-              ...(latestConfig.web_opener ? { webOpener: latestConfig.web_opener } : {}),
-              ...(runOpenerCommand ? { runCommand: runOpenerCommand } : {}),
-              ...(openBrowser ? { openSystemBrowser: openBrowser } : {}),
-            })
-              .then((res) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                state = {
-                  ...state,
-                  statusMessage: formatOpenedStatus(res),
-                }
-                redraw()
-              })
-              .catch((err: unknown) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                const msg = err instanceof Error ? err.message : String(err)
-                state = { ...state, statusMessage: `Open failed: ${msg}` }
-                redraw()
-              })
-          } else if (next.action.type === 'launch') {
-            const taskToLaunch = next.action.task
-            if (emitOscStatus) {
-              lastOscSequence = emitOsc7501(output, 'working', {
-                taskKey: taskToLaunch.key,
-                ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
-              })
-            }
-            const latestConfig = loadUserConfig(configDir)
-            const defaultAgent = latestConfig.default_agent ?? 'claude-code'
-            void launchTaskFromCockpit({
-              client,
-              projectId,
-              boardId,
-              task: taskToLaunch,
-              agent: defaultAgent,
-              repoRoot: cwd,
-              ...(homeDir ? { homeDir } : {}),
-              ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
-              customTemplates: latestConfig.custom_templates,
-              ...(worktreeProvider ? { worktreeProvider } : {}),
-              spawner: effectiveSpawner,
-            })
-              .then((res) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                const workerEntry: CockpitWorkerItem = {
-                  taskId: taskToLaunch.id,
-                  taskKey: taskToLaunch.key,
-                  role: taskToLaunch.role ?? 'worker',
-                  agent: defaultAgent,
-                  runId: res.runId,
-                  worktreePath: res.worktreePath,
-                  state: 'working',
-                  host: res.target?.host ?? 'standalone',
-                  target: res.target?.target ?? res.worktreePath,
-                  ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
-                  ...(res.target?.sessionId ? { sessionId: res.target.sessionId } : {}),
-                  startedAt: Date.now(),
-                }
-                manualWorkers.set(taskToLaunch.id, workerEntry)
-
-                if (res.handle) {
-                  void res.handle.waitForExit().then(({ signal: exitSig }) => {
-                    if (exitSig === 'DETACHED') {
-                      return
-                    }
-                    manualWorkers.delete(taskToLaunch.id)
-                    if (!controller.signal.aborted) {
-                      state = appendRunnerActivity(
-                        state,
-                        `Worker finished for ${taskToLaunch.key}.`,
-                        'info',
-                      )
-                      syncWorkersState()
-                      redraw()
-                    }
-                  })
-                }
-
-                const launchMsg = `Launched ${taskToLaunch.key} in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
-                state = appendRunnerActivity(
-                  { ...state, statusMessage: launchMsg },
-                  launchMsg,
-                  'success',
-                )
-                syncWorkersState(latestConfig)
-                redraw()
-              })
-              .catch((err: unknown) => {
-                if (controller.signal.aborted) {
-                  return
-                }
-                const msg = err instanceof Error ? err.message : String(err)
-                state = appendRunnerActivity(
-                  { ...state, statusMessage: `Launch failed: ${msg}` },
-                  `Launch failed (${taskToLaunch.key}): ${msg}`,
-                  'error',
-                )
-                redraw()
-              })
-          }
-
-          redraw()
-        }
-      }
-
-      const detachInput = () => {
-        input.off('data', onData)
-        input.off('error', onInputError)
-      }
-      const attachInput = () => {
-        input.on('data', onData)
-        input.once('error', onInputError)
-      }
-
-      detachCurrentInput = detachInput
-      attachCurrentInput = attachInput
-      attachInput()
 
       controller.signal.addEventListener(
         'abort',
         () => {
-          detachInput()
           resolveLoop()
         },
         { once: true },

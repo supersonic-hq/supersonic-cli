@@ -11,6 +11,7 @@ import {
   type WorkerTargetInfo,
 } from './runner'
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
+import { SupersonicMarkdownScrollPane } from './tui-components'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
 export interface HumanGatedItem {
@@ -77,6 +78,7 @@ export interface CockpitState {
   lastStageColumnIndex: number
   selectedTaskIndex: number
   scrollOffset: number
+  detailScrollOffset: number
   showDetail: boolean
   showHelp: boolean
   runnerEnabled: boolean
@@ -650,10 +652,14 @@ export function updateCockpitSnapshot(state: CockpitState, snapshot: BoardSnapsh
     }
   }
 
+  const nextSelectedTaskId = visible[nextTaskIndex]?.id
+  const taskChanged = previousTaskId !== undefined && nextSelectedTaskId !== previousTaskId
+
   return {
     ...nextBase,
     selectedTaskIndex: nextTaskIndex,
     scrollOffset: Math.max(0, Math.min(state.scrollOffset, nextTaskIndex)),
+    detailScrollOffset: taskChanged ? 0 : state.detailScrollOffset,
   }
 }
 
@@ -675,6 +681,7 @@ export function createInitialCockpitState(params: {
     lastStageColumnIndex: params.snapshot.board.stage_order.length > 0 ? 1 : 0,
     selectedTaskIndex: 0,
     scrollOffset: 0,
+    detailScrollOffset: 0,
     showDetail: false,
     showHelp: false,
     runnerEnabled: false,
@@ -713,6 +720,7 @@ function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState
   return {
     ...state,
     selectedTaskIndex: bounded,
+    detailScrollOffset: bounded !== state.selectedTaskIndex ? 0 : state.detailScrollOffset,
   }
 }
 
@@ -757,6 +765,7 @@ function switchTab(state: CockpitState, nextCol: number): CockpitState {
     lastStageColumnIndex: nextLastStage,
     selectedTaskIndex: 0,
     scrollOffset: 0,
+    detailScrollOffset: 0,
   }
 }
 
@@ -1015,6 +1024,53 @@ export function handleCockpitKey(
     }
   }
 
+  // Detail pane scrolling (non-colliding with task list j/k/arrows)
+  if (state.showDetail) {
+    const detailHalfPage = Math.max(1, Math.floor(pageSize / 2))
+    if (key === 'J') {
+      return {
+        state: { ...state, detailScrollOffset: state.detailScrollOffset + 1 },
+        action: { type: 'none' },
+      }
+    }
+    if (key === 'K') {
+      return {
+        state: { ...state, detailScrollOffset: Math.max(0, state.detailScrollOffset - 1) },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u0004') {
+      return {
+        state: { ...state, detailScrollOffset: state.detailScrollOffset + detailHalfPage },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u0015') {
+      return {
+        state: {
+          ...state,
+          detailScrollOffset: Math.max(0, state.detailScrollOffset - detailHalfPage),
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u001b[6~') {
+      return {
+        state: { ...state, detailScrollOffset: state.detailScrollOffset + pageSize },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u001b[5~') {
+      return {
+        state: {
+          ...state,
+          detailScrollOffset: Math.max(0, state.detailScrollOffset - pageSize),
+        },
+        action: { type: 'none' },
+      }
+    }
+  }
+
   if (key === '\u001b[5~') {
     return {
       state: clampTaskNavigation(state, state.selectedTaskIndex - pageSize),
@@ -1032,7 +1088,7 @@ export function handleCockpitKey(
   // Detail pane toggle
   if (key === '\r' || key === '\n' || key === ' ') {
     return {
-      state: { ...state, showDetail: !state.showDetail },
+      state: { ...state, showDetail: !state.showDetail, detailScrollOffset: 0 },
       action: { type: 'none' },
     }
   }
@@ -2115,17 +2171,28 @@ function renderTaskListLines(params: {
   return { lines, scrollLabel }
 }
 
+function buildTaskDetailMarkdown(task: BoardTaskSummary): string {
+  const sections: string[] = []
+  const checkpointText = task.checkpoint?.trim()
+  sections.push(`## Checkpoint\n\n${checkpointText || '_None recorded yet._'}`)
+  const descText = task.description?.trim()
+  if (descText) {
+    sections.push(`## Description\n\n${descText}`)
+  }
+  return sections.join('\n\n')
+}
+
 function renderDetailLines(params: {
   state: CockpitState
   width: number
   height: number
   palette: AnsiPalette
   hyperlink: boolean
-}): string[] {
+}): { lines: string[]; scrollLabel: string } {
   const { state, width, height, palette, hyperlink } = params
   const lines: string[] = []
   if (height <= 0) {
-    return lines
+    return { lines, scrollLabel: '' }
   }
 
   const task = getSelectedTask(state)
@@ -2139,10 +2206,10 @@ function renderDetailLines(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return lines
+    return { lines, scrollLabel: '' }
   }
 
-  // 1. Title (up to 2 wrapped lines; key highlighted in Signal Orange on line 1)
+  // 1. Pinned Title (up to 2 wrapped lines; key highlighted in Signal Orange on line 1)
   const titleLines = wrapText(`${task.key} — ${task.title}`, width, Math.min(2, height))
   for (let idx = 0; idx < titleLines.length; idx++) {
     const tLine = titleLines[idx]!
@@ -2159,7 +2226,7 @@ function renderDetailLines(params: {
     }
   }
 
-  // 2. Stage / Owner / Lease metadata (cleanly split on narrow panes so no orphan wraps)
+  // 2. Pinned Stage / Owner / Lease metadata
   if (lines.length < height) {
     const humanGated = isHumanGatedTask(task, state.snapshot)
     const stageKind = state.snapshot.board.statuses[task.status]?.kind ?? ''
@@ -2197,7 +2264,7 @@ function renderDetailLines(params: {
     }
   }
 
-  // 3. Clickable OSC 8 Link (Teal highlight instead of harsh ANSI blue)
+  // 3. Pinned Clickable OSC 8 Link
   if (lines.length < height) {
     const url = taskDeepLinkUrl(state.serverUrl, state.projectId, state.boardId, task.id)
     const prefix = 'Link: '
@@ -2207,70 +2274,36 @@ function renderDetailLines(params: {
     lines.push(padRightVisible(`${palette.slate(prefix)}${palette.tealHi(formattedUrl)}`, width))
   }
 
-  // Subtle breathing room between metadata header and prose when vertical space allows
-  if (height >= 9 && lines.length < height - 2) {
+  // Subtle breathing room between metadata header and Markdown body when vertical space allows
+  if (height >= 8 && lines.length < height - 2) {
     lines.push(' '.repeat(width))
   }
 
-  // 4. Checkpoint excerpt
-  if (lines.length < height) {
-    const hasCheckpoint = Boolean(task.checkpoint?.trim())
-    const checkpointText = task.checkpoint?.trim() || '(none)'
-    const remainingForCheckpoint = task.description?.trim()
-      ? Math.max(1, Math.floor((height - lines.length) / 2))
-      : height - lines.length
-    const cpLines = wrapText(`Checkpoint: ${checkpointText}`, width, remainingForCheckpoint)
-    for (let idx = 0; idx < cpLines.length; idx++) {
-      if (lines.length >= height) {
-        break
-      }
-      const cpLine = cpLines[idx]!
-      if (idx === 0 && palette.enabled && cpLine.startsWith('Checkpoint: ')) {
-        const valueText = cpLine.slice('Checkpoint: '.length)
-        const styledValue = hasCheckpoint ? palette.paper(valueText) : palette.slate(valueText)
-        lines.push(padRightVisible(`${palette.boldOrange('Checkpoint: ')}${styledValue}`, width))
-      } else {
-        lines.push(
-          padRightVisible(hasCheckpoint ? palette.paper(cpLine) : palette.slate(cpLine), width),
-        )
-      }
-    }
-  }
-
-  // 5. Description excerpt (if present and space remains)
-  const descText = task.description?.trim()
-  if (descText && lines.length < height) {
-    const remaining = height - lines.length
-    const descLines = wrapText(`Description: ${descText}`, width, remaining)
-    for (let idx = 0; idx < descLines.length; idx++) {
-      if (lines.length >= height) {
-        break
-      }
-      const dLine = descLines[idx]!
-      if (idx === 0 && palette.enabled && dLine.startsWith('Description: ')) {
-        lines.push(
-          padRightVisible(
-            `${palette.slate('Description: ')}${palette.slate(dLine.slice('Description: '.length))}`,
-            width,
-          ),
-        )
-      } else {
-        lines.push(padRightVisible(palette.slate(dLine), width))
-      }
+  // 4. Scrollable Markdown body (Checkpoint + Description rendered via @earendil-works/pi-tui)
+  const bodyBudget = Math.max(0, height - lines.length)
+  let scrollLabel = ''
+  if (bodyBudget > 0) {
+    const markdownSource = buildTaskDetailMarkdown(task)
+    const pane = new SupersonicMarkdownScrollPane(markdownSource, palette.depth, hyperlink)
+    const viewport = pane.renderViewport(width, bodyBudget, state.detailScrollOffset)
+    scrollLabel = viewport.scrollLabel
+    for (const mdLine of viewport.lines) {
+      lines.push(padRightVisible(mdLine, width))
     }
   }
 
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return lines
+  return { lines, scrollLabel }
 }
 
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['← / →, h / l', 'Switch tabs (+ Workers)'],
   ['Tab / S-Tab', 'Cycle all tabs'],
   ['↑ / ↓, j / k', 'Move task / worker selection'],
-  ['PgUp/Dn, [/]', 'Page list / scroll log'],
+  ['J/K, ^D/^U', 'Scroll task detail pane'],
+  ['PgUp/Dn, [/]', 'Page list/detail / scroll log'],
   ['a / w', 'Toggle All / Workers tab'],
   ['Enter / f', 'Detail / focus worker or log'],
 ]
@@ -2406,7 +2439,8 @@ function renderStatusToast(
       lower.includes('launched') ||
       lower.includes('started') ||
       lower.includes('opening') ||
-      lower.includes('open in browser')
+      lower.includes('open in browser') ||
+      lower.includes('copied')
 
     const prefixWidth = 2
     const bodyBudget = Math.max(1, leftBudget - prefixWidth)
@@ -2883,7 +2917,12 @@ function renderWorkersView(params: {
   return lines.slice(0, height)
 }
 
-function renderKeyHintsBar(width: number, palette: AnsiPalette, onWorkersTab = false): string {
+function renderKeyHintsBar(
+  width: number,
+  palette: AnsiPalette,
+  onWorkersTab = false,
+  showDetail = false,
+): string {
   const pairs: ReadonlyArray<readonly [string, string]> = onWorkersTab
     ? width >= 110
       ? [
@@ -2917,41 +2956,72 @@ function renderKeyHintsBar(width: number, palette: AnsiPalette, onWorkersTab = f
             ['?', 'help'],
             ['q', 'quit'],
           ]
-    : width >= 114
-      ? [
-          ['←/→/Tab', 'tab'],
-          ['↑/↓/jk', 'move'],
-          ['⏎', 'detail'],
-          ['x', 'launch'],
-          ['o', 'open'],
-          ['r', 'refresh'],
-          ['R', 'runner'],
-          ['C', 'config'],
-          ['w', 'workers'],
-          ['?', 'help'],
-          ['q', 'quit'],
-        ]
-      : width >= 88
+    : showDetail
+      ? width >= 114
         ? [
-            ['←→/Tab', 'tab'],
-            ['↑↓', 'move'],
-            ['⏎', 'detail'],
-            ['x', 'run'],
+            ['↑/↓/jk', 'task'],
+            ['J/K/^D/^U', 'scroll detail'],
+            ['PgUp/Dn', 'page'],
+            ['Esc', 'close'],
+            ['x', 'launch'],
             ['o', 'open'],
             ['R', 'runner'],
             ['w', 'workers'],
             ['?', 'help'],
             ['q', 'quit'],
           ]
-        : [
-            ['←→', 'tab'],
-            ['↑↓', 'nav'],
-            ['⏎', 'info'],
-            ['x', 'run'],
+        : width >= 82
+          ? [
+              ['jk', 'task'],
+              ['J/K/^D/^U', 'scroll'],
+              ['Esc', 'close'],
+              ['o', 'open'],
+              ['x', 'run'],
+              ['?', 'help'],
+              ['q', 'quit'],
+            ]
+          : [
+              ['jk', 'task'],
+              ['J/K', 'scroll'],
+              ['Esc', 'close'],
+              ['o', 'open'],
+              ['q', 'quit'],
+            ]
+      : width >= 114
+        ? [
+            ['←/→/Tab', 'tab'],
+            ['↑/↓/jk', 'move'],
+            ['⏎', 'detail'],
+            ['x', 'launch'],
+            ['o', 'open'],
+            ['r', 'refresh'],
             ['R', 'runner'],
-            ['w', 'wrk'],
+            ['C', 'config'],
+            ['w', 'workers'],
+            ['?', 'help'],
             ['q', 'quit'],
           ]
+        : width >= 88
+          ? [
+              ['←→/Tab', 'tab'],
+              ['↑↓', 'move'],
+              ['⏎', 'detail'],
+              ['x', 'run'],
+              ['o', 'open'],
+              ['R', 'runner'],
+              ['w', 'workers'],
+              ['?', 'help'],
+              ['q', 'quit'],
+            ]
+          : [
+              ['←→', 'tab'],
+              ['↑↓', 'nav'],
+              ['⏎', 'info'],
+              ['x', 'run'],
+              ['R', 'runner'],
+              ['w', 'wrk'],
+              ['q', 'quit'],
+            ]
 
   if (!palette.enabled) {
     const plain = pairs.map(([k, label]) => `${k} ${label}`).join(' · ')
@@ -3039,7 +3109,7 @@ function renderInteractiveCockpit(
         height: listInnerHeight,
         palette,
       })
-      const detailLines = renderDetailLines({
+      const { lines: detailLines, scrollLabel: detailScrollLabel } = renderDetailLines({
         state,
         width: rightInnerWidth,
         height: listInnerHeight,
@@ -3052,6 +3122,7 @@ function renderInteractiveCockpit(
         rightInnerWidth + 1,
         palette,
         selectedTask ? `Detail · ${selectedTask.key}` : 'Detail',
+        detailScrollLabel || undefined,
       )
       lines.push(`${leftHeader}${palette.border('─┬')}${rightHeader}`)
       for (let i = 0; i < listInnerHeight; i++) {
@@ -3072,18 +3143,22 @@ function renderInteractiveCockpit(
       lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
       lines.push(...listLines)
       const selectedTask = getSelectedTask(state)
+      const { lines: detailLines, scrollLabel: detailScrollLabel } = renderDetailLines({
+        state,
+        width: safeWidth,
+        height: detailAreaHeight,
+        palette,
+        hyperlink,
+      })
       lines.push(
-        renderRule(safeWidth, palette, selectedTask ? `Detail · ${selectedTask.key}` : 'Detail'),
-      )
-      lines.push(
-        ...renderDetailLines({
-          state,
-          width: safeWidth,
-          height: detailAreaHeight,
+        renderRule(
+          safeWidth,
           palette,
-          hyperlink,
-        }),
+          selectedTask ? `Detail · ${selectedTask.key}` : 'Detail',
+          detailScrollLabel || undefined,
+        ),
       )
+      lines.push(...detailLines)
     } else {
       // Full-width scrollable task list
       const listInnerHeight = Math.max(1, bodyHeight - 1)
@@ -3104,7 +3179,7 @@ function renderInteractiveCockpit(
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   if (showSeparateHints) {
-    lines.push(renderKeyHintsBar(safeWidth, palette, onWorkersTab))
+    lines.push(renderKeyHintsBar(safeWidth, palette, onWorkersTab, state.showDetail))
   }
 
   return lines.slice(0, safeHeight).join('\n')
@@ -3191,6 +3266,17 @@ function renderSnapshotCockpit(
   lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   lines.push(renderKeyHintsBar(safeWidth, palette))
   return `${lines.join('\n')}\n`
+}
+
+export function renderCockpitLines(
+  state: CockpitState,
+  options: CockpitRenderOptions = {},
+): string[] {
+  const palette = createPalette(resolveColorDepth(options.color))
+  const hyperlink = options.hyperlink ?? false
+  const width = options.width ?? 90
+  const height = options.height ?? 28
+  return renderInteractiveCockpit(state, width, height, palette, hyperlink).split('\n')
 }
 
 export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {

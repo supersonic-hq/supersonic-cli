@@ -525,8 +525,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const wideLines = assertFitsViewport(wide, 140, 40)
     expect(wideLines.some((l) => stripAnsi(l).includes(' │ '))).toBe(true)
     expect(stripAnsi(wide)).toContain('Detail · ENG-112')
-    expect(stripAnsi(wide)).toContain('Checkpoint:')
-    expect(stripAnsi(wide)).toContain('Description:')
+    expect(stripAnsi(wide)).toContain('Checkpoint')
+    expect(stripAnsi(wide)).toContain('Description')
     expect(wide).toContain('\u001b]8;;https://gosupersonic.sh/projects/p-1/tasks/t-12\u001b\\')
 
     // 4. NO_COLOR / color: false produces zero SGR ANSI escape sequences
@@ -1366,5 +1366,136 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     const afterEsc = handleCockpitKey(withLog, '\u001b').state
     expect(afterEsc.activeWorkerLog).toBeNull()
+  })
+
+  it('renders styled Markdown in scrollable task detail pane, supports J/K/^D/^U/PgUp/PgDn, and resets scroll on task or stage switch', () => {
+    const longDescription = [
+      '## Architecture Decision',
+      '',
+      'Adopt **@earendil-works/pi-tui** for `TuiAltScreen` differential rendering.',
+      '',
+      ...Array.from(
+        { length: 28 },
+        (_, i) => `- Requirement ${String(i + 1)}: verify scrollable detail line ${String(i + 1)}`,
+      ),
+      '',
+      '```ts',
+      'const synced = true',
+      '```',
+      '',
+      'See [Supersonic Docs](https://gosupersonic.sh/docs).',
+    ].join('\n')
+
+    const mdSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-md',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready', 'In progress'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-md-1',
+          key: 'ENG-214',
+          title: 'Adopt pi-tui with Markdown & scrollable details',
+          status: 'Ready',
+          role: 'developer',
+          checkpoint: 'Verified **CSI 2026** and `ScrollView`.',
+          description: longDescription,
+        },
+        {
+          id: 't-md-2',
+          key: 'ENG-215',
+          title: 'Follow-up polish',
+          status: 'Ready',
+          role: 'developer',
+          checkpoint: 'Pending review',
+          description: 'Short description.',
+        },
+      ],
+    }
+
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-md',
+      snapshot: mdSnapshot,
+    })
+    state = handleCockpitKey(state, '\r').state
+    expect(state.showDetail).toBe(true)
+    expect(state.detailScrollOffset).toBe(0)
+
+    const topRender = renderCockpit(state, {
+      width: 140,
+      height: 24,
+      color: 'truecolor',
+      hyperlink: true,
+      interactive: true,
+    })
+    assertFitsViewport(topRender, 140, 24)
+    const topPlain = stripAnsi(topRender)
+    expect(topPlain).toContain('Detail · ENG-214')
+    expect(topPlain).toContain('▼')
+    expect(topPlain).toContain('Checkpoint')
+    expect(topPlain).toContain('CSI 2026')
+    expect(topPlain).not.toContain('**CSI 2026**')
+    expect(topPlain).not.toContain('## Architecture Decision')
+
+    // Scroll down via J, Ctrl+D, and PageDown without moving task selection
+    state = handleCockpitKey(state, 'J', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(1)
+    expect(state.selectedTaskIndex).toBe(0)
+
+    state = handleCockpitKey(state, '\u0004', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(6)
+
+    state = handleCockpitKey(state, '\u001b[6~', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(16)
+
+    const scrolledRender = renderCockpit(state, {
+      width: 140,
+      height: 24,
+      color: 'truecolor',
+      hyperlink: true,
+      interactive: true,
+    })
+    assertFitsViewport(scrolledRender, 140, 24)
+    const scrolledPlain = stripAnsi(scrolledRender)
+    expect(scrolledPlain).toContain('▲')
+    expect(scrolledPlain).toContain('Requirement 15')
+
+    // Scroll up via K, Ctrl+U, PageUp
+    state = handleCockpitKey(state, 'K', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(15)
+    state = handleCockpitKey(state, '\u0015', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(10)
+    state = handleCockpitKey(state, '\u001b[5~', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(0)
+
+    // Scroll down then switch task via j -> detailScrollOffset resets to 0
+    state = handleCockpitKey(state, '\u0004', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBeGreaterThan(0)
+    state = handleCockpitKey(state, 'j', { pageSize: 10 }).state
+    expect(state.selectedTaskIndex).toBe(1)
+    expect(state.detailScrollOffset).toBe(0)
+
+    // Scroll down then switch stage via l -> detailScrollOffset resets to 0
+    state = handleCockpitKey(state, 'J', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(1)
+    state = handleCockpitKey(state, 'l', { pageSize: 10 }).state
+    expect(state.detailScrollOffset).toBe(0)
+
+    // NO_COLOR renders clean Markdown with zero ANSI escapes
+    const noColor = renderCockpit(
+      { ...state, selectedColumnIndex: 0, selectedTaskIndex: 0, detailScrollOffset: 0 },
+      { width: 90, height: 28, color: 'none', hyperlink: false, interactive: true },
+    )
+    assertFitsViewport(noColor, 90, 28)
+    expect(noColor).not.toContain('\u001b')
+    expect(noColor).toContain('Architecture Decision')
   })
 })
