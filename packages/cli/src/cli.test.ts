@@ -7,6 +7,7 @@ import {
   loadUserConfig,
   saveCredential,
   saveUserConfig,
+  stripAnsi,
   SUPERSONIC_VERSION,
 } from '@supersonic/core'
 import {
@@ -27,6 +28,26 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-cli-'))
   tempDirs.push(dir)
   return dir
+}
+
+function makeMockTty(columns: number, rows: number) {
+  const rawCalls: boolean[] = []
+  const ttyIn = Object.assign(new PassThrough(), {
+    isTTY: true,
+    setRawMode: (mode: boolean) => {
+      rawCalls.push(mode)
+    },
+  })
+  const chunks: string[] = []
+  const ttyOut = Object.assign(new PassThrough(), {
+    isTTY: true,
+    columns,
+    rows,
+  })
+  ttyOut.on('data', (c: Buffer) => {
+    chunks.push(c.toString('utf8'))
+  })
+  return { ttyIn, ttyOut, rawCalls, chunks }
 }
 
 beforeAll(() => {
@@ -1224,5 +1245,209 @@ describe('runCli', () => {
     expect(res3.exitCode).toBe(0)
     expect(res3.stderr).toBe('')
     expect(readFileSync(configPath, 'utf8')).toBe(beforeCancel)
+  })
+
+  it('manages TTY raw mode, alternate screen, cursor restore, resize redraw, refresh, and real runner toggle via runCli tui', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+
+    writeFileSync(
+      join(workspaceDir, '.supersonic.json'),
+      JSON.stringify({ project_id: projectId, board_id: boardId }),
+    )
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        mcp_endpoint: TEST_MCP,
+        access_token: 'sup_tty_tok_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    let listTasksCalls = 0
+    let runnerStreamCalls = 0
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          const rawEvents = body.params?.['events']
+          if (
+            Array.isArray(rawEvents) &&
+            rawEvents.length === 1 &&
+            rawEvents[0] === 'task.claimable'
+          ) {
+            runnerStreamCalls += 1
+          }
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'events/poll') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-1', hasMore: false },
+          })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          listTasksCalls += 1
+          const items = [
+            {
+              id: 't-1',
+              key: 'ENG-1',
+              title: 'Initial interactive task',
+              status: 'Ready',
+              role: 'developer',
+              assignee_kind: 'role',
+            },
+            ...(listTasksCalls >= 2
+              ? [
+                  {
+                    id: 't-2',
+                    key: 'ENG-2',
+                    title: 'Refreshed interactive task',
+                    status: 'Ready',
+                    role: 'developer',
+                    assignee_kind: 'role',
+                  },
+                ]
+              : []),
+          ]
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    board: {
+                      id: boardId,
+                      name: 'Engineering',
+                      key: 'ENG',
+                      roles: ['developer'],
+                      stage_order: ['Ready', 'In progress'],
+                      statuses: {
+                        Ready: { kind: 'claimable', role: null },
+                        'In progress': { kind: 'working', role: null },
+                      },
+                    },
+                    project: { id: projectId, name: 'Supersonic' },
+                    items,
+                    next: null,
+                    total: items.length,
+                  }),
+                },
+              ],
+            },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    // Non-TTY tui --once is strictly ANSI-free
+    const onceNonTty = await runCli(['tui', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(onceNonTty.exitCode).toBe(0)
+    expect(onceNonTty.stdout).not.toContain('\u001b')
+    expect(onceNonTty.stdout).toContain('ENG-1')
+
+    // 1. Interactive session: raw mode, alt screen, cursor hide, resize, 'r' refresh, 'R' unconfigured -> configured, 'q' quit
+    const s1 = makeMockTty(60, 20)
+    const p1 = runCli(['tui'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      stdin: s1.ttyIn,
+      stdout: s1.ttyOut,
+    })
+
+    await new Promise((r) => setTimeout(r, 25))
+    expect(s1.rawCalls).toEqual([true])
+
+    // Resize to wide 140x40 and open detail panel
+    s1.ttyOut.columns = 140
+    s1.ttyOut.rows = 40
+    s1.ttyOut.emit('resize')
+    s1.ttyIn.write('\r')
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Refresh via 'r'
+    s1.ttyIn.write('r')
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Try runner toggle 'R' while unconfigured -> must NOT show Runner:ON
+    s1.ttyIn.write('R')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(s1.chunks.join('')).toContain('Runner unconfigured')
+    expect(s1.chunks.join('')).not.toContain('Runner:ON')
+    expect(runnerStreamCalls).toBe(0)
+
+    // Configure runner and press 'R' -> starts real runner
+    saveUserConfig(
+      {
+        custom_templates: {},
+        runner: {
+          cooldown_ms: 30_000,
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+        },
+      },
+      configDir,
+    )
+    s1.ttyIn.write('R')
+    await new Promise((r) => setTimeout(r, 35))
+    expect(runnerStreamCalls).toBeGreaterThanOrEqual(1)
+    expect(s1.chunks.join('')).toContain('Runner:ON')
+
+    // Quit cleanly with 'q'
+    s1.ttyIn.write('q')
+    const res1 = await p1
+    const rendered1 = s1.chunks.join('')
+    expect(res1.exitCode).toBe(0)
+    expect(s1.rawCalls).toEqual([true, false])
+    expect(rendered1).toContain('\u001b[?1049h\u001b[?25l')
+    expect(rendered1).toContain('\u001b[?25h\u001b[?1049l')
+    expect(rendered1).toContain('ENG-2')
+    expect(stripAnsi(rendered1)).toContain(' │ ')
+
+    // 2. Ctrl+C restores terminal state cleanly
+    const s2 = makeMockTty(90, 28)
+    const p2 = runCli(['tui'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      stdin: s2.ttyIn,
+      stdout: s2.ttyOut,
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    s2.ttyIn.write('\u0003')
+    const res2 = await p2
+    expect(res2.exitCode).toBe(0)
+    expect(s2.rawCalls).toEqual([true, false])
+    expect(s2.chunks.join('')).toContain('\u001b[?25h\u001b[?1049l')
+
+    // 3. Stdin stream error restores terminal state cleanly and returns exitCode 1
+    const s3 = makeMockTty(90, 28)
+    const p3 = runCli(['tui'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      stdin: s3.ttyIn,
+      stdout: s3.ttyOut,
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    s3.ttyIn.emit('error', new Error('tty disconnect'))
+    const res3 = await p3
+    expect(res3.exitCode).toBe(1)
+    expect(res3.stderr).toContain('tty disconnect')
+    expect(s3.rawCalls).toEqual([true, false])
+    expect(s3.chunks.join('')).toContain('\u001b[?25h\u001b[?1049l')
   })
 })

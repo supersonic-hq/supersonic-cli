@@ -8,17 +8,13 @@ import {
   McpClient,
   SUPERSONIC_VERSION,
   createInitialCockpitState,
-  deriveCockpitOsc7501State,
   detectAllMcpClients,
   detectTerminalEnvironment,
   emitOsc7501,
-  encodeOsc7501,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
   getHumanGatedTasks,
-  handleCockpitKey,
   isHumanGatedTask,
-  launchTaskFromCockpit,
   loadCredential,
   loadUserConfig,
   loginWithApiKey,
@@ -31,7 +27,7 @@ import {
   resolveLoginMethod,
   resolveProjectContext,
   runMcpStdioBridge,
-  subscribeSep3415Events,
+  shouldUseColor,
   taskDeepLinkUrl,
   validateCallbackPort,
   type AgentSpawner,
@@ -46,6 +42,12 @@ import {
   type BinaryInstalledChecker,
 } from './runner-wizard'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
+import {
+  readViewportSize,
+  runInteractiveTuiSession,
+  type TtyReadable,
+  type TtyWritable,
+} from './tui-session'
 
 export const TuiBoardTaskJsonSchema = z.object({
   id: z.string(),
@@ -653,7 +655,14 @@ async function runTuiCommand(
   )
 
   const snapshot = await client.openBoard(projectId, boardId, ctx.signal)
-  let state = createInitialCockpitState({ serverUrl, projectId, boardId, snapshot })
+  const runnerConfigured = Object.keys(userConfig.runner.roles).length > 0
+  const state = createInitialCockpitState({
+    serverUrl,
+    projectId,
+    boardId,
+    snapshot,
+    runnerConfigured,
+  })
 
   if (hasFlag(args, '--json')) {
     const payload = buildTuiBoardSnapshotJson({
@@ -696,143 +705,46 @@ async function runTuiCommand(
   }
 
   if (hasFlag(args, '--once')) {
+    const targetOut = ctx.stdout as TtyWritable | undefined
+    const isStdoutTty = Boolean(targetOut?.isTTY)
+    const { width } = isStdoutTty && targetOut ? readViewportSize(targetOut) : { width: 90 }
     return {
       exitCode: 0,
-      stdout: renderCockpit(state, { hyperlink: environment.isHeadless }),
+      stdout: renderCockpit(state, {
+        width,
+        color: shouldUseColor({ env: ctx.env, isTTY: isStdoutTty }),
+        hyperlink: isStdoutTty && environment.isHeadless,
+      }),
       stderr: '',
     }
   }
 
-  const output = ctx.stdout ?? process.stdout
-  const input = ctx.stdin ?? process.stdin
+  const output = (ctx.stdout ?? process.stdout) as TtyWritable
+  const input = (ctx.stdin ?? process.stdin) as TtyReadable
   const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
-  let lastOscSequence = ''
 
-  const syncOsc7501 = () => {
-    if (!emitOscStatus) {
-      return
-    }
-    const derived = deriveCockpitOsc7501State(state)
-    const seq = encodeOsc7501(derived.state, derived.meta)
-    if (seq !== lastOscSequence) {
-      lastOscSequence = seq
-      output.write(seq)
-    }
-  }
-
-  const controller = new AbortController()
-  const onExternalAbort = () => {
-    controller.abort()
-  }
-  ctx.signal?.addEventListener('abort', onExternalAbort, { once: true })
-
-  const redraw = () => {
-    output.write(`\u001b[2J\u001b[H${renderCockpit(state, { hyperlink: environment.isHeadless })}`)
-    syncOsc7501()
-  }
-
-  redraw()
-
-  const eventsTask = subscribeSep3415Events({
+  await runInteractiveTuiSession({
+    initialState: state,
+    client,
     endpoint,
     token: cred.access_token,
-    events: ['board.updated', 'task.claimable', 'task.human_gated'],
-    arguments: { project_id: projectId, board_id: boardId },
-    signal: controller.signal,
-    onOpen: ({ mode }) => {
-      state = { ...state, connectionMode: mode }
-      redraw()
-    },
-    onEvent: async () => {
-      const updated = await client.openBoard(projectId, boardId, controller.signal)
-      state = { ...state, snapshot: updated }
-      redraw()
-    },
-    onFallbackTick: async () => {
-      const updated = await client.openBoard(projectId, boardId, controller.signal)
-      state = { ...state, snapshot: updated }
-      redraw()
-    },
-    onRevoked: () => {
-      state = { ...state, connectionMode: 'revoked', statusMessage: 'Access revoked.' }
-      redraw()
-      controller.abort()
-    },
-  }).catch(() => {})
-
-  await new Promise<void>((resolveLoop) => {
-    const onData = (chunk: Buffer | string) => {
-      const key = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-      const next = handleCockpitKey(state, key)
-      state = next.state
-      if (next.action.type === 'quit') {
-        if (emitOscStatus) {
-          emitOsc7501(output, 'done')
-        }
-        controller.abort()
-        input.off('data', onData)
-        resolveLoop()
-        return
-      }
-      if (next.action.type === 'open_link') {
-        if (environment.canOpenLocalBrowser) {
-          void ctx.openBrowser(next.action.url)
-        } else {
-          state = {
-            ...state,
-            statusMessage: `Open in browser: ${formatTerminalLinkLine(next.action.url, next.action.task.key)}`,
-          }
-        }
-      } else if (next.action.type === 'launch') {
-        if (emitOscStatus) {
-          lastOscSequence = emitOsc7501(output, 'working', {
-            taskKey: next.action.task.key,
-            ...(next.action.task.role ? { role: next.action.task.role } : {}),
-          })
-        }
-        const defaultAgent = userConfig.default_agent ?? 'claude-code'
-        void launchTaskFromCockpit({
-          client,
-          projectId,
-          boardId,
-          task: next.action.task,
-          agent: defaultAgent,
-          repoRoot: ctx.cwd,
-          ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-          ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
-          customTemplates: userConfig.custom_templates,
-          ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
-          ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
-        })
-          .then((res) => {
-            state = {
-              ...state,
-              statusMessage: `Launched in ${res.worktreePath} (run ${res.runId})`,
-            }
-            redraw()
-          })
-          .catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err)
-            state = { ...state, statusMessage: `Launch failed: ${msg}` }
-            redraw()
-          })
-      }
-      redraw()
-    }
-
-    input.on('data', onData)
-    controller.signal.addEventListener(
-      'abort',
-      () => {
-        input.off('data', onData)
-        resolveLoop()
-      },
-      { once: true },
-    )
+    projectId,
+    boardId,
+    cwd: ctx.cwd,
+    configDir: ctx.configDir,
+    ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+    ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
+    env: ctx.env,
+    environment,
+    emitOscStatus,
+    input,
+    output,
+    openBrowser: ctx.openBrowser,
+    ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
+    ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
   })
 
-  ctx.signal?.removeEventListener('abort', onExternalAbort)
-  await eventsTask
   return { exitCode: 0, stdout: '', stderr: '' }
 }
 
