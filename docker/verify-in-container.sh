@@ -31,7 +31,7 @@ esac
 
 WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
 if [[ ! -f "${WORKSPACE_DIR}/package.json" ]]; then
-  echo "ERROR: ${WORKSPACE_DIR}/package.json not found. Mount the supersonic-plugins repo at ${WORKSPACE_DIR}." >&2
+  echo "ERROR: ${WORKSPACE_DIR}/package.json not found. Mount the supersonic-cli repo at ${WORKSPACE_DIR}." >&2
   exit 1
 fi
 

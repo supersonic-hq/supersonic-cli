@@ -1,6 +1,6 @@
 # Supersonic for Herdr (`herdr-app` mod + `hc` templates & driver)
 
-Official Supersonic integration for [Herdr](https://herdr.dev/) (`herdr-app` desktop UI + `hc` / `herdr-core` persistent terminal daemon), developed in `supersonic-hq/supersonic-plugins` (`plugins/herdr`).
+Official Supersonic integration for [Herdr](https://herdr.dev/) (`herdr-app` desktop UI + `hc` / `herdr-core` persistent terminal daemon), developed in `supersonic-hq/supersonic-cli` (`plugins/herdr`).
 
 ## Supersonic's Three Pillars
 
@@ -12,11 +12,11 @@ Official Supersonic integration for [Herdr](https://herdr.dev/) (`herdr-app` des
 
 ### 1. Build and install the `supersonic` CLI binary
 
-Clone `supersonic-hq/supersonic-plugins` and compile the standalone `supersonic` CLI with Bun (`>= 1.4.5`):
+Clone `supersonic-hq/supersonic-cli` and compile the standalone `supersonic` CLI with Bun (`>= 1.4.5`):
 
 ```bash
-git clone https://github.com/supersonic-hq/supersonic-plugins.git
-cd supersonic-plugins
+git clone https://github.com/supersonic-hq/supersonic-cli.git
+cd supersonic-cli
 bun install --frozen-lockfile
 bun run build:cli
 install -m 755 dist/supersonic ~/.local/bin/supersonic

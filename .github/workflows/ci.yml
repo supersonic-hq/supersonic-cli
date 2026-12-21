@@ -100,10 +100,10 @@ jobs:
           context: docker
           file: docker/plugins-verify.Dockerfile
           load: true
-          tags: supersonic-plugins-verify:ci
+          tags: supersonic-cli-verify:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Run real-host verification (CLI, Herdr, Orca, Rex)
         env:
-          SUPERSONIC_VERIFY_IMAGE: supersonic-plugins-verify:ci
+          SUPERSONIC_VERIFY_IMAGE: supersonic-cli-verify:ci
         run: ./scripts/verify-plugins-docker.sh all --skip-build

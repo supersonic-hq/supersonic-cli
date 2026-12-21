@@ -193,7 +193,7 @@ describe('detectInstallChannel', () => {
     expect(
       detectInstallChannel({
         execPath: '/Users/dev/.asdf/installs/bun/1.4.5/bin/bun',
-        argv1: '/Users/dev/supersonic-plugins/packages/cli/src/index.ts',
+        argv1: '/Users/dev/supersonic-cli/packages/cli/src/index.ts',
         env: {},
       }).channel,
     ).toBe('dev')
@@ -203,7 +203,7 @@ describe('detectInstallChannel', () => {
         execPath: '/usr/local/bin/node',
         argv1: '/Users/dev/project/node_modules/.bin/supersonic',
         env: {},
-        resolveRealPath: () => '/Users/dev/supersonic-plugins/packages/cli/dist/index.js',
+        resolveRealPath: () => '/Users/dev/supersonic-cli/packages/cli/dist/index.js',
       }).channel,
     ).toBe('dev')
   })
@@ -314,7 +314,7 @@ describe('channel-matched version discovery via MSW', () => {
   it('parses standalone latest tag from GitHub HEAD 302 redirect without using REST API', async () => {
     expect(
       parseReleaseTagFromLocation(
-        'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.2',
+        'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.2',
       ),
     ).toEqual({ tag: 'v0.13.2', version: '0.13.2' })
 
@@ -325,7 +325,7 @@ describe('channel-matched version discovery via MSW', () => {
           new HttpResponse(null, {
             status: 302,
             headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
             },
           }),
       ),
@@ -815,7 +815,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
           new HttpResponse(null, {
             status: 302,
             headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-plugins/releases/tag/v0.13.0',
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
             },
           }),
       ),

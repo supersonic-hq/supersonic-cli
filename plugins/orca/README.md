@@ -1,6 +1,6 @@
 # Supersonic Plugin for Orca (`plugins/orca`)
 
-Official Supersonic plugin for **Orca**, developed in [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins) (`plugins/orca`) against Orca's v2 plugin manifest schema and trusted-worker Host API (`stablyai/orca` @ `792687b82184aa97f2b55ad7f63d5025ff852097` / `v1.4.316`).
+Official Supersonic plugin for **Orca**, developed in [`supersonic-hq/supersonic-cli`](https://github.com/supersonic-hq/supersonic-cli) (`plugins/orca`) against Orca's v2 plugin manifest schema and trusted-worker Host API (`stablyai/orca` @ `792687b82184aa97f2b55ad7f63d5025ff852097` / `v1.4.316`).
 
 ## Install, Authenticate & Load in Orca
 
@@ -91,11 +91,11 @@ Orca runs trusted-worker code on the desktop machine even when a workspace lives
 
 ## Build from Source (Development)
 
-When developing `plugins/orca` locally from a checkout of [`supersonic-hq/supersonic-plugins`](https://github.com/supersonic-hq/supersonic-plugins):
+When developing `plugins/orca` locally from a checkout of [`supersonic-hq/supersonic-cli`](https://github.com/supersonic-hq/supersonic-cli):
 
 ```bash
-git clone https://github.com/supersonic-hq/supersonic-plugins.git
-cd supersonic-plugins
+git clone https://github.com/supersonic-hq/supersonic-cli.git
+cd supersonic-cli
 bun install --frozen-lockfile
 bun run --cwd plugins/orca build
 orca plugin validate plugins/orca

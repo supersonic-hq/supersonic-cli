@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "supersonic-plugins",
+      "name": "supersonic-cli",
       "devDependencies": {
         "@tsconfig/strictest": "^2.0.9",
         "@types/node": "^26.6.11",

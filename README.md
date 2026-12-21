@@ -1,4 +1,4 @@
-# supersonic-plugins
+# supersonic-cli
 
 Shared `supersonic` CLI, TUI cockpit, autonomous queue runner, and official host plugins for **Herdr**, **Orca**, and **Rex**.
 
@@ -13,8 +13,8 @@ Supersonic has three product pillars:
 Until tagged binary releases are published on GitHub Releases, build and install the standalone compiled `supersonic` binary directly from this repository using the pinned Bun runtime in `.tool-versions` (`bun 1.4.5`):
 
 ```bash
-git clone https://github.com/supersonic-hq/supersonic-plugins.git
-cd supersonic-plugins
+git clone https://github.com/supersonic-hq/supersonic-cli.git
+cd supersonic-cli
 bun install --frozen-lockfile
 bun run build:cli
 install -m 755 dist/supersonic ~/.local/bin/supersonic
