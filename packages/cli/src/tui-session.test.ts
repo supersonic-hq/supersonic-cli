@@ -2638,4 +2638,176 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     const renderedAll = stripAnsi(output.chunks.join(''))
     expect(renderedAll).toContain('already has an active worker')
   })
+
+  it('coalesces rapid docs_tree wheel events into a single readDocument MCP request, loads immediately on Enter, and cancels pending timers on teardown', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+
+    const pages = [
+      { id: 'd-1', title: 'Overview', parent_id: null, position: 0 },
+      { id: 'd-2', title: 'Architecture', parent_id: null, position: 1 },
+      { id: 'd-3', title: 'API Contract', parent_id: null, position: 2 },
+      { id: 'd-4', title: 'Runbook', parent_id: null, position: 3 },
+      { id: 'd-5', title: 'Release Checklist', parent_id: null, position: 4 },
+    ]
+    const docBodies: Record<
+      string,
+      { id: string; title: string; revision: number; markdown: string }
+    > = {
+      'd-1': { id: 'd-1', title: 'Overview', revision: 1, markdown: '# Overview\n\nDoc one body.' },
+      'd-2': {
+        id: 'd-2',
+        title: 'Architecture',
+        revision: 2,
+        markdown: '# Architecture\n\nDoc two body.',
+      },
+      'd-3': {
+        id: 'd-3',
+        title: 'API Contract',
+        revision: 3,
+        markdown: '# API Contract\n\nDoc three body.',
+      },
+      'd-4': { id: 'd-4', title: 'Runbook', revision: 4, markdown: '# Runbook\n\nDoc four body.' },
+      'd-5': {
+        id: 'd-5',
+        title: 'Release Checklist',
+        revision: 5,
+        markdown: '# Release Checklist\n\nDoc five settled body.',
+      },
+    }
+
+    const readDocumentCalls: string[] = []
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'unsupported' }, { status: 404 })
+        }
+        if (body.method === 'tools/call') {
+          const toolName = body.params?.['name']
+          const rawArgs = body.params?.['arguments']
+          const args =
+            typeof rawArgs === 'object' && rawArgs !== null
+              ? Object.entries(rawArgs)
+              : ([] as Array<[string, unknown]>)
+          if (toolName === 'list_pages') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify({ pages }) }],
+              },
+            })
+          }
+          if (toolName === 'read_document') {
+            const docIdEntry = args.find(([k]) => k === 'document_id')?.[1]
+            const docId = typeof docIdEntry === 'string' ? docIdEntry : ''
+            readDocumentCalls.push(docId)
+            const doc = docBodies[docId] ?? docBodies['d-1']!
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(doc) }],
+              },
+            })
+          }
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(140, 28)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'docs',
+      docs: {
+        loaded: true,
+        pages,
+        selectedPageIndex: 0,
+        activeDocumentId: 'd-1',
+        activeDocument: docBodies['d-1']!,
+      },
+    })
+
+    // Determine exact coordinates inside docs_tree pane
+    const initialFrame = renderCockpitFrame(initialState, {
+      width: 140,
+      height: 28,
+      color: 'none',
+    })
+    const treePane = initialFrame.hitMap.panes.find((p) => p.kind === 'docs_tree')!
+    expect(treePane).toBeDefined()
+    const wheelCol = treePane.rect.x + 3 // 1-based col = x + 1
+    const wheelRow = treePane.rect.y + 3 // 1-based row = y + 1
+    const wheelDownSeq = `\u001b[<65;${String(wheelCol)};${String(wheelRow)}M`
+    const wheelUpSeq = `\u001b[<64;${String(wheelCol)};${String(wheelRow)}M`
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {},
+      signalTarget,
+      docLoadDebounceMs: 135,
+      eventStreamOptions: { fallbackPollMs: 60_000, maxFallbackPolls: 0 },
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+    expect(readDocumentCalls).toEqual([])
+
+    // 1. Rapid consecutive wheel-down notches over docs_tree: d-1 -> d-2 -> d-3 -> d-4 -> d-5
+    for (let i = 0; i < 4; i++) {
+      input.write(wheelDownSeq)
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    // Before the 135ms debounce settles, zero intermediate readDocument calls should have fired
+    expect(readDocumentCalls).toEqual([])
+
+    // Once the debounce window settles, exactly ONE readDocument fires for the settled page (d-5)
+    await new Promise((r) => setTimeout(r, 180))
+    expect(readDocumentCalls).toEqual(['d-5'])
+    expect(stripAnsi(output.allText())).toContain('Doc five settled body.')
+
+    // 2. Move selection up to d-4 via keyboard (debounced) then press Enter immediately -> loads right away
+    input.write('k')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(readDocumentCalls).toEqual(['d-5'])
+
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(readDocumentCalls).toEqual(['d-5', 'd-4'])
+    expect(stripAnsi(output.allText())).toContain('Doc four body.')
+
+    // Ensure the superseded debounce timer does not fire a duplicate request for d-4
+    await new Promise((r) => setTimeout(r, 160))
+    expect(readDocumentCalls).toEqual(['d-5', 'd-4'])
+
+    // 3. Trigger another debounced wheel-up to d-3 and quit immediately -> teardown cancels pending timer
+    input.write(wheelUpSeq)
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('q')
+    await sessionPromise
+
+    await new Promise((r) => setTimeout(r, 180))
+    expect(readDocumentCalls).toEqual(['d-5', 'd-4'])
+  })
 })
