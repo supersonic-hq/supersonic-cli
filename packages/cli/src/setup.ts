@@ -558,6 +558,8 @@ function formatRexKeybindingsSummary(): string[] {
     'Default Rex keybindings (customize or set to false in supersonic.setup):',
     '  ctrl+alt+s  supersonic_cockpit          Open supersonic tui cockpit',
     '  ctrl+alt+o  supersonic_cockpit (layer)  Open cockpit in a floating layer',
+    '  ctrl+alt+d  supersonic_docs             Open read-only Docs view (supersonic tui --view docs)',
+    '  ctrl+alt+c  supersonic_calendar         Open read-only Calendar view (supersonic tui --view calendar)',
     '  ctrl+alt+l  supersonic_quick_launch     Launch a task in a Git worktree',
     '  ctrl+alt+r  supersonic_toggle_runner    Toggle autonomous queue runner',
     '  ctrl+alt+h  supersonic_open_human_gates Open human-gated tasks in browser',

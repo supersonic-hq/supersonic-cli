@@ -1204,4 +1204,166 @@ do
   )
 end
 
+-- 9. supersonic_docs and supersonic_calendar actions (local, remote host, keybindings)
+do
+  assert_eq(supersonic.DEFAULT_KEYBINDINGS.docs, "ctrl+alt+d", "default docs keybinding")
+  assert_eq(supersonic.DEFAULT_KEYBINDINGS.calendar, "ctrl+alt+c", "default calendar keybinding")
+
+  -- 9a. Local setup with default keybindings and mode-free registration
+  local mock_local, rec_local = create_mock_rex()
+  supersonic.setup({
+    supersonic_bin = "/usr/local/bin/supersonic",
+    repo_root = "/workspace/app",
+    cockpit_placement = "split",
+  }, mock_local)
+
+  assert_true(rec_local.actions["supersonic_docs"] ~= nil, "registers supersonic_docs action")
+  assert_eq(
+    rec_local.actions["supersonic_docs"].title,
+    "Supersonic: Open Docs",
+    "sets supersonic_docs title"
+  )
+  assert_true(
+    rec_local.actions["supersonic_calendar"] ~= nil,
+    "registers supersonic_calendar action"
+  )
+  assert_eq(
+    rec_local.actions["supersonic_calendar"].title,
+    "Supersonic: Open Calendar",
+    "sets supersonic_calendar title"
+  )
+  assert_eq(
+    rec_local.bindings["ctrl+alt+d"].action,
+    "supersonic_docs",
+    "binds default ctrl+alt+d to supersonic_docs"
+  )
+  assert_eq(
+    rec_local.bindings["ctrl+alt+c"].action,
+    "supersonic_calendar",
+    "binds default ctrl+alt+c to supersonic_calendar"
+  )
+
+  -- Local Docs split spawn (`supersonic tui --view docs`)
+  local docs_res = rec_local.actions["supersonic_docs"].run({ session_id = "sess-local" }, {})
+  assert_true(docs_res ~= nil and docs_res.block_id ~= nil, "supersonic_docs returns block_id")
+  assert_eq(#rec_local.splits, 1, "spawns Docs view in a split")
+  assert_eq(
+    table.concat(rec_local.splits[1].args.layout.block.options.command, " "),
+    "/usr/local/bin/supersonic tui --view docs",
+    "runs supersonic tui --view docs"
+  )
+  assert_eq(
+    rec_local.splits[1].args.layout.block.options.cwd,
+    "/workspace/app",
+    "passes repo_root as cwd for Docs"
+  )
+  assert_eq(
+    rec_local.block_labels[docs_res.block_id],
+    "Supersonic Docs",
+    "sets Supersonic Docs block label"
+  )
+
+  -- Local Docs floating layer with specific --doc ID
+  local docs_layer = rec_local.actions["supersonic_docs"].run(
+    { session_id = "sess-local" },
+    { placement = "layer", doc = "doc-42" }
+  )
+  assert_true(docs_layer ~= nil and docs_layer.block_id ~= nil, "supersonic_docs layer block_id")
+  assert_eq(#rec_local.layers, 1, "spawns Docs view in a floating layer")
+  assert_eq(
+    table.concat(rec_local.layers[1].args.layout.block.options.command, " "),
+    "/usr/local/bin/supersonic tui --view docs --doc doc-42",
+    "passes --doc flag when doc arg is provided"
+  )
+
+  -- Local Calendar split and window spawns (`supersonic tui --view calendar`)
+  local cal_res = rec_local.actions["supersonic_calendar"].run({ session_id = "sess-local" }, {})
+  assert_true(cal_res ~= nil and cal_res.block_id ~= nil, "supersonic_calendar returns block_id")
+  assert_eq(#rec_local.splits, 2, "spawns Calendar view in a split")
+  assert_eq(
+    table.concat(rec_local.splits[2].args.layout.block.options.command, " "),
+    "/usr/local/bin/supersonic tui --view calendar",
+    "runs supersonic tui --view calendar"
+  )
+  assert_eq(
+    rec_local.block_labels[cal_res.block_id],
+    "Supersonic Calendar",
+    "sets Supersonic Calendar block label"
+  )
+
+  local cal_win = rec_local.actions["supersonic_calendar"].run(
+    { session_id = "sess-local" },
+    { placement = "window" }
+  )
+  assert_true(cal_win ~= nil and cal_win.block_id ~= nil, "supersonic_calendar window block_id")
+  assert_eq(#rec_local.windows, 1, "spawns Calendar view in a new window")
+
+  -- 9b. Remote rex-server routing and keybinding disable/override
+  local mock_remote, rec_remote = create_mock_rex({
+    servers = { "devbox" },
+  })
+  supersonic.setup({
+    supersonic_bin = "/opt/homebrew/bin/supersonic",
+    remote_supersonic_bin = "/usr/local/bin/supersonic-remote",
+    server = "devbox",
+    session_id = "remote-sess-9",
+    hosts = {
+      devbox = {
+        endpoint = "ssh://dev@devbox.tailnet.ts.net",
+        supersonic_bin = "/home/dev/.local/bin/supersonic",
+        repo_root = "/srv/repos/supersonic",
+      },
+    },
+    keybindings = {
+      docs = false,
+      calendar = false,
+    },
+  }, mock_remote)
+
+  assert_eq(rec_remote.bindings["ctrl+alt+d"], nil, "allows disabling docs keybinding with false")
+  assert_eq(
+    rec_remote.bindings["ctrl+alt+c"],
+    nil,
+    "allows disabling calendar keybinding with false"
+  )
+  assert_true(
+    rec_remote.actions["supersonic_docs"] ~= nil,
+    "keeps supersonic_docs registered when keybinding is disabled"
+  )
+  assert_true(
+    rec_remote.actions["supersonic_calendar"] ~= nil,
+    "keeps supersonic_calendar registered when keybinding is disabled"
+  )
+
+  rec_remote.actions["supersonic_docs"].run({}, {})
+  assert_eq(rec_remote.splits[1].server, "devbox", "routes supersonic_docs to rex.server('devbox')")
+  assert_eq(
+    rec_remote.splits[1].args.layout.block.options.cwd,
+    "/srv/repos/supersonic",
+    "uses remote repo_root for supersonic_docs"
+  )
+  assert_eq(
+    table.concat(rec_remote.splits[1].args.layout.block.options.command, " "),
+    "/home/dev/.local/bin/supersonic tui --view docs",
+    "runs per-host remote binary for supersonic_docs"
+  )
+
+  rec_remote.actions["supersonic_calendar"].run({}, { placement = "layer", server = "devbox" })
+  assert_eq(
+    rec_remote.layers[1].server,
+    "devbox",
+    "routes supersonic_calendar layer to rex.server('devbox')"
+  )
+  assert_eq(
+    rec_remote.layers[1].args.layout.block.options.cwd,
+    "/srv/repos/supersonic",
+    "uses remote repo_root for supersonic_calendar"
+  )
+  assert_eq(
+    table.concat(rec_remote.layers[1].args.layout.block.options.command, " "),
+    "/home/dev/.local/bin/supersonic tui --view calendar",
+    "runs per-host remote binary for supersonic_calendar"
+  )
+end
+
 print(string.format("Lua tests passed: %d assertions across supersonic.lua & osc.lua", passed))
