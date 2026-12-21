@@ -69,6 +69,10 @@ vi.mock('gpui-kit', () => ({
 }))
 
 vi.mock('gpui-base', () => ({
+  TextView: {
+    html: () => createFluentElement(),
+    markdown: () => createFluentElement(),
+  },
   h_flex: () => createFluentElement(),
   v_flex: () => createFluentElement(),
 }))
@@ -128,8 +132,63 @@ interface BoardTaskFixture {
   human_gate_url: string | null
 }
 
+interface DocsPageFixture {
+  id: string
+  title: string
+  parent_id: string | null
+  position: number
+  url: string
+}
+
+interface DocsDocumentFixture {
+  id: string
+  title: string
+  revision: number
+  markdown: string
+  url: string
+}
+
+interface DocsSnapshotFixture {
+  schema_version: number
+  server_url: string
+  project: { id: string; source: string }
+  pages: DocsPageFixture[]
+  document: DocsDocumentFixture | null
+}
+
+interface CalendarEventFixture {
+  id: string
+  title: string
+  starts_at: string
+  ends_at: string
+  document_id: string | null
+  document_url: string | null
+  task_ids: string[]
+  url: string
+}
+
+interface CalendarDeadlineFixture {
+  id: string
+  key: string
+  title: string
+  status: string
+  role: string | null
+  due_date: string
+  url: string
+}
+
+interface CalendarSnapshotFixture {
+  schema_version: number
+  server_url: string
+  project: { id: string; source: string }
+  board: { id: string; name: string; key: string }
+  events: CalendarEventFixture[]
+  deadlines: CalendarDeadlineFixture[]
+}
+
 interface SupersonicModModule {
   default: new () => {
+    activeTab: 'board' | 'docs' | 'calendar'
     cliStatus: string
     cliError: string
     boardSnapshot: {
@@ -138,11 +197,25 @@ interface SupersonicModModule {
       tasks: BoardTaskFixture[]
     } | null
     boardError: string
+    docsSnapshot: DocsSnapshotFixture | null
+    docsError: string
+    selectedDocId: string | null
+    selectedDoc: DocsDocumentFixture | null
+    docError: string
+    calendarSnapshot: CalendarSnapshotFixture | null
+    calendarError: string
+    showPastCalendar: boolean
     openingWeb: boolean
     pollingPaused: boolean
     init(props: unknown, cx: MockContext): void
+    selectTab(tab: 'board' | 'docs' | 'calendar', cx: MockContext, forceRefresh?: boolean): void
     refreshStatus(cx: MockContext): void
+    refreshDocs(cx: MockContext): void
+    openDocument(docId: string, cx: MockContext): void
+    closeDocument(cx: MockContext): void
+    refreshCalendar(cx: MockContext): void
     openUrlLocally(url: string, cx: MockContext): Promise<boolean>
+    openDeepLinkLocally(url: string | null | undefined, cx: MockContext, label?: string): void
     openWebApp(cx: MockContext): void
     openTaskInBrowser(task: BoardTaskFixture, cx: MockContext): void
     launchBoardTask(task: BoardTaskFixture, cx: MockContext): void
@@ -168,6 +241,38 @@ interface SupersonicModModule {
   ) =>
     | { ok: true; snapshot: { board: { name: string; key: string }; tasks: BoardTaskFixture[] } }
     | { ok: false; error: string }
+  parseDocsSnapshotJson: (
+    stdout: string,
+  ) => { ok: true; snapshot: DocsSnapshotFixture } | { ok: false; error: string }
+  buildDocsTreeRows: (
+    pages: DocsPageFixture[],
+  ) => Array<{ page: DocsPageFixture; depth: number; childCount: number }>
+  parseCalendarSnapshotJson: (
+    stdout: string,
+  ) => { ok: true; snapshot: CalendarSnapshotFixture } | { ok: false; error: string }
+  buildCalendarAgendaGroups: (
+    snapshot: CalendarSnapshotFixture | null,
+    options?: { showPast?: boolean; nowMs?: number },
+  ) => {
+    groups: Array<{
+      dayKey: string
+      label: string
+      isToday: boolean
+      isPast: boolean
+      items: Array<{
+        kind: 'event' | 'deadline'
+        id: string
+        title: string
+        url: string
+        isPast: boolean
+        key?: string
+        timeLabel?: string
+      }>
+    }>
+    upcomingCount: number
+    pastCount: number
+    totalCount: number
+  }
   summarizeBoardTasks: (snapshot: unknown) => {
     humanGates: BoardTaskFixture[]
     ready: BoardTaskFixture[]
@@ -232,6 +337,14 @@ function isSupersonicModModule(value: unknown): value is SupersonicModModule {
     typeof value.systemBrowserCommandForPlatform === 'function' &&
     'parseBoardSnapshotJson' in value &&
     typeof value.parseBoardSnapshotJson === 'function' &&
+    'parseDocsSnapshotJson' in value &&
+    typeof value.parseDocsSnapshotJson === 'function' &&
+    'buildDocsTreeRows' in value &&
+    typeof value.buildDocsTreeRows === 'function' &&
+    'parseCalendarSnapshotJson' in value &&
+    typeof value.parseCalendarSnapshotJson === 'function' &&
+    'buildCalendarAgendaGroups' in value &&
+    typeof value.buildCalendarAgendaGroups === 'function' &&
     'summarizeBoardTasks' in value &&
     typeof value.summarizeBoardTasks === 'function' &&
     'isLaunchableTask' in value &&
@@ -318,11 +431,23 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(manifest.place).toBe('right')
     expect(manifest.title).toBe('Supersonic')
     expect(manifest.focusable).toBe(true)
-    expect(manifest.palette?.length).toBe(6)
+    expect(manifest.palette?.length).toBe(8)
     expect(
       manifest.palette?.some((entry) => entry.title === 'Supersonic: Start Queue Runner'),
     ).toBe(false)
     expect(manifest.palette?.some((entry) => entry.title === 'Supersonic: Open TUI')).toBe(true)
+    expect(manifest.palette?.find((entry) => entry.title === 'Supersonic: Open Docs')).toEqual({
+      title: 'Supersonic: Open Docs',
+      command: 'supersonic.open_docs',
+      group: 'Supersonic',
+      words: 'docs documents pages markdown wiki read supersonic',
+    })
+    expect(manifest.palette?.find((entry) => entry.title === 'Supersonic: Open Calendar')).toEqual({
+      title: 'Supersonic: Open Calendar',
+      command: 'supersonic.open_calendar',
+      group: 'Supersonic',
+      words: 'calendar schedule events deadlines due agenda supersonic',
+    })
 
     const toggleEntry = manifest.palette?.find(
       (entry) => entry.title === 'Supersonic: Toggle Panel',
@@ -1002,5 +1127,351 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
       ),
     ).toBe(true)
     expect(cmdHarness.openedUrls).toContain('https://gosupersonic.sh/projects/p-os')
+  })
+
+  it('parses docs snapshots, builds cycle-safe indented page trees, and groups calendar agenda items', async () => {
+    const {
+      parseDocsSnapshotJson,
+      buildDocsTreeRows,
+      parseCalendarSnapshotJson,
+      buildCalendarAgendaGroups,
+    } = await loadHerdrModModule()
+
+    expect(parseDocsSnapshotJson('').ok).toBe(false)
+    expect(parseDocsSnapshotJson('not-json').ok).toBe(false)
+    expect(parseDocsSnapshotJson('{}').ok).toBe(false)
+
+    const docsPayload = JSON.stringify({
+      schema_version: 1,
+      server_url: 'https://gosupersonic.sh',
+      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
+      project: { id: 'proj-1', source: 'file' },
+      pages: [
+        {
+          id: 'p-child',
+          title: 'API Spec',
+          parent_id: 'p-root',
+          position: 1,
+          url: 'https://gosupersonic.sh/projects/proj-1/documents/p-child',
+        },
+        {
+          id: 'p-root',
+          title: 'Architecture',
+          parent_id: null,
+          position: 0,
+          url: 'https://gosupersonic.sh/projects/proj-1/documents/p-root',
+        },
+        {
+          id: 'p-orphan',
+          title: 'Orphan Note',
+          parent_id: 'missing-parent',
+          position: 2,
+          url: 'https://gosupersonic.sh/projects/proj-1/documents/p-orphan',
+        },
+      ],
+      document: {
+        id: 'p-child',
+        title: 'API Spec',
+        revision: 4,
+        markdown: '# API Spec\n\nRead-only body.',
+        url: 'https://gosupersonic.sh/projects/proj-1/documents/p-child',
+      },
+    })
+
+    const parsedDocs = parseDocsSnapshotJson(docsPayload)
+    expect(parsedDocs.ok).toBe(true)
+    if (!parsedDocs.ok) return
+    expect(parsedDocs.snapshot.document?.revision).toBe(4)
+
+    const rows = buildDocsTreeRows(parsedDocs.snapshot.pages)
+    expect(rows.map((r) => [r.page.id, r.depth, r.childCount])).toEqual([
+      ['p-root', 0, 1],
+      ['p-child', 1, 0],
+      ['p-orphan', 0, 0],
+    ])
+
+    // Cycle safety: mutually referencing pages do not loop infinitely
+    const cyclicRows = buildDocsTreeRows([
+      { id: 'c1', title: 'Cycle A', parent_id: 'c2', position: 0, url: '' },
+      { id: 'c2', title: 'Cycle B', parent_id: 'c1', position: 1, url: '' },
+    ])
+    expect(cyclicRows).toHaveLength(2)
+
+    expect(parseCalendarSnapshotJson('').ok).toBe(false)
+    expect(parseCalendarSnapshotJson('not-json').ok).toBe(false)
+    expect(parseCalendarSnapshotJson('{"events":[]}').ok).toBe(false)
+
+    const nowDate = new Date(2026, 11, 21, 9, 0, 0)
+    const todayEventStart = new Date(2026, 11, 21, 14, 0, 0).toISOString()
+    const todayEventEnd = new Date(2026, 11, 21, 15, 0, 0).toISOString()
+    const pastEventStart = new Date(2026, 11, 20, 10, 0, 0).toISOString()
+    const pastEventEnd = new Date(2026, 11, 20, 11, 0, 0).toISOString()
+
+    const calPayload = JSON.stringify({
+      schema_version: 1,
+      server_url: 'https://gosupersonic.sh',
+      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
+      project: { id: 'proj-1', source: 'file' },
+      board: { id: 'board-1', name: 'Engineering', key: 'ENG' },
+      events: [
+        {
+          id: 'ev-past',
+          title: 'Yesterday Retro',
+          starts_at: pastEventStart,
+          ends_at: pastEventEnd,
+          document_id: null,
+          document_url: null,
+          task_ids: [],
+          url: 'https://gosupersonic.sh/projects/proj-1/calendar?event=ev-past',
+        },
+        {
+          id: 'ev-today',
+          title: 'Design Sync',
+          starts_at: todayEventStart,
+          ends_at: todayEventEnd,
+          document_id: 'p-root',
+          document_url: 'https://gosupersonic.sh/projects/proj-1/documents/p-root',
+          task_ids: ['t-1'],
+          url: 'https://gosupersonic.sh/projects/proj-1/calendar?event=ev-today',
+        },
+      ],
+      deadlines: [
+        {
+          id: 't-due-today',
+          key: 'ENG-216',
+          title: 'Ship Herdr Docs & Calendar',
+          status: 'In progress',
+          role: 'developer',
+          due_date: '2026-12-21',
+          url: 'https://gosupersonic.sh/projects/proj-1/tasks/t-due-today',
+        },
+        {
+          id: 't-due-past',
+          key: 'ENG-200',
+          title: 'Past milestone',
+          status: 'Done',
+          role: 'developer',
+          due_date: '2026-12-19',
+          url: 'https://gosupersonic.sh/projects/proj-1/tasks/t-due-past',
+        },
+      ],
+    })
+
+    const parsedCal = parseCalendarSnapshotJson(calPayload)
+    expect(parsedCal.ok).toBe(true)
+    if (!parsedCal.ok) return
+
+    const upcomingAgenda = buildCalendarAgendaGroups(parsedCal.snapshot, {
+      showPast: false,
+      nowMs: nowDate.getTime(),
+    })
+    expect(upcomingAgenda.upcomingCount).toBe(2)
+    expect(upcomingAgenda.pastCount).toBe(2)
+    expect(upcomingAgenda.groups).toHaveLength(1)
+    expect(upcomingAgenda.groups[0]?.isToday).toBe(true)
+    expect(upcomingAgenda.groups[0]?.label).toContain('Today')
+    // Deadlines appear before timed events within the same day
+    expect(upcomingAgenda.groups[0]?.items.map((item) => item.kind)).toEqual(['deadline', 'event'])
+
+    const fullAgenda = buildCalendarAgendaGroups(parsedCal.snapshot, {
+      showPast: true,
+      nowMs: nowDate.getTime(),
+    })
+    expect(fullAgenda.groups).toHaveLength(3)
+    expect(fullAgenda.totalCount).toBe(4)
+  })
+
+  it('supports remote-SSH-safe Docs and Calendar tabs, drill-down Markdown reader, palette commands, and local Open in Web', async () => {
+    const { default: SupersonicMod } = await loadHerdrModModule()
+
+    herdrState.checking = false
+    herdrState.window = { visible: true, platform: 'macos' }
+    herdrState.home = '/Users/laptop'
+    herdrState.spaces = [
+      {
+        id: 'vps/s-remote',
+        active: true,
+        folder: '/srv/repo',
+        machine: 'vps',
+        branch: 'main',
+        tabs: [{ id: 'vps/t-1' }],
+      },
+    ]
+    herdrState.panes = [{ tab: 'vps/t-1', cwd: '/srv/repo' }]
+
+    const docsTreeJson = JSON.stringify({
+      schema_version: 1,
+      server_url: 'https://gosupersonic.sh',
+      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
+      project: { id: 'proj-1', source: 'file' },
+      pages: [
+        {
+          id: 'doc-1',
+          title: 'Product Brief',
+          parent_id: null,
+          position: 0,
+          url: 'https://gosupersonic.sh/projects/proj-1/documents/doc-1',
+        },
+      ],
+    })
+
+    const docDetailJson = JSON.stringify({
+      schema_version: 1,
+      server_url: 'https://gosupersonic.sh',
+      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
+      project: { id: 'proj-1', source: 'file' },
+      pages: [
+        {
+          id: 'doc-1',
+          title: 'Product Brief',
+          parent_id: null,
+          position: 0,
+          url: 'https://gosupersonic.sh/projects/proj-1/documents/doc-1',
+        },
+      ],
+      document: {
+        id: 'doc-1',
+        title: 'Product Brief',
+        revision: 7,
+        markdown: '# Product Brief\n\nSee [spec](https://gosupersonic.sh/projects/proj-1).',
+        url: 'https://gosupersonic.sh/projects/proj-1/documents/doc-1',
+      },
+    })
+
+    const calJson = JSON.stringify({
+      schema_version: 1,
+      server_url: 'https://gosupersonic.sh',
+      auth: { signed_in: true, kind: 'oauth', server_url: 'https://gosupersonic.sh' },
+      project: { id: 'proj-1', source: 'file' },
+      board: { id: 'board-1', name: 'Engineering', key: 'ENG' },
+      events: [
+        {
+          id: 'ev-1',
+          title: 'Release Check-in',
+          starts_at: new Date(Date.now() + 3_600_000).toISOString(),
+          ends_at: new Date(Date.now() + 7_200_000).toISOString(),
+          document_id: null,
+          document_url: null,
+          task_ids: [],
+          url: 'https://gosupersonic.sh/projects/proj-1/calendar?event=ev-1',
+        },
+      ],
+      deadlines: [],
+    })
+
+    herdrState.execImpl = async (_command, args = []) => {
+      if (args[0] === 'tui' && args.includes('docs') && args.includes('--doc')) {
+        return { code: 0, stdout: docDetailJson, stderr: '' }
+      }
+      if (args[0] === 'tui' && args.includes('docs')) {
+        return { code: 0, stdout: docsTreeJson, stderr: '' }
+      }
+      if (args[0] === 'tui' && args.includes('calendar')) {
+        return { code: 0, stdout: calJson, stderr: '' }
+      }
+      if (args[0] === 'open' && args.includes('--documents')) {
+        return {
+          code: 0,
+          stdout: 'https://gosupersonic.sh/projects/proj-1/documents\n',
+          stderr: '',
+        }
+      }
+      if (args[0] === 'open' && args.includes('--calendar')) {
+        return {
+          code: 0,
+          stdout: 'https://gosupersonic.sh/projects/proj-1/calendar\n',
+          stderr: '',
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+
+    const harness = createMockContext()
+    const mod = new SupersonicMod()
+
+    // 1. Switch to Docs tab -> remote exec on 'vps'
+    mod.selectTab('docs', harness.cx)
+    await harness.pendingTasks[harness.pendingTasks.length - 1]
+    expect(mod.activeTab).toBe('docs')
+    expect(herdrState.execCalls[0]).toEqual({
+      command: 'supersonic',
+      args: ['tui', '--view', 'docs', '--once', '--json'],
+      options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
+    })
+    expect(mod.docsSnapshot?.pages).toHaveLength(1)
+    expect(() => mod.render(harness.cx)).not.toThrow()
+
+    // 2. Drill down into document -> remote exec with --doc doc-1
+    mod.openDocument('doc-1', harness.cx)
+    await harness.pendingTasks[harness.pendingTasks.length - 1]
+    expect(herdrState.execCalls[1]).toEqual({
+      command: 'supersonic',
+      args: ['tui', '--view', 'docs', '--doc', 'doc-1', '--once', '--json'],
+      options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
+    })
+    expect(mod.selectedDoc?.revision).toBe(7)
+    expect(() => mod.render(harness.cx)).not.toThrow()
+
+    // 3. Open in Web from Docs uses --documents on remote machine, opens locally (on: null)
+    mod.openWebApp(harness.cx)
+    await harness.pendingTasks[harness.pendingTasks.length - 1]
+    expect(herdrState.execCalls[2]).toEqual({
+      command: 'supersonic',
+      args: ['open', '--documents', '--print-url'],
+      options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
+    })
+    expect(harness.openedUrls).toContain('https://gosupersonic.sh/projects/proj-1/documents')
+
+    // 4. Close document returns to tree
+    mod.closeDocument(harness.cx)
+    expect(mod.selectedDocId).toBeNull()
+    expect(mod.selectedDoc).toBeNull()
+
+    // 5. Switch to Calendar tab -> remote exec on 'vps'
+    mod.selectTab('calendar', harness.cx)
+    await harness.pendingTasks[harness.pendingTasks.length - 1]
+    expect(mod.activeTab).toBe('calendar')
+    expect(herdrState.execCalls[3]).toEqual({
+      command: 'supersonic',
+      args: ['tui', '--view', 'calendar', '--once', '--json'],
+      options: { cwd: '/srv/repo', on: 'vps', timeout: 10_000 },
+    })
+    expect(mod.calendarSnapshot?.events).toHaveLength(1)
+    expect(() => mod.render(harness.cx)).not.toThrow()
+
+    // 6. Open deep link locally on laptop (on: null)
+    mod.openDeepLinkLocally(
+      'https://gosupersonic.sh/projects/proj-1/calendar?event=ev-1',
+      harness.cx,
+      'Release Check-in',
+    )
+    await harness.pendingTasks[harness.pendingTasks.length - 1]
+    expect(harness.openedUrls).toContain(
+      'https://gosupersonic.sh/projects/proj-1/calendar?event=ev-1',
+    )
+
+    // 7. Palette commands `supersonic.open_docs` and `supersonic.open_calendar` switch tabs
+    herdrState.nextCommands = ['open_docs', 'open_calendar']
+    const cmdHarness = createMockContext()
+    const cmdMod = new SupersonicMod()
+    cmdMod.init({}, cmdHarness.cx)
+    await new Promise((resolveWait) => setTimeout(resolveWait, 25))
+    expect(cmdMod.activeTab).toBe('calendar')
+    expect(
+      herdrState.execCalls.some(
+        (call) =>
+          call.command === 'supersonic' &&
+          call.args.includes('--view') &&
+          call.args.includes('docs'),
+      ),
+    ).toBe(true)
+    expect(
+      herdrState.execCalls.some(
+        (call) =>
+          call.command === 'supersonic' &&
+          call.args.includes('--view') &&
+          call.args.includes('calendar'),
+      ),
+    ).toBe(true)
   })
 })

@@ -1,6 +1,6 @@
 // @ts-check
 import { View, div } from 'gpui-kit'
-import { h_flex, v_flex } from 'gpui-base'
+import { TextView, h_flex, v_flex } from 'gpui-base'
 import {
   agents,
   checking,
@@ -91,6 +91,127 @@ const FORBIDDEN_CREDENTIAL_PARAMS = new Set([
 
 /**
  * @typedef {'active' | 'ready' | 'in_progress' | 'in_review' | 'human_gates'} BoardFilterKey
+ */
+
+/**
+ * @typedef {'board' | 'docs' | 'calendar'} WorkspaceTabKey
+ */
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   title: string,
+ *   parent_id: string | null,
+ *   position: number,
+ *   url: string,
+ * }} DocsPageItem
+ */
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   title: string,
+ *   revision: number,
+ *   markdown: string,
+ *   url: string,
+ * }} DocsDocumentDetail
+ */
+
+/**
+ * @typedef {{
+ *   schema_version: number,
+ *   server_url: string,
+ *   project: {
+ *     id: string,
+ *     source: string,
+ *   },
+ *   pages: DocsPageItem[],
+ *   document: DocsDocumentDetail | null,
+ * }} DocsSnapshotData
+ */
+
+/**
+ * @typedef {{
+ *   page: DocsPageItem,
+ *   depth: number,
+ *   childCount: number,
+ * }} DocsTreeRow
+ */
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   title: string,
+ *   starts_at: string,
+ *   ends_at: string,
+ *   document_id: string | null,
+ *   document_url: string | null,
+ *   task_ids: string[],
+ *   url: string,
+ * }} CalendarEventItem
+ */
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   key: string,
+ *   title: string,
+ *   status: string,
+ *   role: string | null,
+ *   due_date: string,
+ *   url: string,
+ * }} CalendarDeadlineItem
+ */
+
+/**
+ * @typedef {{
+ *   schema_version: number,
+ *   server_url: string,
+ *   project: {
+ *     id: string,
+ *     source: string,
+ *   },
+ *   board: {
+ *     id: string,
+ *     name: string,
+ *     key: string,
+ *   },
+ *   events: CalendarEventItem[],
+ *   deadlines: CalendarDeadlineItem[],
+ * }} CalendarSnapshotData
+ */
+
+/**
+ * @typedef {{
+ *   kind: 'event',
+ *   id: string,
+ *   title: string,
+ *   timeLabel: string,
+ *   metaLabel: string,
+ *   url: string,
+ *   documentUrl: string | null,
+ *   isPast: boolean,
+ *   sortKey: number,
+ * } | {
+ *   kind: 'deadline',
+ *   id: string,
+ *   key: string,
+ *   title: string,
+ *   metaLabel: string,
+ *   url: string,
+ *   isPast: boolean,
+ *   sortKey: number,
+ * }} CalendarAgendaEntry
+ */
+
+/**
+ * @typedef {{
+ *   dayKey: string,
+ *   label: string,
+ *   isToday: boolean,
+ *   isPast: boolean,
+ *   items: CalendarAgendaEntry[],
+ * }} CalendarDayGroup
  */
 
 /**
@@ -583,6 +704,458 @@ export function parseBoardSnapshotJson(stdout) {
 }
 
 /**
+ * Parse and validate JSON output from `supersonic tui --view docs [--doc <id>] --once --json`.
+ * Never throws on malformed input.
+ * @param {string} stdout
+ * @returns {{ ok: true, snapshot: DocsSnapshotData } | { ok: false, error: string }}
+ */
+export function parseDocsSnapshotJson(stdout) {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Empty docs snapshot output from supersonic CLI.' }
+  }
+
+  /** @type {unknown} */
+  let raw
+  try {
+    raw = JSON.parse(trimmed)
+  } catch {
+    return {
+      ok: false,
+      error: 'Invalid JSON returned by supersonic tui --view docs --once --json.',
+    }
+  }
+
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Docs snapshot payload must be a JSON object.' }
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (raw)
+  if (!Array.isArray(record.pages)) {
+    return { ok: false, error: 'Docs snapshot payload is missing pages.' }
+  }
+
+  const projectObj =
+    record.project && typeof record.project === 'object'
+      ? /** @type {Record<string, unknown>} */ (record.project)
+      : {}
+
+  /** @type {DocsPageItem[]} */
+  const pages = []
+  for (const item of record.pages) {
+    if (!item || typeof item !== 'object') continue
+    const p = /** @type {Record<string, unknown>} */ (item)
+    const id = typeof p.id === 'string' ? p.id : ''
+    if (!id) continue
+    pages.push({
+      id,
+      title: typeof p.title === 'string' && p.title.trim() ? p.title : 'Untitled',
+      parent_id: typeof p.parent_id === 'string' && p.parent_id.trim() ? p.parent_id : null,
+      position: typeof p.position === 'number' && Number.isFinite(p.position) ? p.position : 0,
+      url: typeof p.url === 'string' ? p.url : '',
+    })
+  }
+
+  /** @type {DocsDocumentDetail | null} */
+  let document = null
+  if (record.document && typeof record.document === 'object') {
+    const d = /** @type {Record<string, unknown>} */ (record.document)
+    const id = typeof d.id === 'string' ? d.id : ''
+    if (id) {
+      document = {
+        id,
+        title: typeof d.title === 'string' && d.title.trim() ? d.title : 'Untitled',
+        revision:
+          typeof d.revision === 'number' && Number.isFinite(d.revision)
+            ? Math.max(0, d.revision)
+            : 0,
+        markdown: typeof d.markdown === 'string' ? d.markdown : '',
+        url: typeof d.url === 'string' ? d.url : '',
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      schema_version: typeof record.schema_version === 'number' ? record.schema_version : 1,
+      server_url: typeof record.server_url === 'string' ? record.server_url : '',
+      project: {
+        id: typeof projectObj.id === 'string' ? projectObj.id : '',
+        source: typeof projectObj.source === 'string' ? projectObj.source : '',
+      },
+      pages,
+      document,
+    },
+  }
+}
+
+/**
+ * Flatten a project's page list into a cycle-safe, indented depth-first tree ordered by position.
+ * Orphan pages whose `parent_id` is absent from `pages` attach cleanly at depth 0.
+ * @param {DocsPageItem[]} pages
+ * @returns {DocsTreeRow[]}
+ */
+export function buildDocsTreeRows(pages) {
+  if (!Array.isArray(pages) || pages.length === 0) return []
+
+  const pageIds = new Set(pages.map((page) => page.id))
+  /** @type {Map<string, DocsPageItem[]>} */
+  const childrenByParent = new Map()
+  const ROOT_KEY = '__root__'
+
+  for (const page of pages) {
+    const parentKey = page.parent_id && pageIds.has(page.parent_id) ? page.parent_id : ROOT_KEY
+    const list = childrenByParent.get(parentKey) ?? []
+    list.push(page)
+    childrenByParent.set(parentKey, list)
+  }
+
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => a.position - b.position || a.title.localeCompare(b.title))
+  }
+
+  /** @type {DocsTreeRow[]} */
+  const rows = []
+  const visited = new Set()
+
+  /**
+   * @param {string} parentKey
+   * @param {number} depth
+   */
+  const visit = (parentKey, depth) => {
+    const siblings = childrenByParent.get(parentKey) ?? []
+    for (const page of siblings) {
+      if (visited.has(page.id)) continue
+      visited.add(page.id)
+      const directChildren = (childrenByParent.get(page.id) ?? []).filter(
+        (child) => !visited.has(child.id),
+      )
+      rows.push({
+        page,
+        depth,
+        childCount: directChildren.length,
+      })
+      visit(page.id, depth + 1)
+    }
+  }
+
+  visit(ROOT_KEY, 0)
+
+  // Attach any disconnected cycle members deterministically at depth 0 so nothing is hidden
+  for (const page of pages) {
+    if (!visited.has(page.id)) {
+      visited.add(page.id)
+      rows.push({ page, depth: 0, childCount: 0 })
+    }
+  }
+
+  return rows
+}
+
+/**
+ * Parse and validate JSON output from `supersonic tui --view calendar --once --json`.
+ * Never throws on malformed input.
+ * @param {string} stdout
+ * @returns {{ ok: true, snapshot: CalendarSnapshotData } | { ok: false, error: string }}
+ */
+export function parseCalendarSnapshotJson(stdout) {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Empty calendar snapshot output from supersonic CLI.' }
+  }
+
+  /** @type {unknown} */
+  let raw
+  try {
+    raw = JSON.parse(trimmed)
+  } catch {
+    return {
+      ok: false,
+      error: 'Invalid JSON returned by supersonic tui --view calendar --once --json.',
+    }
+  }
+
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Calendar snapshot payload must be a JSON object.' }
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (raw)
+  if (!Array.isArray(record.events) || !Array.isArray(record.deadlines)) {
+    return { ok: false, error: 'Calendar snapshot payload is missing events or deadlines.' }
+  }
+
+  const projectObj =
+    record.project && typeof record.project === 'object'
+      ? /** @type {Record<string, unknown>} */ (record.project)
+      : {}
+  const boardObj =
+    record.board && typeof record.board === 'object'
+      ? /** @type {Record<string, unknown>} */ (record.board)
+      : {}
+
+  /** @type {CalendarEventItem[]} */
+  const events = []
+  for (const item of record.events) {
+    if (!item || typeof item !== 'object') continue
+    const e = /** @type {Record<string, unknown>} */ (item)
+    const id = typeof e.id === 'string' ? e.id : ''
+    const startsAt = typeof e.starts_at === 'string' ? e.starts_at : ''
+    if (!id || !startsAt) continue
+    events.push({
+      id,
+      title: typeof e.title === 'string' && e.title.trim() ? e.title : 'Untitled event',
+      starts_at: startsAt,
+      ends_at: typeof e.ends_at === 'string' ? e.ends_at : startsAt,
+      document_id: typeof e.document_id === 'string' ? e.document_id : null,
+      document_url: typeof e.document_url === 'string' ? e.document_url : null,
+      task_ids: Array.isArray(e.task_ids)
+        ? e.task_ids.filter((taskId) => typeof taskId === 'string')
+        : [],
+      url: typeof e.url === 'string' ? e.url : '',
+    })
+  }
+
+  /** @type {CalendarDeadlineItem[]} */
+  const deadlines = []
+  for (const item of record.deadlines) {
+    if (!item || typeof item !== 'object') continue
+    const d = /** @type {Record<string, unknown>} */ (item)
+    const id = typeof d.id === 'string' ? d.id : ''
+    const key = typeof d.key === 'string' ? d.key : ''
+    const dueDate = typeof d.due_date === 'string' ? d.due_date : ''
+    if (!id || !key || !dueDate) continue
+    deadlines.push({
+      id,
+      key,
+      title: typeof d.title === 'string' && d.title.trim() ? d.title : key,
+      status: typeof d.status === 'string' ? d.status : '',
+      role: typeof d.role === 'string' ? d.role : null,
+      due_date: dueDate,
+      url: typeof d.url === 'string' ? d.url : '',
+    })
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      schema_version: typeof record.schema_version === 'number' ? record.schema_version : 1,
+      server_url: typeof record.server_url === 'string' ? record.server_url : '',
+      project: {
+        id: typeof projectObj.id === 'string' ? projectObj.id : '',
+        source: typeof projectObj.source === 'string' ? projectObj.source : '',
+      },
+      board: {
+        id: typeof boardObj.id === 'string' ? boardObj.id : '',
+        name: typeof boardObj.name === 'string' ? boardObj.name : 'Supersonic',
+        key: typeof boardObj.key === 'string' ? boardObj.key : '',
+      },
+      events,
+      deadlines,
+    },
+  }
+}
+
+/**
+ * Format a Date into a local `YYYY-MM-DD` calendar day key.
+ * @param {Date} date
+ * @returns {string}
+ */
+function localDayKeyFromDate(date) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/**
+ * Parse a `YYYY-MM-DD` date string into a local midnight Date (avoiding UTC day-shift bugs).
+ * Falls back to `new Date(value)` for full ISO timestamps.
+ * @param {string} value
+ * @returns {Date | null}
+ */
+function parseLocalCalendarDate(value) {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim())
+  if (dateOnly) {
+    const year = Number(dateOnly[1])
+    const month = Number(dateOnly[2]) - 1
+    const day = Number(dateOnly[3])
+    const d = new Date(year, month, day)
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
+
+/**
+ * Format local 24-hour `HH:MM` time from a Date.
+ * @param {Date} date
+ * @returns {string}
+ */
+function formatLocalTimeHHMM(date) {
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  return `${hours}:${minutes}`
+}
+
+/**
+ * Format a human-readable local day header (`Today · Mon, Dec 21`, `Tomorrow · Tue, Dec 22`, etc.).
+ * @param {string} dayKey
+ * @param {Date} nowDate
+ * @returns {{ label: string, isToday: boolean, isPast: boolean }}
+ */
+function formatDayGroupHeader(dayKey, nowDate) {
+  const todayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate())
+  const target = parseLocalCalendarDate(dayKey)
+  if (!target) {
+    return { label: dayKey, isToday: false, isPast: false }
+  }
+  const targetStart = new Date(target.getFullYear(), target.getMonth(), target.getDate())
+  const diffDays = Math.round((targetStart.getTime() - todayStart.getTime()) / 86_400_000)
+
+  const shortDate = targetStart.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  })
+
+  if (diffDays === 0) {
+    return { label: `Today · ${shortDate}`, isToday: true, isPast: false }
+  }
+  if (diffDays === 1) {
+    return { label: `Tomorrow · ${shortDate}`, isToday: false, isPast: false }
+  }
+  if (diffDays === -1) {
+    return { label: `Yesterday · ${shortDate}`, isToday: false, isPast: true }
+  }
+  return { label: shortDate, isToday: false, isPast: diffDays < 0 }
+}
+
+/**
+ * Group calendar events and task deadlines into a day-grouped agenda.
+ * Past items are filtered out unless `options.showPast` is true.
+ * @param {CalendarSnapshotData | null} snapshot
+ * @param {{ showPast?: boolean, nowMs?: number }} [options]
+ * @returns {{
+ *   groups: CalendarDayGroup[],
+ *   upcomingCount: number,
+ *   pastCount: number,
+ *   totalCount: number,
+ * }}
+ */
+export function buildCalendarAgendaGroups(snapshot, options = {}) {
+  const showPast = Boolean(options.showPast)
+  const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now()
+  const nowDate = new Date(nowMs)
+  const todayKey = localDayKeyFromDate(nowDate)
+
+  if (!snapshot) {
+    return { groups: [], upcomingCount: 0, pastCount: 0, totalCount: 0 }
+  }
+
+  /** @type {Map<string, CalendarAgendaEntry[]>} */
+  const byDay = new Map()
+  let upcomingCount = 0
+  let pastCount = 0
+
+  for (const deadline of snapshot.deadlines) {
+    const parsedDate = parseLocalCalendarDate(deadline.due_date)
+    if (!parsedDate) continue
+    const dayKey = localDayKeyFromDate(parsedDate)
+    const isPast = dayKey < todayKey
+    if (isPast) {
+      pastCount += 1
+    } else {
+      upcomingCount += 1
+    }
+    if (isPast && !showPast) continue
+
+    const metaParts = [deadline.status, deadline.role ?? ''].filter(Boolean)
+    const list = byDay.get(dayKey) ?? []
+    list.push({
+      kind: 'deadline',
+      id: deadline.id,
+      key: deadline.key,
+      title: deadline.title,
+      metaLabel: metaParts.join(' · '),
+      url: deadline.url,
+      isPast,
+      sortKey: -1,
+    })
+    byDay.set(dayKey, list)
+  }
+
+  for (const event of snapshot.events) {
+    const startDate = new Date(event.starts_at)
+    if (Number.isNaN(startDate.getTime())) continue
+    const rawEnd = new Date(event.ends_at)
+    const endDate = Number.isNaN(rawEnd.getTime()) ? startDate : rawEnd
+    const dayKey = localDayKeyFromDate(startDate)
+    const isPast = endDate.getTime() < nowMs
+    if (isPast) {
+      pastCount += 1
+    } else {
+      upcomingCount += 1
+    }
+    if (isPast && !showPast) continue
+
+    const startTime = formatLocalTimeHHMM(startDate)
+    const endTime = formatLocalTimeHHMM(endDate)
+    const sameDay = localDayKeyFromDate(endDate) === dayKey
+    const timeLabel =
+      sameDay && endDate.getTime() > startDate.getTime() ? `${startTime}–${endTime}` : startTime
+
+    const metaParts = []
+    if (event.task_ids.length > 0) {
+      metaParts.push(`${event.task_ids.length} ${event.task_ids.length === 1 ? 'task' : 'tasks'}`)
+    }
+    if (event.document_id) {
+      metaParts.push('linked doc')
+    }
+
+    const list = byDay.get(dayKey) ?? []
+    list.push({
+      kind: 'event',
+      id: event.id,
+      title: event.title,
+      timeLabel,
+      metaLabel: metaParts.join(' · '),
+      url: event.url,
+      documentUrl: event.document_url,
+      isPast,
+      sortKey: startDate.getTime(),
+    })
+    byDay.set(dayKey, list)
+  }
+
+  const sortedDayKeys = Array.from(byDay.keys())
+  sortedDayKeys.sort((a, b) => a.localeCompare(b))
+  /** @type {CalendarDayGroup[]} */
+  const groups = sortedDayKeys.map((dayKey) => {
+    const items = byDay.get(dayKey) ?? []
+    items.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'deadline' ? -1 : 1
+      return a.sortKey - b.sortKey || a.title.localeCompare(b.title)
+    })
+    const header = formatDayGroupHeader(dayKey, nowDate)
+    return {
+      dayKey,
+      label: header.label,
+      isToday: header.isToday,
+      isPast: header.isPast,
+      items,
+    }
+  })
+
+  return {
+    groups,
+    upcomingCount,
+    pastCount,
+    totalCount: upcomingCount + pastCount,
+  }
+}
+
+/**
  * Group board tasks into Human Gates, Ready, In progress, and In review buckets for the sidebar.
  * @param {BoardSnapshotData | null} snapshot
  * @returns {{
@@ -866,6 +1439,8 @@ function collectWorkers() {
 export default class SupersonicMod extends View {
   /** @type {import("gpui-kit").FocusHandle | undefined} */
   handle = undefined
+  /** @type {WorkspaceTabKey} */
+  activeTab = 'board'
   cliStatus = 'Waiting for status check'
   cliError = ''
   /** @type {BoardSnapshotData | null} */
@@ -874,6 +1449,24 @@ export default class SupersonicMod extends View {
   boardLoading = false
   /** @type {BoardFilterKey} */
   boardFilter = 'active'
+  /** @type {DocsSnapshotData | null} */
+  docsSnapshot = null
+  docsError = ''
+  docsLoading = false
+  docsSeq = 0
+  /** @type {string | null} */
+  selectedDocId = null
+  /** @type {DocsDocumentDetail | null} */
+  selectedDoc = null
+  docLoading = false
+  docError = ''
+  docSeq = 0
+  /** @type {CalendarSnapshotData | null} */
+  calendarSnapshot = null
+  calendarError = ''
+  calendarLoading = false
+  calendarSeq = 0
+  showPastCalendar = false
   /** @type {Set<string>} */
   launchingTaskIds = new Set()
   openingWeb = false
@@ -888,12 +1481,27 @@ export default class SupersonicMod extends View {
    */
   init(_props, cx) {
     this.handle = cx.focus_handle()
+    this.activeTab = 'board'
     this.cliStatus = 'Waiting for status check'
     this.cliError = ''
     this.boardSnapshot = null
     this.boardError = ''
     this.boardLoading = false
     this.boardFilter = 'active'
+    this.docsSnapshot = null
+    this.docsError = ''
+    this.docsLoading = false
+    this.docsSeq = 0
+    this.selectedDocId = null
+    this.selectedDoc = null
+    this.docLoading = false
+    this.docError = ''
+    this.docSeq = 0
+    this.calendarSnapshot = null
+    this.calendarError = ''
+    this.calendarLoading = false
+    this.calendarSeq = 0
+    this.showPastCalendar = false
     this.launchingTaskIds = new Set()
     this.openingWeb = false
     this.lastCheckedAt = ''
@@ -909,11 +1517,21 @@ export default class SupersonicMod extends View {
         if (command === 'focus') {
           this.handle?.focus()
         } else if (command === 'refresh') {
-          this.refreshStatus(spawnCx)
+          this.refreshActiveTab(spawnCx)
         } else if (command === 'jump_blocked') {
           this.focusBlockedAgent()
         } else if (command === 'open_web') {
           this.openWebApp(spawnCx)
+        } else if (command === 'open_docs') {
+          this.selectedDocId = null
+          this.selectedDoc = null
+          this.docError = ''
+          this.docLoading = false
+          this.selectTab('docs', spawnCx, true)
+          this.handle?.focus()
+        } else if (command === 'open_calendar') {
+          this.selectTab('calendar', spawnCx, true)
+          this.handle?.focus()
         }
         spawnCx.notify()
       }
@@ -926,9 +1544,68 @@ export default class SupersonicMod extends View {
         return
       }
       this.pollingPaused = false
-      this.refreshStatus(timerCx)
+      this.refreshActiveTab(timerCx)
     })
 
+    this.refreshStatus(cx)
+  }
+
+  /**
+   * Reset cached tab snapshots when the active Herdr space/machine changes.
+   * @param {string} spaceKey
+   */
+  resetIfSpaceChanged(spaceKey) {
+    if (spaceKey === this.lastSpaceKey) return
+    this.boardSnapshot = null
+    this.boardError = ''
+    this.docsSnapshot = null
+    this.docsError = ''
+    this.selectedDocId = null
+    this.selectedDoc = null
+    this.docError = ''
+    this.docLoading = false
+    this.calendarSnapshot = null
+    this.calendarError = ''
+    this.lastSpaceKey = spaceKey
+  }
+
+  /**
+   * Switch active workspace tab (`board` | `docs` | `calendar`) and load its snapshot if needed.
+   * @param {WorkspaceTabKey} tab
+   * @param {import("gpui-kit").Context} cx
+   * @param {boolean} [forceRefresh]
+   */
+  selectTab(tab, cx, forceRefresh = false) {
+    this.activeTab = tab
+    if (tab === 'docs' && (forceRefresh || (!this.docsSnapshot && !this.docsLoading))) {
+      this.refreshDocs(cx)
+    } else if (
+      tab === 'calendar' &&
+      (forceRefresh || (!this.calendarSnapshot && !this.calendarLoading))
+    ) {
+      this.refreshCalendar(cx)
+    } else if (tab === 'board' && (forceRefresh || (!this.boardSnapshot && !this.boardLoading))) {
+      this.refreshStatus(cx)
+    }
+    cx.notify()
+  }
+
+  /**
+   * Refresh whichever workspace tab is currently active.
+   * @param {import("gpui-kit").Context} cx
+   */
+  refreshActiveTab(cx) {
+    if (this.activeTab === 'docs') {
+      this.refreshDocs(cx)
+      if (this.selectedDocId) {
+        this.openDocument(this.selectedDocId, cx)
+      }
+      return
+    }
+    if (this.activeTab === 'calendar') {
+      this.refreshCalendar(cx)
+      return
+    }
     this.refreshStatus(cx)
   }
 
@@ -942,11 +1619,7 @@ export default class SupersonicMod extends View {
     const cwd = activeSpaceFolder(activeSpace, panes())
     const on = activeSpace?.machine ?? null
     const spaceKey = `${on ?? 'local'}::${cwd ?? ''}`
-    if (spaceKey !== this.lastSpaceKey) {
-      this.boardSnapshot = null
-      this.boardError = ''
-      this.lastSpaceKey = spaceKey
-    }
+    this.resetIfSpaceChanged(spaceKey)
 
     const seq = ++this.refreshSeq
     this.boardLoading = this.boardSnapshot === null
@@ -1009,6 +1682,226 @@ export default class SupersonicMod extends View {
       this.boardLoading = false
       this.lastCheckedAt = new Date().toLocaleTimeString()
       spawnCx.notify()
+    })
+  }
+
+  /**
+   * Fetch the project's read-only document page tree via `supersonic tui --view docs --once --json`
+   * on the active space's local or remote machine.
+   * @param {import("gpui-kit").Context} cx
+   */
+  refreshDocs(cx) {
+    if (checking()) return
+    const activeSpace = spaces().find((space) => space.active)
+    const cwd = activeSpaceFolder(activeSpace, panes())
+    const on = activeSpace?.machine ?? null
+    const spaceKey = `${on ?? 'local'}::${cwd ?? ''}`
+    this.resetIfSpaceChanged(spaceKey)
+
+    const seq = ++this.docsSeq
+    this.docsLoading = this.docsSnapshot === null
+    cx.notify()
+
+    cx.spawn(async (spawnCx) => {
+      const execOptions = {
+        ...(cwd ? { cwd } : {}),
+        on,
+        timeout: 10_000,
+      }
+
+      try {
+        const result = await exec(
+          'supersonic',
+          ['tui', '--view', 'docs', '--once', '--json'],
+          execOptions,
+        )
+        if (seq !== this.docsSeq) return
+
+        if (result.code === 0) {
+          const parsed = parseDocsSnapshotJson(result.stdout)
+          if (parsed.ok) {
+            this.docsSnapshot = parsed.snapshot
+            this.docsError = ''
+          } else {
+            this.docsError = parsed.error
+          }
+        } else {
+          this.docsError = (
+            result.stderr ||
+            result.stdout ||
+            'supersonic tui --view docs --once --json failed'
+          ).trim()
+        }
+      } catch (err) {
+        if (seq !== this.docsSeq) return
+        this.docsError =
+          err instanceof Error ? err.message : 'Unable to load docs via supersonic CLI'
+      }
+
+      this.docsLoading = false
+      this.lastCheckedAt = new Date().toLocaleTimeString()
+      spawnCx.notify()
+    })
+  }
+
+  /**
+   * Drill down into a specific read-only document via `supersonic tui --view docs --doc <id> --once --json`.
+   * @param {string} docId
+   * @param {import("gpui-kit").Context} cx
+   */
+  openDocument(docId, cx) {
+    if (checking()) return
+    const activeSpace = spaces().find((space) => space.active)
+    const cwd = activeSpaceFolder(activeSpace, panes())
+    const on = activeSpace?.machine ?? null
+    const spaceKey = `${on ?? 'local'}::${cwd ?? ''}`
+    this.resetIfSpaceChanged(spaceKey)
+
+    const isSameDoc = this.selectedDoc?.id === docId
+    this.selectedDocId = docId
+    if (!isSameDoc) {
+      this.selectedDoc = null
+    }
+    this.docError = ''
+    this.docLoading = true
+    const seq = ++this.docSeq
+    cx.notify()
+
+    cx.spawn(async (spawnCx) => {
+      const execOptions = {
+        ...(cwd ? { cwd } : {}),
+        on,
+        timeout: 10_000,
+      }
+
+      try {
+        const result = await exec(
+          'supersonic',
+          ['tui', '--view', 'docs', '--doc', docId, '--once', '--json'],
+          execOptions,
+        )
+        if (seq !== this.docSeq || this.selectedDocId !== docId) return
+
+        if (result.code === 0) {
+          const parsed = parseDocsSnapshotJson(result.stdout)
+          if (parsed.ok) {
+            this.docsSnapshot = parsed.snapshot
+            if (parsed.snapshot.document) {
+              this.selectedDoc = parsed.snapshot.document
+              this.docError = ''
+            } else {
+              this.docError = 'Document content was not included in the CLI snapshot.'
+            }
+          } else {
+            this.docError = parsed.error
+          }
+        } else {
+          this.docError = (
+            result.stderr ||
+            result.stdout ||
+            `supersonic tui --view docs --doc ${docId} failed`
+          ).trim()
+        }
+      } catch (err) {
+        if (seq !== this.docSeq || this.selectedDocId !== docId) return
+        this.docError =
+          err instanceof Error ? err.message : 'Unable to load document via supersonic CLI'
+      }
+
+      this.docLoading = false
+      spawnCx.notify()
+    })
+  }
+
+  /**
+   * Return from the document reader back to the Docs page tree.
+   * @param {import("gpui-kit").Context} cx
+   */
+  closeDocument(cx) {
+    this.selectedDocId = null
+    this.selectedDoc = null
+    this.docError = ''
+    this.docLoading = false
+    cx.notify()
+  }
+
+  /**
+   * Fetch upcoming calendar events and task deadlines via `supersonic tui --view calendar --once --json`
+   * on the active space's local or remote machine.
+   * @param {import("gpui-kit").Context} cx
+   */
+  refreshCalendar(cx) {
+    if (checking()) return
+    const activeSpace = spaces().find((space) => space.active)
+    const cwd = activeSpaceFolder(activeSpace, panes())
+    const on = activeSpace?.machine ?? null
+    const spaceKey = `${on ?? 'local'}::${cwd ?? ''}`
+    this.resetIfSpaceChanged(spaceKey)
+
+    const seq = ++this.calendarSeq
+    this.calendarLoading = this.calendarSnapshot === null
+    cx.notify()
+
+    cx.spawn(async (spawnCx) => {
+      const execOptions = {
+        ...(cwd ? { cwd } : {}),
+        on,
+        timeout: 10_000,
+      }
+
+      try {
+        const result = await exec(
+          'supersonic',
+          ['tui', '--view', 'calendar', '--once', '--json'],
+          execOptions,
+        )
+        if (seq !== this.calendarSeq) return
+
+        if (result.code === 0) {
+          const parsed = parseCalendarSnapshotJson(result.stdout)
+          if (parsed.ok) {
+            this.calendarSnapshot = parsed.snapshot
+            this.calendarError = ''
+          } else {
+            this.calendarError = parsed.error
+          }
+        } else {
+          this.calendarError = (
+            result.stderr ||
+            result.stdout ||
+            'supersonic tui --view calendar --once --json failed'
+          ).trim()
+        }
+      } catch (err) {
+        if (seq !== this.calendarSeq) return
+        this.calendarError =
+          err instanceof Error ? err.message : 'Unable to load calendar via supersonic CLI'
+      }
+
+      this.calendarLoading = false
+      this.lastCheckedAt = new Date().toLocaleTimeString()
+      spawnCx.notify()
+    })
+  }
+
+  /**
+   * Open a validated HTTP(S) deep-link locally on the Herdr desktop host (`on: null`).
+   * @param {string | null | undefined} url
+   * @param {import("gpui-kit").Context} cx
+   * @param {string} [label]
+   */
+  openDeepLinkLocally(url, cx, label = 'item') {
+    if (!isSafeHttpUrl(url)) {
+      notify({
+        title: 'Supersonic',
+        body: `No valid web URL available for ${label}.`,
+        level: 'warning',
+      })
+      return
+    }
+    if (checking()) return
+    cx.spawn(async (spawnCx) => {
+      await this.openUrlLocally(url, spawnCx)
     })
   }
 
@@ -1149,7 +2042,13 @@ export default class SupersonicMod extends View {
         let fallbackReason = ''
 
         try {
-          const result = await exec('supersonic', ['open', '--print-url'], execOptions)
+          const openArgs =
+            this.activeTab === 'docs'
+              ? ['open', '--documents', '--print-url']
+              : this.activeTab === 'calendar'
+                ? ['open', '--calendar', '--print-url']
+                : ['open', '--print-url']
+          const result = await exec('supersonic', openArgs, execOptions)
           if (result.code === 0) {
             const parsedUrl = parsePrintedWebUrl(result.stdout)
             if (parsedUrl) {
@@ -1347,7 +2246,7 @@ export default class SupersonicMod extends View {
     if (!checking() && (!win || win.visible)) {
       if (this.pollingPaused || (this.lastSpaceKey && currentSpaceKey !== this.lastSpaceKey)) {
         this.pollingPaused = false
-        this.refreshStatus(cx)
+        this.refreshActiveTab(cx)
       }
     }
 
@@ -1398,7 +2297,24 @@ export default class SupersonicMod extends View {
       blocked: hexColor(t.blocked, '#ef4444'),
       working: hexColor(t.working, '#3b82f6'),
       done: hexColor(t.done, '#22c55e'),
+      amber: hexColor(t.ansi3, '#f59e0b'),
     }
+
+    /** @type {Array<{ key: WorkspaceTabKey, label: string }>} */
+    const workspaceTabs = [
+      { key: 'board', label: 'Board' },
+      { key: 'docs', label: 'Docs' },
+      { key: 'calendar', label: 'Calendar' },
+    ]
+
+    const openTuiArgv =
+      this.activeTab === 'docs'
+        ? this.selectedDocId
+          ? ['supersonic', 'tui', '--view', 'docs', '--doc', this.selectedDocId]
+          : ['supersonic', 'tui', '--view', 'docs']
+        : this.activeTab === 'calendar'
+          ? ['supersonic', 'tui', '--view', 'calendar']
+          : ['supersonic', 'tui']
 
     /** @type {Array<{ key: BoardFilterKey, label: string, count: number, urgent?: boolean }>} */
     const filterTabs = [
@@ -1436,11 +2352,23 @@ export default class SupersonicMod extends View {
       .text_color(c.foreground)
       .on_key_down((event, keyCx) => {
         if (event.key === 'r') {
-          this.refreshStatus(keyCx)
+          this.refreshActiveTab(keyCx)
         } else if (event.key === 'b') {
           this.focusBlockedAgent()
         } else if (event.key === 'w') {
           this.openWebApp(keyCx)
+        } else if (event.key === '1') {
+          this.selectTab('board', keyCx)
+        } else if (event.key === '2') {
+          this.selectTab('docs', keyCx)
+        } else if (event.key === '3') {
+          this.selectTab('calendar', keyCx)
+        } else if (
+          (event.key === 'escape' || event.key === 'backspace') &&
+          this.activeTab === 'docs' &&
+          this.selectedDocId
+        ) {
+          this.closeDocument(keyCx)
         }
       })
       .child(
@@ -1471,7 +2399,7 @@ export default class SupersonicMod extends View {
               .text_size(11)
               .text_color(c.muted)
               .hover((style) => style.bg(c.hover).text_color(c.foreground))
-              .on_click((_event, clickCx) => this.refreshStatus(clickCx))
+              .on_click((_event, clickCx) => this.refreshActiveTab(clickCx))
               .child('Refresh'),
           ),
       )
@@ -1491,9 +2419,7 @@ export default class SupersonicMod extends View {
               .text_color(c.solid_foreground)
               .font_semibold()
               .text_size(11.5)
-              .on_click(() =>
-                this.openSupersonicTerminal('right', ['supersonic', 'tui'], 'Supersonic'),
-              )
+              .on_click(() => this.openSupersonicTerminal('right', openTuiArgv, 'Supersonic'))
               .child('Open TUI'),
           )
           .child(
@@ -1536,284 +2462,137 @@ export default class SupersonicMod extends View {
           ),
       )
       .child(
-        v_flex()
-          .p(8)
-          .gap(4)
-          .rounded(6)
+        h_flex()
+          .id('supersonic-workspace-tabs')
+          .p(2)
+          .gap(2)
+          .rounded(7)
           .bg(c.chrome)
           .border(1)
-          .border_color(this.cliError ? c.blocked : c.border)
-          .child(
-            h_flex()
-              .justify_between()
-              .items_center()
-              .child(div().text_size(11).font_semibold().text_color(c.muted).child('CLI Status'))
-              .when(Boolean(this.lastCheckedAt), (el) =>
-                el.child(div().text_size(10.5).text_color(c.dim).child(this.lastCheckedAt)),
-              ),
-          )
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(this.cliError ? c.blocked : c.foreground)
-              .child(this.cliError || this.cliStatus),
+          .border_color(c.border)
+          .children(
+            workspaceTabs.map((tab) => {
+              const isSelected = this.activeTab === tab.key
+              return h_flex()
+                .id(`supersonic-tab-${tab.key}`)
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .py(5)
+                .px(6)
+                .rounded(5)
+                .bg(isSelected ? c.selected : c.chrome)
+                .border(1)
+                .border_color(isSelected ? c.accent : c.chrome)
+                .text_size(11.5)
+                .when(isSelected, (el) => el.font_semibold())
+                .text_color(isSelected ? c.foreground : c.muted)
+                .hover((style) => (isSelected ? style : style.bg(c.hover).text_color(c.foreground)))
+                .on_click((_event, clickCx) => this.selectTab(tab.key, clickCx))
+                .child(tab.label)
+            }),
           ),
       )
-      .child(
-        v_flex()
-          .flex_1()
-          .gap(10)
-          .overflow_y_scrollbar()
-          .when(summary.counts.humanGates > 0, (el) =>
-            el.child(
+      .when(this.activeTab === 'docs', (el) => el.child(this.renderDocsTab(c)))
+      .when(this.activeTab === 'calendar', (el) => el.child(this.renderCalendarTab(c)))
+      .when(this.activeTab === 'board', (boardEl) =>
+        boardEl.child(
+          v_flex()
+            .flex_1()
+            .gap(10)
+            .overflow_y_scrollbar()
+            .child(
               v_flex()
-                .gap(5)
+                .p(8)
+                .gap(4)
+                .rounded(6)
+                .bg(c.chrome)
+                .border(1)
+                .border_color(this.cliError ? c.blocked : c.border)
                 .child(
                   h_flex()
                     .justify_between()
                     .items_center()
                     .child(
-                      div()
-                        .text_size(11)
-                        .font_semibold()
-                        .text_color(c.blocked)
-                        .child(`Human Gates (${summary.counts.humanGates})`),
+                      div().text_size(11).font_semibold().text_color(c.muted).child('CLI Status'),
                     )
-                    .child(div().text_size(10).text_color(c.dim).child('Browser approval')),
+                    .when(Boolean(this.lastCheckedAt), (statusEl) =>
+                      statusEl.child(
+                        div().text_size(10.5).text_color(c.dim).child(this.lastCheckedAt),
+                      ),
+                    ),
                 )
-                .children(
-                  summary.humanGates.map((task) => {
-                    const assignee = task.assignee_handle ? `@${task.assignee_handle}` : 'Any human'
-                    return h_flex()
-                      .id(`human-gate-${task.id}`)
-                      .p(8)
-                      .gap(8)
-                      .items_center()
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .text_color(this.cliError ? c.blocked : c.foreground)
+                    .child(this.cliError || this.cliStatus),
+                ),
+            )
+            .when(summary.counts.humanGates > 0, (el) =>
+              el.child(
+                v_flex()
+                  .gap(5)
+                  .child(
+                    h_flex()
                       .justify_between()
-                      .rounded(6)
-                      .bg(c.chrome)
-                      .border(1)
-                      .border_color(c.blocked)
-                      .hover((style) => style.bg(c.hover))
-                      .on_click((_event, clickCx) => this.openTaskInBrowser(task, clickCx))
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(2)
-                          .child(
-                            h_flex()
-                              .gap(5)
-                              .items_center()
-                              .child(div().size(6).rounded(3).bg(c.blocked))
-                              .child(div().font_semibold().text_size(11.5).child(task.key))
-                              .child(
-                                div()
-                                  .text_size(10.5)
-                                  .text_color(c.muted)
-                                  .truncate()
-                                  .child(`${assignee} · ${task.status}`),
-                              ),
-                          )
-                          .child(
-                            div()
-                              .text_size(11.5)
-                              .text_color(c.foreground)
-                              .truncate()
-                              .child(task.title),
-                          ),
-                      )
+                      .items_center()
                       .child(
                         div()
-                          .id(`human-gate-open-${task.id}`)
-                          .flex_shrink(0)
-                          .px(7)
-                          .py(3)
-                          .rounded(5)
-                          .bg(c.blocked)
-                          .text_size(10.5)
+                          .text_size(11)
                           .font_semibold()
-                          .text_color(c.solid_foreground)
-                          .on_click((_event, clickCx) => {
-                            clickCx.stop_propagation()
-                            this.openTaskInBrowser(task, clickCx)
-                          })
-                          .child('Open'),
+                          .text_color(c.blocked)
+                          .child(`Human Gates (${summary.counts.humanGates})`),
                       )
-                  }),
-                ),
-            ),
-          )
-          .child(
-            v_flex()
-              .gap(6)
-              .child(
-                h_flex()
-                  .justify_between()
-                  .items_center()
-                  .child(
-                    div()
-                      .text_size(11)
-                      .font_semibold()
-                      .text_color(c.muted)
-                      .child(
-                        this.boardSnapshot?.board.key
-                          ? `Board Tasks · ${this.boardSnapshot.board.key} (${summary.counts.active})`
-                          : `Board Tasks (${summary.counts.active})`,
-                      ),
+                      .child(div().text_size(10).text_color(c.dim).child('Browser approval')),
                   )
-                  .when(Boolean(this.boardSnapshot), (el) =>
-                    el.child(
-                      div()
-                        .text_size(10)
-                        .text_color(c.dim)
-                        .child(
-                          `R:${summary.counts.ready} · P:${summary.counts.inProgress} · Rev:${summary.counts.inReview}`,
-                        ),
-                    ),
-                  ),
-              )
-              .when(Boolean(this.boardSnapshot), (el) =>
-                el.child(
-                  h_flex()
-                    .flex_wrap()
-                    .gap(4)
-                    .children(
-                      filterTabs.map((tab) => {
-                        const isSelected = activeFilter === tab.key
-                        return div()
-                          .id(`board-filter-${tab.key}`)
-                          .px(6)
-                          .py(3)
-                          .rounded(5)
-                          .bg(isSelected ? c.selected : c.chrome)
-                          .border(1)
-                          .border_color(isSelected ? (tab.urgent ? c.blocked : c.accent) : c.border)
-                          .text_size(10.5)
-                          .text_color(tab.urgent ? c.blocked : isSelected ? c.foreground : c.muted)
-                          .hover((style) => style.bg(c.hover).text_color(c.foreground))
-                          .on_click((_event, clickCx) => {
-                            this.boardFilter = tab.key
-                            clickCx.notify()
-                          })
-                          .child(`${tab.label} ${tab.count}`)
-                      }),
-                    ),
-                ),
-              )
-              .when(this.boardLoading && !this.boardSnapshot, (el) =>
-                el.child(
-                  div()
-                    .p(8)
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .text_size(11.5)
-                    .text_color(c.dim)
-                    .child('Loading board tasks…'),
-                ),
-              )
-              .when(Boolean(this.boardError), (el) =>
-                el.child(
-                  div()
-                    .p(8)
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .border(1)
-                    .border_color(c.blocked)
-                    .text_size(11)
-                    .text_color(c.blocked)
-                    .child(this.boardError),
-                ),
-              )
-              .when(!this.boardLoading && !this.boardError && !this.boardSnapshot, (el) =>
-                el.child(
-                  div()
-                    .p(8)
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .text_size(11.5)
-                    .text_color(c.dim)
-                    .child('Add .supersonic.json and run "supersonic login" to view live tasks.'),
-                ),
-              )
-              .when(Boolean(this.boardSnapshot) && visibleTasks.length === 0, (el) =>
-                el.child(
-                  div()
-                    .p(8)
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .text_size(11.5)
-                    .text_color(c.dim)
-                    .child('No tasks in this view.'),
-                ),
-              )
-              .children(
-                visibleTasks.map((task) => {
-                  const dotColor = taskStatusColor(t, task)
-                  const launchable = isLaunchableTask(task)
-                  const launching = this.launchingTaskIds.has(task.id)
-                  const matchingWorker = workerByTaskKey.get(task.key.toLowerCase())
-                  const metaParts = [
-                    task.status,
-                    task.human_gated
-                      ? task.assignee_handle
+                  .children(
+                    summary.humanGates.map((task) => {
+                      const assignee = task.assignee_handle
                         ? `@${task.assignee_handle}`
                         : 'Any human'
-                      : (task.role ?? ''),
-                    task.leased ? 'leased' : '',
-                  ].filter(Boolean)
-
-                  return h_flex()
-                    .id(`board-task-${task.id}`)
-                    .p(8)
-                    .gap(8)
-                    .items_center()
-                    .justify_between()
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .border(1)
-                    .border_color(task.human_gated ? c.blocked : c.border)
-                    .hover((style) => style.bg(c.hover))
-                    .on_click((_event, clickCx) => {
-                      if (matchingWorker) {
-                        run(matchingWorker.isAgent ? 'agent.focus' : 'pane.focus', {
-                          terminal: matchingWorker.address,
-                        })
-                        return
-                      }
-                      this.openTaskInBrowser(task, clickCx)
-                    })
-                    .child(
-                      v_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(2)
+                      return h_flex()
+                        .id(`human-gate-${task.id}`)
+                        .p(8)
+                        .gap(8)
+                        .items_center()
+                        .justify_between()
+                        .rounded(6)
+                        .bg(c.chrome)
+                        .border(1)
+                        .border_color(c.blocked)
+                        .hover((style) => style.bg(c.hover))
+                        .on_click((_event, clickCx) => this.openTaskInBrowser(task, clickCx))
                         .child(
-                          h_flex()
-                            .gap(5)
-                            .items_center()
-                            .child(div().size(6).rounded(3).bg(dotColor))
-                            .child(div().font_semibold().text_size(11.5).child(task.key))
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(2)
+                            .child(
+                              h_flex()
+                                .gap(5)
+                                .items_center()
+                                .child(div().size(6).rounded(3).bg(c.blocked))
+                                .child(div().font_semibold().text_size(11.5).child(task.key))
+                                .child(
+                                  div()
+                                    .text_size(10.5)
+                                    .text_color(c.muted)
+                                    .truncate()
+                                    .child(`${assignee} · ${task.status}`),
+                                ),
+                            )
                             .child(
                               div()
-                                .text_size(10.5)
-                                .text_color(c.dim)
+                                .text_size(11.5)
+                                .text_color(c.foreground)
                                 .truncate()
-                                .child(metaParts.join(' · ')),
+                                .child(task.title),
                             ),
                         )
                         .child(
                           div()
-                            .text_size(11.5)
-                            .text_color(c.foreground)
-                            .truncate()
-                            .child(task.title),
-                        ),
-                    )
-                    .child(
-                      task.human_gated
-                        ? div()
-                            .id(`task-open-${task.id}`)
+                            .id(`human-gate-open-${task.id}`)
                             .flex_shrink(0)
                             .px(7)
                             .py(3)
@@ -1826,139 +2605,961 @@ export default class SupersonicMod extends View {
                               clickCx.stop_propagation()
                               this.openTaskInBrowser(task, clickCx)
                             })
-                            .child('Open')
-                        : launchable
+                            .child('Open'),
+                        )
+                    }),
+                  ),
+              ),
+            )
+            .child(
+              v_flex()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                      div()
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(c.muted)
+                        .child(
+                          this.boardSnapshot?.board.key
+                            ? `Board Tasks · ${this.boardSnapshot.board.key} (${summary.counts.active})`
+                            : `Board Tasks (${summary.counts.active})`,
+                        ),
+                    )
+                    .when(Boolean(this.boardSnapshot), (el) =>
+                      el.child(
+                        div()
+                          .text_size(10)
+                          .text_color(c.dim)
+                          .child(
+                            `R:${summary.counts.ready} · P:${summary.counts.inProgress} · Rev:${summary.counts.inReview}`,
+                          ),
+                      ),
+                    ),
+                )
+                .when(Boolean(this.boardSnapshot), (el) =>
+                  el.child(
+                    h_flex()
+                      .flex_wrap()
+                      .gap(4)
+                      .children(
+                        filterTabs.map((tab) => {
+                          const isSelected = activeFilter === tab.key
+                          return div()
+                            .id(`board-filter-${tab.key}`)
+                            .px(6)
+                            .py(3)
+                            .rounded(5)
+                            .bg(isSelected ? c.selected : c.chrome)
+                            .border(1)
+                            .border_color(
+                              isSelected ? (tab.urgent ? c.blocked : c.accent) : c.border,
+                            )
+                            .text_size(10.5)
+                            .text_color(
+                              tab.urgent ? c.blocked : isSelected ? c.foreground : c.muted,
+                            )
+                            .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                            .on_click((_event, clickCx) => {
+                              this.boardFilter = tab.key
+                              clickCx.notify()
+                            })
+                            .child(`${tab.label} ${tab.count}`)
+                        }),
+                      ),
+                  ),
+                )
+                .when(this.boardLoading && !this.boardSnapshot, (el) =>
+                  el.child(
+                    div()
+                      .p(8)
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .text_size(11.5)
+                      .text_color(c.dim)
+                      .child('Loading board tasks…'),
+                  ),
+                )
+                .when(Boolean(this.boardError), (el) =>
+                  el.child(
+                    div()
+                      .p(8)
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.blocked)
+                      .text_size(11)
+                      .text_color(c.blocked)
+                      .child(this.boardError),
+                  ),
+                )
+                .when(!this.boardLoading && !this.boardError && !this.boardSnapshot, (el) =>
+                  el.child(
+                    div()
+                      .p(8)
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .text_size(11.5)
+                      .text_color(c.dim)
+                      .child('Add .supersonic.json and run "supersonic login" to view live tasks.'),
+                  ),
+                )
+                .when(Boolean(this.boardSnapshot) && visibleTasks.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .p(8)
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .text_size(11.5)
+                      .text_color(c.dim)
+                      .child('No tasks in this view.'),
+                  ),
+                )
+                .children(
+                  visibleTasks.map((task) => {
+                    const dotColor = taskStatusColor(t, task)
+                    const launchable = isLaunchableTask(task)
+                    const launching = this.launchingTaskIds.has(task.id)
+                    const matchingWorker = workerByTaskKey.get(task.key.toLowerCase())
+                    const metaParts = [
+                      task.status,
+                      task.human_gated
+                        ? task.assignee_handle
+                          ? `@${task.assignee_handle}`
+                          : 'Any human'
+                        : (task.role ?? ''),
+                      task.leased ? 'leased' : '',
+                    ].filter(Boolean)
+
+                    return h_flex()
+                      .id(`board-task-${task.id}`)
+                      .p(8)
+                      .gap(8)
+                      .items_center()
+                      .justify_between()
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .border(1)
+                      .border_color(task.human_gated ? c.blocked : c.border)
+                      .hover((style) => style.bg(c.hover))
+                      .on_click((_event, clickCx) => {
+                        if (matchingWorker) {
+                          run(matchingWorker.isAgent ? 'agent.focus' : 'pane.focus', {
+                            terminal: matchingWorker.address,
+                          })
+                          return
+                        }
+                        this.openTaskInBrowser(task, clickCx)
+                      })
+                      .child(
+                        v_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .gap(2)
+                          .child(
+                            h_flex()
+                              .gap(5)
+                              .items_center()
+                              .child(div().size(6).rounded(3).bg(dotColor))
+                              .child(div().font_semibold().text_size(11.5).child(task.key))
+                              .child(
+                                div()
+                                  .text_size(10.5)
+                                  .text_color(c.dim)
+                                  .truncate()
+                                  .child(metaParts.join(' · ')),
+                              ),
+                          )
+                          .child(
+                            div()
+                              .text_size(11.5)
+                              .text_color(c.foreground)
+                              .truncate()
+                              .child(task.title),
+                          ),
+                      )
+                      .child(
+                        task.human_gated
                           ? div()
-                              .id(`task-launch-${task.id}`)
+                              .id(`task-open-${task.id}`)
                               .flex_shrink(0)
                               .px(7)
                               .py(3)
                               .rounded(5)
-                              .bg(launching ? c.raised : c.solid)
+                              .bg(c.blocked)
                               .text_size(10.5)
                               .font_semibold()
-                              .text_color(launching ? c.muted : c.solid_foreground)
+                              .text_color(c.solid_foreground)
                               .on_click((_event, clickCx) => {
                                 clickCx.stop_propagation()
-                                this.launchBoardTask(task, clickCx)
+                                this.openTaskInBrowser(task, clickCx)
                               })
-                              .child(launching ? 'Launching…' : 'Launch')
-                          : matchingWorker
+                              .child('Open')
+                          : launchable
                             ? div()
-                                .id(`task-focus-${task.id}`)
+                                .id(`task-launch-${task.id}`)
                                 .flex_shrink(0)
                                 .px(7)
                                 .py(3)
                                 .rounded(5)
-                                .bg(c.raised)
-                                .border(1)
-                                .border_color(c.border)
+                                .bg(launching ? c.raised : c.solid)
                                 .text_size(10.5)
-                                .text_color(c.muted)
-                                .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                                .font_semibold()
+                                .text_color(launching ? c.muted : c.solid_foreground)
                                 .on_click((_event, clickCx) => {
                                   clickCx.stop_propagation()
-                                  run(matchingWorker.isAgent ? 'agent.focus' : 'pane.focus', {
-                                    terminal: matchingWorker.address,
+                                  this.launchBoardTask(task, clickCx)
+                                })
+                                .child(launching ? 'Launching…' : 'Launch')
+                            : matchingWorker
+                              ? div()
+                                  .id(`task-focus-${task.id}`)
+                                  .flex_shrink(0)
+                                  .px(7)
+                                  .py(3)
+                                  .rounded(5)
+                                  .bg(c.raised)
+                                  .border(1)
+                                  .border_color(c.border)
+                                  .text_size(10.5)
+                                  .text_color(c.muted)
+                                  .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                                  .on_click((_event, clickCx) => {
+                                    clickCx.stop_propagation()
+                                    run(matchingWorker.isAgent ? 'agent.focus' : 'pane.focus', {
+                                      terminal: matchingWorker.address,
+                                    })
                                   })
-                                })
-                                .child('Focus')
-                            : div()
-                                .id(`task-web-${task.id}`)
-                                .flex_shrink(0)
-                                .px(7)
-                                .py(3)
-                                .rounded(5)
-                                .bg(c.raised)
-                                .border(1)
-                                .border_color(c.border)
-                                .text_size(10.5)
-                                .text_color(c.muted)
-                                .hover((style) => style.bg(c.hover).text_color(c.foreground))
-                                .on_click((_event, clickCx) => {
-                                  clickCx.stop_propagation()
-                                  this.openTaskInBrowser(task, clickCx)
-                                })
-                                .child('Open'),
-                    )
-                }),
-              )
-              .when(hiddenTaskCount > 0, (el) =>
-                el.child(
-                  div()
-                    .px(6)
-                    .py(4)
-                    .text_size(10.5)
-                    .text_color(c.dim)
-                    .child(`+${hiddenTaskCount} more — open Supersonic TUI for the full board.`),
+                                  .child('Focus')
+                              : div()
+                                  .id(`task-web-${task.id}`)
+                                  .flex_shrink(0)
+                                  .px(7)
+                                  .py(3)
+                                  .rounded(5)
+                                  .bg(c.raised)
+                                  .border(1)
+                                  .border_color(c.border)
+                                  .text_size(10.5)
+                                  .text_color(c.muted)
+                                  .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                                  .on_click((_event, clickCx) => {
+                                    clickCx.stop_propagation()
+                                    this.openTaskInBrowser(task, clickCx)
+                                  })
+                                  .child('Open'),
+                      )
+                  }),
+                )
+                .when(hiddenTaskCount > 0, (el) =>
+                  el.child(
+                    div()
+                      .px(6)
+                      .py(4)
+                      .text_size(10.5)
+                      .text_color(c.dim)
+                      .child(`+${hiddenTaskCount} more — open Supersonic TUI for the full board.`),
+                  ),
                 ),
+            )
+            .child(
+              v_flex()
+                .gap(6)
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(c.muted)
+                    .child(`Workers & Agents (${workers.length})`),
+                )
+                .when(workers.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .p(8)
+                      .rounded(6)
+                      .bg(c.chrome)
+                      .text_size(11.5)
+                      .text_color(c.dim)
+                      .child('No active agents yet. Launch a Ready task or open TUI.'),
+                  ),
+                )
+                .children(
+                  workers.map((worker) =>
+                    h_flex()
+                      .id(`worker-${worker.address}`)
+                      .p(8)
+                      .gap(8)
+                      .items_center()
+                      .justify_between()
+                      .rounded(6)
+                      .bg(worker.focused ? c.selected : c.chrome)
+                      .border(1)
+                      .border_color(worker.focused ? c.accent : c.border)
+                      .hover((style) => style.bg(c.hover))
+                      .on_click(() =>
+                        run(worker.isAgent ? 'agent.focus' : 'pane.focus', {
+                          terminal: worker.address,
+                        }),
+                      )
+                      .child(
+                        v_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .gap(2)
+                          .child(div().font_semibold().text_size(12).truncate().child(worker.label))
+                          .child(
+                            div().text_size(10.5).text_color(c.dim).truncate().child(worker.detail),
+                          ),
+                      )
+                      .child(
+                        h_flex()
+                          .flex_shrink(0)
+                          .gap(5)
+                          .items_center()
+                          .child(div().size(7).rounded(4).bg(statusColor(t, worker.status)))
+                          .child(
+                            div()
+                              .text_size(10.5)
+                              .text_color(statusColor(t, worker.status))
+                              .child(worker.status),
+                          ),
+                      ),
+                  ),
+                ),
+            ),
+        ),
+      )
+  }
+
+  /**
+   * Render the read-only Docs tab (Read mode: indented page tree + drill-down Markdown reader).
+   * @param {{
+   *   surface: `#${string}`,
+   *   foreground: `#${string}`,
+   *   muted: `#${string}`,
+   *   dim: `#${string}`,
+   *   raised: `#${string}`,
+   *   hover: `#${string}`,
+   *   border: `#${string}`,
+   *   chrome: `#${string}`,
+   *   selected: `#${string}`,
+   *   accent: `#${string}`,
+   *   solid: `#${string}`,
+   *   solid_foreground: `#${string}`,
+   *   blocked: `#${string}`,
+   *   working: `#${string}`,
+   *   done: `#${string}`,
+   *   amber: `#${string}`,
+   * }} c
+   */
+  renderDocsTab(c) {
+    if (this.selectedDocId) {
+      const doc = this.selectedDoc
+      const fallbackPage = this.docsSnapshot?.pages.find((p) => p.id === this.selectedDocId)
+      const docTitle = doc?.title || fallbackPage?.title || 'Document'
+      const docUrl = doc?.url || fallbackPage?.url || ''
+      const markdownBody = doc?.markdown.trim() ? doc.markdown : ''
+
+      return v_flex()
+        .id('supersonic-docs-reader')
+        .flex_1()
+        .gap(8)
+        .overflow_y_scrollbar()
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(
+              h_flex()
+                .items_center()
+                .gap(6)
+                .child(
+                  div()
+                    .id('supersonic-docs-back')
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(c.raised)
+                    .border(1)
+                    .border_color(c.border)
+                    .text_size(11)
+                    .text_color(c.foreground)
+                    .hover((style) => style.bg(c.hover))
+                    .on_click((_event, clickCx) => this.closeDocument(clickCx))
+                    .child('← Back'),
+                )
+                .when(doc !== null, (el) =>
+                  el.child(
+                    div()
+                      .px(6)
+                      .py(3)
+                      .rounded(4)
+                      .bg(c.chrome)
+                      .border(1)
+                      .border_color(c.border)
+                      .text_size(10)
+                      .text_color(c.muted)
+                      .child(`rev ${doc?.revision ?? 0}`),
+                  ),
+                ),
+            )
+            .child(
+              div()
+                .id('supersonic-docs-open-web')
+                .flex_shrink(0)
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .bg(c.raised)
+                .border(1)
+                .border_color(c.border)
+                .text_size(11)
+                .text_color(docUrl ? c.foreground : c.dim)
+                .hover((style) => (docUrl ? style.bg(c.hover) : style))
+                .on_click((_event, clickCx) => {
+                  if (docUrl) {
+                    this.openDeepLinkLocally(docUrl, clickCx, docTitle)
+                  } else {
+                    this.openWebApp(clickCx)
+                  }
+                })
+                .child('Open in Web'),
+            ),
+        )
+        .child(div().pt(2).font_semibold().text_size(13.5).text_color(c.foreground).child(docTitle))
+        .when(this.docLoading && !doc, (el) =>
+          el.child(
+            div()
+              .p(10)
+              .rounded(6)
+              .bg(c.chrome)
+              .border(1)
+              .border_color(c.border)
+              .text_size(11.5)
+              .text_color(c.dim)
+              .child('Loading document…'),
+          ),
+        )
+        .when(Boolean(this.docError), (el) =>
+          el.child(
+            v_flex()
+              .p(10)
+              .gap(8)
+              .rounded(6)
+              .bg(c.chrome)
+              .border(1)
+              .border_color(c.blocked)
+              .child(div().text_size(11).text_color(c.blocked).child(this.docError))
+              .child(
+                h_flex().child(
+                  div()
+                    .id('supersonic-docs-retry-doc')
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(c.raised)
+                    .border(1)
+                    .border_color(c.border)
+                    .text_size(11)
+                    .text_color(c.foreground)
+                    .hover((style) => style.bg(c.hover))
+                    .on_click((_event, clickCx) => {
+                      if (this.selectedDocId) {
+                        this.openDocument(this.selectedDocId, clickCx)
+                      }
+                    })
+                    .child('Retry'),
+                ),
+              ),
+          ),
+        )
+        .when(!this.docLoading && !this.docError && doc !== null && !markdownBody, (el) =>
+          el.child(
+            div()
+              .p(10)
+              .rounded(6)
+              .bg(c.chrome)
+              .border(1)
+              .border_color(c.border)
+              .text_size(11.5)
+              .text_color(c.dim)
+              .child('This document has no content yet. Use Open in Web to edit it.'),
+          ),
+        )
+        .when(Boolean(markdownBody), (el) =>
+          el.child(
+            div()
+              .p(10)
+              .rounded(6)
+              .bg(c.chrome)
+              .border(1)
+              .border_color(c.border)
+              .text_size(12)
+              .text_color(c.foreground)
+              .child(
+                TextView.markdown(`supersonic-doc-md-${this.selectedDocId}`, markdownBody)
+                  .raw_html(false)
+                  .selectable(true)
+                  .on_link_click((url, linkCx) => this.openDeepLinkLocally(url, linkCx, 'link')),
+              ),
+          ),
+        )
+    }
+
+    const treeRows = buildDocsTreeRows(this.docsSnapshot?.pages ?? [])
+
+    return v_flex()
+      .id('supersonic-docs-list')
+      .flex_1()
+      .gap(6)
+      .overflow_y_scrollbar()
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .child(
+            div()
+              .text_size(11)
+              .font_semibold()
+              .text_color(c.muted)
+              .child(`Project Docs (${treeRows.length})`),
+          )
+          .child(div().text_size(10).text_color(c.dim).child('Read-only')),
+      )
+      .when(this.docsLoading && !this.docsSnapshot, (el) =>
+        el.child(
+          div()
+            .p(10)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.border)
+            .text_size(11.5)
+            .text_color(c.dim)
+            .child('Loading project docs…'),
+        ),
+      )
+      .when(Boolean(this.docsError), (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(8)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.blocked)
+            .child(div().text_size(11).text_color(c.blocked).child(this.docsError))
+            .child(
+              h_flex().child(
+                div()
+                  .id('supersonic-docs-retry')
+                  .px(8)
+                  .py(4)
+                  .rounded(5)
+                  .bg(c.raised)
+                  .border(1)
+                  .border_color(c.border)
+                  .text_size(11)
+                  .text_color(c.foreground)
+                  .hover((style) => style.bg(c.hover))
+                  .on_click((_event, clickCx) => this.refreshDocs(clickCx))
+                  .child('Retry'),
+              ),
+            ),
+        ),
+      )
+      .when(!this.docsLoading && !this.docsError && treeRows.length === 0, (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(6)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.border)
+            .child(
+              div().text_size(11.5).text_color(c.muted).child('No documents in this project yet.'),
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(c.dim)
+                .child('Open Supersonic Web to create a brief, spec, or architecture note.'),
+            ),
+        ),
+      )
+      .children(
+        treeRows.map((row) => {
+          const indentPx = 8 + Math.min(row.depth, 4) * 12
+          return h_flex()
+            .id(`supersonic-doc-row-${row.page.id}`)
+            .pl(indentPx)
+            .pr(8)
+            .py(7)
+            .gap(6)
+            .items_center()
+            .justify_between()
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.border)
+            .hover((style) => style.bg(c.hover))
+            .on_click((_event, clickCx) => this.openDocument(row.page.id, clickCx))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(6)
+                .items_center()
+                .when(row.depth > 0, (el) =>
+                  el.child(div().text_size(10.5).text_color(c.dim).child('└')),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .text_size(11.5)
+                    .when(row.depth === 0, (el) => el.font_semibold())
+                    .text_color(c.foreground)
+                    .truncate()
+                    .child(row.page.title),
+                ),
+            )
+            .child(
+              h_flex()
+                .flex_shrink(0)
+                .gap(5)
+                .items_center()
+                .when(row.childCount > 0, (el) =>
+                  el.child(div().text_size(10).text_color(c.dim).child(String(row.childCount))),
+                )
+                .child(div().text_size(11).text_color(c.dim).child('›')),
+            )
+        }),
+      )
+  }
+
+  /**
+   * Render the read-only Calendar tab (Operate mode: day-grouped upcoming agenda + past toggle).
+   * @param {{
+   *   surface: `#${string}`,
+   *   foreground: `#${string}`,
+   *   muted: `#${string}`,
+   *   dim: `#${string}`,
+   *   raised: `#${string}`,
+   *   hover: `#${string}`,
+   *   border: `#${string}`,
+   *   chrome: `#${string}`,
+   *   selected: `#${string}`,
+   *   accent: `#${string}`,
+   *   solid: `#${string}`,
+   *   solid_foreground: `#${string}`,
+   *   blocked: `#${string}`,
+   *   working: `#${string}`,
+   *   done: `#${string}`,
+   *   amber: `#${string}`,
+   * }} c
+   */
+  renderCalendarTab(c) {
+    const agenda = buildCalendarAgendaGroups(this.calendarSnapshot, {
+      showPast: this.showPastCalendar,
+    })
+
+    return v_flex()
+      .id('supersonic-calendar-agenda')
+      .flex_1()
+      .gap(10)
+      .overflow_y_scrollbar()
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .child(
+            div()
+              .text_size(11)
+              .font_semibold()
+              .text_color(c.muted)
+              .child(
+                this.showPastCalendar
+                  ? `Agenda · All (${agenda.totalCount})`
+                  : `Upcoming (${agenda.upcomingCount})`,
               ),
           )
           .child(
-            v_flex()
-              .gap(6)
+            div()
+              .id('supersonic-calendar-toggle-past')
+              .flex_shrink(0)
+              .px(7)
+              .py(3)
+              .rounded(5)
+              .bg(this.showPastCalendar ? c.selected : c.chrome)
+              .border(1)
+              .border_color(this.showPastCalendar ? c.accent : c.border)
+              .text_size(10.5)
+              .text_color(this.showPastCalendar ? c.foreground : c.muted)
+              .hover((style) => style.bg(c.hover).text_color(c.foreground))
+              .on_click((_event, clickCx) => {
+                this.showPastCalendar = !this.showPastCalendar
+                clickCx.notify()
+              })
               .child(
+                this.showPastCalendar
+                  ? 'Hide past'
+                  : agenda.pastCount > 0
+                    ? `Show past (${agenda.pastCount})`
+                    : 'Show past',
+              ),
+          ),
+      )
+      .when(this.calendarLoading && !this.calendarSnapshot, (el) =>
+        el.child(
+          div()
+            .p(10)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.border)
+            .text_size(11.5)
+            .text_color(c.dim)
+            .child('Loading calendar agenda…'),
+        ),
+      )
+      .when(Boolean(this.calendarError), (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(8)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.blocked)
+            .child(div().text_size(11).text_color(c.blocked).child(this.calendarError))
+            .child(
+              h_flex().child(
                 div()
+                  .id('supersonic-calendar-retry')
+                  .px(8)
+                  .py(4)
+                  .rounded(5)
+                  .bg(c.raised)
+                  .border(1)
+                  .border_color(c.border)
                   .text_size(11)
-                  .font_semibold()
-                  .text_color(c.muted)
-                  .child(`Workers & Agents (${workers.length})`),
-              )
-              .when(workers.length === 0, (el) =>
-                el.child(
-                  div()
-                    .p(8)
-                    .rounded(6)
-                    .bg(c.chrome)
-                    .text_size(11.5)
-                    .text_color(c.dim)
-                    .child('No active agents yet. Launch a Ready task or open TUI.'),
+                  .text_color(c.foreground)
+                  .hover((style) => style.bg(c.hover))
+                  .on_click((_event, clickCx) => this.refreshCalendar(clickCx))
+                  .child('Retry'),
+              ),
+            ),
+        ),
+      )
+      .when(!this.calendarLoading && !this.calendarError && agenda.groups.length === 0, (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(6)
+            .rounded(6)
+            .bg(c.chrome)
+            .border(1)
+            .border_color(c.border)
+            .child(
+              div()
+                .text_size(11.5)
+                .text_color(c.muted)
+                .child(
+                  this.showPastCalendar
+                    ? 'No calendar events or task deadlines found.'
+                    : 'No upcoming events or deadlines.',
                 ),
-              )
-              .children(
-                workers.map((worker) =>
-                  h_flex()
-                    .id(`worker-${worker.address}`)
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(c.dim)
+                .child(
+                  !this.showPastCalendar && agenda.pastCount > 0
+                    ? `${agenda.pastCount} past ${agenda.pastCount === 1 ? 'item is' : 'items are'} hidden. Toggle Show past to inspect.`
+                    : 'Schedule events or set task due dates in Supersonic Web.',
+                ),
+            ),
+        ),
+      )
+      .children(
+        agenda.groups.map((group) =>
+          v_flex()
+            .gap(5)
+            .child(
+              h_flex()
+                .justify_between()
+                .items_center()
+                .pt(2)
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(group.isToday ? c.accent : group.isPast ? c.dim : c.muted)
+                    .child(group.label),
+                )
+                .child(div().text_size(10).text_color(c.dim).child(`${group.items.length}`)),
+            )
+            .children(
+              group.items.map((item) => {
+                if (item.kind === 'deadline') {
+                  return h_flex()
+                    .id(`supersonic-cal-due-${item.id}`)
                     .p(8)
                     .gap(8)
                     .items_center()
                     .justify_between()
                     .rounded(6)
-                    .bg(worker.focused ? c.selected : c.chrome)
+                    .bg(c.chrome)
                     .border(1)
-                    .border_color(worker.focused ? c.accent : c.border)
+                    .border_color(item.isPast ? c.border : c.amber)
                     .hover((style) => style.bg(c.hover))
-                    .on_click(() =>
-                      run(worker.isAgent ? 'agent.focus' : 'pane.focus', {
-                        terminal: worker.address,
-                      }),
+                    .on_click((_event, clickCx) =>
+                      this.openDeepLinkLocally(item.url, clickCx, item.key),
                     )
                     .child(
                       v_flex()
                         .flex_1()
                         .min_w(0)
                         .gap(2)
-                        .child(div().font_semibold().text_size(12).truncate().child(worker.label))
                         .child(
-                          div().text_size(10.5).text_color(c.dim).truncate().child(worker.detail),
+                          h_flex()
+                            .gap(5)
+                            .items_center()
+                            .child(
+                              div()
+                                .px(5)
+                                .py(1)
+                                .rounded(4)
+                                .bg(c.amber)
+                                .text_size(9.5)
+                                .font_semibold()
+                                .text_color(c.solid_foreground)
+                                .child('DUE'),
+                            )
+                            .child(div().font_semibold().text_size(11.5).child(item.key))
+                            .when(Boolean(item.metaLabel), (el) =>
+                              el.child(
+                                div()
+                                  .text_size(10.5)
+                                  .text_color(c.dim)
+                                  .truncate()
+                                  .child(item.metaLabel),
+                              ),
+                            ),
+                        )
+                        .child(
+                          div()
+                            .text_size(11.5)
+                            .text_color(item.isPast ? c.muted : c.foreground)
+                            .truncate()
+                            .child(item.title),
                         ),
                     )
                     .child(
-                      h_flex()
+                      div()
+                        .id(`supersonic-cal-due-open-${item.id}`)
                         .flex_shrink(0)
-                        .gap(5)
-                        .items_center()
-                        .child(div().size(7).rounded(4).bg(statusColor(t, worker.status)))
-                        .child(
-                          div()
-                            .text_size(10.5)
-                            .text_color(statusColor(t, worker.status))
-                            .child(worker.status),
-                        ),
-                    ),
-                ),
-              ),
-          ),
+                        .px(7)
+                        .py(3)
+                        .rounded(5)
+                        .bg(c.raised)
+                        .border(1)
+                        .border_color(c.border)
+                        .text_size(10.5)
+                        .text_color(c.muted)
+                        .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                        .on_click((_event, clickCx) => {
+                          clickCx.stop_propagation()
+                          this.openDeepLinkLocally(item.url, clickCx, item.key)
+                        })
+                        .child('Open'),
+                    )
+                }
+
+                return h_flex()
+                  .id(`supersonic-cal-event-${item.id}`)
+                  .p(8)
+                  .gap(8)
+                  .items_center()
+                  .justify_between()
+                  .rounded(6)
+                  .bg(c.chrome)
+                  .border(1)
+                  .border_color(c.border)
+                  .hover((style) => style.bg(c.hover))
+                  .on_click((_event, clickCx) =>
+                    this.openDeepLinkLocally(item.url, clickCx, item.title),
+                  )
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(2)
+                      .child(
+                        h_flex()
+                          .gap(5)
+                          .items_center()
+                          .child(
+                            div()
+                              .size(6)
+                              .rounded(3)
+                              .bg(item.isPast ? c.dim : c.accent),
+                          )
+                          .child(
+                            div()
+                              .font_semibold()
+                              .text_size(11)
+                              .text_color(item.isPast ? c.muted : c.foreground)
+                              .child(item.timeLabel),
+                          )
+                          .when(Boolean(item.metaLabel), (el) =>
+                            el.child(
+                              div()
+                                .text_size(10.5)
+                                .text_color(c.dim)
+                                .truncate()
+                                .child(item.metaLabel),
+                            ),
+                          ),
+                      )
+                      .child(
+                        div()
+                          .text_size(11.5)
+                          .text_color(item.isPast ? c.muted : c.foreground)
+                          .truncate()
+                          .child(item.title),
+                      ),
+                  )
+                  .child(
+                    div()
+                      .id(`supersonic-cal-event-open-${item.id}`)
+                      .flex_shrink(0)
+                      .px(7)
+                      .py(3)
+                      .rounded(5)
+                      .bg(c.raised)
+                      .border(1)
+                      .border_color(c.border)
+                      .text_size(10.5)
+                      .text_color(c.muted)
+                      .hover((style) => style.bg(c.hover).text_color(c.foreground))
+                      .on_click((_event, clickCx) => {
+                        clickCx.stop_propagation()
+                        this.openDeepLinkLocally(item.url, clickCx, item.title)
+                      })
+                      .child('Open'),
+                  )
+              }),
+            ),
+        ),
       )
   }
 }

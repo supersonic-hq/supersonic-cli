@@ -35,6 +35,18 @@
       "words": "board tasks tab tui cockpit workers"
     },
     {
+      "title": "Supersonic: Open Docs",
+      "command": "supersonic.open_docs",
+      "group": "Supersonic",
+      "words": "docs documents pages markdown wiki read supersonic"
+    },
+    {
+      "title": "Supersonic: Open Calendar",
+      "command": "supersonic.open_calendar",
+      "group": "Supersonic",
+      "words": "calendar schedule events deadlines due agenda supersonic"
+    },
+    {
       "title": "Supersonic: Open Web App",
       "command": "supersonic.open_web",
       "group": "Supersonic",
