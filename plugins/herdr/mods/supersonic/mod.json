@@ -35,6 +35,12 @@
       "words": "board tasks tab cockpit"
     },
     {
+      "title": "Supersonic: Open Web App",
+      "command": "supersonic.open_web",
+      "group": "Supersonic",
+      "words": "web app browser board open link"
+    },
+    {
       "title": "Supersonic: Start Queue Runner",
       "command": "terminal.open",
       "args": {

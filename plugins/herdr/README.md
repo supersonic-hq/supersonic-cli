@@ -57,7 +57,7 @@ npx skills add supersonic-hq/supersonic-agent-skills
 
 ### `herdr-app` GPUI Mod (`mods/supersonic/`)
 
-- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers six command-palette entries using real `herdr-app` commands (`mod.open`, `terminal.open`, `tab.new`, `supersonic.refresh`, `supersonic.jump_blocked`), including **`Supersonic: Toggle Panel`** (`command: "mod.open"`, `args: { "name": "supersonic" }`).
+- **`mod.json`:** Docks on the right (`place: "right"`, `size: 320`, `focusable: true`) and registers seven command-palette entries using real `herdr-app` commands (`mod.open`, `terminal.open`, `tab.new`, `supersonic.open_web`, `supersonic.refresh`, `supersonic.jump_blocked`), including **`Supersonic: Toggle Panel`** (`command: "mod.open"`, `args: { "name": "supersonic" }`) and **`Supersonic: Open Web App`** (`command: "supersonic.open_web"`).
 - **Docking & toggling the panel:**
   - The first time `herdr-app` sees `~/.config/herdr-app/mods/supersonic/`, it auto-docks the panel on the right. After closing it or switching layouts, reopen or toggle it anytime via:
     - **Keyboard shortcut:** `Cmd+Shift+S` on macOS (`"cmd-shift-s": "mod.open:supersonic"`) or `Ctrl+Shift+S` on Linux (`"ctrl-shift-s": "mod.open:supersonic"`) under `"global"` in `~/.config/herdr-app/keys.json`. `supersonic setup herdr` merges this automatically when `keys.json` already exists, `mod.open:supersonic` is not yet bound, and the chord is free (it never creates a partial `keys.json` or overwrites existing bindings).
@@ -65,9 +65,10 @@ npx skills add supersonic-hq/supersonic-agent-skills
     - **CLI fallback:** `herdr-app do mod.open --name supersonic`
 - **`main.js`:** Native GPUI JavaScript panel using `gpui-kit`, `gpui-base`, and `herdr` (type-checked against verbatim `gpui-kit.d.ts` / `herdr` declarations and verified with `herdr-app check`):
   - Shows the active board name, space machine (`This computer` or `space.machine`), and Git branch.
-  - Opens `supersonic tui` (`Cockpit`) or `supersonic runner` (`Runner`) directly in Herdr panes/tabs.
+  - Opens `supersonic tui` (`Cockpit`), the Supersonic web app (`Web` / `Supersonic: Open Web App`), or `supersonic runner` (`Runner`) directly from the sidebar action bar.
+  - Resolves the active space's web URL on `space.machine` via `exec("supersonic", ["open", "--print-url"], { cwd, on: space?.machine })` (falling back gracefully to `https://gosupersonic.sh/projects` with a toast if resolution fails), then opens the validated `http:`/`https:` URL **locally on the desktop host** (`on: null`) — honoring optional `web_opener` in local `~/.config/supersonic/config.json` (e.g. for community browser mods such as `herdr-web-browser`) or falling back to GPUI `Context.open_url` / local OS browser opener.
   - Polls `supersonic status` and `supersonic tui --once --json` via `exec("supersonic", ..., { cwd, on: space?.machine })`, formats a clean status summary (`Auth`, `Project`, and configured MCP client count), and pauses automatically when `window()?.visible === false`.
-  - Surfaces **Human Gates** prominently with one-click **Open** (invoking GPUI `Context.open_url` so human approvals always open in the local desktop browser, even for remote `hc machine` spaces, and never spawn an agent).
+  - Surfaces **Human Gates** prominently with one-click **Open** (routing through the same local-client opener so human approvals and task deep-links always open on the user's laptop, even for remote `hc machine` spaces, and never spawn an agent).
   - Renders an inline **Board Tasks** section with live counts and stage filters (`All`, `Ready`, `In progress`, `In review`, and `Human Gates`), supporting one-click **Launch** on claimable `Ready` / `In review` tasks via `hc run --bg --json --keep --outlive-parent [--on <machine>] [--cwd <cwd>] ... supersonic-dev|supersonic-reviewer "<task>"` (falling back to a pre-targeted `supersonic tui` tab if templates are not yet installed).
   - Lists live Supersonic-labeled `hc` terminals (`supersonic.managed=true`, `supersonic.task_key`, `supersonic.run_id`) and Herdr `agents()` sorted by urgency (`blocked` / `error` > `done` > `working` > `idle`), with one-click focus (`agent.focus` / `pane.focus`).
 
@@ -114,7 +115,20 @@ hc exec --on vps --cwd /srv/api supersonic status
 hc exec --on vps --cwd /srv/api supersonic tui --once --json
 ```
 
-When you click **Open** on a human-gated task in the Herdr sidebar (or trigger `open-human-gates` from your local Herdr session), approval deep-links open directly in your local desktop browser via GPUI's `Context.open_url`.
+When you click **Web**, invoke **`Supersonic: Open Web App`**, or click **Open** on a human-gated or board task in the Herdr sidebar, workspace URL resolution runs on the active space's remote machine (`supersonic open --print-url`) while the browser opens **locally on your laptop** (`on: null`), honoring any local `~/.config/supersonic/config.json` `web_opener` override (such as a community Herdr browser mod) before falling back to GPUI's `Context.open_url` / local OS browser.
+
+To route Supersonic web links through a custom browser or community Herdr browser mod CLI on your local machine, set `web_opener` in `~/.config/supersonic/config.json`:
+
+```json
+{
+  "web_opener": {
+    "command": "open",
+    "args": ["-a", "Firefox", "{url}"]
+  }
+}
+```
+
+Or use a command template string (for example, `"my-browser-opener --open {url}"`). If `{url}` is omitted, the validated URL is appended as the final argument without invoking a shell.
 
 ### 2. Plain-SSH fallback (`standalone-ssh` mode)
 

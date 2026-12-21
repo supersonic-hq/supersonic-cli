@@ -20,18 +20,22 @@ interface MockPane {
 
 const herdrState = {
   checking: true,
-  window: null as { visible: boolean } | null,
+  window: null as { visible: boolean; platform?: 'macos' | 'linux' | 'windows' } | null,
+  home: '/Users/laptop',
   spaces: [] as MockSpace[],
   panes: [] as MockPane[],
   execCalls: [] as Array<{ command: string; args: string[]; options: unknown }>,
+  readTextFileCalls: [] as Array<{ path: string; options: unknown }>,
   hcCalls: [] as string[][],
   runCalls: [] as Array<{ name: string; args: unknown }>,
   notifyCalls: [] as Array<Record<string, unknown>>,
+  nextCommands: [] as string[],
   execImpl: async (_command: string, _args?: string[], _options?: unknown) => ({
     code: 0,
     stdout: '',
     stderr: '',
   }),
+  readTextFileImpl: async (_path: string, _options?: unknown): Promise<string | null> => null,
   hcImpl: async (_args: string[]) => ({
     code: 0,
     stdout: '',
@@ -81,12 +85,23 @@ vi.mock('herdr', () => ({
     herdrState.hcCalls.push(args)
     return herdrState.hcImpl(args)
   },
-  nextCommand: () => new Promise<string>(() => {}),
+  home: () => herdrState.home,
+  nextCommand: () => {
+    const next = herdrState.nextCommands.shift()
+    if (next !== undefined) {
+      return Promise.resolve(next)
+    }
+    return new Promise<string>(() => {})
+  },
   notify: (payload: Record<string, unknown>) => {
     herdrState.notifyCalls.push(payload)
     return 'toast-1'
   },
   panes: () => herdrState.panes,
+  readTextFile: async (path: string, options?: unknown) => {
+    herdrState.readTextFileCalls.push({ path, options })
+    return herdrState.readTextFileImpl(path, options)
+  },
   run: (name: string, args?: unknown) => {
     herdrState.runCalls.push({ name, args })
     return null
@@ -123,16 +138,31 @@ interface SupersonicModModule {
       tasks: BoardTaskFixture[]
     } | null
     boardError: string
+    openingWeb: boolean
     pollingPaused: boolean
     init(props: unknown, cx: MockContext): void
     refreshStatus(cx: MockContext): void
+    openUrlLocally(url: string, cx: MockContext): Promise<boolean>
+    openWebApp(cx: MockContext): void
     openTaskInBrowser(task: BoardTaskFixture, cx: MockContext): void
     launchBoardTask(task: BoardTaskFixture, cx: MockContext): void
     render(cx: MockContext): unknown
   }
+  FALLBACK_WEB_URL: string
   formatCliStatus: (stdout: string) => string
   stripMachinePrefix: (id: string) => string
   isSafeHttpUrl: (value: string | null | undefined) => boolean
+  parsePrintedWebUrl: (stdout: string) => string | null
+  parseCommandTemplate: (template: string) => string[] | null
+  localSupersonicConfigPath: (homeDir: string | null | undefined) => string | null
+  resolveLocalWebOpenerSpec: (
+    rawConfigJson: string | null | undefined,
+    url: string,
+  ) => { command: string; args: string[] } | null
+  systemBrowserCommandForPlatform: (
+    url: string,
+    platform: string | null | undefined,
+  ) => { command: string; args: string[] } | null
   parseBoardSnapshotJson: (
     stdout: string,
   ) =>
@@ -188,6 +218,18 @@ function isSupersonicModModule(value: unknown): value is SupersonicModModule {
     typeof value.stripMachinePrefix === 'function' &&
     'isSafeHttpUrl' in value &&
     typeof value.isSafeHttpUrl === 'function' &&
+    'FALLBACK_WEB_URL' in value &&
+    typeof value.FALLBACK_WEB_URL === 'string' &&
+    'parsePrintedWebUrl' in value &&
+    typeof value.parsePrintedWebUrl === 'function' &&
+    'parseCommandTemplate' in value &&
+    typeof value.parseCommandTemplate === 'function' &&
+    'localSupersonicConfigPath' in value &&
+    typeof value.localSupersonicConfigPath === 'function' &&
+    'resolveLocalWebOpenerSpec' in value &&
+    typeof value.resolveLocalWebOpenerSpec === 'function' &&
+    'systemBrowserCommandForPlatform' in value &&
+    typeof value.systemBrowserCommandForPlatform === 'function' &&
     'parseBoardSnapshotJson' in value &&
     typeof value.parseBoardSnapshotJson === 'function' &&
     'summarizeBoardTasks' in value &&
@@ -210,7 +252,7 @@ async function loadHerdrModModule(): Promise<SupersonicModModule> {
   return loaded
 }
 
-function createMockContext(): {
+function createMockContext(options: { openUrlThrows?: boolean } = {}): {
   cx: MockContext
   openedUrls: string[]
   timers: Array<(cx: MockContext) => void>
@@ -236,6 +278,9 @@ function createMockContext(): {
       notifications += 1
     },
     open_url: (url) => {
+      if (options.openUrlThrows) {
+        throw new Error('GPUI open_url unavailable')
+      }
       openedUrls.push(url)
     },
     stop_propagation: () => {},
@@ -253,13 +298,17 @@ function createMockContext(): {
 beforeEach(() => {
   herdrState.checking = true
   herdrState.window = null
+  herdrState.home = '/Users/laptop'
   herdrState.spaces = []
   herdrState.panes = []
   herdrState.execCalls = []
+  herdrState.readTextFileCalls = []
   herdrState.hcCalls = []
   herdrState.runCalls = []
   herdrState.notifyCalls = []
+  herdrState.nextCommands = []
   herdrState.execImpl = async () => ({ code: 0, stdout: '', stderr: '' })
+  herdrState.readTextFileImpl = async () => null
   herdrState.hcImpl = async () => ({ code: 0, stdout: '', stderr: '' })
 })
 
@@ -269,7 +318,7 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
     expect(manifest.place).toBe('right')
     expect(manifest.title).toBe('Supersonic')
     expect(manifest.focusable).toBe(true)
-    expect(manifest.palette?.length).toBeGreaterThanOrEqual(6)
+    expect(manifest.palette?.length).toBeGreaterThanOrEqual(7)
 
     const toggleEntry = manifest.palette?.find(
       (entry) => entry.title === 'Supersonic: Toggle Panel',
@@ -280,6 +329,16 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
       args: { name: 'supersonic' },
       group: 'Supersonic',
       words: 'panel sidebar mod open toggle supersonic',
+    })
+
+    const openWebEntry = manifest.palette?.find(
+      (entry) => entry.title === 'Supersonic: Open Web App',
+    )
+    expect(openWebEntry).toEqual({
+      title: 'Supersonic: Open Web App',
+      command: 'supersonic.open_web',
+      group: 'Supersonic',
+      words: 'web app browser board open link',
     })
 
     const mainJsPath = resolve(HERDR_MOD_DIR, 'main.js')
@@ -637,8 +696,14 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
 
     // Human-gated task opens in local browser and never spawns hc
     const gateTask = mod.boardSnapshot!.tasks[1]!
+    const beforeGateOpen = harness.pendingTasks.length
     mod.launchBoardTask(gateTask, harness.cx)
+    await harness.pendingTasks[beforeGateOpen]
     expect(herdrState.hcCalls).toHaveLength(0)
+    expect(herdrState.readTextFileCalls).toContainEqual({
+      path: '/Users/laptop/.config/supersonic/config.json',
+      options: { on: null },
+    })
     expect(harness.openedUrls).toEqual(['https://gosupersonic.sh/projects/proj-1/tasks/t-gate'])
 
     // Claimable Ready task launches via hc on remote machine 'vps'
@@ -670,5 +735,266 @@ describe('@supersonic/plugin-herdr entrypoint', () => {
         argv: ['supersonic', 'tui', '--project', 'proj-1', '--board', 'board-1'],
       },
     })
+  })
+
+  it('validates safe HTTP(S) URLs, printed URL output, local web_opener configs, and platform browser commands', async () => {
+    const {
+      isSafeHttpUrl,
+      parsePrintedWebUrl,
+      parseCommandTemplate,
+      localSupersonicConfigPath,
+      resolveLocalWebOpenerSpec,
+      systemBrowserCommandForPlatform,
+    } = await loadHerdrModModule()
+
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects/p1/boards/b1')).toBe(true)
+    expect(isSafeHttpUrl('https://user:pass@gosupersonic.sh/projects')).toBe(false)
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects?token=secret')).toBe(false)
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects?api_key=abc')).toBe(false)
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects#access_token=abc')).toBe(false)
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects\nwhoami')).toBe(false)
+    expect(isSafeHttpUrl('https://gosupersonic.sh/projects with space')).toBe(false)
+
+    expect(parsePrintedWebUrl('https://gosupersonic.sh/projects/p1/boards/b1\n')).toBe(
+      'https://gosupersonic.sh/projects/p1/boards/b1',
+    )
+    expect(parsePrintedWebUrl('https://gosupersonic.sh/projects?token=leak\n')).toBeNull()
+    expect(parsePrintedWebUrl('javascript:alert(1)\n')).toBeNull()
+    expect(parsePrintedWebUrl('   \n')).toBeNull()
+
+    expect(parseCommandTemplate('open -a "Arc Browser" {url}')).toEqual([
+      'open',
+      '-a',
+      'Arc Browser',
+      '{url}',
+    ])
+    expect(parseCommandTemplate("my-opener --url '{url}'")).toEqual(['my-opener', '--url', '{url}'])
+    expect(parseCommandTemplate('unterminated "quote')).toBeNull()
+
+    expect(localSupersonicConfigPath('/Users/alice/')).toBe(
+      '/Users/alice/.config/supersonic/config.json',
+    )
+    expect(localSupersonicConfigPath('C:\\Users\\alice\\')).toBe(
+      'C:\\Users\\alice\\.config\\supersonic\\config.json',
+    )
+    expect(localSupersonicConfigPath('')).toBeNull()
+
+    expect(
+      resolveLocalWebOpenerSpec(
+        JSON.stringify({ web_opener: 'open -a "Arc Browser" {url}' }),
+        'https://gosupersonic.sh/projects/p1',
+      ),
+    ).toEqual({
+      command: 'open',
+      args: ['-a', 'Arc Browser', 'https://gosupersonic.sh/projects/p1'],
+    })
+
+    expect(
+      resolveLocalWebOpenerSpec(
+        JSON.stringify({ web_opener: { command: 'my-browser-mod', args: ['--open'] } }),
+        'https://gosupersonic.sh/projects/p1',
+      ),
+    ).toEqual({
+      command: 'my-browser-mod',
+      args: ['--open', 'https://gosupersonic.sh/projects/p1'],
+    })
+
+    expect(
+      resolveLocalWebOpenerSpec(
+        JSON.stringify({ web_opener: '{url} --flag' }),
+        'https://gosupersonic.sh/projects/p1',
+      ),
+    ).toBeNull()
+    expect(
+      resolveLocalWebOpenerSpec(
+        JSON.stringify({ web_opener: 'open' }),
+        'https://gosupersonic.sh/projects?token=bad',
+      ),
+    ).toBeNull()
+
+    expect(systemBrowserCommandForPlatform('https://gosupersonic.sh/projects', 'macos')).toEqual({
+      command: 'open',
+      args: ['https://gosupersonic.sh/projects'],
+    })
+    expect(systemBrowserCommandForPlatform('https://gosupersonic.sh/projects', 'linux')).toEqual({
+      command: 'xdg-open',
+      args: ['https://gosupersonic.sh/projects'],
+    })
+    expect(systemBrowserCommandForPlatform('https://gosupersonic.sh/projects', 'windows')).toEqual({
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', 'https://gosupersonic.sh/projects'],
+    })
+  })
+
+  it('resolves Open Web App on remote space.machine and opens locally via web_opener or GPUI/OS browser', async () => {
+    const { default: SupersonicMod, FALLBACK_WEB_URL } = await loadHerdrModModule()
+
+    herdrState.checking = false
+    herdrState.window = { visible: true, platform: 'macos' }
+    herdrState.home = '/Users/laptop'
+    herdrState.spaces = [
+      {
+        id: 'kellys-mac-mini/s-1',
+        active: true,
+        folder: '/Users/dev/supersonic',
+        machine: 'kellys-mac-mini',
+        branch: 'main',
+        tabs: [{ id: 'kellys-mac-mini/t-1' }],
+      },
+    ]
+    herdrState.panes = [{ tab: 'kellys-mac-mini/t-1', cwd: '/Users/dev/supersonic' }]
+
+    // 1. Remote URL resolution + local web_opener configured in ~/.config/supersonic/config.json
+    herdrState.readTextFileImpl = async () =>
+      JSON.stringify({
+        web_opener: { command: 'herdr-browser-cli', args: ['--open', '{url}'] },
+      })
+    herdrState.execImpl = async (command, args = []) => {
+      if (command === 'supersonic' && args[0] === 'open') {
+        return {
+          code: 0,
+          stdout: 'https://gosupersonic.sh/projects/proj-remote/boards/board-remote\n',
+          stderr: '',
+        }
+      }
+      if (command === 'herdr-browser-cli') {
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+
+    const harness = createMockContext()
+    const mod = new SupersonicMod()
+    mod.openWebApp(harness.cx)
+    expect(mod.openingWeb).toBe(true)
+    await harness.pendingTasks[0]
+    expect(mod.openingWeb).toBe(false)
+
+    expect(herdrState.execCalls[0]).toEqual({
+      command: 'supersonic',
+      args: ['open', '--print-url'],
+      options: { cwd: '/Users/dev/supersonic', on: 'kellys-mac-mini', timeout: 10_000 },
+    })
+    expect(herdrState.readTextFileCalls[0]).toEqual({
+      path: '/Users/laptop/.config/supersonic/config.json',
+      options: { on: null },
+    })
+    expect(herdrState.execCalls[1]).toEqual({
+      command: 'herdr-browser-cli',
+      args: ['--open', 'https://gosupersonic.sh/projects/proj-remote/boards/board-remote'],
+      options: { on: null, timeout: 10_000 },
+    })
+    expect(harness.openedUrls).toEqual([])
+
+    // 2. Inline task / human-gate browser open routes through the same local web_opener (on: null)
+    const beforeTaskOpen = harness.pendingTasks.length
+    mod.openTaskInBrowser(
+      {
+        id: 't-gate-2',
+        key: 'ENG-206',
+        title: 'Approve PR',
+        status: 'Human review',
+        stage_kind: 'human',
+        role: null,
+        assignee_kind: 'human',
+        assignee_handle: 'victor',
+        leased: false,
+        human_gated: true,
+        claimable: false,
+        url: 'https://gosupersonic.sh/projects/proj-remote/tasks/t-gate-2',
+        human_gate_url: 'https://gosupersonic.sh/projects/proj-remote/tasks/t-gate-2',
+      },
+      harness.cx,
+    )
+    await harness.pendingTasks[beforeTaskOpen]
+    expect(herdrState.execCalls[2]).toEqual({
+      command: 'herdr-browser-cli',
+      args: ['--open', 'https://gosupersonic.sh/projects/proj-remote/tasks/t-gate-2'],
+      options: { on: null, timeout: 10_000 },
+    })
+
+    // 3. Resolution failure falls back gracefully to FALLBACK_WEB_URL with warning toast
+    herdrState.readTextFileImpl = async () => null
+    herdrState.execImpl = async (command, args = []) => {
+      if (command === 'supersonic' && args[0] === 'open') {
+        return { code: 1, stdout: '', stderr: 'supersonic: command not found' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    const beforeFallback = harness.pendingTasks.length
+    mod.openWebApp(harness.cx)
+    await harness.pendingTasks[beforeFallback]
+    expect(harness.openedUrls).toEqual([FALLBACK_WEB_URL])
+    expect(
+      herdrState.notifyCalls.some(
+        (n) =>
+          n['level'] === 'warning' &&
+          String(n['body']).includes(FALLBACK_WEB_URL) &&
+          String(n['body']).includes('command not found'),
+      ),
+    ).toBe(true)
+
+    // 4. When local web_opener exits non-zero, falls back to GPUI cx.open_url with a warning toast
+    herdrState.readTextFileImpl = async () =>
+      JSON.stringify({ web_opener: 'broken-opener --url {url}' })
+    herdrState.execCalls = []
+    herdrState.notifyCalls = []
+    herdrState.execImpl = async (command, args = []) => {
+      if (command === 'supersonic' && args[0] === 'open') {
+        return { code: 0, stdout: 'https://gosupersonic.sh/projects/p-fallback\n', stderr: '' }
+      }
+      if (command === 'broken-opener') {
+        return { code: 127, stdout: '', stderr: 'broken-opener: not found' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    const openerFailHarness = createMockContext()
+    mod.openWebApp(openerFailHarness.cx)
+    await openerFailHarness.pendingTasks[0]
+    expect(openerFailHarness.openedUrls).toEqual(['https://gosupersonic.sh/projects/p-fallback'])
+    expect(
+      herdrState.notifyCalls.some(
+        (n) =>
+          n['level'] === 'warning' &&
+          String(n['body']).includes('broken-opener: not found') &&
+          String(n['body']).includes('system browser'),
+      ),
+    ).toBe(true)
+
+    // 5. When cx.open_url throws, falls back to shell-free local OS opener (on: null)
+    herdrState.readTextFileImpl = async () => null
+    const osFallbackHarness = createMockContext({ openUrlThrows: true })
+    herdrState.execCalls = []
+    herdrState.execImpl = async (command, args = []) => {
+      if (command === 'supersonic' && args[0] === 'open') {
+        return { code: 0, stdout: 'https://gosupersonic.sh/projects/p-os\n', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    mod.openWebApp(osFallbackHarness.cx)
+    await osFallbackHarness.pendingTasks[0]
+    expect(herdrState.execCalls[1]).toEqual({
+      command: 'open',
+      args: ['https://gosupersonic.sh/projects/p-os'],
+      options: { on: null, timeout: 10_000 },
+    })
+
+    // 6. Palette command `supersonic.open_web` delivers `open_web` to nextCommand()
+    herdrState.nextCommands = ['open_web']
+    herdrState.execCalls = []
+    const cmdHarness = createMockContext()
+    const cmdMod = new SupersonicMod()
+    cmdMod.init({}, cmdHarness.cx)
+    // Wait for initial refresh + nextCommand('open_web') + spawned openWebApp
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+    expect(
+      herdrState.execCalls.some(
+        (call) =>
+          call.command === 'supersonic' &&
+          call.args[0] === 'open' &&
+          call.args[1] === '--print-url',
+      ),
+    ).toBe(true)
+    expect(cmdHarness.openedUrls).toContain('https://gosupersonic.sh/projects/p-os')
   })
 })

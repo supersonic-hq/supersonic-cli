@@ -7,9 +7,11 @@ import {
   exec,
   focused,
   hc,
+  home,
   nextCommand,
   notify,
   panes,
+  readTextFile,
   run,
   spaces,
   terminals,
@@ -21,6 +23,28 @@ import {
 const STATUS_RANK = { blocked: 4, error: 4, done: 3, working: 2, idle: 1 }
 
 const MAX_VISIBLE_BOARD_TASKS = 25
+
+export const FALLBACK_WEB_URL = 'https://gosupersonic.sh/projects'
+
+const URL_PLACEHOLDER = '{url}'
+
+const FORBIDDEN_CREDENTIAL_PARAMS = new Set([
+  'token',
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'api_key',
+  'apikey',
+  'key',
+  'secret',
+  'client_secret',
+  'approval_secret',
+  'authorization',
+  'auth',
+  'password',
+  'passwd',
+  'bearer',
+])
 
 /**
  * @typedef {{
@@ -145,14 +169,273 @@ export function stripMachinePrefix(id) {
 }
 
 /**
- * Validate that a deep-link URL is an absolute HTTP(S) URL with a host, matching `Context.open_url`.
+ * Check whether a string contains ASCII or C1 control characters.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function hasControlChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Decode a URI component safely without throwing on malformed percent-encoding.
+ * @param {string} value
+ * @returns {string}
+ */
+function safeDecodeComponent(value) {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/**
+ * Check whether a query string or fragment carries a sensitive credential parameter.
+ * @param {string} segment
+ * @returns {boolean}
+ */
+function hasForbiddenCredentialParams(segment) {
+  if (!segment) return false
+  for (const part of segment.split('&')) {
+    if (!part) continue
+    const eqIdx = part.indexOf('=')
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part
+    const key = safeDecodeComponent(rawKey).trim().toLowerCase()
+    if (FORBIDDEN_CREDENTIAL_PARAMS.has(key)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Validate that a deep-link URL is an absolute HTTP(S) URL with a host, no control chars,
+ * no embedded userinfo credentials, and no sensitive credential query/fragment parameters.
  * @param {string | null | undefined} value
  * @returns {value is string}
  */
 export function isSafeHttpUrl(value) {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
-  return /^https?:\/\/[^/\s]+/i.test(trimmed)
+  if (!trimmed || hasControlChars(trimmed) || /\s/.test(trimmed)) return false
+
+  const match = /^https?:\/\/([^/?#]+)(?:[/?#].*)?$/i.exec(trimmed)
+  if (!match) return false
+
+  const authority = match[1] ?? ''
+  if (!authority || authority.includes('@') || authority.includes('\\')) {
+    return false
+  }
+
+  const hashIdx = trimmed.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed
+  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : ''
+  const queryIdx = beforeHash.indexOf('?')
+  const query = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : ''
+
+  if (hasForbiddenCredentialParams(query) || hasForbiddenCredentialParams(fragment)) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * Extract the first valid HTTP(S) URL from `supersonic open --print-url` stdout.
+ * @param {string} stdout
+ * @returns {string | null}
+ */
+export function parsePrintedWebUrl(stdout) {
+  if (typeof stdout !== 'string') return null
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (isSafeHttpUrl(trimmed)) {
+      return trimmed
+    }
+    return null
+  }
+  return null
+}
+
+/**
+ * Tokenize a `web_opener` command template string into argv tokens without invoking a shell.
+ * Returns null on unterminated quotes.
+ * @param {string} template
+ * @returns {string[] | null}
+ */
+export function parseCommandTemplate(template) {
+  /** @type {string[]} */
+  const tokens = []
+  let current = ''
+  let inToken = false
+  /** @type {"'" | '"' | null} */
+  let quote = null
+
+  for (let i = 0; i < template.length; i += 1) {
+    const ch = template[i]
+    if (ch === undefined) continue
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        current += ch
+      }
+      inToken = true
+      continue
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+      } else if (ch === '\\' && i + 1 < template.length) {
+        const next = template[i + 1]
+        if (next === '"' || next === '\\') {
+          current += next
+          i += 1
+        } else {
+          current += ch
+        }
+      } else {
+        current += ch
+      }
+      inToken = true
+      continue
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (inToken) {
+        tokens.push(current)
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      inToken = true
+      continue
+    }
+
+    if (ch === '\\' && i + 1 < template.length) {
+      current += template[i + 1] ?? ''
+      i += 1
+      inToken = true
+      continue
+    }
+
+    current += ch
+    inToken = true
+  }
+
+  if (quote !== null) return null
+  if (inToken) tokens.push(current)
+  return tokens
+}
+
+/**
+ * Resolve the local `~/.config/supersonic/config.json` path from Herdr's `home()`.
+ * @param {string | null | undefined} homeDir
+ * @returns {string | null}
+ */
+export function localSupersonicConfigPath(homeDir) {
+  if (typeof homeDir !== 'string') return null
+  const clean = homeDir.trim().replace(/[\\/]+$/, '')
+  if (!clean) return null
+  const sep = clean.includes('\\') && !clean.includes('/') ? '\\' : '/'
+  return `${clean}${sep}.config${sep}supersonic${sep}config.json`
+}
+
+/**
+ * Parse local `~/.config/supersonic/config.json` and resolve its optional `web_opener`
+ * command specification for a validated HTTP(S) URL. Returns null if absent or invalid.
+ * @param {string | null | undefined} rawConfigJson
+ * @param {string} url
+ * @returns {{ command: string, args: string[] } | null}
+ */
+export function resolveLocalWebOpenerSpec(rawConfigJson, url) {
+  if (typeof rawConfigJson !== 'string' || !rawConfigJson.trim()) return null
+  if (!isSafeHttpUrl(url)) return null
+  const safeUrl = url.trim()
+
+  /** @type {unknown} */
+  let parsed
+  try {
+    parsed = JSON.parse(rawConfigJson)
+  } catch {
+    return null
+  }
+
+  if (!parsed || typeof parsed !== 'object') return null
+  const webOpener = /** @type {Record<string, unknown>} */ (parsed).web_opener
+  if (webOpener === undefined || webOpener === null) return null
+
+  let command = ''
+  /** @type {string[]} */
+  let rawArgs = []
+
+  if (typeof webOpener === 'string') {
+    const tokens = parseCommandTemplate(webOpener)
+    if (!tokens || tokens.length === 0) return null
+    command = (tokens[0] ?? '').trim()
+    rawArgs = tokens.slice(1)
+  } else if (typeof webOpener === 'object' && !Array.isArray(webOpener)) {
+    const obj = /** @type {Record<string, unknown>} */ (webOpener)
+    if (typeof obj.command !== 'string') return null
+    command = obj.command.trim()
+    if (obj.args !== undefined) {
+      if (!Array.isArray(obj.args) || !obj.args.every((item) => typeof item === 'string')) {
+        return null
+      }
+      rawArgs = [...obj.args]
+    }
+  } else {
+    return null
+  }
+
+  if (!command || command.includes(URL_PLACEHOLDER)) return null
+
+  let replacedPlaceholder = false
+  const resolvedArgs = rawArgs.map((arg) => {
+    if (arg.includes(URL_PLACEHOLDER)) {
+      replacedPlaceholder = true
+      return arg.replaceAll(URL_PLACEHOLDER, safeUrl)
+    }
+    return arg
+  })
+
+  if (!replacedPlaceholder) {
+    resolvedArgs.push(safeUrl)
+  }
+
+  return { command, args: resolvedArgs }
+}
+
+/**
+ * Build a shell-free local OS browser opener argv for fallback when `cx.open_url` is unavailable.
+ * @param {string} url
+ * @param {string | null | undefined} platform
+ * @returns {{ command: string, args: string[] } | null}
+ */
+export function systemBrowserCommandForPlatform(url, platform) {
+  if (!isSafeHttpUrl(url)) return null
+  const safeUrl = url.trim()
+  if (platform === 'macos' || platform === 'darwin') {
+    return { command: 'open', args: [safeUrl] }
+  }
+  if (platform === 'windows' || platform === 'win32') {
+    return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', safeUrl] }
+  }
+  return { command: 'xdg-open', args: [safeUrl] }
 }
 
 /**
@@ -593,6 +876,7 @@ export default class SupersonicMod extends View {
   boardFilter = 'active'
   /** @type {Set<string>} */
   launchingTaskIds = new Set()
+  openingWeb = false
   lastCheckedAt = ''
   pollingPaused = false
   lastSpaceKey = ''
@@ -611,6 +895,7 @@ export default class SupersonicMod extends View {
     this.boardLoading = false
     this.boardFilter = 'active'
     this.launchingTaskIds = new Set()
+    this.openingWeb = false
     this.lastCheckedAt = ''
     this.pollingPaused = false
     this.lastSpaceKey = ''
@@ -627,6 +912,8 @@ export default class SupersonicMod extends View {
           this.refreshStatus(spawnCx)
         } else if (command === 'jump_blocked') {
           this.focusBlockedAgent()
+        } else if (command === 'open_web') {
+          this.openWebApp(spawnCx)
         }
         spawnCx.notify()
       }
@@ -726,8 +1013,178 @@ export default class SupersonicMod extends View {
   }
 
   /**
-   * Open a task's canonical web URL (or human-gate deep-link) in the local desktop browser.
-   * Uses GPUI `Context.open_url` so remote spaces still open approvals on the local machine.
+   * Open a validated HTTP(S) URL locally on the Herdr desktop host (`on: null`).
+   * Respects local `~/.config/supersonic/config.json` `web_opener` when configured
+   * (e.g. for community browser mods), then falls back to GPUI `Context.open_url`
+   * and a shell-free local OS opener (`open` / `xdg-open` / `rundll32.exe`).
+   * @param {string} url
+   * @param {import("gpui-kit").AsyncContext} cx
+   * @returns {Promise<boolean>}
+   */
+  async openUrlLocally(url, cx) {
+    if (!isSafeHttpUrl(url)) {
+      notify({
+        title: 'Supersonic',
+        body: 'Refused to open an invalid or unsafe URL.',
+        level: 'warning',
+      })
+      return false
+    }
+
+    const safeUrl = url.trim()
+    let webOpenerFailure = ''
+
+    let localHome = ''
+    try {
+      localHome = home() || ''
+    } catch {
+      localHome = ''
+    }
+
+    const configPath = localSupersonicConfigPath(localHome)
+    if (configPath) {
+      const rawConfig = await readTextFile(configPath, { on: null }).catch(() => null)
+      const openerSpec = resolveLocalWebOpenerSpec(rawConfig, safeUrl)
+      if (openerSpec) {
+        try {
+          const result = await exec(openerSpec.command, openerSpec.args, {
+            on: null,
+            timeout: 10_000,
+          })
+          if (result.code === 0) {
+            return true
+          }
+          const detail = (result.stderr || result.stdout || '').trim()
+          webOpenerFailure =
+            detail || `web_opener "${openerSpec.command}" exited with code ${result.code}`
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          webOpenerFailure = `web_opener "${openerSpec.command}" failed: ${msg}`
+        }
+      }
+    }
+
+    try {
+      cx.open_url(safeUrl)
+      if (webOpenerFailure) {
+        notify({
+          title: 'Supersonic',
+          body: `${webOpenerFailure}; opened in system browser instead.`,
+          level: 'warning',
+        })
+      }
+      return true
+    } catch (openUrlErr) {
+      const sysSpec = systemBrowserCommandForPlatform(safeUrl, window()?.platform)
+      if (sysSpec) {
+        try {
+          const result = await exec(sysSpec.command, sysSpec.args, {
+            on: null,
+            timeout: 10_000,
+          })
+          if (result.code === 0) {
+            if (webOpenerFailure) {
+              notify({
+                title: 'Supersonic',
+                body: `${webOpenerFailure}; opened via ${sysSpec.command} instead.`,
+                level: 'warning',
+              })
+            }
+            return true
+          }
+          const detail = (result.stderr || result.stdout || '').trim()
+          notify({
+            title: 'Supersonic',
+            body: `Unable to open ${safeUrl} locally (${detail || `${sysSpec.command} exited with code ${result.code}`}).`,
+            level: 'error',
+          })
+          return false
+        } catch (sysErr) {
+          const msg = sysErr instanceof Error ? sysErr.message : String(sysErr)
+          notify({
+            title: 'Supersonic',
+            body: `Unable to open ${safeUrl} locally: ${msg}`,
+            level: 'error',
+          })
+          return false
+        }
+      }
+
+      const msg = openUrlErr instanceof Error ? openUrlErr.message : String(openUrlErr)
+      notify({
+        title: 'Supersonic',
+        body: `Unable to open ${safeUrl} locally: ${msg}`,
+        level: 'error',
+      })
+      return false
+    }
+  }
+
+  /**
+   * Resolve the Supersonic web app URL on the active space's machine (`supersonic open --print-url`)
+   * and open it locally on the desktop running Herdr (`on: null`).
+   * Falls back gracefully to `https://gosupersonic.sh/projects` with a toast on failure.
+   * @param {import("gpui-kit").Context} cx
+   */
+  openWebApp(cx) {
+    if (checking()) return
+    if (this.openingWeb) return
+
+    const activeSpace = spaces().find((space) => space.active)
+    const cwd = activeSpaceFolder(activeSpace, panes())
+    const on = activeSpace?.machine ?? null
+
+    this.openingWeb = true
+    cx.notify()
+
+    cx.spawn(async (spawnCx) => {
+      try {
+        const execOptions = {
+          ...(cwd ? { cwd } : {}),
+          on,
+          timeout: 10_000,
+        }
+
+        let targetUrl = FALLBACK_WEB_URL
+        let fallbackReason = ''
+
+        try {
+          const result = await exec('supersonic', ['open', '--print-url'], execOptions)
+          if (result.code === 0) {
+            const parsedUrl = parsePrintedWebUrl(result.stdout)
+            if (parsedUrl) {
+              targetUrl = parsedUrl
+            } else {
+              fallbackReason = 'supersonic open --print-url did not return a safe HTTP(S) URL'
+            }
+          } else {
+            const detail = (result.stderr || result.stdout || '').trim()
+            fallbackReason = detail || `supersonic open --print-url exited with code ${result.code}`
+          }
+        } catch (err) {
+          fallbackReason =
+            err instanceof Error ? err.message : 'Unable to run supersonic open --print-url'
+        }
+
+        const opened = await this.openUrlLocally(targetUrl, spawnCx)
+        if (fallbackReason && opened) {
+          notify({
+            title: 'Supersonic',
+            body: `Opened ${FALLBACK_WEB_URL} (could not resolve workspace URL: ${fallbackReason}).`,
+            level: 'warning',
+          })
+        }
+      } finally {
+        this.openingWeb = false
+        spawnCx.notify()
+      }
+    })
+  }
+
+  /**
+   * Open a task's canonical web URL (or human-gate deep-link) locally on the Herdr desktop host.
+   * Routes through `openUrlLocally` so local `web_opener` and remote `hc machine` spaces
+   * always open links on the user's laptop.
    * @param {BoardTaskItem} task
    * @param {import("gpui-kit").Context} cx
    */
@@ -741,7 +1198,10 @@ export default class SupersonicMod extends View {
       })
       return
     }
-    cx.open_url(targetUrl)
+    if (checking()) return
+    cx.spawn(async (spawnCx) => {
+      await this.openUrlLocally(targetUrl, spawnCx)
+    })
   }
 
   /**
@@ -979,6 +1439,8 @@ export default class SupersonicMod extends View {
           this.refreshStatus(keyCx)
         } else if (event.key === 'b') {
           this.focusBlockedAgent()
+        } else if (event.key === 'w') {
+          this.openWebApp(keyCx)
         }
       })
       .child(
@@ -1015,12 +1477,14 @@ export default class SupersonicMod extends View {
       )
       .child(
         h_flex()
-          .gap(6)
+          .gap(5)
           .child(
-            div()
+            h_flex()
               .id('supersonic-open-cockpit')
               .flex_1()
-              .px(8)
+              .items_center()
+              .justify_center()
+              .px(7)
               .py(6)
               .rounded(6)
               .bg(c.solid)
@@ -1033,10 +1497,30 @@ export default class SupersonicMod extends View {
               .child('Cockpit'),
           )
           .child(
-            div()
+            h_flex()
+              .id('supersonic-open-web')
+              .flex_shrink(0)
+              .items_center()
+              .justify_center()
+              .px(8)
+              .py(6)
+              .rounded(6)
+              .bg(this.openingWeb ? c.chrome : c.raised)
+              .border(1)
+              .border_color(c.border)
+              .text_size(11.5)
+              .text_color(this.openingWeb ? c.muted : c.foreground)
+              .hover((style) => (this.openingWeb ? style : style.bg(c.hover)))
+              .on_click((_event, clickCx) => this.openWebApp(clickCx))
+              .child(this.openingWeb ? 'Web…' : 'Web'),
+          )
+          .child(
+            h_flex()
               .id('supersonic-open-runner')
               .flex_1()
-              .px(8)
+              .items_center()
+              .justify_center()
+              .px(7)
               .py(6)
               .rounded(6)
               .bg(c.raised)
@@ -1050,8 +1534,11 @@ export default class SupersonicMod extends View {
               .child('Runner'),
           )
           .child(
-            div()
+            h_flex()
               .id('supersonic-focus-blocked')
+              .flex_shrink(0)
+              .items_center()
+              .justify_center()
               .px(8)
               .py(6)
               .rounded(6)
@@ -1060,6 +1547,9 @@ export default class SupersonicMod extends View {
               .border_color(blockedCount > 0 ? c.blocked : c.border)
               .text_size(11.5)
               .text_color(blockedCount > 0 ? c.solid_foreground : c.muted)
+              .hover((style) =>
+                blockedCount > 0 ? style : style.bg(c.hover).text_color(c.foreground),
+              )
               .on_click(() => this.focusBlockedAgent())
               .child(blockedCount > 0 ? `Blocked (${blockedCount})` : 'Blocked'),
           ),
