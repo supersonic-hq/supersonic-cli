@@ -1406,7 +1406,7 @@ do
     "board-1",
   }, " ")
   assert_eq(
-    table.concat(rec.execs[1].cmd, " "),
+    table.concat(rec.execs[1].argv, " "),
     expected_cmd,
     "list_tasks invokes typed supersonic tasks list --json with filters"
   )
