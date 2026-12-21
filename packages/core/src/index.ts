@@ -147,6 +147,7 @@ export {
 export {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
+  detectColorDepth,
   getAllOrderedTasks,
   getCockpitTabs,
   getColumnTasks,
@@ -170,6 +171,7 @@ export {
   type CockpitRenderOptions,
   type CockpitState,
   type CockpitTab,
+  type ColorDepth,
   type ColorSupportOptions,
   type HandleCockpitKeyOptions,
   type HumanGatedItem,

@@ -35,6 +35,8 @@ export interface CockpitState {
   statusMessage: string
 }
 
+export type ColorDepth = 'none' | 'ansi16' | 'ansi256' | 'truecolor'
+
 export interface ColorSupportOptions {
   env?: NodeJS.ProcessEnv
   isTTY?: boolean
@@ -53,6 +55,40 @@ export function shouldUseColor(options: ColorSupportOptions = {}): boolean {
     return false
   }
   return Boolean(options.isTTY)
+}
+
+export function detectColorDepth(options: ColorSupportOptions = {}): ColorDepth {
+  if (!shouldUseColor(options)) {
+    return 'none'
+  }
+  const env = options.env ?? process.env
+  const colorterm = (env['COLORTERM'] ?? '').toLowerCase()
+  if (colorterm.includes('truecolor') || colorterm.includes('24bit')) {
+    return 'truecolor'
+  }
+  const termProgram = (env['TERM_PROGRAM'] ?? '').toLowerCase()
+  if (
+    env['WT_SESSION'] ||
+    env['KITTY_WINDOW_ID'] ||
+    env['GHOSTTY_RESOURCES_DIR'] ||
+    termProgram === 'iterm.app' ||
+    termProgram === 'wezterm' ||
+    termProgram === 'ghostty' ||
+    termProgram === 'vscode' ||
+    termProgram === 'hyper' ||
+    termProgram === 'warp' ||
+    termProgram === 'kitty'
+  ) {
+    return 'truecolor'
+  }
+  const term = (env['TERM'] ?? '').toLowerCase()
+  if (term.includes('direct') || term.includes('truecolor') || term.includes('24bit')) {
+    return 'truecolor'
+  }
+  if (term.includes('256color') || termProgram === 'apple_terminal') {
+    return 'ansi256'
+  }
+  return 'ansi16'
 }
 
 export function stripAnsi(input: string): string {
@@ -335,9 +371,7 @@ export function wrapText(input: string, maxWidth: number, maxLines: number): str
   const sliced = wrapped.slice(0, maxLines)
   const lastIdx = maxLines - 1
   const last = sliced[lastIdx] ?? ''
-  if (visibleLength(last) >= maxWidth) {
-    sliced[lastIdx] = truncateText(last, maxWidth)
-  } else if (!last.endsWith('…')) {
+  if (!last.endsWith('…')) {
     sliced[lastIdx] = truncateText(`${last}…`, maxWidth)
   }
   return sliced
@@ -790,7 +824,7 @@ export function handleCockpitKey(
 export interface CockpitRenderOptions {
   width?: number
   height?: number
-  color?: boolean
+  color?: boolean | ColorDepth
   hyperlink?: boolean
   interactive?: boolean
 }
@@ -836,98 +870,298 @@ export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501St
 
 interface AnsiPalette {
   enabled: boolean
+  depth: ColorDepth
   bold: (s: string) => string
   dim: (s: string) => string
-  inverse: (s: string) => string
-  cyan: (s: string) => string
-  boldCyan: (s: string) => string
-  green: (s: string) => string
-  boldGreen: (s: string) => string
-  yellow: (s: string) => string
-  boldYellow: (s: string) => string
-  red: (s: string) => string
-  boldRed: (s: string) => string
-  magenta: (s: string) => string
-  blue: (s: string) => string
+  underline: (s: string) => string
+  /** Brand Signal Orange (#f56a3b) — primary origami jet facet, active accents */
+  orange: (s: string) => string
+  boldOrange: (s: string) => string
+  /** Brand Signal Orange highlight (#ff9d70) — lit jet facet */
+  orangeHi: (s: string) => string
+  /** Brand Signal Orange deep (#c94922) — shaded jet crease */
+  orangeLo: (s: string) => string
+  /** Brand Teal (#2dd4bf / #5eead4) — live SEP-3415 stream, working/leased, healthy */
+  teal: (s: string) => string
+  boldTeal: (s: string) => string
+  tealHi: (s: string) => string
+  /** Warm Paper Ink (#f3efe6) — SUPERSONIC wordmark & primary task titles */
+  paper: (s: string) => string
+  boldPaper: (s: string) => string
+  /** Origami jet neutral wing facets (#c0c3c3 / #76808b) */
+  jetMid: (s: string) => string
+  jetDeep: (s: string) => string
+  /** Muted Slate Ink (#9ba8b8) — metadata, inactive tabs, keycap descriptions */
+  slate: (s: string) => string
+  /** Subtle hairline border ink (#3a4859) — crisp framing without visual clutter */
+  border: (s: string) => string
+  /** Attention Amber (#f4c77b) — human-gated callouts & badges */
+  amber: (s: string) => string
+  boldAmber: (s: string) => string
+  /** Blocked / Error Coral (#f87171) — revoked / failed / error indicators */
+  coral: (s: string) => string
+  boldCoral: (s: string) => string
+  /** Subtle surface tinting (active selection row #1b2a3d, human-gated amber #352815) */
+  paintRowSurface: (line: string, width: number) => string
+  paintAmberSurface: (line: string, width: number) => string
 }
 
-function createPalette(enabled: boolean): AnsiPalette {
+function resolveColorDepth(color: boolean | ColorDepth | undefined): ColorDepth {
+  if (color === undefined || color === false || color === 'none') {
+    return 'none'
+  }
+  if (color === true) {
+    return 'truecolor'
+  }
+  return color
+}
+
+function paintSurface(line: string, bgSgr: string, width: number): string {
+  const padded = padRightVisible(line, width)
+  if (!bgSgr) {
+    return padded
+  }
+  const preserved = padded.replaceAll('\u001b[0m', `\u001b[0m${bgSgr}`)
+  return `${bgSgr}${preserved}\u001b[0m`
+}
+
+function createPalette(depth: ColorDepth): AnsiPalette {
+  const enabled = depth !== 'none'
   const wrap = (code: string) => (text: string) =>
     enabled && text.length > 0 ? `\u001b[${code}m${text}\u001b[0m` : text
+
+  const fg = (rgb: string, ansi256: string, ansi16: string, prefix = '') => {
+    const pre = prefix ? `${prefix};` : ''
+    if (depth === 'truecolor') {
+      return wrap(`${pre}38;2;${rgb}`)
+    }
+    if (depth === 'ansi256') {
+      return wrap(`${pre}38;5;${ansi256}`)
+    }
+    return wrap(`${pre}${ansi16}`)
+  }
+
+  const rowBgSgr =
+    depth === 'truecolor' ? '\u001b[48;2;27;42;61m' : depth === 'ansi256' ? '\u001b[48;5;236m' : ''
+
+  const amberBgSgr =
+    depth === 'truecolor' ? '\u001b[48;2;53;40;21m' : depth === 'ansi256' ? '\u001b[48;5;236m' : ''
+
   return {
     enabled,
+    depth,
     bold: wrap('1'),
     dim: wrap('2'),
-    inverse: wrap('7'),
-    cyan: wrap('36'),
-    boldCyan: wrap('1;36'),
-    green: wrap('32'),
-    boldGreen: wrap('1;32'),
-    yellow: wrap('33'),
-    boldYellow: wrap('1;33'),
-    red: wrap('31'),
-    boldRed: wrap('1;31'),
-    magenta: wrap('35'),
-    blue: wrap('34'),
+    underline: wrap('4'),
+    orange: fg('245;106;59', '209', '91'),
+    boldOrange: fg('245;106;59', '209', '91', '1'),
+    orangeHi: fg('255;157;112', '216', '91'),
+    orangeLo: fg('201;73;34', '166', '31'),
+    teal: fg('45;212;191', '43', '36'),
+    boldTeal: fg('94;234;212', '80', '96', '1'),
+    tealHi: fg('94;234;212', '80', '96'),
+    paper: fg('243;239;230', '255', '97'),
+    boldPaper: fg('243;239;230', '255', '97', '1'),
+    jetMid: fg('192;195;195', '250', '37'),
+    jetDeep: fg('118;128;139', '244', '90'),
+    slate: fg('155;168;184', '247', '90'),
+    border: fg('58;72;89', '239', '90'),
+    amber: fg('244;199;123', '222', '33'),
+    boldAmber: fg('244;199;123', '222', '93', '1'),
+    coral: fg('248;113;113', '210', '31'),
+    boldCoral: fg('248;113;113', '210', '91', '1'),
+    paintRowSurface: (line, width) => paintSurface(line, rowBgSgr, width),
+    paintAmberSurface: (line, width) => paintSurface(line, amberBgSgr, width),
   }
 }
 
-function renderRule(width: number, palette: AnsiPalette, title?: string): string {
+function truncateTitle(input: string, maxWidth: number): string {
+  const clean = sanitizeSingleLine(input)
+  if (maxWidth <= 0) {
+    return ''
+  }
+  if (visibleLength(clean) <= maxWidth) {
+    return clean
+  }
+  if (maxWidth <= 6) {
+    return truncateText(clean, maxWidth)
+  }
+
+  const budget = maxWidth - 1
+  const hardCut = truncateText(clean, maxWidth)
+  const hardBody = hardCut.endsWith('…') ? hardCut.slice(0, -1) : hardCut
+  const lastSpace = hardBody.lastIndexOf(' ')
+  if (lastSpace >= Math.floor(budget * 0.6)) {
+    const snapped = hardBody.slice(0, lastSpace).replace(/[\s,.:;\-—]+$/, '')
+    if (snapped.length > 0 && visibleLength(snapped) + 1 <= maxWidth) {
+      return `${snapped}…`
+    }
+  }
+  return hardCut
+}
+
+function renderRule(width: number, palette: AnsiPalette, title?: string, meta?: string): string {
   if (!title) {
-    return palette.dim('─'.repeat(Math.max(1, width)))
+    return palette.border('─'.repeat(Math.max(1, width)))
   }
-  const cleanTitle = truncateText(title, Math.max(1, width - 5))
-  const prefix = `── ${cleanTitle} `
-  const remaining = Math.max(0, width - visibleLength(prefix))
-  return `${palette.dim('──')} ${palette.bold(cleanTitle)} ${palette.dim('─'.repeat(remaining))}`
+  const hasMeta = Boolean(meta && meta.length > 0)
+  const metaSuffix = hasMeta ? ` · ${meta}` : ''
+  const maxTitleBlock = Math.max(1, width - 5)
+  const combinedPlain = `${title}${metaSuffix}`
+
+  let labelStyled: string
+  let labelWidth: number
+  if (visibleLength(combinedPlain) <= maxTitleBlock) {
+    labelStyled = hasMeta
+      ? `${palette.boldPaper(title)}${palette.slate(` · ${meta}`)}`
+      : palette.boldPaper(title)
+    labelWidth = visibleLength(combinedPlain)
+  } else {
+    const clipped = truncateText(combinedPlain, maxTitleBlock)
+    labelStyled = palette.boldPaper(clipped)
+    labelWidth = visibleLength(clipped)
+  }
+
+  const remaining = Math.max(0, width - labelWidth - 4)
+  return `${palette.border('──')} ${labelStyled} ${palette.border('─'.repeat(remaining))}`
 }
 
-function renderHeaderBar(state: CockpitState, width: number, palette: AnsiPalette): string {
+function renderConnectionBadge(
+  mode: CockpitState['connectionMode'],
+  compact: boolean,
+  palette: AnsiPalette,
+): string {
+  if (!palette.enabled) {
+    switch (mode) {
+      case 'stream':
+        return compact ? '* stream' : '● stream'
+      case 'poll':
+        return compact ? '* poll' : '● poll'
+      case 'revoked':
+        return 'x revoked'
+      default:
+        return 'o sync'
+    }
+  }
+  switch (mode) {
+    case 'stream':
+      return compact ? palette.teal('●') : palette.teal('● stream')
+    case 'poll':
+      return compact ? palette.amber('●') : palette.amber('● poll')
+    case 'revoked':
+      return compact ? palette.boldCoral('✖') : palette.boldCoral('✖ revoked')
+    default:
+      return compact ? palette.slate('○') : palette.slate('○ sync')
+  }
+}
+
+function renderBrandMasthead(
+  state: CockpitState,
+  width: number,
+  palette: AnsiPalette,
+  multiLine: boolean,
+): string[] {
   const board = state.snapshot.board
   const humanGatedCount = getHumanGatedTasks(state).length
-  const compact = width < 76
+  const taskCount = state.snapshot.tasks.length
 
-  const connBadge = (() => {
-    switch (state.connectionMode) {
-      case 'stream':
-        return palette.green('● stream')
-      case 'poll':
-        return palette.yellow('● poll')
-      case 'revoked':
-        return palette.boldRed('✖ revoked')
-      default:
-        return palette.yellow('○ sync')
+  if (!multiLine) {
+    // Narrow (< 80 cols) or ultra-short split: compact single-line jet + SUPERSONIC + board key + live status
+    const jet = palette.enabled
+      ? `${palette.orange('╱')}${palette.paper('╱')}${palette.orangeHi('◢')}${palette.orange('◤')}`
+      : '//>>'
+    const connFull = renderConnectionBadge(state.connectionMode, false, palette)
+    const connDot = renderConnectionBadge(state.connectionMode, true, palette)
+    const runnerBadge = state.runnerEnabled ? palette.boldTeal('R:ON') : palette.slate('R:OFF')
+    const gateBadge =
+      humanGatedCount > 0
+        ? palette.boldAmber(
+            palette.enabled ? `▲${String(humanGatedCount)}` : `!${String(humanGatedCount)}`,
+          )
+        : ''
+
+    const fullRightParts = [connFull, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
+    const compactRightParts = [connDot, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
+    const minimalRightParts = [connDot, ...(gateBadge ? [gateBadge] : [])]
+
+    const fullLeft = `${jet} ${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
+    const compactLeft = `${jet} ${palette.boldPaper('SUPERSONIC')} ${palette.boldOrange(board.key)}`
+    const tinyLeft = `${jet} ${palette.boldOrange(board.key)}`
+
+    const attempts: Array<{ left: string; right: string }> = [
+      { left: fullLeft, right: fullRightParts.join('  ') },
+      { left: fullLeft, right: compactRightParts.join(' ') },
+      { left: compactLeft, right: compactRightParts.join(' ') },
+      { left: compactLeft, right: minimalRightParts.join(' ') },
+      { left: tinyLeft, right: minimalRightParts.join(' ') },
+    ]
+
+    for (const attempt of attempts) {
+      const lw = visibleLength(attempt.left)
+      const rw = visibleLength(attempt.right)
+      if (lw + 1 + rw <= width) {
+        return [`${attempt.left}${' '.repeat(width - lw - rw)}${attempt.right}`]
+      }
     }
-  })()
 
+    return [truncateText(`${jet} ${palette.boldPaper('SUPERSONIC')} · ${board.key}`, width)]
+  }
+
+  // Wide & Medium (>= 80 cols): crisp 2-row origami jet + upright SUPERSONIC wordmark lockup
+  const jetRow0 = palette.enabled
+    ? `  ${palette.paper('◥')}${palette.jetMid('◣')}${palette.orangeHi('◢')}${palette.orange('█')}${palette.orange('█')}${palette.orange('◤')}`
+    : '  \\__//>'
+  const jetRow1 = palette.enabled
+    ? `${palette.orange('╱')}${palette.paper('╱')}${palette.orangeHi('◢')}${palette.orange('█')}${palette.orangeLo('◤')}${palette.paper('◥')}${palette.jetMid('◣')} `
+    : '//===\\/ '
+
+  const wordmark =
+    width >= 88 ? palette.boldPaper('S U P E R S O N I C') : palette.boldPaper('SUPERSONIC')
+  const leftRow0 = `${jetRow0}  ${wordmark}`
+
+  const subtitlePlain =
+    width >= 96 ? `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}` : 'Cockpit'
+  const leftRow1 = `${jetRow1}  ${palette.slate(subtitlePlain)}`
+
+  // Row 0 right: Board Name · KEY
+  const keyBadge = palette.boldOrange(board.key)
+  const sepDot = palette.slate(' · ')
+  const maxBoardNameWidth = Math.max(
+    6,
+    width - visibleLength(leftRow0) - visibleLength(keyBadge) - 5,
+  )
+  const boardNameStyled = palette.boldPaper(truncateText(board.name, maxBoardNameWidth))
+  const rightRow0 = `${boardNameStyled}${sepDot}${keyBadge}`
+
+  // Row 1 right: Live SEP-3415 stream indicator + Runner badge + Human-gate count
+  const connBadge = renderConnectionBadge(state.connectionMode, false, palette)
   const runnerBadge = state.runnerEnabled
-    ? palette.boldGreen(compact ? 'R:ON' : 'Runner:ON')
-    : palette.dim(compact ? 'R:OFF' : 'Runner:OFF')
-
+    ? palette.boldTeal('Runner:ON')
+    : palette.slate('Runner:OFF')
   const gateBadge =
     humanGatedCount > 0
-      ? palette.boldYellow(
-          compact
-            ? `!${String(humanGatedCount)}`
+      ? palette.boldAmber(
+          palette.enabled
+            ? `▲ ${String(humanGatedCount)} ${humanGatedCount === 1 ? 'gate' : 'gates'}`
             : `! ${String(humanGatedCount)} ${humanGatedCount === 1 ? 'gate' : 'gates'}`,
         )
       : ''
 
-  const rightParts = [connBadge, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
-  const rightStr = rightParts.join('  ')
-  const rightWidth = visibleLength(rightStr)
+  const rightRow1 = [connBadge, runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
 
-  const titlePrefix = compact ? '◆ ' : '◆ Supersonic Cockpit · '
-  const rawTitle = `${titlePrefix}${board.name} (${board.key})`
-  const maxLeftWidth = Math.max(8, width - rightWidth - 2)
-  const leftText = truncateText(rawTitle, maxLeftWidth)
-  const styledLeft = palette.boldCyan(leftText)
-  const gap = Math.max(1, width - visibleLength(styledLeft) - rightWidth)
-
-  if (visibleLength(styledLeft) + 1 + rightWidth > width) {
-    return palette.boldCyan(truncateText(rawTitle, width))
+  const joinBalanced = (left: string, right: string): string => {
+    const lw = visibleLength(left)
+    const rw = visibleLength(right)
+    if (lw + 2 + rw <= width) {
+      return `${left}${' '.repeat(width - lw - rw)}${right}`
+    }
+    if (lw + 1 + rw <= width) {
+      return `${left} ${right}`
+    }
+    return truncateText(left, width)
   }
-  return `${styledLeft}${' '.repeat(gap)}${rightStr}`
+
+  return [joinBalanced(leftRow0, rightRow0), joinBalanced(leftRow1, rightRow1)]
 }
 
 function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
@@ -936,11 +1170,20 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
 
   const formattedTabs = tabs.map((tab, idx) => {
     const isActive = idx === activeIdx
-    const plain = isActive
-      ? `[${tab.label} (${String(tab.count)})]`
-      : `${tab.label} (${String(tab.count)})`
-    const styled = isActive ? palette.boldCyan(plain) : palette.dim(plain)
-    return { plain, styled, width: visibleLength(plain) }
+    if (!palette.enabled) {
+      const plain = isActive
+        ? `[${tab.label} (${String(tab.count)})]`
+        : `${tab.label} (${String(tab.count)})`
+      return { plain, styled: plain, width: visibleLength(plain), isActive }
+    }
+    if (isActive) {
+      const plain = `▸ ${tab.label} ${String(tab.count)}`
+      const styled = `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(tab.label))} ${palette.boldOrange(String(tab.count))}`
+      return { plain, styled, width: visibleLength(plain), isActive }
+    }
+    const plain = `${tab.label} ${String(tab.count)}`
+    const styled = `${palette.slate(tab.label)} ${palette.border(String(tab.count))}`
+    return { plain, styled, width: visibleLength(plain), isActive }
   })
 
   const sep = '  '
@@ -964,11 +1207,15 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
   const initialInd = initialLeftInd + initialRightInd
 
   if (activeTab.width + initialInd > width) {
-    const leftMark = start > 0 && width > initialInd ? palette.dim('‹ ') : ''
-    const rightMark = end < formattedTabs.length - 1 && width > initialInd ? palette.dim(' ›') : ''
+    const leftMark = start > 0 && width > initialInd ? palette.slate('‹ ') : ''
+    const rightMark =
+      end < formattedTabs.length - 1 && width > initialInd ? palette.slate(' ›') : ''
     const usedInd = (leftMark ? indicatorWidth : 0) + (rightMark ? indicatorWidth : 0)
     const tabBudget = Math.max(1, width - usedInd)
-    return `${leftMark}${palette.boldCyan(truncateText(activeTab.plain, tabBudget))}${rightMark}`
+    const clippedActive = palette.enabled
+      ? palette.boldOrange(truncateText(activeTab.plain, tabBudget))
+      : truncateText(activeTab.plain, tabBudget)
+    return `${leftMark}${clippedActive}${rightMark}`
   }
 
   let used = activeTab.width
@@ -1004,8 +1251,8 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
     .slice(start, end + 1)
     .map((t) => t.styled)
     .join(sep)
-  const leftMark = start > 0 ? palette.dim('‹ ') : ''
-  const rightMark = end < formattedTabs.length - 1 ? palette.dim(' ›') : ''
+  const leftMark = start > 0 ? palette.slate('‹ ') : ''
+  const rightMark = end < formattedTabs.length - 1 ? palette.slate(' ›') : ''
   return `${leftMark}${slice}${rightMark}`
 }
 
@@ -1020,9 +1267,44 @@ function renderHumanGateBanner(
   }
   const first = humanGated[0]!
   const assignee = first.task.assignee_handle ? `@${first.task.assignee_handle}` : 'Any human'
-  const more = humanGated.length > 1 ? ` (+${String(humanGated.length - 1)} more)` : ''
-  const text = `! Human gate: ${first.task.key} [${assignee}] ${first.task.title}${more}`
-  return palette.boldYellow(truncateText(text, width))
+  const more = humanGated.length > 1 ? ` (+${String(humanGated.length - 1)})` : ''
+  const compact = width < 68
+
+  const actionPlain = compact ? '[o]' : '[o] open'
+  const actionStyled = compact
+    ? `${palette.amber('[')}${palette.boldPaper('o')}${palette.amber(']')}`
+    : `${palette.amber('[')}${palette.boldPaper('o')}${palette.amber('] open')}`
+  const actionWidth = visibleLength(actionPlain)
+
+  const leadPlain = palette.enabled
+    ? compact
+      ? ` ▲ ${first.task.key} ${assignee} `
+      : ` ▲ HUMAN GATE · ${first.task.key} ${assignee} · `
+    : compact
+      ? `! ${first.task.key} [${assignee}] `
+      : `! Human gate: ${first.task.key} [${assignee}] `
+
+  const leadStyled = palette.enabled
+    ? compact
+      ? ` ${palette.boldAmber('▲')} ${palette.boldPaper(first.task.key)} ${palette.amber(assignee)} `
+      : ` ${palette.boldAmber('▲ HUMAN GATE')} ${palette.amber('·')} ${palette.boldPaper(first.task.key)} ${palette.amber(assignee)} ${palette.amber('·')} `
+    : leadPlain
+
+  const leadWidth = visibleLength(leadPlain)
+  const rightPad = palette.enabled ? 1 : 0
+  const titleBudget = Math.max(0, width - leadWidth - actionWidth - rightPad - 2)
+
+  if (titleBudget <= 4) {
+    const fallback = `${leadPlain}${first.task.title}${more}`
+    return palette.paintAmberSurface(palette.amber(truncateText(fallback, width)), width)
+  }
+
+  const titleClipped = truncateTitle(`${first.task.title}${more}`, titleBudget)
+  const leftContent = `${leadStyled}${palette.amber(titleClipped)}`
+  const leftWidth = visibleLength(leftContent)
+  const gap = Math.max(1, width - leftWidth - actionWidth - rightPad)
+  const fullLine = `${leftContent}${' '.repeat(gap)}${actionStyled}${' '.repeat(rightPad)}`
+  return palette.paintAmberSurface(fullLine, width)
 }
 
 function renderTaskRow(params: {
@@ -1030,77 +1312,111 @@ function renderTaskRow(params: {
   snapshot: BoardSnapshot
   selected: boolean
   showStageBadge: boolean
+  keyColWidth: number
   width: number
   palette: AnsiPalette
 }): string {
-  const { task, snapshot, selected, showStageBadge, width, palette } = params
+  const { task, snapshot, selected, showStageBadge, keyColWidth, width, palette } = params
   const humanGated = isHumanGatedTask(task, snapshot)
   const stageKind = snapshot.board.statuses[task.status]?.kind ?? ''
-  const compact = width < 52
+  const compact = width < 56
 
-  const marker = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
-  const keyPlain = task.key
+  const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
+  const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
+  const keyPadded = padRightVisible(task.key, keyColWidth)
 
-  const badges: Array<{ plain: string; styled: string }> = []
-  if (showStageBadge) {
-    const stagePlain = `[${truncateText(task.status, compact ? 10 : 14)}]`
-    const stageStyled =
-      stageKind === 'working'
-        ? palette.cyan(stagePlain)
+  const keyStyled = !palette.enabled
+    ? keyPadded
+    : selected
+      ? palette.boldOrange(keyPadded)
+      : humanGated
+        ? palette.amber(keyPadded)
+        : task.leased
+          ? palette.tealHi(keyPadded)
+          : palette.slate(keyPadded)
+
+  // Optional left stage tag only in "All" view (kept compact & fixed-width for tabular alignment)
+  let stagePartStyled = ''
+  let stagePartWidth = 0
+  if (showStageBadge && width >= 54) {
+    const stageMax = compact ? 9 : 12
+    const stageText = padRightVisible(truncateText(task.status, stageMax), stageMax)
+    const stageColored = !palette.enabled
+      ? `[${truncateText(task.status, stageMax)}]`
+      : stageKind === 'working'
+        ? palette.teal(stageText)
         : stageKind === 'claimable'
-          ? palette.green(stagePlain)
+          ? palette.paper(stageText)
           : stageKind === 'human'
-            ? palette.yellow(stagePlain)
-            : palette.dim(stagePlain)
-    badges.push({ plain: stagePlain, styled: stageStyled })
+            ? palette.amber(stageText)
+            : palette.slate(stageText)
+    stagePartStyled = ` ${stageColored}`
+    stagePartWidth = visibleLength(stagePartStyled)
   }
 
+  // Right-aligned quiet metadata pills (status + owner/role)
+  const rightMeta: Array<{ plain: string; styled: string }> = []
   if (humanGated) {
-    const label = compact ? '[!]' : '[HUMAN]'
-    badges.push({ plain: label, styled: palette.boldYellow(label) })
+    const label = palette.enabled ? (compact ? '▲' : '▲ human') : compact ? '[!]' : '[HUMAN]'
+    rightMeta.push({ plain: label, styled: palette.boldAmber(label) })
   } else if (task.leased) {
-    const label = compact ? '[L]' : '[leased]'
-    badges.push({ plain: label, styled: palette.yellow(label) })
+    const label = palette.enabled ? (compact ? '●' : '● leased') : compact ? '[L]' : '[leased]'
+    rightMeta.push({ plain: label, styled: palette.teal(label) })
   }
 
   if (task.assignee_handle) {
-    const label = `@${truncateText(task.assignee_handle, compact ? 10 : 16)}`
-    badges.push({ plain: label, styled: palette.yellow(label) })
+    const label = `@${truncateText(task.assignee_handle, compact ? 9 : 14)}`
+    rightMeta.push({ plain: label, styled: palette.amber(label) })
   } else if (task.role) {
-    const label = `[${truncateText(task.role, compact ? 8 : 12)}]`
-    badges.push({ plain: label, styled: palette.magenta(label) })
+    const label = palette.enabled
+      ? truncateText(task.role, compact ? 8 : 11)
+      : `[${truncateText(task.role, compact ? 8 : 11)}]`
+    rightMeta.push({ plain: label, styled: palette.slate(label) })
   }
 
-  // Drop lower-priority trailing badges if row width is very tight
-  const prefixBaseLen = visibleLength(marker) + visibleLength(keyPlain) + 1
-  const keptBadges: Array<{ plain: string; styled: string }> = []
-  let badgesWidth = 0
-  for (const badge of badges) {
-    const addWidth = visibleLength(badge.plain) + 1
-    if (prefixBaseLen + badgesWidth + addWidth + 10 <= width) {
-      keptBadges.push(badge)
-      badgesWidth += addWidth
+  const leftPrefix = `${markerStyled}${keyStyled}${stagePartStyled}  `
+  const leftPrefixWidth = visibleLength(markerPlain) + keyColWidth + stagePartWidth + 2
+  const rightPad = palette.enabled ? 1 : 0
+
+  // Keep as many right-aligned metadata pills as fit while preserving at least 16 chars for title
+  const keptRight: Array<{ plain: string; styled: string }> = []
+  let rightWidth = 0
+  for (const pill of rightMeta) {
+    const sepW = keptRight.length > 0 ? 2 : 0
+    const nextW = rightWidth + sepW + visibleLength(pill.plain)
+    if (leftPrefixWidth + 16 + 2 + nextW + rightPad <= width) {
+      keptRight.push(pill)
+      rightWidth = nextW
     }
   }
 
-  const titleBudget = Math.max(0, width - prefixBaseLen - badgesWidth)
-  const titlePlain = titleBudget > 0 ? truncateText(task.title, titleBudget) : ''
+  const reservedRight = keptRight.length > 0 ? rightWidth + 2 + rightPad : rightPad
+  const titleBudget = Math.max(0, width - leftPrefixWidth - reservedRight)
+  const titlePlain = titleBudget > 0 ? truncateTitle(task.title, titleBudget) : ''
+  const titleStyled =
+    titlePlain.length === 0
+      ? ''
+      : !palette.enabled
+        ? titlePlain
+        : selected
+          ? palette.boldPaper(titlePlain)
+          : palette.paper(titlePlain)
+
+  let line: string
+  if (keptRight.length > 0) {
+    const leftCombined = `${leftPrefix}${titleStyled}`
+    const leftW = visibleLength(leftCombined)
+    const rightCombined = keptRight.map((p) => p.styled).join('  ')
+    const gap = Math.max(1, width - leftW - rightWidth - rightPad)
+    line = `${leftCombined}${' '.repeat(gap)}${rightCombined}${' '.repeat(rightPad)}`
+  } else {
+    line = `${leftPrefix}${titleStyled}`
+  }
 
   if (selected && palette.enabled) {
-    const plainLine = [
-      `${marker}${keyPlain}`,
-      ...keptBadges.map((b) => b.plain),
-      ...(titlePlain ? [titlePlain] : []),
-    ].join(' ')
-    return palette.inverse(padRightVisible(truncateText(plainLine, width), width))
+    return palette.paintRowSurface(line, width)
   }
-
-  const styledKey = selected ? palette.bold(keyPlain) : palette.cyan(keyPlain)
-  const parts = [`${marker}${styledKey}`, ...keptBadges.map((b) => b.styled)]
-  if (titlePlain) {
-    parts.push(selected ? palette.bold(titlePlain) : titlePlain)
-  }
-  return padRightVisible(parts.join(' '), width)
+  return padRightVisible(line, width)
 }
 
 function renderTaskListLines(params: {
@@ -1123,7 +1439,7 @@ function renderTaskListLines(params: {
     const stageLabel = activeTab?.label ?? 'stage'
     const emptyMsg = `No tasks in ${stageLabel}. Use ←/→ or Tab to switch stages, or "a" for All.`
     const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
-    const lines = wrapped.map((line) => padRightVisible(`  ${palette.dim(line)}`, width))
+    const lines = wrapped.map((line) => padRightVisible(`  ${palette.slate(line)}`, width))
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -1141,12 +1457,15 @@ function renderTaskListLines(params: {
   scrollOffset = Math.min(scrollOffset, maxOffset)
 
   const visibleSlice = tasks.slice(scrollOffset, scrollOffset + height)
+  const keyColWidth = visibleSlice.reduce((max, task) => Math.max(max, visibleLength(task.key)), 6)
+
   const lines = visibleSlice.map((task, offset) =>
     renderTaskRow({
       task,
       snapshot: state.snapshot,
       selected: scrollOffset + offset === selectedIdx,
       showStageBadge,
+      keyColWidth,
       width,
       palette,
     }),
@@ -1179,7 +1498,10 @@ function renderDetailLines(params: {
   const task = getSelectedTask(state)
   if (!task) {
     lines.push(
-      padRightVisible(palette.dim(truncateText('Select a task to inspect details.', width)), width),
+      padRightVisible(
+        palette.slate(truncateText('Select a task to inspect details.', width)),
+        width,
+      ),
     )
     while (lines.length < height) {
       lines.push(' '.repeat(width))
@@ -1187,54 +1509,98 @@ function renderDetailLines(params: {
     return lines
   }
 
-  // 1. Title (up to 2 wrapped lines)
+  // 1. Title (up to 2 wrapped lines; key highlighted in Signal Orange on line 1)
   const titleLines = wrapText(`${task.key} — ${task.title}`, width, Math.min(2, height))
-  for (const tLine of titleLines) {
-    lines.push(padRightVisible(palette.bold(tLine), width))
+  for (let idx = 0; idx < titleLines.length; idx++) {
+    const tLine = titleLines[idx]!
+    if (idx === 0 && palette.enabled && tLine.startsWith(`${task.key} — `)) {
+      const rest = tLine.slice(task.key.length + 3)
+      lines.push(
+        padRightVisible(
+          `${palette.boldOrange(task.key)}${palette.slate(' — ')}${palette.boldPaper(rest)}`,
+          width,
+        ),
+      )
+    } else {
+      lines.push(padRightVisible(palette.boldPaper(tLine), width))
+    }
   }
 
-  // 2. Stage / Role / Assignee / Lease metadata
+  // 2. Stage / Owner / Lease metadata (cleanly split on narrow panes so no orphan wraps)
   if (lines.length < height) {
     const humanGated = isHumanGatedTask(task, state.snapshot)
-    const assigneeStr = humanGated
+    const stageKind = state.snapshot.board.statuses[task.status]?.kind ?? ''
+    const assigneePlain = humanGated
       ? task.assignee_handle
         ? `@${task.assignee_handle} (human)`
         : 'Any human'
       : (task.role ?? 'unassigned')
-    const leaseStr = task.leased
+    const leasePlain = task.leased
       ? task.lease_run
         ? `active (${task.lease_run.slice(0, 8)})`
         : 'active'
       : 'none'
-    const metaPlain = `Stage: ${task.status} · Owner: ${assigneeStr} · Lease: ${leaseStr}`
-    const metaLines = wrapText(metaPlain, width, Math.min(2, height - lines.length))
-    for (const mLine of metaLines) {
-      lines.push(padRightVisible(palette.dim(mLine), width))
+
+    const stageValStyled =
+      stageKind === 'working'
+        ? palette.teal(task.status)
+        : stageKind === 'human'
+          ? palette.amber(task.status)
+          : palette.paper(task.status)
+    const ownerValStyled = humanGated ? palette.amber(assigneePlain) : palette.paper(assigneePlain)
+    const leaseValStyled = task.leased ? palette.teal(leasePlain) : palette.slate(leasePlain)
+
+    const singleLinePlain = `Stage: ${task.status} · Owner: ${assigneePlain} · Lease: ${leasePlain}`
+    if (visibleLength(singleLinePlain) <= width) {
+      const styled = `${palette.slate('Stage: ')}${stageValStyled}${palette.slate(' · Owner: ')}${ownerValStyled}${palette.slate(' · Lease: ')}${leaseValStyled}`
+      lines.push(padRightVisible(styled, width))
+    } else {
+      const rowA = `${palette.slate('Stage: ')}${stageValStyled}${palette.slate(' · Owner: ')}${ownerValStyled}`
+      lines.push(padRightVisible(truncateText(rowA, width), width))
+      if (lines.length < height) {
+        const rowB = `${palette.slate('Lease: ')}${leaseValStyled}`
+        lines.push(padRightVisible(truncateText(rowB, width), width))
+      }
     }
   }
 
-  // 3. Clickable OSC 8 Link
+  // 3. Clickable OSC 8 Link (Teal highlight instead of harsh ANSI blue)
   if (lines.length < height) {
     const url = taskDeepLinkUrl(state.serverUrl, state.projectId, state.boardId, task.id)
     const prefix = 'Link: '
     const urlBudget = Math.max(4, width - prefix.length)
     const visibleUrl = truncateText(url, urlBudget)
     const formattedUrl = hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl
-    lines.push(padRightVisible(`${palette.dim(prefix)}${palette.blue(formattedUrl)}`, width))
+    lines.push(padRightVisible(`${palette.slate(prefix)}${palette.tealHi(formattedUrl)}`, width))
+  }
+
+  // Subtle breathing room between metadata header and prose when vertical space allows
+  if (height >= 9 && lines.length < height - 2) {
+    lines.push(' '.repeat(width))
   }
 
   // 4. Checkpoint excerpt
   if (lines.length < height) {
+    const hasCheckpoint = Boolean(task.checkpoint?.trim())
     const checkpointText = task.checkpoint?.trim() || '(none)'
     const remainingForCheckpoint = task.description?.trim()
       ? Math.max(1, Math.floor((height - lines.length) / 2))
       : height - lines.length
     const cpLines = wrapText(`Checkpoint: ${checkpointText}`, width, remainingForCheckpoint)
-    for (const cpLine of cpLines) {
+    for (let idx = 0; idx < cpLines.length; idx++) {
       if (lines.length >= height) {
         break
       }
-      lines.push(padRightVisible(cpLine, width))
+      const cpLine = cpLines[idx]!
+      if (idx === 0 && palette.enabled && cpLine.startsWith('Checkpoint: ')) {
+        const valueText = cpLine.slice('Checkpoint: '.length)
+        const styledValue = hasCheckpoint ? palette.paper(valueText) : palette.slate(valueText)
+        lines.push(padRightVisible(`${palette.boldOrange('Checkpoint: ')}${styledValue}`, width))
+      } else {
+        lines.push(
+          padRightVisible(hasCheckpoint ? palette.paper(cpLine) : palette.slate(cpLine), width),
+        )
+      }
     }
   }
 
@@ -1243,11 +1609,21 @@ function renderDetailLines(params: {
   if (descText && lines.length < height) {
     const remaining = height - lines.length
     const descLines = wrapText(`Description: ${descText}`, width, remaining)
-    for (const dLine of descLines) {
+    for (let idx = 0; idx < descLines.length; idx++) {
       if (lines.length >= height) {
         break
       }
-      lines.push(padRightVisible(palette.dim(dLine), width))
+      const dLine = descLines[idx]!
+      if (idx === 0 && palette.enabled && dLine.startsWith('Description: ')) {
+        lines.push(
+          padRightVisible(
+            `${palette.slate('Description: ')}${palette.slate(dLine.slice('Description: '.length))}`,
+            width,
+          ),
+        )
+      } else {
+        lines.push(padRightVisible(palette.slate(dLine), width))
+      }
     }
   }
 
@@ -1257,19 +1633,27 @@ function renderDetailLines(params: {
   return lines
 }
 
-const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['← / →, h / l', 'Switch stage tabs'],
   ['Tab / S-Tab', 'Cycle stages (+ All)'],
   ['↑ / ↓, j / k', 'Move task selection'],
   ['PgUp/Dn, g/G', 'Page / first / last task'],
   ['a', 'Toggle All view'],
   ['Enter / Space', 'Toggle detail panel'],
+]
+
+const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['x', 'Launch task in worktree'],
   ['o', 'Open browser deep-link'],
   ['r', 'Refresh board immediately'],
   ['R', 'Toggle autonomous runner'],
   ['? / Esc', 'Help / close overlay'],
   ['q / Ctrl+C', 'Quit cockpit'],
+]
+
+const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  ...HELP_NAV_ENTRIES,
+  ...HELP_ACTION_ENTRIES,
 ]
 
 function renderHelpOverlay(width: number, height: number, palette: AnsiPalette): string[] {
@@ -1279,41 +1663,60 @@ function renderHelpOverlay(width: number, height: number, palette: AnsiPalette):
     return lines
   }
 
-  const title = 'Keyboard Shortcuts (? or Esc to close)'
-  const clippedTitle = truncateText(title, Math.max(4, innerWidth - 4))
-  const topFill = Math.max(0, innerWidth - visibleLength(clippedTitle) - 3)
-  lines.push(
-    `${palette.cyan('┌─ ')}${palette.boldCyan(clippedTitle)}${palette.cyan(` ${'─'.repeat(topFill)}┐`)}`,
-  )
+  const title = 'Keyboard Shortcuts'
+  const dismissHint = '? or Esc to close'
+  const showHint = innerWidth >= title.length + dismissHint.length + 8
+  if (showHint) {
+    const fill = Math.max(1, innerWidth - title.length - dismissHint.length - 6)
+    lines.push(
+      `${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(dismissHint)}${palette.border(' ─┐')}`,
+    )
+  } else {
+    const clippedTitle = truncateText(`${title} (? / Esc)`, Math.max(4, innerWidth - 4))
+    const topFill = Math.max(0, innerWidth - visibleLength(clippedTitle) - 3)
+    lines.push(
+      `${palette.border('┌─ ')}${palette.boldOrange(clippedTitle)}${palette.border(` ${'─'.repeat(topFill)}┐`)}`,
+    )
+  }
 
   const contentBudget = Math.max(0, height - 2)
-  const useTwoColumns = innerWidth >= 68 && contentBudget < HELP_ENTRIES.length
+  const useTwoColumns = innerWidth >= 72
   const contentLines: string[] = []
 
   if (useTwoColumns) {
-    const half = Math.ceil(HELP_ENTRIES.length / 2)
-    const colWidth = Math.floor((innerWidth - 3) / 2)
-    for (let i = 0; i < half; i++) {
-      const leftEntry = HELP_ENTRIES[i]
-      const rightEntry = HELP_ENTRIES[i + half]
+    const colWidth = Math.floor((innerWidth - 4) / 2)
+    const showGroupHeaders = contentBudget >= HELP_NAV_ENTRIES.length + 2
+    if (showGroupHeaders) {
+      const leftHead = padRightVisible(palette.boldOrange('Navigation'), colWidth)
+      const rightHead = padRightVisible(palette.boldOrange('Actions & Session'), colWidth)
+      contentLines.push(` ${leftHead}  ${rightHead}`)
+      const rulePart = palette.border('─'.repeat(Math.max(4, Math.min(20, colWidth - 2))))
+      contentLines.push(
+        ` ${padRightVisible(rulePart, colWidth)}  ${padRightVisible(rulePart, colWidth)}`,
+      )
+    }
+    const rowsCount = Math.max(HELP_NAV_ENTRIES.length, HELP_ACTION_ENTRIES.length)
+    for (let i = 0; i < rowsCount; i++) {
+      const leftEntry = HELP_NAV_ENTRIES[i]
+      const rightEntry = HELP_ACTION_ENTRIES[i]
       const formatEntry = (entry: readonly [string, string] | undefined): string => {
         if (!entry) {
           return ' '.repeat(colWidth)
         }
-        const keyCol = padRightVisible(palette.boldCyan(truncateText(entry[0], 15)), 16)
-        const descCol = truncateText(entry[1], Math.max(1, colWidth - 16))
+        const keyCol = padRightVisible(palette.boldPaper(truncateText(entry[0], 15)), 16)
+        const descCol = palette.slate(truncateText(entry[1], Math.max(1, colWidth - 16)))
         return padRightVisible(`${keyCol}${descCol}`, colWidth)
       }
-      contentLines.push(` ${formatEntry(leftEntry)} ${formatEntry(rightEntry)} `)
+      contentLines.push(` ${formatEntry(leftEntry)}  ${formatEntry(rightEntry)}`)
     }
   } else {
     const keyColWidth = innerWidth >= 42 ? 16 : 12
     for (const [k, desc] of HELP_ENTRIES) {
       const keyPart = padRightVisible(
-        palette.boldCyan(truncateText(k, keyColWidth - 1)),
+        palette.boldPaper(truncateText(k, keyColWidth - 1)),
         keyColWidth,
       )
-      const descPart = truncateText(desc, Math.max(1, innerWidth - keyColWidth - 2))
+      const descPart = palette.slate(truncateText(desc, Math.max(1, innerWidth - keyColWidth - 2)))
       contentLines.push(` ${keyPart}${descPart}`)
     }
   }
@@ -1321,24 +1724,119 @@ function renderHelpOverlay(width: number, height: number, palette: AnsiPalette):
   for (let i = 0; i < contentBudget; i++) {
     const row = contentLines[i] ?? ''
     const fitted = padRightVisible(row, innerWidth)
-    lines.push(`${palette.cyan('│')}${fitted}${palette.cyan('│')}`)
+    lines.push(`${palette.border('│')}${fitted}${palette.border('│')}`)
   }
 
   if (height >= 2) {
-    lines.push(palette.cyan(`└${'─'.repeat(innerWidth)}┘`))
+    lines.push(palette.border(`└${'─'.repeat(innerWidth)}┘`))
   }
 
   return lines.slice(0, height)
 }
 
+function renderStatusToast(state: CockpitState, width: number, palette: AnsiPalette): string {
+  const msg = state.statusMessage
+  if (!palette.enabled) {
+    return truncateText(msg, width)
+  }
+
+  const lower = stripAnsi(msg).toLowerCase()
+  const isError =
+    state.connectionMode === 'revoked' ||
+    lower.includes('failed') ||
+    lower.includes('error') ||
+    lower.includes('revoked')
+  const isWarn =
+    lower.includes('unconfigured') ||
+    lower.includes('human-gated') ||
+    lower.includes('no task') ||
+    lower.includes('refreshing') ||
+    lower.includes('stopping')
+  const isActive =
+    lower.includes('refreshed') ||
+    lower.includes('launched') ||
+    lower.includes('started') ||
+    lower.includes('opening') ||
+    lower.includes('open in browser')
+
+  const prefixWidth = 2
+  const bodyBudget = Math.max(1, width - prefixWidth)
+  const clipped = truncateText(msg, bodyBudget)
+
+  if (isError) {
+    return `${palette.boldCoral('✖')} ${palette.coral(clipped)}`
+  }
+  if (isWarn) {
+    return `${palette.boldAmber('▲')} ${palette.amber(clipped)}`
+  }
+  if (isActive) {
+    return `${palette.teal('●')} ${palette.paper(clipped)}`
+  }
+  return `${palette.slate('·')} ${palette.slate(clipped)}`
+}
+
 function renderKeyHintsBar(width: number, palette: AnsiPalette): string {
-  const hints =
+  const pairs: ReadonlyArray<readonly [string, string]> =
     width >= 114
-      ? '←/→/hl/Tab stage · ↑/↓/jk move · ⏎ detail · x launch · o open · r refresh · R runner · a all · ? help · q quit'
+      ? [
+          ['←/→/Tab', 'stage'],
+          ['↑/↓/jk', 'move'],
+          ['⏎', 'detail'],
+          ['x', 'launch'],
+          ['o', 'open'],
+          ['r', 'refresh'],
+          ['R', 'runner'],
+          ['a', 'all'],
+          ['?', 'help'],
+          ['q', 'quit'],
+        ]
       : width >= 88
-        ? '←→/Tab stage · ↑↓ move · ⏎ detail · x run · o url · r sync · R runner · ? help · q quit'
-        : '←→ tab · ↑↓ move · ⏎ info · x run · r sync · ? help · q quit'
-  return palette.dim(truncateText(hints, width))
+        ? [
+            ['←→/Tab', 'stage'],
+            ['↑↓', 'move'],
+            ['⏎', 'detail'],
+            ['x', 'run'],
+            ['o', 'open'],
+            ['r', 'sync'],
+            ['R', 'runner'],
+            ['?', 'help'],
+            ['q', 'quit'],
+          ]
+        : [
+            ['←→', 'tab'],
+            ['↑↓', 'nav'],
+            ['⏎', 'info'],
+            ['x', 'run'],
+            ['o', 'open'],
+            ['?', 'help'],
+            ['q', 'quit'],
+          ]
+
+  if (!palette.enabled) {
+    const plain = pairs.map(([k, label]) => `${k} ${label}`).join(' · ')
+    return truncateText(plain, width)
+  }
+
+  const sep = ` ${palette.border('·')} `
+  const sepW = 3
+  let out = ''
+  let used = 0
+
+  for (const [key, label] of pairs) {
+    const itemPlainW = visibleLength(key) + 1 + visibleLength(label)
+    const addW = (used > 0 ? sepW : 0) + itemPlainW
+    if (used + addW > width) {
+      break
+    }
+    if (used > 0) {
+      out += sep
+      used += sepW
+    }
+    out += `${palette.boldPaper(key)} ${palette.slate(label)}`
+    used += itemPlainW
+  }
+
+  return out || truncateText(pairs.map(([k, l]) => `${k} ${l}`).join(' · '), width)
 }
 
 function renderInteractiveCockpit(
@@ -1352,19 +1850,20 @@ function renderInteractiveCockpit(
   const safeHeight = Math.max(10, Math.floor(height))
   const lines: string[] = []
 
-  // Top chrome: header (1) + rule (1) + tab strip (1) = 3 lines
-  lines.push(renderHeaderBar(state, safeWidth, palette))
+  // Top chrome: brand masthead (2 rows on >=80x16, 1 row on narrow/short) + hairline rule + tab strip
+  const multiLineMasthead = safeWidth >= 80 && safeHeight >= 16
+  lines.push(...renderBrandMasthead(state, safeWidth, palette, multiLineMasthead))
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
 
-  // Optional 1-line human-gate alert banner when gates exist and height allows
+  // Optional 1-line Attention Amber human-gate callout when gates exist and height allows
   const gateBanner =
     safeHeight >= 16 && !state.showHelp ? renderHumanGateBanner(state, safeWidth, palette) : null
   if (gateBanner) {
     lines.push(gateBanner)
   }
 
-  // Bottom chrome: rule (1) + status (1) + key hints (1) = 3 lines (or 2 if height < 12)
+  // Bottom chrome: rule (1) + semantic status toast (1) + keycap legend (1) = 3 lines (or 2 if height < 12)
   const showSeparateHints = safeHeight >= 12
   const footerHeight = showSeparateHints ? 3 : 2
   const bodyHeight = Math.max(3, safeHeight - lines.length - footerHeight)
@@ -1377,9 +1876,9 @@ function renderInteractiveCockpit(
     const tabTitle = activeTab ? activeTab.label : 'Tasks'
 
     if (state.showDetail && safeWidth >= 110) {
-      // Wide terminal: side-by-side split (left = task list, right = detail panel)
+      // Wide terminal: crisp side-by-side split (left = task list, right = detail inspector)
       const leftWidth = Math.floor(safeWidth * 0.56)
-      const rightWidth = safeWidth - leftWidth - 3
+      const rightInnerWidth = safeWidth - leftWidth - 3
       const listInnerHeight = Math.max(1, bodyHeight - 1)
       const { lines: listLines, scrollLabel } = renderTaskListLines({
         state,
@@ -1389,27 +1888,23 @@ function renderInteractiveCockpit(
       })
       const detailLines = renderDetailLines({
         state,
-        width: rightWidth,
+        width: rightInnerWidth,
         height: listInnerHeight,
         palette,
         hyperlink,
       })
       const selectedTask = getSelectedTask(state)
-      const leftHeader = renderRule(
-        leftWidth,
-        palette,
-        scrollLabel ? `${tabTitle} · ${scrollLabel}` : tabTitle,
-      )
+      const leftHeader = renderRule(leftWidth, palette, tabTitle, scrollLabel)
       const rightHeader = renderRule(
-        rightWidth,
+        rightInnerWidth + 1,
         palette,
         selectedTask ? `Detail · ${selectedTask.key}` : 'Detail',
       )
-      lines.push(`${leftHeader} ${palette.dim('┬')} ${rightHeader}`)
+      lines.push(`${leftHeader}${palette.border('─┬')}${rightHeader}`)
       for (let i = 0; i < listInnerHeight; i++) {
         const leftRow = listLines[i] ?? ' '.repeat(leftWidth)
-        const rightRow = detailLines[i] ?? ' '.repeat(rightWidth)
-        lines.push(`${leftRow} ${palette.dim('│')} ${rightRow}`)
+        const rightRow = detailLines[i] ?? ' '.repeat(rightInnerWidth)
+        lines.push(`${leftRow} ${palette.border('│')} ${rightRow}`)
       }
     } else if (state.showDetail) {
       // Medium / narrow terminal: stacked list + bottom detail drawer
@@ -1421,9 +1916,7 @@ function renderInteractiveCockpit(
         height: listAreaHeight,
         palette,
       })
-      lines.push(
-        renderRule(safeWidth, palette, scrollLabel ? `${tabTitle} · ${scrollLabel}` : tabTitle),
-      )
+      lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
       lines.push(...listLines)
       const selectedTask = getSelectedTask(state)
       lines.push(
@@ -1447,16 +1940,14 @@ function renderInteractiveCockpit(
         height: listInnerHeight,
         palette,
       })
-      lines.push(
-        renderRule(safeWidth, palette, scrollLabel ? `${tabTitle} · ${scrollLabel}` : tabTitle),
-      )
+      lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
       lines.push(...listLines)
     }
   }
 
   // Footer
   lines.push(renderRule(safeWidth, palette))
-  lines.push(truncateText(state.statusMessage, safeWidth))
+  lines.push(renderStatusToast(state, safeWidth, palette))
   if (showSeparateHints) {
     lines.push(renderKeyHintsBar(safeWidth, palette))
   }
@@ -1475,7 +1966,7 @@ function renderSnapshotCockpit(
   const board = state.snapshot.board
   const formatLink = (url: string) => (hyperlink ? formatOsc8Hyperlink(url) : url)
 
-  lines.push(renderHeaderBar(state, safeWidth, palette))
+  lines.push(...renderBrandMasthead(state, safeWidth, palette, safeWidth >= 80))
   lines.push(renderRule(safeWidth, palette))
   lines.push(renderTabStrip(state, safeWidth, palette))
   lines.push(renderRule(safeWidth, palette))
@@ -1483,7 +1974,7 @@ function renderSnapshotCockpit(
   // Human-gated attention list
   const humanGated = getHumanGatedTasks(state)
   if (humanGated.length > 0) {
-    lines.push(palette.boldYellow(`Human-Gated Attention (${String(humanGated.length)}):`))
+    lines.push(palette.boldAmber(`Human-Gated Attention (${String(humanGated.length)}):`))
     for (const item of humanGated) {
       const assignee = item.task.assignee_handle ? `@${item.task.assignee_handle}` : 'Any human'
       lines.push(
@@ -1499,7 +1990,8 @@ function renderSnapshotCockpit(
     const tasks = getColumnTasks(state.snapshot, stage)
     const activeColMarker = colIdx === state.selectedColumnIndex ? '*' : ' '
     const stageHeader = `${activeColMarker} [${stage}] (${String(tasks.length)})`
-    lines.push(colIdx === state.selectedColumnIndex ? palette.boldCyan(stageHeader) : stageHeader)
+    lines.push(colIdx === state.selectedColumnIndex ? palette.boldOrange(stageHeader) : stageHeader)
+    const keyColWidth = tasks.reduce((max, t) => Math.max(max, visibleLength(t.key)), 6)
     for (let taskIdx = 0; taskIdx < tasks.length; taskIdx++) {
       const task = tasks[taskIdx]!
       const selected = colIdx === state.selectedColumnIndex && taskIdx === state.selectedTaskIndex
@@ -1509,6 +2001,7 @@ function renderSnapshotCockpit(
           snapshot: state.snapshot,
           selected,
           showStageBadge: false,
+          keyColWidth,
           width: safeWidth,
           palette,
         }).trimEnd(),
@@ -1520,7 +2013,7 @@ function renderSnapshotCockpit(
   const selectedTask = getSelectedTask(state)
   if (state.showDetail && selectedTask) {
     lines.push(renderRule(safeWidth, palette, `Detail · ${selectedTask.key}`))
-    lines.push(palette.bold(`${selectedTask.key} — ${selectedTask.title}`))
+    lines.push(palette.boldPaper(`${selectedTask.key} — ${selectedTask.title}`))
     lines.push(`  Status: ${selectedTask.status} | Role: ${selectedTask.role ?? 'none'}`)
     const detailUrl = taskDeepLinkUrl(
       state.serverUrl,
@@ -1536,13 +2029,13 @@ function renderSnapshotCockpit(
   }
 
   lines.push(renderRule(safeWidth, palette))
-  lines.push(truncateText(state.statusMessage, safeWidth))
+  lines.push(renderStatusToast(state, safeWidth, palette))
   lines.push(renderKeyHintsBar(safeWidth, palette))
   return `${lines.join('\n')}\n`
 }
 
 export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {
-  const palette = createPalette(options.color ?? false)
+  const palette = createPalette(resolveColorDepth(options.color))
   const hyperlink = options.hyperlink ?? false
   const width = options.width ?? 90
 

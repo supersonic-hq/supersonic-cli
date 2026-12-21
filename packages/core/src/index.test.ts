@@ -7,6 +7,7 @@ import {
   OFFICIAL_MCP_CLIENTS,
   SEP_3415_EVENT_TYPES,
   SUPERSONIC_VERSION,
+  detectColorDepth,
   loginWithApiKey,
   renderCockpit,
   runMcpStdioBridge,
@@ -23,6 +24,7 @@ describe('@supersonic/core entrypoint', () => {
     expect(typeof loginWithApiKey).toBe('function')
     expect(typeof runMcpStdioBridge).toBe('function')
     expect(typeof renderCockpit).toBe('function')
+    expect(typeof detectColorDepth).toBe('function')
     expect(typeof McpClient).toBe('function')
     expect(typeof GitWorktreeManager).toBe('function')
     expect(typeof AutonomousQueueRunner).toBe('function')
