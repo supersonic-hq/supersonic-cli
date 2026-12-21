@@ -1,13 +1,22 @@
+import { execFileSync } from 'node:child_process'
+
 export interface TerminalEnvOptions {
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
+  /**
+   * Optional override for testing or custom host detection of whether a local
+   * `herdr-app` GUI process is running on this machine.
+   */
+  isLocalHerdrGuiRunning?: () => boolean
 }
+
+export type RemoteTerminalReason = 'ssh' | 'no_display' | 'remote_herdr' | 'remote_env'
 
 export interface TerminalEnvironment {
   isSsh: boolean
   isHeadless: boolean
   canOpenLocalBrowser: boolean
-  reason?: 'ssh' | 'no_display'
+  reason?: RemoteTerminalReason
 }
 
 export function isSshSession(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -16,10 +25,53 @@ export function isSshSession(env: NodeJS.ProcessEnv = process.env): boolean {
   )
 }
 
+export function isHerdrTerminalSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env['HC_TERMINAL_SOCKET']?.trim() || env['HC_TERMINAL_ID']?.trim())
+}
+
+function parseRemoteEnvOverride(env: NodeJS.ProcessEnv): boolean | undefined {
+  const raw = env['SUPERSONIC_REMOTE']?.trim().toLowerCase()
+  if (!raw) {
+    return undefined
+  }
+  if (raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on') {
+    return true
+  }
+  if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') {
+    return false
+  }
+  return undefined
+}
+
+export function isLocalHerdrGuiRunning(platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'darwin' && platform !== 'linux') {
+    return true
+  }
+  try {
+    execFileSync('pgrep', ['-x', 'herdr-app'], {
+      stdio: 'ignore',
+      timeout: 200,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function detectTerminalEnvironment(options: TerminalEnvOptions = {}): TerminalEnvironment {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const isSsh = isSshSession(env)
+  const remoteOverride = parseRemoteEnvOverride(env)
+
+  if (remoteOverride === true) {
+    return {
+      isSsh,
+      isHeadless: true,
+      canOpenLocalBrowser: false,
+      reason: 'remote_env',
+    }
+  }
 
   if (isSsh) {
     return {
@@ -27,6 +79,20 @@ export function detectTerminalEnvironment(options: TerminalEnvOptions = {}): Ter
       isHeadless: true,
       canOpenLocalBrowser: false,
       reason: 'ssh',
+    }
+  }
+
+  if (remoteOverride !== false && isHerdrTerminalSession(env)) {
+    const hasLocalGui = options.isLocalHerdrGuiRunning
+      ? options.isLocalHerdrGuiRunning()
+      : isLocalHerdrGuiRunning(platform)
+    if (!hasLocalGui) {
+      return {
+        isSsh: false,
+        isHeadless: true,
+        canOpenLocalBrowser: false,
+        reason: 'remote_herdr',
+      }
     }
   }
 
@@ -55,6 +121,20 @@ export function formatSshPortForwardHint(port: number, remoteHost = '<remote-hos
 
 export function formatOsc8Hyperlink(url: string, label: string = url): string {
   return `\u001b]8;;${url}\u001b\\${label}\u001b]8;;\u001b\\`
+}
+
+export function encodeOsc52Clipboard(text: string): string {
+  const encoded = Buffer.from(text, 'utf8').toString('base64')
+  return `\u001b]52;c;${encoded}\u0007`
+}
+
+export function emitOsc52Clipboard(
+  output: { write: (chunk: string) => unknown },
+  text: string,
+): string {
+  const sequence = encodeOsc52Clipboard(text)
+  output.write(sequence)
+  return sequence
 }
 
 export function formatTerminalLinkLine(url: string, label?: string): string {

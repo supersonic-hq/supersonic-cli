@@ -3,6 +3,8 @@ import { basename } from 'node:path'
 import { DEFAULT_SERVER_URL, type WebOpenerConfig } from './config'
 import {
   detectTerminalEnvironment,
+  emitOsc52Clipboard,
+  encodeOsc52Clipboard,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   type TerminalEnvironment,
@@ -53,6 +55,11 @@ export interface OpenWebUrlOptions {
   printUrlOnly?: boolean
   runCommand?: WebOpenerCommandRunner
   openSystemBrowser?: (url: string) => void | Promise<void>
+  /**
+   * Optional terminal output stream for emitting OSC 52 clipboard writes when
+   * falling back on remote/SSH/headless terminals.
+   */
+  oscOutput?: { write: (chunk: string) => unknown }
 }
 
 export interface OpenWebUrlResult {
@@ -63,6 +70,8 @@ export interface OpenWebUrlResult {
   args?: readonly string[]
   output: string
   fallbackReason?: string
+  copiedToClipboard?: boolean
+  osc52?: string
 }
 
 const FORBIDDEN_CREDENTIAL_PARAMS = new Set([
@@ -623,10 +632,15 @@ export async function openWebUrl(
   }
 
   if (!environment.canOpenLocalBrowser) {
+    const osc52 = options.oscOutput
+      ? emitOsc52Clipboard(options.oscOutput, safeUrl)
+      : encodeOsc52Clipboard(safeUrl)
     return {
       url: safeUrl,
       method: 'osc8_fallback',
       opened: false,
+      osc52,
+      ...(options.oscOutput ? { copiedToClipboard: true } : {}),
       output: formatFallbackOutput(safeUrl, options.label),
       ...(failures.length > 0 ? { fallbackReason: failures.join('; ') } : {}),
     }

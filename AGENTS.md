@@ -37,3 +37,14 @@ Pinned host contracts:
 - **Real-host Docker verification:** Run `bun run verify:docker` (or `verify:docker:herdr`, `verify:docker:orca`, `verify:docker:rex`, `verify:docker:cli`, or `./scripts/verify-plugins-docker.sh [all|herdr|orca|rex|cli]`) to verify plugins and the compiled Linux `supersonic` binary inside `docker/plugins-verify.Dockerfile` against real pinned upstream Linux binaries (`herdr-app check` + `hc`, `orca plugin validate`/`check` + upstream JSON Schema, `rex server start` + `rex do` + `rex.api.lua`) and a local mock `/mcp` server.
 - **Lua (Rex adapter):** Format with `stylua --check plugins/rex`, lint with `luacheck plugins/rex`, typecheck with `lua-language-server` using real vendored `destinio/rex-types`, and cover real `rex` API hooks with Lua unit tests.
 - **Binaries & release mirrors:** Verify `bun build --compile` via `bun run smoke:cli`. Release tags (`v*`) publish standalone binaries to GitHub Releases and mirror thin repositories (`herdr-supersonic` with topic `herdr-mod`, `orca-supersonic` with topic `orca-plugin`, `rex-supersonic` with topic `rex-plugin`). Only document release download URLs or mirror repos in public docs after they are published and verified live.
+
+## TUI (`@earendil-works/pi-tui`)
+
+All interactive TUI work in `packages/core` and `packages/cli` uses **`@earendil-works/pi-tui`** (MIT, pure ESM TypeScript, `engines.node: ">=22.19.0"`):
+
+- **Primary contract:** Always inspect the installed `packages/core/node_modules/@earendil-works/pi-tui/dist/*.d.ts` and `README.md` before designing or editing TUI components — never assume APIs from memory.
+- **Renderer & lifecycle:** Use `TuiAltScreen` + `ProcessTerminal` (or `StreamTerminal` for custom/test streams) for CSI 2026 synchronized output (`\x1b[?2026h`…`\x1b[?2026l`) and differential row updates. Never emit full-screen `\x1b[2J` wipes on redraws. Use `tui.stop({ preserveScreen: true })` when suspending for interactive prompts (such as the inline runner wizard) or exiting cleanly.
+- **Components & caching:** Compose small `Component`s (`render(width): readonly string[]` + `invalidate()`) with `(state, width)` line caching so containers reuse unchanged child outputs by reference. Every rendered line must stay within `width` visible columns.
+- **Built-in primitives first:** Prefer `@earendil-works/pi-tui` primitives (`Markdown`, `ScrollView`, `SelectList`, `Input`, `VStack`/`HStack`/`Box`, `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`) over custom ANSI/string width math.
+- **Focus & keybindings:** Route keyboard input via `tui.setFocus(...)` and centralized `matchesKey` / `Key` / `decodePrintableKey` tables (supporting both Kitty keyboard protocol and legacy VT sequences).
+- **Testing & debugging:** Test components deterministically via `render(width)` across `60`, `90`, and `140` columns plus `NO_COLOR` (`color: 'none'`). Set `PI_TUI_WRITE_LOG=/path/to/tui.log` to inspect raw ANSI output streams during debugging.

@@ -1,0 +1,187 @@
+import { PassThrough } from 'node:stream'
+import { describe, expect, it } from 'vitest'
+import { stripAnsi, visibleLength } from './tui'
+import {
+  CockpitViewComponent,
+  StreamTerminal,
+  SupersonicMarkdownScrollPane,
+  TuiAltScreen,
+  createSupersonicMarkdownDefaultStyle,
+  createSupersonicMarkdownTheme,
+  normalizePiTuiKey,
+  renderMarkdownLines,
+} from './tui-components'
+
+class FakeStreamInput extends PassThrough {
+  isTTY = true
+  isRaw = false
+  rawModeHistory: boolean[] = []
+
+  setRawMode(mode: boolean): this {
+    this.isRaw = mode
+    this.rawModeHistory.push(mode)
+    return this
+  }
+}
+
+class FakeStreamOutput extends PassThrough {
+  isTTY = true
+  columns: number
+  rows: number
+  chunks: string[] = []
+
+  constructor(columns = 90, rows = 28) {
+    super()
+    this.columns = columns
+    this.rows = rows
+    this.on('data', (chunk: Buffer) => {
+      this.chunks.push(chunk.toString('utf8'))
+    })
+  }
+}
+
+describe('pi-tui Markdown & ScrollPane components', () => {
+  it('renders styled Markdown with Supersonic dark-mode palette and NO_COLOR fallback', () => {
+    const sample = [
+      '## Problem',
+      '',
+      'Fix **flicker** and `renderDetailLines` with a [spec](https://gosupersonic.sh/docs).',
+      '',
+      '- First item',
+      '- Second item',
+      '',
+      '```ts',
+      'const ok = true',
+      '```',
+    ].join('\n')
+
+    const colored = renderMarkdownLines(sample, 60, 'truecolor', true)
+    expect(colored.length).toBeGreaterThan(5)
+    for (const line of colored) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(60)
+    }
+    const joinedColor = colored.join('\n')
+    expect(joinedColor).toContain('\u001b[1;38;2;245;106;59m') // Signal Orange heading
+    expect(joinedColor).toContain('\u001b]8;;https://gosupersonic.sh/docs') // OSC 8 link
+    expect(stripAnsi(joinedColor)).toContain('Problem')
+    expect(stripAnsi(joinedColor)).toContain('renderDetailLines')
+    expect(stripAnsi(joinedColor)).not.toContain('## Problem')
+    expect(stripAnsi(joinedColor)).not.toContain('**flicker**')
+
+    const noColor = renderMarkdownLines(sample, 60, 'none', false)
+    const joinedNoColor = noColor.join('\n')
+    expect(joinedNoColor).not.toContain('\u001b[')
+    expect(joinedNoColor).toContain('Problem')
+    expect(joinedNoColor).toContain('https://gosupersonic.sh/docs')
+    expect(createSupersonicMarkdownDefaultStyle('none')).toEqual({})
+    expect(createSupersonicMarkdownTheme('none').heading('Hi')).toBe('Hi')
+  })
+
+  it('scrolls long Markdown content cleanly and reports overflow indicators', () => {
+    const longMd = Array.from(
+      { length: 24 },
+      (_, idx) => `- Step ${String(idx + 1)}: verify differential rendering`,
+    ).join('\n')
+    const pane = new SupersonicMarkdownScrollPane(longMd, 'truecolor', false)
+
+    const top = pane.renderViewport(50, 6, 0)
+    expect(top.lines).toHaveLength(6)
+    expect(top.hasAbove).toBe(false)
+    expect(top.hasBelow).toBe(true)
+    expect(top.scrollLabel).toContain('▼')
+    expect(stripAnsi(top.lines[0] ?? '')).toContain('Step 1')
+
+    const mid = pane.renderViewport(50, 6, 8)
+    expect(mid.clampedOffset).toBe(8)
+    expect(mid.hasAbove).toBe(true)
+    expect(mid.hasBelow).toBe(true)
+    expect(mid.scrollLabel).toContain('▲▼')
+
+    const bottom = pane.renderViewport(50, 6, 999)
+    expect(bottom.clampedOffset).toBe(bottom.maxOffset)
+    expect(bottom.hasAbove).toBe(true)
+    expect(bottom.hasBelow).toBe(false)
+    expect(bottom.scrollLabel).toContain('▲')
+
+    pane.setContent('Short note', 'none', false)
+    pane.scrollToTop()
+    const shortView = pane.renderViewport(50, 6, 0)
+    expect(shortView.scrollLabel).toBe('')
+    expect(shortView.totalLines).toBeLessThanOrEqual(6)
+  })
+})
+
+describe('pi-tui key normalization, StreamTerminal, and CockpitViewComponent', () => {
+  it('normalizes Kitty and legacy VT keys via matchesKey', () => {
+    expect(normalizePiTuiKey('\u0003')).toBe('\u0003')
+    expect(normalizePiTuiKey('\u0004')).toBe('\u0004')
+    expect(normalizePiTuiKey('\u0015')).toBe('\u0015')
+    expect(normalizePiTuiKey('\u001b')).toBe('\u001b')
+    expect(normalizePiTuiKey('\r')).toBe('\r')
+    expect(normalizePiTuiKey('\t')).toBe('\t')
+    expect(normalizePiTuiKey('\u001b[Z')).toBe('\u001b[Z')
+    expect(normalizePiTuiKey('\u001b[A')).toBe('\u001b[A')
+    expect(normalizePiTuiKey('\u001b[B')).toBe('\u001b[B')
+    expect(normalizePiTuiKey('\u001b[C')).toBe('\u001b[C')
+    expect(normalizePiTuiKey('\u001b[D')).toBe('\u001b[D')
+    expect(normalizePiTuiKey('\u001b[5~')).toBe('\u001b[5~')
+    expect(normalizePiTuiKey('\u001b[6~')).toBe('\u001b[6~')
+    expect(normalizePiTuiKey('\u001b[H')).toBe('\u001b[H')
+    expect(normalizePiTuiKey('\u001b[F')).toBe('\u001b[F')
+    expect(normalizePiTuiKey(' ')).toBe(' ')
+    expect(normalizePiTuiKey('J')).toBe('J')
+    expect(normalizePiTuiKey('K')).toBe('K')
+    expect(normalizePiTuiKey('')).toBeNull()
+  })
+
+  it('caches unchanged renders and drives TuiAltScreen with differential CSI 2026 updates', () => {
+    const input = new FakeStreamInput()
+    const output = new FakeStreamOutput(60, 10)
+    const terminal = new StreamTerminal(input, output)
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+
+    let state = { count: 0 }
+    let renderCalls = 0
+    const receivedKeys: string[] = []
+
+    const view = new CockpitViewComponent({
+      getState: () => state,
+      getHeight: () => terminal.rows,
+      renderLines: (width, height) => {
+        renderCalls += 1
+        return Array.from({ length: height }, (_, i) =>
+          i === 0 ? `Header count=${String(state.count)}`.slice(0, width) : `Row ${String(i)}`,
+        )
+      },
+      onKey: (key) => {
+        receivedKeys.push(key)
+      },
+    })
+
+    // Deterministic caching check
+    const first = view.render(60)
+    const second = view.render(60)
+    expect(first).toBe(second)
+    expect(renderCalls).toBe(1)
+
+    tui.setLayoutRoot(view)
+    tui.setFocus(view)
+    tui.start()
+    tui.renderNow(true)
+
+    const chunksAfterFirst = output.chunks.length
+    state = { count: 1 }
+    tui.renderNow()
+    const diffStream = output.chunks.slice(chunksAfterFirst).join('')
+    expect(diffStream).toContain('\u001b[?2026h')
+    expect(diffStream).toContain('\u001b[?2026l')
+    expect(diffStream).not.toContain('\u001b[2J')
+    expect(stripAnsi(diffStream)).toContain('Header count=1')
+
+    view.handleInput('J')
+    expect(receivedKeys).toEqual(['J'])
+
+    tui.stop({ preserveScreen: true })
+    expect(input.rawModeHistory).toEqual([true, false])
+  })
+})

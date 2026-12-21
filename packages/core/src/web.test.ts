@@ -488,4 +488,42 @@ describe('openWebUrl priority chain and fallbacks', () => {
     expect(missing.exitCode).toBeNull()
     expect(missing.error).toBeTruthy()
   })
+
+  it('emits OSC 52 clipboard write + OSC 8 link on remote Herdr (hc) and SSH without invoking local browser', async () => {
+    const oscWrites: string[] = []
+    let openerInvoked = false
+    const result = await openWebUrl(url, {
+      env: { HC_TERMINAL_SOCKET: '/Users/kelly/.local/state/herdr-core/default/default.sock' },
+      platform: 'darwin',
+      environment: {
+        isSsh: false,
+        isHeadless: true,
+        canOpenLocalBrowser: false,
+        reason: 'remote_herdr',
+      },
+      isTty: true,
+      label: 'ENG-214',
+      oscOutput: {
+        write: (chunk) => {
+          oscWrites.push(chunk)
+        },
+      },
+      runCommand: async () => {
+        openerInvoked = true
+        return { exitCode: 0 }
+      },
+      openSystemBrowser: () => {
+        openerInvoked = true
+      },
+    })
+
+    expect(openerInvoked).toBe(false)
+    expect(result.method).toBe('osc8_fallback')
+    expect(result.opened).toBe(false)
+    expect(result.copiedToClipboard).toBe(true)
+    const expectedOsc52 = `\u001b]52;c;${Buffer.from(url, 'utf8').toString('base64')}\u0007`
+    expect(result.osc52).toBe(expectedOsc52)
+    expect(oscWrites).toEqual([expectedOsc52])
+    expect(result.output).toContain(`\u001b]8;;${url}\u001b\\ENG-214\u001b]8;;\u001b\\`)
+  })
 })

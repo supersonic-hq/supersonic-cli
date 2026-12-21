@@ -6,9 +6,9 @@ import { PassThrough } from 'node:stream'
 import {
   McpClient,
   createInitialCockpitState,
+  encodeOsc52Clipboard,
   saveUserConfig,
   stripAnsi,
-  visibleLength,
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -16,7 +16,8 @@ import { createTestServer, McpJsonRpcBodySchema } from '@supersonic/core/testing
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
-  CLEAR_HOME,
+  BEGIN_SYNC_OUTPUT,
+  END_SYNC_OUTPUT,
   ENTER_ALT_SCREEN,
   HIDE_CURSOR,
   LEAVE_ALT_SCREEN,
@@ -242,19 +243,24 @@ describe('runInteractiveTuiSession', () => {
       expect(input.isRaw).toBe(true)
       expect(input.resumeCount).toBeGreaterThanOrEqual(1)
 
-      // Open detail pane and resize from narrow 60x20 to wide 140x40 -> triggers side-by-side redraw
+      // Open detail pane -> differential redraw wrapped in CSI 2026 without \x1b[2J full wipe
+      const countBeforeDetail = output.chunks.length
       input.write('\r')
-      await new Promise((r) => setTimeout(r, 15))
+      await new Promise((r) => setTimeout(r, 20))
+      const detailChunks = output.chunks.slice(countBeforeDetail).join('')
+      expect(detailChunks).toContain(BEGIN_SYNC_OUTPUT)
+      expect(detailChunks).toContain(END_SYNC_OUTPUT)
+      expect(detailChunks).not.toContain('\u001b[2J')
+
+      // Resize from narrow 60x20 to wide 140x40 -> triggers side-by-side redraw
       const countBeforeResize = output.chunks.length
       output.resize(140, 40)
-      await new Promise((r) => setTimeout(r, 15))
+      await new Promise((r) => setTimeout(r, 20))
       expect(output.chunks.length).toBeGreaterThan(countBeforeResize)
-      const latestRawChunk = output.chunks[output.chunks.length - 1] ?? ''
-      expect(latestRawChunk.startsWith(CLEAR_HOME)).toBe(true)
-      const latestFrameBody = latestRawChunk.slice(CLEAR_HOME.length)
-      expect(latestFrameBody.endsWith('\n')).toBe(false)
-      expect(latestFrameBody.split('\n')).toHaveLength(40)
-      const latestFrame = stripAnsi(latestFrameBody)
+      const resizeOutput = output.chunks.slice(countBeforeResize).join('')
+      expect(resizeOutput).toContain(BEGIN_SYNC_OUTPUT)
+      expect(resizeOutput).toContain(END_SYNC_OUTPUT)
+      const latestFrame = stripAnsi(resizeOutput)
       expect(latestFrame).toContain(' │ ')
       expect(latestFrame).toContain('Detail · ENG-1')
 
@@ -264,8 +270,10 @@ describe('runInteractiveTuiSession', () => {
       expect(input.rawModeCalls).toEqual([true, false])
       expect(input.isRaw).toBe(false)
       const fullOutput = output.allText()
-      expect(fullOutput).toContain(`${ENTER_ALT_SCREEN}${HIDE_CURSOR}`)
-      expect(fullOutput).toContain(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
+      expect(fullOutput).toContain(ENTER_ALT_SCREEN)
+      expect(fullOutput).toContain(HIDE_CURSOR)
+      expect(fullOutput).toContain(LEAVE_ALT_SCREEN)
+      expect(fullOutput).toContain(SHOW_CURSOR)
       expect(signalTarget.listenerCount('SIGINT')).toBe(0)
       expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
       expect(output.listenerCount('resize')).toBe(0)
@@ -325,7 +333,8 @@ describe('runInteractiveTuiSession', () => {
       await p
 
       expect(input.rawModeCalls).toEqual([true, false])
-      expect(output.allText()).toContain(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
+      expect(output.allText()).toContain(LEAVE_ALT_SCREEN)
+      expect(output.allText()).toContain(SHOW_CURSOR)
     }
 
     // 2. Thrown error inside session still restores raw mode, cursor, and alt screen
@@ -364,8 +373,10 @@ describe('runInteractiveTuiSession', () => {
     ).rejects.toThrow('simulated terminal failure')
 
     expect(input.rawModeCalls).toEqual([true, false])
-    expect(output.allText()).toContain(`${ENTER_ALT_SCREEN}${HIDE_CURSOR}`)
-    expect(output.allText()).toContain(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`)
+    expect(output.allText()).toContain(ENTER_ALT_SCREEN)
+    expect(output.allText()).toContain(HIDE_CURSOR)
+    expect(output.allText()).toContain(LEAVE_ALT_SCREEN)
+    expect(output.allText()).toContain(SHOW_CURSOR)
     expect(signalTarget.listenerCount('SIGINT')).toBe(0)
   })
 
@@ -507,14 +518,14 @@ describe('runInteractiveTuiSession', () => {
     input.write('q')
     await sessionPromise
 
-    // NO_COLOR=1 kept SGR color sequences out (only control sequences like alt screen / cursor / clear)
+    // NO_COLOR=1 kept SGR color/style sequences out (only neutral 0m line resets and cursor/alt-screen controls)
     const esc = '\u001b'
     const full = output.allText()
-    const hasSgr = full
+    const hasColorOrStyleSgr = full
       .split(`${esc}[`)
       .slice(1)
-      .some((part) => /^[0-9;]*m/.test(part))
-    expect(hasSgr).toBe(false)
+      .some((part) => /^[0-9;]*m/.test(part) && !/^0?m/.test(part))
+    expect(hasColorOrStyleSgr).toBe(false)
   })
 
   it('keeps SSH o and human-gated x OSC 8 links balanced and bounded at 60x20 and 90x28 with real UUID URLs', async () => {
@@ -614,39 +625,27 @@ describe('runInteractiveTuiSession', () => {
 
       await new Promise((r) => setTimeout(r, 20))
 
-      // 1. Press 'o' over SSH on ENG-199
+      // 1. Press 'o' over SSH on ENG-199 -> emits OSC 52 clipboard write + balanced OSC 8 hyperlink
+      const countBeforeOpen = output.chunks.length
       input.write('o')
-      await new Promise((r) => setTimeout(r, 20))
-      const afterOpenChunk = output.chunks[output.chunks.length - 1] ?? ''
-      expect(afterOpenChunk.startsWith(CLEAR_HOME)).toBe(true)
-      const openFrame = afterOpenChunk.slice(CLEAR_HOME.length)
-      expect(openFrame.endsWith('\n')).toBe(false)
-      const openLines = openFrame.split('\n')
-      expect(openLines).toHaveLength(rows)
-      for (const line of openLines) {
-        assertBalancedOsc8(line)
-        expect(visibleLength(line)).toBeLessThanOrEqual(cols)
-      }
-      expect(openFrame).toContain(
-        `\u001b]8;;https://gosupersonic.sh/projects/${projectUuid}/tasks/${taskUuid}\u001b\\ENG-199\u001b]8;;\u001b\\`,
-      )
+      await new Promise((r) => setTimeout(r, 25))
+      const afterOpenStream = output.chunks.slice(countBeforeOpen).join('')
+      const expectedUrl1 = `https://gosupersonic.sh/projects/${projectUuid}/tasks/${taskUuid}`
+      expect(afterOpenStream).toContain(encodeOsc52Clipboard(expectedUrl1))
+      expect(afterOpenStream).toContain(`\u001b]8;;${expectedUrl1}\u001b\\`)
+      assertBalancedOsc8(afterOpenStream)
+      expect(afterOpenStream).not.toContain('\u001b[2J')
 
       // 2. Switch to Human review tab (All=0, Ready=1, Human review=2) and press 'x' on human-gated ENG-200
+      const countBeforeHuman = output.chunks.length
       input.write('llx')
-      await new Promise((r) => setTimeout(r, 20))
-      const afterHumanChunk = output.chunks[output.chunks.length - 1] ?? ''
-      expect(afterHumanChunk.startsWith(CLEAR_HOME)).toBe(true)
-      const humanFrame = afterHumanChunk.slice(CLEAR_HOME.length)
-      expect(humanFrame.endsWith('\n')).toBe(false)
-      const humanLines = humanFrame.split('\n')
-      expect(humanLines).toHaveLength(rows)
-      for (const line of humanLines) {
-        assertBalancedOsc8(line)
-        expect(visibleLength(line)).toBeLessThanOrEqual(cols)
-      }
-      expect(humanFrame).toContain(
-        `\u001b]8;;https://gosupersonic.sh/projects/${projectUuid}/tasks/${humanTaskUuid}\u001b\\ENG-200\u001b]8;;\u001b\\`,
-      )
+      await new Promise((r) => setTimeout(r, 25))
+      const afterHumanStream = output.chunks.slice(countBeforeHuman).join('')
+      const expectedUrl2 = `https://gosupersonic.sh/projects/${projectUuid}/tasks/${humanTaskUuid}`
+      expect(afterHumanStream).toContain(encodeOsc52Clipboard(expectedUrl2))
+      expect(afterHumanStream).toContain(`\u001b]8;;${expectedUrl2}\u001b\\`)
+      assertBalancedOsc8(afterHumanStream)
+      expect(afterHumanStream).not.toContain('\u001b[2J')
 
       input.write('q')
       await sessionPromise
@@ -917,20 +916,19 @@ describe('runInteractiveTuiSession', () => {
     })
 
     await new Promise((r) => setTimeout(r, 20))
+    const beforeOpen1 = output1.chunks.length
     input1.write('o')
     await new Promise((r) => setTimeout(r, 25))
     expect(orcaCalls).toEqual([{ command: 'orca', args: ['open-url', '--url', expectedUrl] }])
-    const lastChunk1 = output1.chunks[output1.chunks.length - 1] ?? ''
-    expect(lastChunk1.startsWith(CLEAR_HOME)).toBe(true)
-    const frame1 = lastChunk1.slice(CLEAR_HOME.length)
-    expect(frame1.endsWith('\n')).toBe(false)
-    expect(frame1.split('\n')).toHaveLength(28)
-    expect(stripAnsi(frame1)).toContain('Opened ENG-1 in Orca browser')
+    const stream1 = output1.chunks.slice(beforeOpen1).join('')
+    expect(stream1).toContain(BEGIN_SYNC_OUTPUT)
+    expect(stream1).not.toContain('\u001b[2J')
+    expect(stripAnsi(stream1)).toContain('Opened ENG-1 in Orca browser')
 
     input1.write('q')
     await session1
 
-    // 2. Inside Rex over SSH -> invokes `rex open <url>`; if it fails, falls back to balanced OSC 8
+    // 2. Inside Rex over SSH -> invokes `rex open <url>`; if it fails, falls back to OSC 52 + balanced OSC 8
     const rexCalls: Array<{ command: string; args: readonly string[] }> = []
     const input2 = new MockTtyInput()
     const output2 = new MockTtyOutput(60, 20)
@@ -959,19 +957,15 @@ describe('runInteractiveTuiSession', () => {
     })
 
     await new Promise((r) => setTimeout(r, 20))
+    const beforeOpen2 = output2.chunks.length
     input2.write('o')
     await new Promise((r) => setTimeout(r, 25))
     expect(rexCalls).toEqual([{ command: 'rex', args: ['open', expectedUrl] }])
-    const lastChunk2 = output2.chunks[output2.chunks.length - 1] ?? ''
-    const frame2 = lastChunk2.slice(CLEAR_HOME.length)
-    expect(frame2.endsWith('\n')).toBe(false)
-    const lines2 = frame2.split('\n')
-    expect(lines2).toHaveLength(20)
-    for (const line of lines2) {
-      assertBalancedOsc8(line)
-      expect(visibleLength(line)).toBeLessThanOrEqual(60)
-    }
-    expect(frame2).toContain(`\u001b]8;;${expectedUrl}\u001b\\ENG-1\u001b]8;;\u001b\\`)
+    const stream2 = output2.chunks.slice(beforeOpen2).join('')
+    expect(stream2).toContain(encodeOsc52Clipboard(expectedUrl))
+    expect(stream2).toContain(`\u001b]8;;${expectedUrl}\u001b\\`)
+    assertBalancedOsc8(stream2)
+    expect(stream2).not.toContain('\u001b[2J')
 
     input2.write('q')
     await session2
@@ -1438,8 +1432,109 @@ describe('runInteractiveTuiSession', () => {
     expect(maxConcurrentOpenBoards).toBe(1)
     // 5 burst events coalesced into 2 fetches (in-flight + 1 dirty rerun), plus 1 fetch for event #6 = 3 total
     expect(openBoardCallCount).toBe(3)
-    const latestFrame = stripAnsi(output.chunks[output.chunks.length - 2] ?? '')
-    expect(latestFrame).toContain('ENG-103')
-    expect(latestFrame).not.toContain('ENG-101')
+    const latestTaskFrame =
+      output.chunks
+        .map((c) => stripAnsi(c))
+        .filter((text) => text.includes('ENG-10'))
+        .at(-1) ?? ''
+    expect(latestTaskFrame).toContain('ENG-103')
+    expect(latestTaskFrame).not.toContain('ENG-101')
+  })
+
+  it('emits OSC 52 + OSC 8 on remote Herdr (hc) session without calling openBrowser and scrolls detail without \\x1b[2J', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    const longSnapshot: BoardSnapshot = {
+      ...sampleSnapshot,
+      tasks: [
+        {
+          ...sampleSnapshot.tasks[0]!,
+          description: Array.from(
+            { length: 24 },
+            (_, i) => `- Bullet ${String(i + 1)}: **details**`,
+          ).join('\n'),
+        },
+      ],
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 24)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: longSnapshot,
+    })
+
+    let browserCalled = false
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { HC_TERMINAL_SOCKET: '/Users/kelly/.local/state/herdr-core/default/default.sock' },
+      platform: 'darwin',
+      environment: {
+        isSsh: false,
+        isHeadless: true,
+        canOpenLocalBrowser: false,
+        reason: 'remote_herdr',
+      },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {
+        browserCalled = true
+      },
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Open detail & scroll down via J and Ctrl+D -> zero \x1b[2J screen wipes
+    const beforeScroll = output.chunks.length
+    input.write('\r')
+    input.write('J')
+    input.write('\u0004')
+    await new Promise((r) => setTimeout(r, 25))
+    const scrollStream = output.chunks.slice(beforeScroll).join('')
+    expect(scrollStream).toContain(BEGIN_SYNC_OUTPUT)
+    expect(scrollStream).toContain(END_SYNC_OUTPUT)
+    expect(scrollStream).not.toContain('\u001b[2J')
+
+    // Press 'o' in remote Herdr -> OSC 52 clipboard write + OSC 8 link, never opens local browser
+    const beforeOpen = output.chunks.length
+    input.write('o')
+    await new Promise((r) => setTimeout(r, 25))
+    const openStream = output.chunks.slice(beforeOpen).join('')
+    const expectedUrl = `${TEST_SERVER}/projects/p-1/tasks/t-1`
+    expect(browserCalled).toBe(false)
+    expect(openStream).toContain(encodeOsc52Clipboard(expectedUrl))
+    expect(openStream).toContain(`\u001b]8;;${expectedUrl}\u001b\\`)
+    expect(stripAnsi(openStream)).toContain('Copied ENG-1 URL to clipboard')
+
+    input.write('q')
+    await sessionPromise
   })
 })

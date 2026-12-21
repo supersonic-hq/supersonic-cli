@@ -179,6 +179,7 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
     const driver = new HerdrHostDriver({
       env: {
         HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock',
+        SUPERSONIC_REMOTE: '0',
       },
       platform: 'darwin',
       executor: async (bin, args) => {
@@ -464,7 +465,10 @@ describe('Herdr session state, cockpit actions, and queue runner safety policy',
 
     const localUrls: string[] = []
     const localRemoteDriver = new HerdrHostDriver({
-      env: { HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock' },
+      env: {
+        HC_TERMINAL_SOCKET: '/Users/alice/.local/state/herdr-core/default/default.sock',
+        SUPERSONIC_REMOTE: '0',
+      },
       machine: 'dev-server',
       platform: 'darwin',
     })

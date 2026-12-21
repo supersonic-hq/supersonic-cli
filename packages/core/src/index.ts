@@ -194,6 +194,7 @@ export {
   launchTaskFromCockpit,
   parseCockpitKeys,
   renderCockpit,
+  renderCockpitLines,
   renderHalfBlockPixelArt,
   shouldUseColor,
   stripAnsi,
@@ -222,15 +223,38 @@ export {
 } from './tui'
 
 export {
+  CockpitViewComponent,
+  ProcessTerminal,
+  StreamTerminal,
+  SupersonicMarkdownScrollPane,
+  TuiAltScreen,
+  createSupersonicMarkdownDefaultStyle,
+  createSupersonicMarkdownTheme,
+  normalizePiTuiKey,
+  renderMarkdownLines,
+  type CockpitViewComponentOptions,
+  type ScrollableMarkdownResult,
+  type StreamTerminalInput,
+  type StreamTerminalOutput,
+  type Terminal,
+  type TuiAltScreenOptions,
+} from './tui-components'
+
+export {
   detectTerminalEnvironment,
+  emitOsc52Clipboard,
   emitOsc7501,
+  encodeOsc52Clipboard,
   encodeOsc7501,
   formatOsc8Hyperlink,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
+  isHerdrTerminalSession,
+  isLocalHerdrGuiRunning,
   isSshSession,
   type Osc7501Metadata,
   type Osc7501State,
+  type RemoteTerminalReason,
   type TerminalEnvOptions,
   type TerminalEnvironment,
 } from './terminal'

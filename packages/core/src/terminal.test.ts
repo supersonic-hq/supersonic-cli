@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   detectTerminalEnvironment,
+  emitOsc52Clipboard,
   emitOsc7501,
+  encodeOsc52Clipboard,
   encodeOsc7501,
   formatOsc8Hyperlink,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
+  isHerdrTerminalSession,
   isSshSession,
 } from './terminal'
 
@@ -64,9 +67,85 @@ describe('terminal environment detection', () => {
       canOpenLocalBrowser: true,
     })
   })
+
+  it('detects remote Herdr (hc) sessions without local herdr-app GUI and honors SUPERSONIC_REMOTE override', () => {
+    expect(isHerdrTerminalSession({ HC_TERMINAL_SOCKET: '/tmp/default.sock' })).toBe(true)
+    expect(isHerdrTerminalSession({ HC_TERMINAL_ID: 'term-1' })).toBe(true)
+    expect(isHerdrTerminalSession({})).toBe(false)
+
+    // Remote Mac mini running hc daemon without local herdr-app GUI
+    expect(
+      detectTerminalEnvironment({
+        env: { HC_TERMINAL_SOCKET: '/Users/kelly/.local/state/herdr-core/default/default.sock' },
+        platform: 'darwin',
+        isLocalHerdrGuiRunning: () => false,
+      }),
+    ).toEqual({
+      isSsh: false,
+      isHeadless: true,
+      canOpenLocalBrowser: false,
+      reason: 'remote_herdr',
+    })
+
+    // Local macOS running hc inside local herdr-app GUI
+    expect(
+      detectTerminalEnvironment({
+        env: { HC_TERMINAL_ID: 'term-42' },
+        platform: 'darwin',
+        isLocalHerdrGuiRunning: () => true,
+      }),
+    ).toEqual({
+      isSsh: false,
+      isHeadless: false,
+      canOpenLocalBrowser: true,
+    })
+
+    // Explicit SUPERSONIC_REMOTE=1 forces remote even on local darwin
+    expect(
+      detectTerminalEnvironment({
+        env: { SUPERSONIC_REMOTE: '1' },
+        platform: 'darwin',
+      }),
+    ).toEqual({
+      isSsh: false,
+      isHeadless: true,
+      canOpenLocalBrowser: false,
+      reason: 'remote_env',
+    })
+
+    // Explicit SUPERSONIC_REMOTE=0 overrides remote Herdr detection
+    expect(
+      detectTerminalEnvironment({
+        env: { HC_TERMINAL_SOCKET: '/tmp/default.sock', SUPERSONIC_REMOTE: '0' },
+        platform: 'darwin',
+        isLocalHerdrGuiRunning: () => false,
+      }),
+    ).toEqual({
+      isSsh: false,
+      isHeadless: false,
+      canOpenLocalBrowser: true,
+    })
+  })
 })
 
-describe('SSH hints, OSC 8 hyperlinks, and OSC 7501 status sequences', () => {
+describe('SSH hints, OSC 52 clipboard, OSC 8 hyperlinks, and OSC 7501 status sequences', () => {
+  it('encodes and emits OSC 52 clipboard writes', () => {
+    const url = 'https://gosupersonic.sh/projects/p-1/tasks/t-1'
+    const expected = `\u001b]52;c;${Buffer.from(url, 'utf8').toString('base64')}\u0007`
+    expect(encodeOsc52Clipboard(url)).toBe(expected)
+
+    const writes: string[] = []
+    const seq = emitOsc52Clipboard(
+      {
+        write: (chunk) => {
+          writes.push(chunk)
+        },
+      },
+      url,
+    )
+    expect(seq).toBe(expected)
+    expect(writes).toEqual([expected])
+  })
   it('formats exact SSH loopback forwarding hints', () => {
     expect(formatSshPortForwardHint(43123)).toBe(
       'ssh -L 127.0.0.1:43123:127.0.0.1:43123 <remote-host>',
