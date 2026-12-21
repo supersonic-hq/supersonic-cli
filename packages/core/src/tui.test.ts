@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { z } from 'zod'
 import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
@@ -1086,29 +1085,14 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(getSelectedTask(emptied)).toBeUndefined()
   })
 
-  it('claims task via MSW and launches agent in isolated worktree from cockpit', async () => {
-    let claimedTaskId = ''
+  it('launches agent in isolated worktree from cockpit without pre-claiming task', async () => {
+    const preClaimCalls: string[] = []
     server.use(
       createMcpHandler((body) => {
-        if (body.method === 'tools/call' && body.params?.['name'] === 'claim_task') {
-          const args = z.record(z.string(), z.unknown()).parse(body.params['arguments'])
-          claimedTaskId = String(args['task_id'])
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  lease_id: 'lease-99',
-                  run_id: args['run_id'],
-                  task: {
-                    id: 't-1',
-                    key: 'ENG-1',
-                    title: 'Implement TUI cockpit',
-                    status: 'In progress',
-                  },
-                }),
-              },
-            ],
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'claim_task' || name === 'claim_next') {
+            preClaimCalls.push(name)
           }
         }
         return {}
@@ -1133,7 +1117,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       },
     }
 
-    let spawnedCmd = ''
+    let spawnedSpec: { command: string; prompt: string; env: Record<string, string> } | undefined
     const result = await launchTaskFromCockpit({
       client,
       projectId: 'p-1',
@@ -1144,13 +1128,18 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       homeDir: '/tmp/no-home',
       worktreeProvider: wtProvider,
       spawner: (spec) => {
-        spawnedCmd = spec.command
+        spawnedSpec = { command: spec.command, prompt: spec.prompt, env: spec.env }
         return { waitForExit: async () => ({ exitCode: 0 }) }
       },
     })
 
-    expect(claimedTaskId).toBe('t-1')
-    expect(spawnedCmd).toBe('claude')
+    expect(preClaimCalls).toEqual([])
+    expect(spawnedSpec?.command).toBe('claude')
+    expect(spawnedSpec?.prompt).toContain('claim_task')
+    expect(spawnedSpec?.prompt).toContain('t-1')
+    expect(spawnedSpec?.prompt).toContain(result.runId)
+    expect(spawnedSpec?.prompt).toContain('task_locked')
+    expect(spawnedSpec?.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
     expect(result.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-1')
   })
 

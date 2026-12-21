@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
-import { McpClient, type ClaimTaskResponse } from './mcp-client'
+import { McpClient } from './mcp-client'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
@@ -170,7 +170,6 @@ export class AutonomousQueueRunner {
   private readonly cooldownMs: number
 
   private readonly activeSlots = new Map<string, RunnerSlot>()
-  private readonly pendingClaimsByRole = new Map<string, number>()
   private readonly drainingRoles = new Set<string>()
   private readonly drainAgainRoles = new Set<string>()
   private readonly lastLaunchByTaskId = new Map<string, number>()
@@ -207,8 +206,7 @@ export class AutonomousQueueRunner {
 
   async waitForIdle(): Promise<void> {
     while (this.pendingCompletions.size > 0) {
-      const snapshot = [...this.pendingCompletions]
-      await Promise.allSettled(snapshot)
+      await Promise.allSettled(this.pendingCompletions)
     }
   }
 
@@ -219,16 +217,7 @@ export class AutonomousQueueRunner {
         active += 1
       }
     }
-    return active + (this.pendingClaimsByRole.get(role) ?? 0)
-  }
-
-  private adjustPendingClaims(role: string, delta: number): void {
-    const next = (this.pendingClaimsByRole.get(role) ?? 0) + delta
-    if (next <= 0) {
-      this.pendingClaimsByRole.delete(role)
-    } else {
-      this.pendingClaimsByRole.set(role, next)
-    }
+    return active
   }
 
   private scheduleDrainRole(role: string): void {
@@ -265,64 +254,15 @@ export class AutonomousQueueRunner {
       do {
         this.drainAgainRoles.delete(role)
 
-        while (
-          !this.pausedRoles.has(role) &&
-          !this.runSignal?.aborted &&
-          this.countRoleUsage(role) < roleConfig.max_concurrency
+        if (
+          this.pausedRoles.has(role) ||
+          this.runSignal?.aborted ||
+          this.countRoleUsage(role) >= roleConfig.max_concurrency
         ) {
-          const runId = randomUUID()
-          const currentTime = this.now()
-          this.adjustPendingClaims(role, 1)
-
-          let claimed: ClaimTaskResponse
-          try {
-            claimed = await this.client.claimNext(
-              this.options.projectId,
-              this.options.boardId,
-              role,
-              runId,
-              this.runSignal,
-            )
-          } catch (err) {
-            this.adjustPendingClaims(role, -1)
-            const msg = err instanceof Error ? err.message : String(err)
-            this.log(`Skipping drain for role "${role}": claim_next failed (${msg})`)
-            break
-          }
-
-          if (!claimed.task || claimed.outcome === 'empty' || claimed.outcome === 'blocked') {
-            this.adjustPendingClaims(role, -1)
-            break
-          }
-
-          const taskId = claimed.task.id
-          if (this.activeSlots.has(taskId)) {
-            this.adjustPendingClaims(role, -1)
-            break
-          }
-
-          const lastLaunch = this.lastLaunchByTaskId.get(taskId)
-          if (lastLaunch !== undefined && currentTime - lastLaunch < this.cooldownMs) {
-            this.adjustPendingClaims(role, -1)
-            this.log(`Cooldown active for ${taskId}; skipping duplicate launch.`)
-            break
-          }
-
-          this.lastLaunchByTaskId.set(taskId, currentTime)
-          try {
-            await this.launchClaimedTask({
-              role,
-              roleConfig,
-              claimed,
-              taskId,
-              runId,
-              startedAt: currentTime,
-            })
-            totalLaunched += 1
-          } finally {
-            this.adjustPendingClaims(role, -1)
-          }
+          break
         }
+
+        totalLaunched += await this.drainClaimableTasks(role)
       } while (
         this.drainAgainRoles.has(role) &&
         !this.pausedRoles.has(role) &&
@@ -337,11 +277,81 @@ export class AutonomousQueueRunner {
   }
 
   async drainAllRoles(): Promise<number> {
-    let launched = 0
-    for (const role of Object.keys(this.options.roles)) {
-      launched += await this.drainRole(role)
+    return await this.drainClaimableTasks()
+  }
+
+  async drainClaimableTasks(roleFilter?: string): Promise<number> {
+    if (this.runSignal?.aborted) {
+      return 0
     }
-    return launched
+
+    const rolesToCheck = roleFilter
+      ? [roleFilter].filter((r) => Boolean(this.options.roles[r]))
+      : Object.keys(this.options.roles)
+
+    const hasCapacity = rolesToCheck.some((role) => {
+      const cfg = this.options.roles[role]
+      if (!cfg || this.pausedRoles.has(role)) {
+        return false
+      }
+      return this.countRoleUsage(role) < cfg.max_concurrency
+    })
+    if (!hasCapacity) {
+      return 0
+    }
+
+    let snapshot
+    try {
+      snapshot = await this.client.openBoard(
+        this.options.projectId,
+        this.options.boardId,
+        this.runSignal,
+      )
+    } catch {
+      return 0
+    }
+
+    let launchedCount = 0
+    for (const task of snapshot.tasks) {
+      if (this.runSignal?.aborted) {
+        break
+      }
+      const statusMeta = snapshot.board.statuses[task.status]
+      if (statusMeta?.kind !== 'claimable') {
+        continue
+      }
+      if (task.leased || task.lease_run) {
+        continue
+      }
+      if (task.assignee_kind === 'human') {
+        continue
+      }
+      const role = task.role ?? statusMeta.role ?? undefined
+      if (!role || (roleFilter && role !== roleFilter)) {
+        continue
+      }
+      if (!this.options.roles[role]) {
+        continue
+      }
+
+      try {
+        const launched = await this.dispatchClaimableTask({
+          taskId: task.id,
+          role,
+          taskKey: task.key,
+          taskTitle: task.title,
+          ...(task.checkpoint ? { checkpoint: task.checkpoint } : {}),
+        })
+        if (launched) {
+          launchedCount += 1
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.log(`Skipping ${task.key}: failed to launch (${msg})`)
+      }
+    }
+
+    return launchedCount
   }
 
   async handleClaimableEvent(event: WorkspaceEvent): Promise<boolean> {
@@ -361,6 +371,28 @@ export class AutonomousQueueRunner {
       return false
     }
 
+    const taskKey =
+      typeof payload['task_key'] === 'string' ? payload['task_key'] : taskId.slice(0, 8)
+    const taskTitle = typeof payload['title'] === 'string' ? payload['title'] : taskKey
+    const checkpoint = typeof payload['checkpoint'] === 'string' ? payload['checkpoint'] : undefined
+
+    return await this.dispatchClaimableTask({
+      taskId,
+      role,
+      taskKey,
+      taskTitle,
+      ...(checkpoint ? { checkpoint } : {}),
+    })
+  }
+
+  private async dispatchClaimableTask(candidate: {
+    taskId: string
+    role: string
+    taskKey: string
+    taskTitle: string
+    checkpoint?: string | null
+  }): Promise<boolean> {
+    const { taskId, role, taskKey, taskTitle, checkpoint } = candidate
     const roleConfig = this.options.roles[role]
     if (!roleConfig) {
       return false
@@ -388,86 +420,6 @@ export class AutonomousQueueRunner {
 
     this.lastLaunchByTaskId.set(taskId, currentTime)
     const runId = randomUUID()
-    this.adjustPendingClaims(role, 1)
-
-    let claimed: ClaimTaskResponse
-    try {
-      claimed = await this.client.claimTask(
-        this.options.projectId,
-        this.options.boardId,
-        taskId,
-        runId,
-      )
-    } catch (err) {
-      this.adjustPendingClaims(role, -1)
-      const msg = err instanceof Error ? err.message : String(err)
-      this.log(`Skipping ${taskId}: claim_task failed (${msg})`)
-      return false
-    }
-
-    const fallbackTaskKey =
-      typeof payload['task_key'] === 'string' ? payload['task_key'] : taskId.slice(0, 8)
-    const fallbackTaskTitle =
-      typeof payload['title'] === 'string' ? payload['title'] : fallbackTaskKey
-
-    try {
-      await this.launchClaimedTask({
-        role,
-        roleConfig,
-        claimed,
-        taskId,
-        runId,
-        startedAt: currentTime,
-        fallbackTaskKey,
-        fallbackTaskTitle,
-      })
-      return true
-    } finally {
-      this.adjustPendingClaims(role, -1)
-    }
-  }
-
-  private async launchClaimedTask(params: {
-    role: string
-    roleConfig: RoleRunnerConfig
-    claimed: ClaimTaskResponse
-    taskId: string
-    runId: string
-    startedAt: number
-    fallbackTaskKey?: string
-    fallbackTaskTitle?: string
-  }): Promise<void> {
-    const { role, roleConfig, claimed, taskId, runId, startedAt } = params
-    const taskKey = claimed.task?.key ?? params.fallbackTaskKey ?? taskId.slice(0, 8)
-    const taskTitle = claimed.task?.title ?? params.fallbackTaskTitle ?? taskKey
-
-    const worktree = await this.worktreeProvider.ensureWorktree({
-      repoRoot: this.options.repoRoot,
-      taskKey,
-      inPlace: !roleConfig.worktree,
-      ...(this.options.worktreeBootstrap
-        ? { bootstrapCommand: this.options.worktreeBootstrap }
-        : {}),
-    })
-
-    const launchSpec = buildAgentLaunchSpec({
-      agent: roleConfig.agent,
-      task: {
-        projectId: this.options.projectId,
-        boardId: this.options.boardId,
-        taskId,
-        taskKey,
-        taskTitle,
-        role,
-        runId,
-        worktreePath: worktree.path,
-        ...(claimed.task?.checkpoint ? { checkpoint: claimed.task.checkpoint } : {}),
-      },
-      ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
-      workspaceDir: this.options.repoRoot,
-      ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
-      ...(this.options.customTemplates ? { customTemplates: this.options.customTemplates } : {}),
-    })
 
     const slot: RunnerSlot = {
       role,
@@ -475,25 +427,64 @@ export class AutonomousQueueRunner {
       taskId,
       taskKey,
       runId,
-      worktreePath: worktree.path,
-      inPlace: worktree.inPlace,
-      startedAt,
+      worktreePath: this.options.repoRoot,
+      inPlace: !roleConfig.worktree,
+      startedAt: currentTime,
     }
     this.activeSlots.set(taskId, slot)
-    this.notifyStatus('working', { taskKey, role, runId })
 
-    const spawned = await this.spawner(launchSpec)
+    let spawned: SpawnedAgentHandle
+    try {
+      const worktree = await this.worktreeProvider.ensureWorktree({
+        repoRoot: this.options.repoRoot,
+        taskKey,
+        inPlace: !roleConfig.worktree,
+        ...(this.options.worktreeBootstrap
+          ? { bootstrapCommand: this.options.worktreeBootstrap }
+          : {}),
+      })
+      slot.worktreePath = worktree.path
+      slot.inPlace = worktree.inPlace
+
+      const launchSpec = buildAgentLaunchSpec({
+        agent: roleConfig.agent,
+        task: {
+          projectId: this.options.projectId,
+          boardId: this.options.boardId,
+          taskId,
+          taskKey,
+          taskTitle,
+          role,
+          runId,
+          worktreePath: worktree.path,
+          ...(checkpoint ? { checkpoint } : {}),
+        },
+        ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
+        workspaceDir: this.options.repoRoot,
+        ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
+        ...(this.options.customTemplates ? { customTemplates: this.options.customTemplates } : {}),
+      })
+
+      this.notifyStatus('working', { taskKey, role, runId })
+      spawned = await this.spawner(launchSpec)
+    } catch (err) {
+      this.activeSlots.delete(taskId)
+      this.notifyStateChange()
+      throw err
+    }
+
     if (spawned.target) {
       slot.target = spawned.target
     }
     this.log(
-      `Claimed ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
+      `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
     this.notifyStateChange()
     const completion = this.monitorSlot(slot, spawned).finally(() => {
       this.pendingCompletions.delete(completion)
     })
     this.pendingCompletions.add(completion)
+    return true
   }
 
   async run(signal?: AbortSignal, maxFallbackPolls?: number): Promise<void> {
@@ -545,6 +536,8 @@ export class AutonomousQueueRunner {
       }
       let taskStatus: string | undefined
       let stillLeasedByUs = false
+      let leasedByOther = false
+      let otherLeaseRun: string | null = null
 
       try {
         const detail = await this.client.readTask(
@@ -554,6 +547,14 @@ export class AutonomousQueueRunner {
         )
         taskStatus = detail.task.status
         stillLeasedByUs = detail.task.lease_run === slot.runId
+        if (!stillLeasedByUs) {
+          if (detail.task.lease_run && detail.task.lease_run !== slot.runId) {
+            leasedByOther = true
+            otherLeaseRun = detail.task.lease_run
+          } else if (detail.task.leased === true) {
+            leasedByOther = true
+          }
+        }
       } catch {
         stillLeasedByUs = true
       }
@@ -596,6 +597,25 @@ export class AutonomousQueueRunner {
         return
       }
 
+      shouldDrainNext = true
+
+      if (leasedByOther) {
+        this.notifyStatus('idle', {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: 'task_locked',
+        })
+        const removal = await this.worktreeProvider.removeWorktree(slot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: slot.inPlace,
+        })
+        this.log(
+          `Task ${slot.taskKey} already claimed by another worker${otherLeaseRun ? ` (${otherLeaseRun})` : ''}; cleaned up slot without pausing "${slot.role}"${removal.removed ? ' and removed clean worktree' : ''}.`,
+        )
+        return
+      }
+
       this.notifyStatus('done', {
         taskKey: slot.taskKey,
         role: slot.role,
@@ -613,7 +633,6 @@ export class AutonomousQueueRunner {
           `Preserved worktree for ${slot.taskKey} (${removal.reason ?? 'preserved'}) after handoff.`,
         )
       }
-      shouldDrainNext = true
     } finally {
       this.activeSlots.delete(slot.taskId)
       this.notifyStateChange()
