@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import type { TuiMouseEvent } from '@earendil-works/pi-tui'
+import {
+  Key,
+  matchesKey,
+  stripTerminalSequences,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type TuiMouseEvent,
+} from '@earendil-works/pi-tui'
 import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
 import {
@@ -22,6 +30,7 @@ import { SupersonicMarkdownScrollPane } from './tui-components'
 import {
   buildCalendarAgenda,
   buildDocsTreeNodes,
+  createDocsSearchInput,
   createInitialCalendarState,
   createInitialDocsState,
   getCalendarItemLinks,
@@ -192,89 +201,11 @@ export function detectColorDepth(options: ColorSupportOptions = {}): ColorDepth 
 }
 
 export function stripAnsi(input: string): string {
-  let out = ''
-  let i = 0
-  const len = input.length
-
-  while (i < len) {
-    const code = input.charCodeAt(i)
-    if (code === 0x1b && i + 1 < len) {
-      const next = input.charCodeAt(i + 1)
-      // CSI: ESC [ ... finalByte (0x40..0x7e)
-      if (next === 0x5b) {
-        i += 2
-        while (i < len) {
-          const c = input.charCodeAt(i)
-          i += 1
-          if (c >= 0x40 && c <= 0x7e) {
-            break
-          }
-        }
-        continue
-      }
-      // OSC: ESC ] ... (BEL or ESC \)
-      if (next === 0x5d) {
-        i += 2
-        while (i < len) {
-          const c = input.charCodeAt(i)
-          if (c === 0x07) {
-            i += 1
-            break
-          }
-          if (c === 0x1b && i + 1 < len && input.charCodeAt(i + 1) === 0x5c) {
-            i += 2
-            break
-          }
-          i += 1
-        }
-        continue
-      }
-      // 2-byte ESC sequence
-      i += 2
-      continue
-    }
-    out += input[i]!
-    i += 1
-  }
-
-  return out
-}
-
-function isDoubleWidthCodePoint(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    cp === 0x2329 ||
-    cp === 0x232a ||
-    (cp >= 0x2e80 && cp <= 0x303e) ||
-    (cp >= 0x3040 && cp <= 0xa4cf) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe19) ||
-    (cp >= 0xfe30 && cp <= 0xfe6f) ||
-    (cp >= 0xff01 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) ||
-    (cp >= 0x20000 && cp <= 0x3fffd)
-  )
-}
-
-function codePointWidth(cp: number): number {
-  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
-    return 0
-  }
-  return isDoubleWidthCodePoint(cp) ? 2 : 1
+  return stripTerminalSequences(input)
 }
 
 export function visibleLength(input: string): number {
-  const plain = stripAnsi(input)
-  let width = 0
-  for (const ch of plain) {
-    const cp = ch.codePointAt(0)
-    if (cp !== undefined) {
-      width += codePointWidth(cp)
-    }
-  }
-  return width
+  return visibleWidth(input)
 }
 
 function sanitizeSingleLine(text: string): string {
@@ -289,130 +220,18 @@ export function truncateText(input: string, maxWidth: number): string {
   if (maxWidth <= 0) {
     return ''
   }
-  if (visibleLength(clean) <= maxWidth) {
+  if (visibleWidth(clean) <= maxWidth) {
     return clean
   }
   if (maxWidth === 1) {
     return '…'
   }
-
-  const budget = maxWidth - 1
-  const len = clean.length
-  let acc = ''
-  let used = 0
-  let i = 0
-  let sgrActive = false
-  let pendingOsc8Open: { seq: string; terminator: string } | null = null
-  let activeOsc8Terminator: string | null = null
-
-  while (i < len) {
-    const code = clean.charCodeAt(i)
-    if (code === 0x1b) {
-      if (i + 1 >= len) {
-        break
-      }
-      const next = clean.charCodeAt(i + 1)
-      // CSI: ESC [ ... finalByte (0x40..0x7e)
-      if (next === 0x5b) {
-        let j = i + 2
-        let terminated = false
-        let finalByte = 0
-        while (j < len) {
-          const c = clean.charCodeAt(j)
-          j += 1
-          if (c >= 0x40 && c <= 0x7e) {
-            terminated = true
-            finalByte = c
-            break
-          }
-        }
-        if (!terminated) {
-          break
-        }
-        const seq = clean.slice(i, j)
-        acc += seq
-        if (finalByte === 0x6d) {
-          sgrActive = seq !== '\u001b[0m' && seq !== '\u001b[m'
-        }
-        i = j
-        continue
-      }
-      // OSC: ESC ] ... (BEL or ST)
-      if (next === 0x5d) {
-        let j = i + 2
-        let terminator: string | null = null
-        while (j < len) {
-          const c = clean.charCodeAt(j)
-          if (c === 0x07) {
-            terminator = '\u0007'
-            j += 1
-            break
-          }
-          if (c === 0x1b && j + 1 < len && clean.charCodeAt(j + 1) === 0x5c) {
-            terminator = '\u001b\\'
-            j += 2
-            break
-          }
-          j += 1
-        }
-        if (terminator === null) {
-          break
-        }
-        const seq = clean.slice(i, j)
-        if (seq.startsWith('\u001b]8;')) {
-          const payload = seq.slice(4, seq.length - terminator.length)
-          const semiIdx = payload.indexOf(';')
-          const uri = semiIdx === -1 ? '' : payload.slice(semiIdx + 1)
-          if (uri.length > 0) {
-            pendingOsc8Open = { seq, terminator }
-          } else {
-            pendingOsc8Open = null
-            if (activeOsc8Terminator !== null) {
-              acc += seq
-              activeOsc8Terminator = null
-            }
-          }
-        } else {
-          acc += seq
-        }
-        i = j
-        continue
-      }
-      i += 2
-      continue
-    }
-
-    const cp = clean.codePointAt(i)
-    if (cp === undefined) {
-      break
-    }
-    const ch = String.fromCodePoint(cp)
-    const w = codePointWidth(cp)
-    if (used + w > budget) {
-      break
-    }
-    if (pendingOsc8Open !== null) {
-      acc += pendingOsc8Open.seq
-      activeOsc8Terminator = pendingOsc8Open.terminator
-      pendingOsc8Open = null
-    }
-    acc += ch
-    used += w
-    i += ch.length
-  }
-
-  let result = `${acc.trimEnd()}…`
-  if (activeOsc8Terminator !== null) {
-    result += `\u001b]8;;${activeOsc8Terminator}`
-  }
-  if (sgrActive) {
-    result += '\u001b[0m'
-  }
-  return result
+  const truncated = truncateToWidth(clean, maxWidth, '…')
+  return clean.includes('\u001b') ? truncated : stripTerminalSequences(truncated)
 }
 
 function padRightVisible(text: string, width: number): string {
-  const vis = visibleLength(text)
+  const vis = visibleWidth(text)
   if (vis >= width) {
     return text
   }
@@ -435,28 +254,11 @@ export function wrapText(input: string, maxWidth: number, maxLines: number): str
       continue
     }
 
-    const words = trimmed.split(/\s+/)
-    let line = ''
-    for (const word of words) {
-      if (!line) {
-        if (visibleLength(word) <= maxWidth) {
-          line = word
-        } else {
-          line = truncateText(word, maxWidth)
-        }
-      } else if (visibleLength(line) + 1 + visibleLength(word) <= maxWidth) {
-        line = `${line} ${word}`
-      } else {
-        wrapped.push(line)
-        if (visibleLength(word) <= maxWidth) {
-          line = word
-        } else {
-          line = truncateText(word, maxWidth)
-        }
-      }
-    }
-    if (line) {
-      wrapped.push(line)
+    const paraLines = wrapTextWithAnsi(trimmed, maxWidth)
+    const hasAnsi = trimmed.includes('\u001b')
+    for (const line of paraLines) {
+      const fitted = visibleWidth(line) > maxWidth ? truncateToWidth(line, maxWidth, '…') : line
+      wrapped.push(hasAnsi ? fitted : stripTerminalSequences(fitted))
     }
   }
 
@@ -471,8 +273,9 @@ export function wrapText(input: string, maxWidth: number, maxLines: number): str
   const sliced = wrapped.slice(0, maxLines)
   const lastIdx = maxLines - 1
   const last = sliced[lastIdx] ?? ''
-  if (!last.endsWith('…')) {
-    sliced[lastIdx] = truncateText(`${last}…`, maxWidth)
+  if (!stripTerminalSequences(last).endsWith('…')) {
+    const withEllipsis = truncateToWidth(`${last.trimEnd()}…`, maxWidth, '…')
+    sliced[lastIdx] = last.includes('\u001b') ? withEllipsis : stripTerminalSequences(withEllipsis)
   }
   return sliced
 }
@@ -761,6 +564,38 @@ export type CockpitAction =
 export interface HandleCockpitKeyOptions {
   pageSize?: number
   width?: number
+  hitMap?: CockpitLayoutHitMap | null
+}
+
+function getPaneMaxScrollOffset(
+  hitMap: CockpitLayoutHitMap | null | undefined,
+  kind: CockpitScrollPaneHitTarget['kind'],
+): number | undefined {
+  if (!hitMap) {
+    return undefined
+  }
+  if (kind === 'help_content' && hitMap.helpMaxScrollOffset !== undefined) {
+    return hitMap.helpMaxScrollOffset
+  }
+  const pane = hitMap.panes.find((p) => p.kind === kind)
+  return pane?.maxScrollOffset
+}
+
+function clampScrollOffset(next: number, maxScrollOffset: number | undefined): number {
+  const floored = Math.max(0, Math.floor(next))
+  if (maxScrollOffset === undefined) {
+    return floored
+  }
+  return Math.min(Math.max(0, maxScrollOffset), floored)
+}
+
+function stepScrollOffset(
+  current: number,
+  delta: number,
+  maxScrollOffset: number | undefined,
+): number {
+  const base = clampScrollOffset(current, maxScrollOffset)
+  return clampScrollOffset(base + delta, maxScrollOffset)
 }
 
 function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState {
@@ -823,19 +658,43 @@ function handleDocsKey(
   state: CockpitState,
   key: string,
   pageSize: number,
+  hitMap?: CockpitLayoutHitMap | null,
 ): { state: CockpitState; action: CockpitAction } {
   const docs = state.docs
 
-  // Interactive `/` search input mode
+  // Interactive `/` search input mode backed by a retained pi-tui Input instance
   if (docs.searchActive) {
-    if (key === '\u001b') {
+    const searchInput = docs.searchInput ?? createDocsSearchInput(docs.searchQuery)
+    if (searchInput.getValue() !== docs.searchQuery) {
+      searchInput.setValue(docs.searchQuery)
+    }
+
+    let submittedQuery: string | null = null
+    let escaped = false
+    searchInput.onSubmit = (value) => {
+      submittedQuery = value
+    }
+    searchInput.onEscape = () => {
+      escaped = true
+    }
+
+    searchInput.handleInput(key)
+
+    delete searchInput.onSubmit
+    delete searchInput.onEscape
+
+    const nextQuery = searchInput.getValue()
+
+    if (escaped) {
       return {
         state: {
           ...state,
           docs: {
             ...docs,
             searchActive: false,
-            ...(docs.searchQuery.trim() === ''
+            searchQuery: nextQuery,
+            searchInput,
+            ...(nextQuery.trim() === ''
               ? { searchResults: null, searchError: null, selectedSearchIndex: 0 }
               : {}),
           },
@@ -844,15 +703,19 @@ function handleDocsKey(
         action: { type: 'none' },
       }
     }
-    if (key === '\r' || key === '\n') {
-      const q = docs.searchQuery.trim()
+
+    if (submittedQuery !== null) {
+      const q = (submittedQuery as string).trim()
       if (!q) {
+        searchInput.setValue('')
         return {
           state: {
             ...state,
             docs: {
               ...docs,
               searchActive: false,
+              searchQuery: '',
+              searchInput,
               searchResults: null,
               searchError: null,
               selectedSearchIndex: 0,
@@ -868,6 +731,8 @@ function handleDocsKey(
           docs: {
             ...docs,
             searchActive: false,
+            searchQuery: nextQuery,
+            searchInput,
             searchLoading: true,
             searchError: null,
             selectedSearchIndex: 0,
@@ -877,34 +742,26 @@ function handleDocsKey(
         action: { type: 'search_docs', query: q },
       }
     }
-    if (key === '\u007f' || key === '\b') {
-      const nextQuery = docs.searchQuery.slice(0, -1)
-      return {
-        state: {
-          ...state,
-          docs: { ...docs, searchQuery: nextQuery },
-        },
-        action: { type: 'none' },
-      }
+
+    return {
+      state: {
+        ...state,
+        docs: { ...docs, searchQuery: nextQuery, searchInput },
+      },
+      action: { type: 'none' },
     }
-    if (key.length === 1 && key >= ' ' && key <= '~') {
-      return {
-        state: {
-          ...state,
-          docs: { ...docs, searchQuery: `${docs.searchQuery}${key}` },
-        },
-        action: { type: 'none' },
-      }
-    }
-    return { state, action: { type: 'none' } }
   }
 
   // Open `/` search input
   if (key === '/') {
+    const searchInput = docs.searchInput ?? createDocsSearchInput(docs.searchQuery)
+    if (searchInput.getValue() !== docs.searchQuery) {
+      searchInput.setValue(docs.searchQuery)
+    }
     return {
       state: {
         ...state,
-        docs: { ...docs, searchActive: true, narrowMode: 'tree' },
+        docs: { ...docs, searchActive: true, searchInput, narrowMode: 'tree' },
         statusMessage: 'Type search query and press Enter (Esc to cancel).',
       },
       action: { type: 'none' },
@@ -959,9 +816,16 @@ function handleDocsKey(
 
   // Reader scrolling (J/K, Ctrl+D/Ctrl+U, PgUp/PgDn)
   const halfPage = Math.max(1, Math.floor(pageSize / 2))
+  const readerMaxScroll = getPaneMaxScrollOffset(hitMap, 'docs_reader')
   if (key === 'J') {
     return {
-      state: { ...state, docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + 1 } },
+      state: {
+        ...state,
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, 1, readerMaxScroll),
+        },
+      },
       action: { type: 'none' },
     }
   }
@@ -969,7 +833,10 @@ function handleDocsKey(
     return {
       state: {
         ...state,
-        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - 1) },
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, -1, readerMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -978,7 +845,10 @@ function handleDocsKey(
     return {
       state: {
         ...state,
-        docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + halfPage },
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, halfPage, readerMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -987,7 +857,10 @@ function handleDocsKey(
     return {
       state: {
         ...state,
-        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - halfPage) },
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, -halfPage, readerMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -996,7 +869,10 @@ function handleDocsKey(
     return {
       state: {
         ...state,
-        docs: { ...docs, readerScrollOffset: docs.readerScrollOffset + pageSize },
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, pageSize, readerMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -1005,7 +881,10 @@ function handleDocsKey(
     return {
       state: {
         ...state,
-        docs: { ...docs, readerScrollOffset: Math.max(0, docs.readerScrollOffset - pageSize) },
+        docs: {
+          ...docs,
+          readerScrollOffset: stepScrollOffset(docs.readerScrollOffset, -pageSize, readerMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -1157,6 +1036,7 @@ function handleCalendarKey(
   state: CockpitState,
   key: string,
   pageSize: number,
+  hitMap?: CockpitLayoutHitMap | null,
 ): { state: CockpitState; action: CockpitAction } {
   const calendar = state.calendar
   const model = buildCalendarAgenda(calendar.events, state.snapshot.tasks, {
@@ -1219,11 +1099,15 @@ function handleCalendarKey(
 
   // Detail scrolling
   const halfPage = Math.max(1, Math.floor(pageSize / 2))
+  const calDetailMaxScroll = getPaneMaxScrollOffset(hitMap, 'calendar_detail')
   if (key === 'J') {
     return {
       state: {
         ...state,
-        calendar: { ...calendar, detailScrollOffset: calendar.detailScrollOffset + 1 },
+        calendar: {
+          ...calendar,
+          detailScrollOffset: stepScrollOffset(calendar.detailScrollOffset, 1, calDetailMaxScroll),
+        },
       },
       action: { type: 'none' },
     }
@@ -1234,7 +1118,7 @@ function handleCalendarKey(
         ...state,
         calendar: {
           ...calendar,
-          detailScrollOffset: Math.max(0, calendar.detailScrollOffset - 1),
+          detailScrollOffset: stepScrollOffset(calendar.detailScrollOffset, -1, calDetailMaxScroll),
         },
       },
       action: { type: 'none' },
@@ -1244,7 +1128,14 @@ function handleCalendarKey(
     return {
       state: {
         ...state,
-        calendar: { ...calendar, detailScrollOffset: calendar.detailScrollOffset + halfPage },
+        calendar: {
+          ...calendar,
+          detailScrollOffset: stepScrollOffset(
+            calendar.detailScrollOffset,
+            halfPage,
+            calDetailMaxScroll,
+          ),
+        },
       },
       action: { type: 'none' },
     }
@@ -1255,7 +1146,43 @@ function handleCalendarKey(
         ...state,
         calendar: {
           ...calendar,
-          detailScrollOffset: Math.max(0, calendar.detailScrollOffset - halfPage),
+          detailScrollOffset: stepScrollOffset(
+            calendar.detailScrollOffset,
+            -halfPage,
+            calDetailMaxScroll,
+          ),
+        },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u001b[6~') {
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          detailScrollOffset: stepScrollOffset(
+            calendar.detailScrollOffset,
+            pageSize,
+            calDetailMaxScroll,
+          ),
+        },
+      },
+      action: { type: 'none' },
+    }
+  }
+  if (key === '\u001b[5~') {
+    return {
+      state: {
+        ...state,
+        calendar: {
+          ...calendar,
+          detailScrollOffset: stepScrollOffset(
+            calendar.detailScrollOffset,
+            -pageSize,
+            calDetailMaxScroll,
+          ),
         },
       },
       action: { type: 'none' },
@@ -1384,7 +1311,7 @@ export function handleCockpitKey(
   const pageSize = Math.max(1, options.pageSize ?? 8)
   const onWorkersTab = isWorkersTabActive(state)
 
-  if (key === '\u0003') {
+  if (key === '\u0003' || matchesKey(key, Key.ctrl('c'))) {
     return { state, action: { type: 'quit' } }
   }
 
@@ -1413,7 +1340,7 @@ export function handleCockpitKey(
 
   // When Docs search input is focused, route all keys directly to Docs input handler
   if (state.activeView === 'docs' && state.docs.searchActive && !state.showHelp) {
-    return handleDocsKey(state, key, pageSize)
+    return handleDocsKey(state, key, pageSize, options.hitMap)
   }
 
   if (key === 'q') {
@@ -1435,7 +1362,7 @@ export function handleCockpitKey(
       }
     }
     if (state.activeView === 'docs') {
-      return handleDocsKey(state, key, pageSize)
+      return handleDocsKey(state, key, pageSize, options.hitMap)
     }
     if (onWorkersTab && state.activeWorkerLog) {
       return {
@@ -1454,39 +1381,58 @@ export function handleCockpitKey(
 
   if (state.showHelp) {
     const halfPage = Math.max(1, Math.floor(pageSize / 2))
+    const helpMaxScroll = getPaneMaxScrollOffset(options.hitMap, 'help_content')
     if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
       return {
-        state: { ...state, helpScrollOffset: state.helpScrollOffset + 1 },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, 1, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
       return {
-        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - 1) },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, -1, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === '\u001b[6~') {
       return {
-        state: { ...state, helpScrollOffset: state.helpScrollOffset + pageSize },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, pageSize, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === '\u001b[5~') {
       return {
-        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - pageSize) },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, -pageSize, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === '\u0004') {
       return {
-        state: { ...state, helpScrollOffset: state.helpScrollOffset + halfPage },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, halfPage, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === '\u0015') {
       return {
-        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - halfPage) },
+        state: {
+          ...state,
+          helpScrollOffset: stepScrollOffset(state.helpScrollOffset, -halfPage, helpMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
@@ -1498,7 +1444,11 @@ export function handleCockpitKey(
     }
     if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
       return {
-        state: { ...state, helpScrollOffset: HELP_ENTRIES.length + 2 },
+        state: {
+          ...state,
+          helpScrollOffset:
+            helpMaxScroll !== undefined ? Math.max(0, helpMaxScroll) : HELP_ENTRIES.length + 2,
+        },
         action: { type: 'none' },
       }
     }
@@ -1603,11 +1553,11 @@ export function handleCockpitKey(
 
   // Delegate to Docs or Calendar views
   if (state.activeView === 'docs') {
-    return handleDocsKey(state, key, pageSize)
+    return handleDocsKey(state, key, pageSize, options.hitMap)
   }
 
   if (state.activeView === 'calendar') {
-    return handleCalendarKey(state, key, pageSize)
+    return handleCalendarKey(state, key, pageSize, options.hitMap)
   }
 
   // Board-only stage sub-bar navigation: left / right / Tab / Shift+Tab / 'a' (All)
@@ -1892,21 +1842,35 @@ export function handleCockpitKey(
   // Detail pane scrolling (non-colliding with task list j/k/arrows)
   if (state.showDetail) {
     const detailHalfPage = Math.max(1, Math.floor(pageSize / 2))
+    const detailMaxScroll = getPaneMaxScrollOffset(options.hitMap, 'board_detail')
     if (key === 'J') {
       return {
-        state: { ...state, detailScrollOffset: state.detailScrollOffset + 1 },
+        state: {
+          ...state,
+          detailScrollOffset: stepScrollOffset(state.detailScrollOffset, 1, detailMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === 'K') {
       return {
-        state: { ...state, detailScrollOffset: Math.max(0, state.detailScrollOffset - 1) },
+        state: {
+          ...state,
+          detailScrollOffset: stepScrollOffset(state.detailScrollOffset, -1, detailMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
     if (key === '\u0004') {
       return {
-        state: { ...state, detailScrollOffset: state.detailScrollOffset + detailHalfPage },
+        state: {
+          ...state,
+          detailScrollOffset: stepScrollOffset(
+            state.detailScrollOffset,
+            detailHalfPage,
+            detailMaxScroll,
+          ),
+        },
         action: { type: 'none' },
       }
     }
@@ -1914,14 +1878,21 @@ export function handleCockpitKey(
       return {
         state: {
           ...state,
-          detailScrollOffset: Math.max(0, state.detailScrollOffset - detailHalfPage),
+          detailScrollOffset: stepScrollOffset(
+            state.detailScrollOffset,
+            -detailHalfPage,
+            detailMaxScroll,
+          ),
         },
         action: { type: 'none' },
       }
     }
     if (key === '\u001b[6~') {
       return {
-        state: { ...state, detailScrollOffset: state.detailScrollOffset + pageSize },
+        state: {
+          ...state,
+          detailScrollOffset: stepScrollOffset(state.detailScrollOffset, pageSize, detailMaxScroll),
+        },
         action: { type: 'none' },
       }
     }
@@ -1929,7 +1900,11 @@ export function handleCockpitKey(
       return {
         state: {
           ...state,
-          detailScrollOffset: Math.max(0, state.detailScrollOffset - pageSize),
+          detailScrollOffset: stepScrollOffset(
+            state.detailScrollOffset,
+            -pageSize,
+            detailMaxScroll,
+          ),
         },
         action: { type: 'none' },
       }
@@ -2046,6 +2021,7 @@ export interface CockpitRenderOptions {
   color?: boolean | ColorDepth
   hyperlink?: boolean
   interactive?: boolean
+  focused?: boolean
 }
 
 export interface CockpitOsc7501Status {
@@ -2834,6 +2810,7 @@ export interface CockpitLayoutHitMap {
   readonly panes: readonly CockpitScrollPaneHitTarget[]
   readonly helpBox?: CockpitRect
   readonly helpMaxScrollOffset?: number
+  readonly confirmStopRect?: CockpitRect
 }
 
 export interface CockpitRenderedFrame {
@@ -3494,12 +3471,74 @@ function renderHelpOverlay(
   return { lines: lines.slice(0, height), maxScrollOffset }
 }
 
+function renderConfirmStopBanner(
+  worker: CockpitWorkerItem,
+  width: number,
+  palette: AnsiPalette,
+  y = 0,
+): { line: string; confirmRect: CockpitRect } {
+  const safeWidth = Math.max(1, Math.floor(width))
+  const wideActions = safeWidth >= 56
+  const mediumActions = !wideActions && safeWidth >= 32
+  const confirmPlain = wideActions ? '[y] Stop' : '[y/N]'
+  const cancelPlain = wideActions ? ' · [n/Esc] Cancel' : mediumActions ? ' Stop · Esc' : ''
+  const actionsPlain = `${confirmPlain}${cancelPlain}`
+  const actionsWidth = visibleWidth(actionsPlain)
+
+  const actionsStyled = palette.enabled
+    ? `${palette.boldCoral(confirmPlain)}${cancelPlain ? palette.slate(cancelPlain) : ''}`
+    : actionsPlain
+
+  if (actionsWidth >= safeWidth) {
+    const clippedActions = truncateToWidth(actionsStyled, safeWidth, '')
+    return {
+      line: clippedActions,
+      confirmRect: { x: 0, y, width: Math.min(safeWidth, visibleWidth(confirmPlain)), height: 1 },
+    }
+  }
+
+  const leftBudget = Math.max(0, safeWidth - actionsWidth - 2)
+  const prefixPlain = palette.enabled ? '▲ ' : '! '
+  const prefixStyled = palette.enabled ? `${palette.boldAmber('▲')} ` : '! '
+  const bodyBudget = Math.max(0, leftBudget - visibleWidth(prefixPlain))
+
+  const fullPrompt = `Stop worker ${worker.taskKey} (${worker.host}:${worker.target})? [y/N]`
+  const basePrompt = `Stop worker ${worker.taskKey} (${worker.host}:${worker.target})?`
+  const shortPrompt = `Stop ${worker.taskKey} (${worker.host}:${worker.target})?`
+  let chosenPlain = ''
+  if (bodyBudget > 0) {
+    if (wideActions && visibleWidth(fullPrompt) <= bodyBudget) {
+      chosenPlain = fullPrompt
+    } else if (wideActions && visibleWidth(basePrompt) <= bodyBudget) {
+      chosenPlain = basePrompt
+    } else {
+      const candidate = wideActions ? basePrompt : shortPrompt
+      chosenPlain = truncateText(candidate, bodyBudget)
+    }
+  }
+
+  const leftStyled =
+    bodyBudget > 0
+      ? `${prefixStyled}${palette.enabled ? palette.amber(chosenPlain) : chosenPlain}`
+      : ''
+  const leftWidth = visibleWidth(leftStyled)
+  const gap = Math.max(1, safeWidth - leftWidth - actionsWidth)
+  const actionsX = leftWidth + gap
+  return {
+    line: `${leftStyled}${' '.repeat(gap)}${actionsStyled}`,
+    confirmRect: { x: actionsX, y, width: visibleWidth(confirmPlain), height: 1 },
+  }
+}
+
 function renderStatusToast(
   state: CockpitState,
   width: number,
   palette: AnsiPalette,
   footerUpdateNotice: CockpitUpdateNotice | null = null,
 ): string {
+  if (state.confirmStopWorker) {
+    return renderConfirmStopBanner(state.confirmStopWorker, width, palette).line
+  }
   const msg = state.statusMessage
 
   const badge =
@@ -4437,6 +4476,7 @@ function renderInteractiveCockpitFrame(
   height: number,
   palette: AnsiPalette,
   hyperlink: boolean,
+  focused = true,
 ): CockpitRenderedFrame {
   const safeWidth = Math.max(30, Math.floor(width))
   const safeHeight = Math.max(10, Math.floor(height))
@@ -4445,6 +4485,7 @@ function renderInteractiveCockpitFrame(
   let stageTabs: CockpitStageTabHitTarget[] = []
   let helpBox: CockpitRect | undefined
   let helpMaxScrollOffset: number | undefined
+  let confirmStopRect: CockpitRect | undefined
 
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
@@ -4516,6 +4557,7 @@ function renderInteractiveCockpitFrame(
       palette,
       hyperlink,
       originY: bodyStartY,
+      focused,
     })
     lines.push(...docsRendered.lines)
     panes.push(...docsRendered.panes)
@@ -4705,7 +4747,14 @@ function renderInteractiveCockpitFrame(
   const footerUpdateNotice =
     !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+  if (state.confirmStopWorker) {
+    const bannerY = lines.length
+    const banner = renderConfirmStopBanner(state.confirmStopWorker, safeWidth, palette, bannerY)
+    lines.push(banner.line)
+    confirmStopRect = banner.confirmRect
+  } else {
+    lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+  }
   if (showSeparateHints) {
     lines.push(
       renderKeyHintsBar(
@@ -4729,6 +4778,7 @@ function renderInteractiveCockpitFrame(
       panes,
       ...(helpBox ? { helpBox } : {}),
       ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
+      ...(confirmStopRect ? { confirmStopRect } : {}),
     },
   }
 }
@@ -4739,8 +4789,16 @@ function renderInteractiveCockpit(
   height: number,
   palette: AnsiPalette,
   hyperlink: boolean,
+  focused = true,
 ): string {
-  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink).lines.join('\n')
+  return renderInteractiveCockpitFrame(
+    state,
+    width,
+    height,
+    palette,
+    hyperlink,
+    focused,
+  ).lines.join('\n')
 }
 
 function renderSnapshotCockpit(
@@ -4917,7 +4975,8 @@ export function renderCockpitFrame(
   const hyperlink = options.hyperlink ?? false
   const width = options.width ?? 90
   const height = options.height ?? 28
-  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink)
+  const focused = options.focused ?? true
+  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink, focused)
 }
 
 export function renderCockpitLines(
@@ -5154,6 +5213,36 @@ export function handleCockpitMouse(
     return { state, action: { type: 'none' }, handled: false }
   }
 
+  // Destructive worker-stop confirmation: only clicking the explicit confirm affordance confirms;
+  // any click outside cancels confirmation before processing tab/pane navigation.
+  let clearedConfirmStop = false
+  if (state.confirmStopWorker) {
+    const targetWorker = state.confirmStopWorker
+    if (layout.confirmStopRect && rectContains(layout.confirmStopRect, event.x, event.y)) {
+      return {
+        state: {
+          ...state,
+          confirmStopWorker: null,
+          statusMessage: `Stopping worker ${targetWorker.taskKey} (${targetWorker.host}:${targetWorker.target})…`,
+        },
+        action: { type: 'stop_worker', worker: targetWorker },
+        handled: true,
+      }
+    }
+    state = {
+      ...state,
+      confirmStopWorker: null,
+      statusMessage: 'Cancelled worker stop.',
+    }
+    clearedConfirmStop = true
+  }
+
+  const unhandled = (): CockpitMouseResult => ({
+    state,
+    action: { type: 'none' },
+    handled: clearedConfirmStop,
+  })
+
   // Top workspace switcher tabs (1 Board · 2 Docs · 3 Calendar · 4 Workers)
   const hitViewTab = layout.viewTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
   if (hitViewTab) {
@@ -5196,7 +5285,7 @@ export function handleCockpitMouse(
   // Pane row hit-testing
   const hitPane = layout.panes.find((pane) => rectContains(pane.rect, event.x, event.y))
   if (!hitPane) {
-    return { state, action: { type: 'none' }, handled: false }
+    return unhandled()
   }
 
   const isDoubleClick = (event.clickCount ?? 1) >= 2
@@ -5204,12 +5293,12 @@ export function handleCockpitMouse(
   if (hitPane.kind === 'board_list' && hitPane.rows) {
     const row = hitPane.rows.find((r) => r.y === event.y)
     if (!row) {
-      return { state, action: { type: 'none' }, handled: false }
+      return unhandled()
     }
     const alreadySelected = row.index === state.selectedTaskIndex
     const selectedState = clampTaskNavigation(state, row.index)
     if (alreadySelected || isDoubleClick) {
-      const activated = handleCockpitKey(selectedState, '\r')
+      const activated = handleCockpitKey(selectedState, '\r', { hitMap: layout })
       return { ...activated, handled: true }
     }
     return { state: selectedState, action: { type: 'none' }, handled: true }
@@ -5218,7 +5307,7 @@ export function handleCockpitMouse(
   if (hitPane.kind === 'docs_tree' && hitPane.rows) {
     const row = hitPane.rows.find((r) => r.y === event.y)
     if (!row) {
-      return { state, action: { type: 'none' }, handled: false }
+      return unhandled()
     }
     const isSearch = state.docs.searchResults !== null
     const alreadySelected = isSearch
@@ -5247,7 +5336,7 @@ export function handleCockpitMouse(
       }
     }
 
-    const activated = handleCockpitKey(selected.state, '\r')
+    const activated = handleCockpitKey(selected.state, '\r', { hitMap: layout })
     return {
       state: activated.state,
       action: activated.action.type !== 'none' ? activated.action : selected.action,
@@ -5258,12 +5347,12 @@ export function handleCockpitMouse(
   if (hitPane.kind === 'calendar_agenda' && hitPane.rows) {
     const row = hitPane.rows.find((r) => r.y === event.y)
     if (!row) {
-      return { state, action: { type: 'none' }, handled: false }
+      return unhandled()
     }
     const alreadySelected = row.index === state.calendar.selectedItemIndex
     const selectedState = selectCalendarIndex(state, row.index)
     if (alreadySelected || isDoubleClick) {
-      const activated = handleCockpitKey(selectedState, '\r')
+      const activated = handleCockpitKey(selectedState, '\r', { hitMap: layout })
       return { ...activated, handled: true }
     }
     return { state: selectedState, action: { type: 'none' }, handled: true }
@@ -5272,7 +5361,7 @@ export function handleCockpitMouse(
   if (hitPane.kind === 'workers_list' && hitPane.workerRows) {
     const row = hitPane.workerRows.find((r) => r.y === event.y)
     if (!row) {
-      return { state, action: { type: 'none' }, handled: false }
+      return unhandled()
     }
     // Single tap on [u] resume affordance immediately resumes that paused role
     if (
@@ -5294,13 +5383,13 @@ export function handleCockpitMouse(
     const alreadySelected = row.index === state.selectedWorkerIndex
     const selectedState = clampWorkerSelection(state, row.index)
     if (alreadySelected || isDoubleClick) {
-      const activated = handleCockpitKey(selectedState, '\r')
+      const activated = handleCockpitKey(selectedState, '\r', { hitMap: layout })
       return { ...activated, handled: true }
     }
     return { state: selectedState, action: { type: 'none' }, handled: true }
   }
 
-  return { state, action: { type: 'none' }, handled: false }
+  return unhandled()
 }
 
 export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {
@@ -5309,7 +5398,14 @@ export function renderCockpit(state: CockpitState, options: CockpitRenderOptions
   const width = options.width ?? 90
 
   if (options.interactive || options.height !== undefined) {
-    return renderInteractiveCockpit(state, width, options.height ?? 28, palette, hyperlink)
+    return renderInteractiveCockpit(
+      state,
+      width,
+      options.height ?? 28,
+      palette,
+      hyperlink,
+      options.focused ?? true,
+    )
   }
 
   return renderSnapshotCockpit(state, width, palette, hyperlink)
