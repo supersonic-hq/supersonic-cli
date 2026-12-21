@@ -1357,6 +1357,50 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       }
     }
 
+    // Verify crash_without_handoff surfaces exitCode & redacted stderr in Paused Roles and Activity Log
+    const crashState = appendRunnerActivity(
+      {
+        ...state,
+        pausedRoles: [
+          {
+            role: 'developer',
+            taskId: 't-224',
+            taskKey: 'ENG-224',
+            runId: 'run-crash-224',
+            worktreePath: '/repo/.supersonic/worktrees/ENG-224',
+            reason: 'crash_without_handoff',
+            exitCode: 2,
+            lastStderrLine: 'Error: unexpected argument "run".',
+          },
+        ],
+      },
+      'Paused role "developer" (crash_without_handoff, exit=2) for ENG-224 · stderr: Error: unexpected argument "run".',
+      undefined,
+      '09:15:00',
+    )
+    expect(crashState.runnerActivity.at(-1)?.level).toBe('error')
+
+    for (const [w, h, color] of [
+      [60, 20, 'truecolor'],
+      [90, 28, 'truecolor'],
+      [140, 40, 'truecolor'],
+      [140, 40, 'none'],
+    ] as const) {
+      const rendered = renderCockpit(crashState, {
+        width: w,
+        height: h,
+        color,
+        interactive: true,
+      })
+      assertFitsViewport(rendered, w, h)
+      const plain = stripAnsi(rendered)
+      expect(plain).toContain('ENG-224')
+      expect(plain).toContain('exit 2')
+      if (w >= 140) {
+        expect(plain).toContain('Error: unexpected')
+      }
+    }
+
     const withLog = {
       ...state,
       activeWorkerLog: {

@@ -120,43 +120,143 @@ describe('buildAgentLaunchSpec', () => {
     worktreePath: '/tmp/repo/.supersonic/worktrees/ENG-133',
   }
 
-  it('auto-wires supersonic mcp stdio bridge with run_id when native config is absent', () => {
+  it('builds verified non-interactive commands/args/env for all 5 clients when native config is absent', () => {
     const homeDir = makeTempDir()
     const workspaceDir = makeTempDir()
-
-    for (const client of OFFICIAL_MCP_CLIENTS) {
-      const spec = buildAgentLaunchSpec({
-        agent: client,
+    const specFor = (agent: (typeof OFFICIAL_MCP_CLIENTS)[number]) =>
+      buildAgentLaunchSpec({
+        agent,
         task: sampleTask,
         homeDir,
         workspaceDir,
       })
+
+    for (const client of OFFICIAL_MCP_CLIENTS) {
+      const spec = specFor(client)
       expect(spec.autoWiredBridge).toBe(true)
       expect(spec.env['SUPERSONIC_RUN_ID']).toBe(sampleTask.runId)
+      expect(spec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBe(
+        `supersonic mcp --run-id ${sampleTask.runId}`,
+      )
       expect(spec.prompt).toContain('ENG-133')
       expect(spec.prompt).not.toContain('Bearer')
     }
+
+    // 1. Claude Code
+    const claude = specFor('claude-code')
+    expect(claude.command).toBe('claude')
+    expect(claude.args[0]).toBe('--dangerously-skip-permissions')
+    expect(claude.args[1]).toBe('--mcp-config')
+    expect(JSON.parse(claude.args[2] ?? '{}')).toEqual({
+      mcpServers: {
+        supersonic: {
+          command: 'supersonic',
+          args: ['mcp', '--run-id', sampleTask.runId],
+        },
+      },
+    })
+    expect(claude.args.slice(3)).toEqual(['--print', claude.prompt])
+
+    // 2. Codex
+    const codex = specFor('codex')
+    expect(codex.command).toBe('codex')
+    expect(codex.args).toEqual([
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      '-c',
+      'mcp_servers.supersonic.command="supersonic"',
+      '-c',
+      `mcp_servers.supersonic.args=["mcp","--run-id","${sampleTask.runId}"]`,
+      codex.prompt,
+    ])
+    expect(codex.args).not.toContain('--full-auto')
+
+    // 3. Antigravity (never passes invalid "run" or "--mcp-config")
+    const agy = specFor('antigravity')
+    expect(agy.command).toBe('agy')
+    expect(agy.args).toEqual([
+      '--dangerously-skip-permissions',
+      '--mode',
+      'auto',
+      '--print',
+      agy.prompt,
+    ])
+    expect(agy.args).not.toContain('run')
+    expect(agy.args).not.toContain('--mcp-config')
+
+    // 4. Pi (never passes invalid "--mcp-config")
+    const pi = specFor('pi')
+    expect(pi.command).toBe('pi')
+    expect(pi.args).toEqual(['--approve', '-p', '--', pi.prompt])
+    expect(pi.args).not.toContain('--mcp-config')
+
+    // 5. OpenCode
+    const opencode = specFor('opencode')
+    expect(opencode.command).toBe('opencode')
+    expect(opencode.args).toEqual(['run', opencode.prompt])
+    expect(JSON.parse(opencode.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
+      mcp: {
+        servers: {
+          supersonic: {
+            type: 'local',
+            command: ['supersonic', 'mcp', '--run-id', sampleTask.runId],
+          },
+        },
+      },
+    })
   })
 
-  it('skips stdio bridge auto-wiring when native Supersonic MCP config is detected', () => {
+  it('skips stdio bridge auto-wiring across all 5 clients when native Supersonic MCP config is detected', () => {
     const homeDir = makeTempDir()
     const workspaceDir = makeTempDir()
+
     writeFileSync(
       join(workspaceDir, '.mcp.json'),
       JSON.stringify({
         mcpServers: { supersonic: { type: 'http', url: 'https://gosupersonic.sh/mcp' } },
       }),
     )
+    mkdirSync(join(workspaceDir, '.codex'), { recursive: true })
+    writeFileSync(
+      join(workspaceDir, '.codex', 'config.toml'),
+      `[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n`,
+    )
+    mkdirSync(join(workspaceDir, '.agents'), { recursive: true })
+    writeFileSync(
+      join(workspaceDir, '.agents', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: { supersonic: { serverUrl: 'https://gosupersonic.sh/mcp' } },
+      }),
+    )
+    mkdirSync(join(workspaceDir, '.pi'), { recursive: true })
+    writeFileSync(
+      join(workspaceDir, '.pi', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: { supersonic: { url: 'https://gosupersonic.sh/mcp' } },
+      }),
+    )
+    writeFileSync(
+      join(workspaceDir, 'opencode.json'),
+      JSON.stringify({
+        mcp: { servers: { supersonic: { type: 'remote', url: 'https://gosupersonic.sh/mcp' } } },
+      }),
+    )
 
-    expect(detectMcpClientConfig('claude-code', { homeDir, workspaceDir }).configured).toBe(true)
-    const spec = buildAgentLaunchSpec({
-      agent: 'claude-code',
-      task: sampleTask,
-      homeDir,
-      workspaceDir,
-    })
-    expect(spec.autoWiredBridge).toBe(false)
-    expect(spec.args).not.toContain('--mcp-config')
+    for (const client of OFFICIAL_MCP_CLIENTS) {
+      expect(detectMcpClientConfig(client, { homeDir, workspaceDir }).configured).toBe(true)
+      const spec = buildAgentLaunchSpec({
+        agent: client,
+        task: sampleTask,
+        homeDir,
+        workspaceDir,
+      })
+      expect(spec.autoWiredBridge).toBe(false)
+      expect(spec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
+      expect(spec.args).not.toContain('--mcp-config')
+      expect(spec.args).not.toContain('-c')
+      expect(spec.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
+    }
   })
 
   it('expands custom command templates and rejects unknown agents', () => {

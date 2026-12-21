@@ -223,16 +223,32 @@ function spawnStandaloneWithLog(
     ...(child.pid !== undefined ? { pid: child.pid } : {}),
   })
 
-  const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>(
-    (resolveExit) => {
-      child.once('exit', (code, sig) => {
-        resolveExit({ exitCode: code, signal: sig })
+  const exitPromise = new Promise<{
+    exitCode: number | null
+    signal?: string | null
+    stderr?: string | null
+  }>((resolveExit) => {
+    child.once('exit', (code, sig) => {
+      let stderr: string | undefined
+      if (code !== 0 && existsSync(logPath)) {
+        try {
+          const raw = readFileSync(logPath, 'utf8')
+          stderr = raw.length > 16_384 ? raw.slice(raw.length - 16_384) : raw
+        } catch {
+          // Ignore log read errors on crash exit
+        }
+      }
+      resolveExit({
+        exitCode: code,
+        signal: sig,
+        ...(stderr ? { stderr } : {}),
       })
-      child.once('error', () => {
-        resolveExit({ exitCode: 1, signal: null })
-      })
-    },
-  )
+    })
+    child.once('error', (err) => {
+      const stderr = err instanceof Error ? err.message : String(err)
+      resolveExit({ exitCode: 1, signal: null, ...(stderr ? { stderr } : {}) })
+    })
+  })
 
   return {
     ...(child.pid !== undefined ? { pid: child.pid } : {}),

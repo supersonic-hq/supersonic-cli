@@ -141,7 +141,7 @@ export const ClaimTaskResponseSchema = z.object({
   lease_id: z.string().optional(),
   run_id: z.string().optional(),
   expires_at: z.string().optional(),
-  task: BoardTaskSummarySchema.optional(),
+  task: BoardTaskSummarySchema.nullable().optional(),
   role_guidance: z.string().nullable().optional(),
 })
 
@@ -425,6 +425,21 @@ export class McpClient {
     const raw = await this.callTool(
       'claim_task',
       { project_id: projectId, board_id: boardId, task_id: taskId, run_id: runId },
+      signal,
+    )
+    return ClaimTaskResponseSchema.parse(raw)
+  }
+
+  async claimNext(
+    projectId: string,
+    boardId: string,
+    role: string,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<ClaimTaskResponse> {
+    const raw = await this.callTool(
+      'claim_next',
+      { project_id: projectId, board_id: boardId, role, run_id: runId },
       signal,
     )
     return ClaimTaskResponseSchema.parse(raw)
