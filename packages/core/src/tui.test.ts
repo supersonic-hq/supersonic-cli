@@ -14,10 +14,12 @@ import {
   getSelectedTask,
   getVisibleTasks,
   handleCockpitKey,
+  handleCockpitMouse,
   isWorkersTabActive,
   launchTaskFromCockpit,
   parseCockpitKeys,
   renderCockpit,
+  renderCockpitFrame,
   renderHalfBlockPixelArt,
   shouldUseColor,
   stripAnsi,
@@ -28,7 +30,43 @@ import {
   wrapText,
   type ColorDepth,
 } from './tui'
+import type { TuiMouseEvent } from './tui-components'
 import type { WorktreeProvider } from './worktree'
+
+function makeTestMouseEvent(
+  overrides: Partial<TuiMouseEvent> & { type: TuiMouseEvent['type'] },
+): TuiMouseEvent {
+  return {
+    button: overrides.type === 'wheel' ? 'none' : 'left',
+    x: 0,
+    y: 0,
+    screenX: overrides.x ?? 0,
+    screenY: overrides.y ?? 0,
+    width: 140,
+    height: 30,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...overrides,
+  }
+}
+
+function makeTestClickEvent(x: number, y: number, clickCount = 1): TuiMouseEvent {
+  return {
+    type: 'click',
+    button: 'left',
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 110,
+    height: 28,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    clickCount,
+  }
+}
 
 const server = createTestServer()
 
@@ -1613,5 +1651,509 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(noColor, 90, 28)
     expect(noColor).not.toContain('\u001b')
     expect(noColor).toContain('Architecture Decision')
+  })
+
+  it('handles mouse wheel scrolling on lists vs text panes with split-pane (x, y) hit-testing and list step clamping', () => {
+    const longDesc = Array.from({ length: 30 }, (_, i) => `- Line ${String(i + 1)} detail`).join(
+      '\n',
+    )
+    const largeSnap = makeLargeBoardSnapshot()
+    const richSnap: BoardSnapshot = {
+      ...largeSnap,
+      tasks: largeSnap.tasks.map((t, idx) =>
+        idx === 0 ? { ...t, description: longDesc, checkpoint: 'Checkpoint note' } : t,
+      ),
+    }
+
+    let state = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: richSnap,
+      }),
+      showDetail: true,
+    }
+
+    // Wide split: left = board_list, right = board_detail
+    const frame = renderCockpitFrame(state, { width: 140, height: 30, color: true })
+    const listPane = frame.hitMap.panes.find((p) => p.kind === 'board_list')!
+    const detailPane = frame.hitMap.panes.find((p) => p.kind === 'board_detail')!
+    expect(listPane).toBeDefined()
+    expect(detailPane).toBeDefined()
+    expect(detailPane.rect.x).toBeGreaterThan(listPane.rect.width)
+    expect(detailPane.maxScrollOffset).toBeGreaterThan(5)
+
+    // Wheel over RIGHT detail pane scrolls detail by full wheelDelta without moving task selection
+    const detailWheel = handleCockpitMouse(
+      state,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: detailPane.rect.x + 2,
+        y: detailPane.rect.y + 3,
+        wheelDelta: 5,
+      }),
+      frame.hitMap,
+    )
+    expect(detailWheel.handled).toBe(true)
+    expect(detailWheel.state.detailScrollOffset).toBe(5)
+    expect(detailWheel.state.selectedTaskIndex).toBe(0)
+
+    // Wheel over LEFT list pane clamps huge fling wheelDelta=12 to max step 3
+    const listWheel = handleCockpitMouse(
+      detailWheel.state,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: listPane.rect.x + 2,
+        y: listPane.rect.y + 2,
+        wheelDelta: 12,
+      }),
+      frame.hitMap,
+    )
+    expect(listWheel.handled).toBe(true)
+    expect(listWheel.state.selectedTaskIndex).toBe(3)
+    expect(listWheel.state.detailScrollOffset).toBe(0) // reset on task change
+
+    // Non-wheel/click events (press, drag, release, move, right-click) are not handled
+    for (const ev of [
+      makeTestMouseEvent({ type: 'press', x: listPane.rect.x + 1, y: listPane.rect.y + 1 }),
+      makeTestMouseEvent({ type: 'drag', x: listPane.rect.x + 2, y: listPane.rect.y + 1 }),
+      makeTestMouseEvent({ type: 'release', x: listPane.rect.x + 2, y: listPane.rect.y + 1 }),
+      makeTestMouseEvent({ type: 'move', x: listPane.rect.x + 2, y: listPane.rect.y + 1 }),
+      makeTestMouseEvent({
+        type: 'click',
+        button: 'right',
+        x: listPane.rect.x + 1,
+        y: listPane.rect.y + 1,
+      }),
+    ]) {
+      const ignored = handleCockpitMouse(state, ev, frame.hitMap)
+      expect(ignored.handled).toBe(false)
+      expect(ignored.state).toBe(state)
+    }
+
+    // Docs view: wide split wheel on tree vs reader + narrow phone wheel
+    const docsPages = [
+      { id: 'd-1', title: 'Folder', parent_id: null, position: 0 },
+      { id: 'd-2', title: 'Child A', parent_id: 'd-1', position: 0 },
+      { id: 'd-3', title: 'Child B', parent_id: 'd-1', position: 1 },
+      { id: 'd-4', title: 'Child C', parent_id: 'd-1', position: 2 },
+      { id: 'd-5', title: 'Child D', parent_id: 'd-1', position: 3 },
+    ]
+    let docsState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: richSnap,
+      initialView: 'docs',
+      docs: {
+        loaded: true,
+        pages: docsPages,
+        activeDocumentId: 'd-1',
+        activeDocument: {
+          id: 'd-1',
+          title: 'Folder',
+          revision: 1,
+          markdown: Array.from({ length: 40 }, (_, i) => `- Doc paragraph ${String(i + 1)}`).join(
+            '\n',
+          ),
+        },
+      },
+    })
+    const docsFrame = renderCockpitFrame(docsState, { width: 140, height: 24, color: true })
+    const treePane = docsFrame.hitMap.panes.find((p) => p.kind === 'docs_tree')!
+    const readerPane = docsFrame.hitMap.panes.find((p) => p.kind === 'docs_reader')!
+    expect(treePane).toBeDefined()
+    expect(readerPane).toBeDefined()
+
+    const readerScroll = handleCockpitMouse(
+      docsState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: readerPane.rect.x + 3,
+        y: readerPane.rect.y + 3,
+        wheelDelta: 6,
+      }),
+      docsFrame.hitMap,
+    )
+    expect(readerScroll.handled).toBe(true)
+    expect(readerScroll.state.docs.readerScrollOffset).toBe(6)
+
+    const treeScroll = handleCockpitMouse(
+      docsState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: treePane.rect.x + 2,
+        y: treePane.rect.y + 2,
+        wheelDelta: 10,
+      }),
+      docsFrame.hitMap,
+    )
+    expect(treeScroll.handled).toBe(true)
+    expect(treeScroll.state.docs.selectedPageIndex).toBe(3) // clamped to max 3
+    expect(treeScroll.action).toEqual({ type: 'load_document', documentId: 'd-4' })
+
+    // Calendar view: wheel on agenda vs detail pane
+    const calState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: richSnap,
+      initialView: 'calendar',
+      calendar: {
+        loaded: true,
+        nowIso: '2026-12-21T09:00:00Z',
+        events: Array.from({ length: 6 }, (_, i) => ({
+          id: `ev-${String(i + 1)}`,
+          title: `Event ${String(i + 1)}`,
+          starts_at: `2026-12-${String(21 + i)}T10:00:00Z`,
+          ends_at: `2026-12-${String(21 + i)}T11:00:00Z`,
+          document_id: 'd-1',
+          task_ids: ['t-1', 't-2', 't-3', 't-4', 't-5'],
+        })),
+      },
+      docs: { loaded: true, pages: docsPages },
+    })
+    const calFrame = renderCockpitFrame(calState, { width: 100, height: 14, color: true })
+    const agendaPane = calFrame.hitMap.panes.find((p) => p.kind === 'calendar_agenda')!
+    const calDetailPane = calFrame.hitMap.panes.find((p) => p.kind === 'calendar_detail')!
+    expect(agendaPane).toBeDefined()
+    expect(calDetailPane).toBeDefined()
+
+    const agendaWheel = handleCockpitMouse(
+      calState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: agendaPane.rect.x + 2,
+        y: agendaPane.rect.y + 2,
+        wheelDelta: 8,
+      }),
+      calFrame.hitMap,
+    )
+    expect(agendaWheel.handled).toBe(true)
+    expect(agendaWheel.state.calendar.selectedItemIndex).toBe(3)
+
+    const calDetailWheel = handleCockpitMouse(
+      calState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: calDetailPane.rect.x + 2,
+        y: calDetailPane.rect.y + 2,
+        wheelDelta: 2,
+      }),
+      calFrame.hitMap,
+    )
+    expect(calDetailWheel.handled).toBe(true)
+    expect(calDetailWheel.state.calendar.detailScrollOffset).toBeGreaterThan(0)
+
+    // Workers view: wheel on workers list vs activity log (up scrolls older, down scrolls live)
+    const workersState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: richSnap,
+        initialView: 'workers',
+      }),
+      workers: Array.from({ length: 5 }, (_, i) => ({
+        taskId: `t-${String(i + 1)}`,
+        taskKey: `ENG-${String(i + 1)}`,
+        role: 'developer',
+        agent: 'claude-code',
+        runId: `run-${String(i + 1)}`,
+        worktreePath: `/tmp/wt-${String(i + 1)}`,
+        state: 'working' as const,
+        host: 'standalone' as const,
+        target: `/tmp/log-${String(i + 1)}`,
+        startedAt: Date.now(),
+      })),
+      runnerActivity: Array.from({ length: 25 }, (_, i) => ({
+        timestamp: '10:00:00',
+        level: 'info' as const,
+        message: `Activity entry ${String(i + 1)}`,
+      })),
+    }
+    const workersFrame = renderCockpitFrame(workersState, { width: 140, height: 22, color: true })
+    const workersListPane = workersFrame.hitMap.panes.find((p) => p.kind === 'workers_list')!
+    const workersLogPane = workersFrame.hitMap.panes.find((p) => p.kind === 'workers_log')!
+    expect(workersListPane).toBeDefined()
+    expect(workersLogPane).toBeDefined()
+
+    const workerWheel = handleCockpitMouse(
+      workersState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: workersListPane.rect.x + 2,
+        y: workersListPane.rect.y + 2,
+        wheelDelta: 5,
+      }),
+      workersFrame.hitMap,
+    )
+    expect(workerWheel.state.selectedWorkerIndex).toBe(3)
+
+    // Wheel UP (wheelDelta < 0) on activity log scrolls UP into older history (scroll increases)
+    const logUp = handleCockpitMouse(
+      workersState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: workersLogPane.rect.x + 2,
+        y: workersLogPane.rect.y + 2,
+        wheelDelta: -4,
+      }),
+      workersFrame.hitMap,
+    )
+    expect(logUp.state.activityLogScroll).toBe(4)
+    // Wheel DOWN (wheelDelta > 0) scrolls back toward live tail (scroll decreases)
+    const logDown = handleCockpitMouse(
+      logUp.state,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: workersLogPane.rect.x + 2,
+        y: workersLogPane.rect.y + 2,
+        wheelDelta: 2,
+      }),
+      workersFrame.hitMap,
+    )
+    expect(logDown.state.activityLogScroll).toBe(2)
+
+    // Phone viewport (48x24): narrow single-pane scrolling works cleanly
+    docsState = { ...docsState, docs: { ...docsState.docs, narrowMode: 'reader' } }
+    const phoneFrame = renderCockpitFrame(docsState, { width: 48, height: 24, color: true })
+    const phoneReader = phoneFrame.hitMap.panes.find((p) => p.kind === 'docs_reader')!
+    const phoneWheel = handleCockpitMouse(
+      docsState,
+      makeTestMouseEvent({
+        type: 'wheel',
+        x: 10,
+        y: phoneReader.rect.y + 2,
+        width: 48,
+        height: 24,
+        wheelDelta: 4,
+      }),
+      phoneFrame.hitMap,
+    )
+    expect(phoneWheel.handled).toBe(true)
+    expect(phoneWheel.state.docs.readerScrollOffset).toBe(4)
+  })
+
+  it('supports scrollable Help overlay (keyboard + wheel) and outside-Help tap dismiss while preserving inside clicks', () => {
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    // Open Help on a short phone viewport (48x14) where Help entries overflow
+    state = handleCockpitKey(state, '?').state
+    expect(state.showHelp).toBe(true)
+    expect(state.helpScrollOffset).toBe(0)
+
+    const frame = renderCockpitFrame(state, { width: 48, height: 14, color: true })
+    expect(frame.hitMap.helpBox).toBeDefined()
+    expect(frame.hitMap.helpMaxScrollOffset).toBeGreaterThan(0)
+    expect(stripAnsi(frame.lines.join('\n'))).toContain('▼')
+
+    // Keyboard j/k/PgDn/PgUp scroll Help
+    state = handleCockpitKey(state, 'j', { pageSize: 4 }).state
+    expect(state.helpScrollOffset).toBe(1)
+    state = handleCockpitKey(state, '\u001b[6~', { pageSize: 4 }).state
+    expect(state.helpScrollOffset).toBe(5)
+    state = handleCockpitKey(state, 'k', { pageSize: 4 }).state
+    expect(state.helpScrollOffset).toBe(4)
+    state = handleCockpitKey(state, '\u001b[5~', { pageSize: 4 }).state
+    expect(state.helpScrollOffset).toBe(0)
+
+    // Mouse wheel scrolls Help and clamps to helpMaxScrollOffset
+    const wheelRes = handleCockpitMouse(
+      state,
+      {
+        type: 'wheel',
+        button: 'none',
+        x: 10,
+        y: frame.hitMap.helpBox!.y + 2,
+        screenX: 10,
+        screenY: frame.hitMap.helpBox!.y + 2,
+        width: 48,
+        height: 14,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        wheelDelta: 99,
+      },
+      frame.hitMap,
+    )
+    expect(wheelRes.handled).toBe(true)
+    expect(wheelRes.state.helpScrollOffset).toBe(frame.hitMap.helpMaxScrollOffset)
+
+    // Clicking INSIDE Help modal box does NOT dismiss
+    const insideClick = handleCockpitMouse(
+      wheelRes.state,
+      {
+        type: 'click',
+        button: 'left',
+        x: 10,
+        y: frame.hitMap.helpBox!.y + 1,
+        screenX: 10,
+        screenY: frame.hitMap.helpBox!.y + 1,
+        width: 48,
+        height: 14,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        clickCount: 1,
+      },
+      frame.hitMap,
+    )
+    expect(insideClick.handled).toBe(false)
+    expect(insideClick.state.showHelp).toBe(true)
+
+    // Clicking OUTSIDE Help modal box (e.g. masthead y=0) closes Help and resets helpScrollOffset
+    const outsideClick = handleCockpitMouse(
+      wheelRes.state,
+      {
+        type: 'click',
+        button: 'left',
+        x: 5,
+        y: 0,
+        screenX: 5,
+        screenY: 0,
+        width: 48,
+        height: 14,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        clickCount: 1,
+      },
+      frame.hitMap,
+    )
+    expect(outsideClick.handled).toBe(true)
+    expect(outsideClick.state.showHelp).toBe(false)
+    expect(outsideClick.state.helpScrollOffset).toBe(0)
+  })
+
+  it('handles tap/click on view tabs, stage tabs, list rows (select vs tap-again/double-click), Docs folders, and [u] resume', () => {
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+    const boardFrame = renderCockpitFrame(state, { width: 110, height: 28, color: true })
+
+    // 1. Click stage tab "In review"
+    const reviewTab = boardFrame.hitMap.stageTabs.find((t) => t.columnIndex === 2)!
+    const stageClick = handleCockpitMouse(
+      state,
+      makeTestClickEvent(reviewTab.rect.x + 1, reviewTab.rect.y),
+      boardFrame.hitMap,
+    )
+    expect(stageClick.handled).toBe(true)
+    expect(stageClick.state.selectedColumnIndex).toBe(2)
+
+    // 2. Click unselected task row (index 1) -> selects without opening detail
+    const boardList = boardFrame.hitMap.panes.find((p) => p.kind === 'board_list')!
+    const secondRow = boardList.rows!.find((r) => r.index === 1)!
+    const firstTap = handleCockpitMouse(
+      state,
+      makeTestClickEvent(boardList.rect.x + 4, secondRow.y, 1),
+      boardFrame.hitMap,
+    )
+    expect(firstTap.handled).toBe(true)
+    expect(firstTap.state.selectedTaskIndex).toBe(1)
+    expect(firstTap.state.showDetail).toBe(false)
+
+    // 3. Tap again on already-selected row -> opens detail (Enter)
+    const secondTap = handleCockpitMouse(
+      firstTap.state,
+      makeTestClickEvent(boardList.rect.x + 4, secondRow.y, 1),
+      boardFrame.hitMap,
+    )
+    expect(secondTap.handled).toBe(true)
+    expect(secondTap.state.showDetail).toBe(true)
+
+    // 4. Double-click on unselected row -> selects AND triggers Enter (toggles detail)
+    const firstRow = boardList.rows!.find((r) => r.index === 0)!
+    const dblClick = handleCockpitMouse(
+      state,
+      makeTestClickEvent(boardList.rect.x + 4, firstRow.y, 2),
+      boardFrame.hitMap,
+    )
+    expect(dblClick.state.showDetail).toBe(true)
+
+    // 5. Click top view tab "2 Docs" -> switches view
+    const docsTab = boardFrame.hitMap.viewTabs.find((t) => t.view === 'docs')!
+    const viewClick = handleCockpitMouse(
+      state,
+      makeTestClickEvent(docsTab.rect.x + 1, docsTab.rect.y),
+      boardFrame.hitMap,
+    )
+    expect(viewClick.handled).toBe(true)
+    expect(viewClick.state.activeView).toBe('docs')
+    expect(viewClick.action).toEqual({ type: 'switch_view', view: 'docs' })
+
+    // 6. Docs tree: tap-again on folder toggles collapse; tap-again on leaf opens narrow reader
+    const docsPages = [
+      { id: 'd-folder', title: 'Specs', parent_id: null, position: 0 },
+      { id: 'd-leaf', title: 'Auth Spec', parent_id: 'd-folder', position: 0 },
+    ]
+    const narrowDocs = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'docs',
+      docs: {
+        loaded: true,
+        pages: docsPages,
+        selectedPageIndex: 0,
+        narrowMode: 'tree',
+      },
+    })
+    const narrowDocsFrame = renderCockpitFrame(narrowDocs, { width: 60, height: 20, color: true })
+    const treePane = narrowDocsFrame.hitMap.panes.find((p) => p.kind === 'docs_tree')!
+    // Tap already-selected folder (index 0) -> collapses folder
+    const folderRow = treePane.rows!.find((r) => r.index === 0)!
+    const collapseTap = handleCockpitMouse(
+      narrowDocs,
+      makeTestClickEvent(5, folderRow.y, 1),
+      narrowDocsFrame.hitMap,
+    )
+    expect(collapseTap.state.docs.collapsedIds).toContain('d-folder')
+
+    // Double-click leaf (index 1) -> selects and switches narrowMode to 'reader'
+    const leafRow = treePane.rows!.find((r) => r.index === 1)!
+    const openReaderTap = handleCockpitMouse(
+      narrowDocs,
+      makeTestClickEvent(5, leafRow.y, 2),
+      narrowDocsFrame.hitMap,
+    )
+    expect(openReaderTap.state.docs.narrowMode).toBe('reader')
+    expect(openReaderTap.action).toEqual({ type: 'load_document', documentId: 'd-leaf' })
+
+    // 7. Workers view: single tap on [u] resume immediately resumes paused role
+    const workersState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+        initialView: 'workers',
+      }),
+      pausedRoles: [
+        {
+          role: 'developer',
+          taskId: 't-1',
+          taskKey: 'ENG-1',
+          runId: 'run-1',
+          reason: 'crash_without_handoff' as const,
+          worktreePath: '/tmp/wt',
+          pausedAt: Date.now(),
+        },
+      ],
+    }
+    const workersFrame = renderCockpitFrame(workersState, { width: 110, height: 24, color: true })
+    const wPane = workersFrame.hitMap.panes.find((p) => p.kind === 'workers_list')!
+    const pausedRow = wPane.workerRows!.find((r) => r.kind === 'paused')!
+    expect(pausedRow.resumeRect).toBeDefined()
+    const resumeTap = handleCockpitMouse(
+      workersState,
+      makeTestClickEvent(pausedRow.resumeRect!.x + 1, pausedRow.resumeRect!.y, 1),
+      workersFrame.hitMap,
+    )
+    expect(resumeTap.handled).toBe(true)
+    expect(resumeTap.action).toEqual({ type: 'resume_role', role: 'developer' })
   })
 })

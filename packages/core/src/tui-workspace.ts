@@ -227,10 +227,40 @@ function renderSectionRule(
 // Workspace Switcher (Masthead Primary Navigation)
 // ---------------------------------------------------------------------------
 
-export function renderWorkspaceSwitcher(params: {
+export interface WorkspaceRect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface WorkspaceViewTabHitTarget {
+  readonly view: CockpitWorkspaceView
+  readonly rect: WorkspaceRect
+}
+
+export interface WorkspaceRowHitTarget {
+  readonly y: number
+  readonly index: number
+}
+
+export interface WorkspacePaneHitTarget {
+  readonly kind: 'docs_tree' | 'docs_reader' | 'calendar_agenda' | 'calendar_detail'
+  readonly rect: WorkspaceRect
+  readonly maxScrollOffset?: number
+  readonly rows?: readonly WorkspaceRowHitTarget[]
+}
+
+export interface WorkspaceSwitcherRenderResult {
+  readonly line: string
+  readonly tabs: readonly WorkspaceViewTabHitTarget[]
+}
+
+export function renderWorkspaceSwitcherWithLayout(params: {
   activeView: CockpitWorkspaceView
   width: number
   palette: WorkspacePalette
+  y?: number
   counts?: {
     board?: number
     docs?: number
@@ -238,8 +268,9 @@ export function renderWorkspaceSwitcher(params: {
     workers?: number
     pausedRoles?: number
   }
-}): string {
+}): WorkspaceSwitcherRenderResult {
   const { activeView, width, palette, counts } = params
+  const y = params.y ?? 0
   const compact = width < 68
 
   const parts = WORKSPACE_VIEWS.map((view) => {
@@ -254,26 +285,61 @@ export function renderWorkspaceSwitcher(params: {
           : `!${String(counts?.pausedRoles)}`
         : ''
 
+    let styled: string
     if (!palette.enabled) {
-      return isActive
+      styled = isActive
         ? `[${view.key} ${view.label}${countText}${pausedSuffix}]`
         : `${view.key} ${view.label}${countText}${pausedSuffix}`
+    } else if (isActive) {
+      styled = `${palette.boldOrange(view.key)} ${palette.underline(palette.boldPaper(view.label))}${showCount ? palette.boldTeal(countText) : ''}${pausedSuffix ? palette.boldAmber(pausedSuffix) : ''}`
+    } else {
+      styled = `${palette.slate(view.key)} ${palette.slate(view.label)}${showCount ? palette.teal(countText) : ''}${pausedSuffix ? palette.amber(pausedSuffix) : ''}`
     }
-
-    if (isActive) {
-      return `${palette.boldOrange(view.key)} ${palette.underline(palette.boldPaper(view.label))}${showCount ? palette.boldTeal(countText) : ''}${pausedSuffix ? palette.boldAmber(pausedSuffix) : ''}`
-    }
-
-    return `${palette.slate(view.key)} ${palette.slate(view.label)}${showCount ? palette.teal(countText) : ''}${pausedSuffix ? palette.amber(pausedSuffix) : ''}`
+    return { view: view.id, styled, width: visibleWidth(styled) }
   })
 
   const sep = palette.enabled ? ` ${palette.border('·')} ` : ' · '
-  const joined = parts.join(sep)
+  const sepWidth = 3
+  const tabs: WorkspaceViewTabHitTarget[] = []
+  let cursorX = 0
+  for (const part of parts) {
+    if (cursorX >= width) {
+      break
+    }
+    const clampedW = Math.max(0, Math.min(part.width, width - cursorX))
+    if (clampedW > 0) {
+      tabs.push({
+        view: part.view,
+        rect: { x: cursorX, y, width: clampedW, height: 1 },
+      })
+    }
+    cursorX += part.width + sepWidth
+  }
+
+  const joined = parts.map((p) => p.styled).join(sep)
   if (visibleWidth(joined) <= width) {
-    return joined
+    return { line: joined, tabs }
   }
   const clipped = truncateToWidth(joined, width, '…')
-  return palette.enabled ? clipped : stripTerminalSequences(clipped)
+  return {
+    line: palette.enabled ? clipped : stripTerminalSequences(clipped),
+    tabs,
+  }
+}
+
+export function renderWorkspaceSwitcher(params: {
+  activeView: CockpitWorkspaceView
+  width: number
+  palette: WorkspacePalette
+  counts?: {
+    board?: number
+    docs?: number
+    calendar?: number
+    workers?: number
+    pausedRoles?: number
+  }
+}): string {
+  return renderWorkspaceSwitcherWithLayout(params).line
 }
 
 // ---------------------------------------------------------------------------
@@ -405,11 +471,19 @@ function renderDocsTreePane(params: {
   width: number
   height: number
   palette: WorkspacePalette
-}): { lines: string[]; scrollLabel: string; headerTitle: string } {
+  originY?: number
+}): {
+  lines: string[]
+  scrollLabel: string
+  headerTitle: string
+  rows: WorkspaceRowHitTarget[]
+} {
   const { docs, width, height, palette } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const rows: WorkspaceRowHitTarget[] = []
   if (height <= 0) {
-    return { lines, scrollLabel: '', headerTitle: 'Pages' }
+    return { lines, scrollLabel: '', headerTitle: 'Pages', rows }
   }
 
   let listBudget = height
@@ -449,6 +523,7 @@ function renderDocsTreePane(params: {
         const clipped = truncateToWidth(item.title, titleBudget, '…')
         const styledTitle = isSelected ? palette.boldPaper(clipped) : palette.paper(clipped)
         const row = `${marker}${styledTitle}`
+        rows.push({ y: originY + lines.length, index: start + i })
         lines.push(
           isSelected && palette.enabled ? palette.paintRowSurface(row, width) : fitLine(row, width),
         )
@@ -462,7 +537,7 @@ function renderDocsTreePane(params: {
       results.length > 0
         ? `${String(Math.min(results.length, docs.selectedSearchIndex + 1))}/${String(results.length)}`
         : '0/0'
-    return { lines: lines.slice(0, height), scrollLabel: label, headerTitle: 'Search' }
+    return { lines: lines.slice(0, height), scrollLabel: label, headerTitle: 'Search', rows }
   }
 
   if (docs.loading && !docs.loaded) {
@@ -470,7 +545,7 @@ function renderDocsTreePane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '', headerTitle: 'Pages' }
+    return { lines, scrollLabel: '', headerTitle: 'Pages', rows }
   }
 
   if (docs.error && docs.pages.length === 0) {
@@ -481,7 +556,7 @@ function renderDocsTreePane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: 'err', headerTitle: 'Pages' }
+    return { lines, scrollLabel: 'err', headerTitle: 'Pages', rows }
   }
 
   const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
@@ -499,7 +574,7 @@ function renderDocsTreePane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '0/0', headerTitle: 'Pages' }
+    return { lines, scrollLabel: '0/0', headerTitle: 'Pages', rows }
   }
 
   const selectedIdx = Math.max(0, Math.min(nodes.length - 1, docs.selectedPageIndex))
@@ -537,6 +612,7 @@ function renderDocsTreePane(params: {
         : palette.paper(clippedTitle)
 
     const row = `${marker} ${indent}${chevron} ${styledTitle}`
+    rows.push({ y: originY + lines.length, index: scroll + i })
     lines.push(
       isSelected && palette.enabled ? palette.paintRowSurface(row, width) : fitLine(row, width),
     )
@@ -550,7 +626,7 @@ function renderDocsTreePane(params: {
   const hasBelow = scroll + listBudget < nodes.length
   const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
   const scrollLabel = `${String(selectedIdx + 1)}/${String(nodes.length)}${arrows ? ` ${arrows}` : ''}`
-  return { lines: lines.slice(0, height), scrollLabel, headerTitle: 'Pages' }
+  return { lines: lines.slice(0, height), scrollLabel, headerTitle: 'Pages', rows }
 }
 
 function renderDocsReaderPane(params: {
@@ -562,11 +638,11 @@ function renderDocsReaderPane(params: {
   palette: WorkspacePalette
   hyperlink: boolean
   isNarrow: boolean
-}): { lines: string[]; scrollLabel: string; headerTitle: string } {
+}): { lines: string[]; scrollLabel: string; headerTitle: string; maxScrollOffset: number } {
   const { docs, serverUrl, projectId, width, height, palette, hyperlink, isNarrow } = params
   const lines: string[] = []
   if (height <= 0) {
-    return { lines, scrollLabel: '', headerTitle: 'Reader' }
+    return { lines, scrollLabel: '', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
   if (docs.documentLoading && !docs.activeDocument) {
@@ -574,7 +650,7 @@ function renderDocsReaderPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '', headerTitle: 'Reader' }
+    return { lines, scrollLabel: '', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
   if (docs.documentError) {
@@ -585,7 +661,7 @@ function renderDocsReaderPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: 'err', headerTitle: 'Reader' }
+    return { lines, scrollLabel: 'err', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
   const doc = docs.activeDocument
@@ -611,7 +687,7 @@ function renderDocsReaderPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '', headerTitle: 'Reader' }
+    return { lines, scrollLabel: '', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
   // Comfortable ~72ch max prose measure inside reader pane (Impeccable Read mode)
@@ -650,6 +726,7 @@ function renderDocsReaderPane(params: {
 
   const bodyBudget = Math.max(0, height - lines.length)
   let scrollLabel = ''
+  let maxScrollOffset = 0
   if (bodyBudget > 0) {
     const markdownSource = doc.markdown.trim()
       ? doc.markdown
@@ -657,6 +734,7 @@ function renderDocsReaderPane(params: {
     const pane = new SupersonicMarkdownScrollPane(markdownSource, palette.depth, hyperlink)
     const viewport = pane.renderViewport(proseWidth, bodyBudget, docs.readerScrollOffset)
     scrollLabel = viewport.scrollLabel
+    maxScrollOffset = viewport.maxOffset
     for (const mdLine of viewport.lines) {
       lines.push(fitLine(`${padStr}${mdLine}`, width))
     }
@@ -670,10 +748,11 @@ function renderDocsReaderPane(params: {
     lines: lines.slice(0, height),
     scrollLabel,
     headerTitle: doc.title,
+    maxScrollOffset,
   }
 }
 
-export function renderDocsView(params: {
+export function renderDocsViewWithLayout(params: {
   docs: DocsViewState
   serverUrl: string
   projectId: string
@@ -681,15 +760,19 @@ export function renderDocsView(params: {
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
-}): string[] {
+  originY?: number
+}): { lines: string[]; panes: WorkspacePaneHitTarget[] } {
   const { docs, serverUrl, projectId, width, height, palette, hyperlink } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const panes: WorkspacePaneHitTarget[] = []
   if (height <= 0) {
-    return lines
+    return { lines, panes }
   }
 
   const isWide = width >= 100
   const bodyHeight = Math.max(1, height - 1)
+  const contentOriginY = originY + 1
 
   if (isWide && docs.sidebarVisible) {
     const leftWidth = Math.min(36, Math.max(24, Math.floor(width * 0.3)))
@@ -699,6 +782,7 @@ export function renderDocsView(params: {
       width: leftWidth,
       height: bodyHeight,
       palette,
+      originY: contentOriginY,
     })
     const reader = renderDocsReaderPane({
       docs,
@@ -724,9 +808,24 @@ export function renderDocsView(params: {
       const r = reader.lines[i] ?? ' '.repeat(rightWidth)
       lines.push(`${l} ${palette.border('│')} ${r}`)
     }
-    return lines
-      .slice(0, height)
-      .map((row) => (palette.enabled ? row : stripTerminalSequences(row)))
+    panes.push(
+      {
+        kind: 'docs_tree',
+        rect: { x: 0, y: originY, width: leftWidth, height },
+        rows: tree.rows,
+      },
+      {
+        kind: 'docs_reader',
+        rect: { x: leftWidth + 3, y: originY, width: rightWidth, height },
+        maxScrollOffset: reader.maxScrollOffset,
+      },
+    )
+    return {
+      lines: lines
+        .slice(0, height)
+        .map((row) => (palette.enabled ? row : stripTerminalSequences(row))),
+      panes,
+    }
   }
 
   // Distraction-free wide (sidebar toggled off via 't') OR narrow drill-down reader
@@ -746,9 +845,17 @@ export function renderDocsView(params: {
       .join(' · ')
     lines.push(renderSectionRule(width, palette, reader.headerTitle, meta || undefined))
     lines.push(...reader.lines)
-    return lines
-      .slice(0, height)
-      .map((row) => (palette.enabled ? row : stripTerminalSequences(row)))
+    panes.push({
+      kind: 'docs_reader',
+      rect: { x: 0, y: originY, width, height },
+      maxScrollOffset: reader.maxScrollOffset,
+    })
+    return {
+      lines: lines
+        .slice(0, height)
+        .map((row) => (palette.enabled ? row : stripTerminalSequences(row))),
+      panes,
+    }
   }
 
   // Narrow (< 100 cols) tree mode
@@ -757,10 +864,33 @@ export function renderDocsView(params: {
     width,
     height: bodyHeight,
     palette,
+    originY: contentOriginY,
   })
   lines.push(renderSectionRule(width, palette, tree.headerTitle, tree.scrollLabel))
   lines.push(...tree.lines)
-  return lines.slice(0, height).map((row) => (palette.enabled ? row : stripTerminalSequences(row)))
+  panes.push({
+    kind: 'docs_tree',
+    rect: { x: 0, y: originY, width, height },
+    rows: tree.rows,
+  })
+  return {
+    lines: lines
+      .slice(0, height)
+      .map((row) => (palette.enabled ? row : stripTerminalSequences(row))),
+    panes,
+  }
+}
+
+export function renderDocsView(params: {
+  docs: DocsViewState
+  serverUrl: string
+  projectId: string
+  width: number
+  height: number
+  palette: WorkspacePalette
+  hyperlink: boolean
+}): string[] {
+  return renderDocsViewWithLayout(params).lines
 }
 
 export function renderDocsSnapshot(params: {
@@ -1150,11 +1280,14 @@ function renderCalendarAgendaPane(params: {
   width: number
   height: number
   palette: WorkspacePalette
-}): { lines: string[]; scrollLabel: string } {
+  originY?: number
+}): { lines: string[]; scrollLabel: string; rows: WorkspaceRowHitTarget[] } {
   const { calendar, model, width, height, palette } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const rows: WorkspaceRowHitTarget[] = []
   if (height <= 0) {
-    return { lines, scrollLabel: '' }
+    return { lines, scrollLabel: '', rows }
   }
 
   if (calendar.loading && !calendar.loaded) {
@@ -1162,7 +1295,7 @@ function renderCalendarAgendaPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '' }
+    return { lines, scrollLabel: '', rows }
   }
 
   if (calendar.error && model.items.length === 0) {
@@ -1173,7 +1306,7 @@ function renderCalendarAgendaPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: 'err' }
+    return { lines, scrollLabel: 'err', rows }
   }
 
   if (model.items.length === 0) {
@@ -1192,7 +1325,7 @@ function renderCalendarAgendaPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '0/0' }
+    return { lines, scrollLabel: '0/0', rows }
   }
 
   // Build flat display rows with day headers + item rows, tracking selected item's row index
@@ -1244,7 +1377,11 @@ function renderCalendarAgendaPane(params: {
   scroll = Math.min(scroll, maxScroll)
 
   const slice = displayRows.slice(scroll, scroll + height)
-  for (const row of slice) {
+  for (let i = 0; i < slice.length; i++) {
+    const row = slice[i]!
+    if (row.itemIndex !== null) {
+      rows.push({ y: originY + i, index: row.itemIndex })
+    }
     lines.push(row.line)
   }
   while (lines.length < height) {
@@ -1260,7 +1397,7 @@ function renderCalendarAgendaPane(params: {
       ? `+${String(model.hiddenPastCount)} past`
       : 'upcoming'
   const scrollLabel = `${String(selectedIdx + 1)}/${String(model.items.length)} · ${pastTag}${arrows ? ` ${arrows}` : ''}`
-  return { lines, scrollLabel }
+  return { lines, scrollLabel, rows }
 }
 
 function renderCalendarDetailPane(params: {
@@ -1274,12 +1411,12 @@ function renderCalendarDetailPane(params: {
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
-}): string[] {
+}): { lines: string[]; maxScrollOffset: number } {
   const { calendar, item, pages, tasks, serverUrl, projectId, width, height, palette, hyperlink } =
     params
   const lines: string[] = []
   if (height <= 0) {
-    return lines
+    return { lines, maxScrollOffset: 0 }
   }
 
   if (!item) {
@@ -1287,7 +1424,7 @@ function renderCalendarDetailPane(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return lines
+    return { lines, maxScrollOffset: 0 }
   }
 
   const links = getCalendarItemLinks(item, pages, tasks)
@@ -1356,18 +1493,16 @@ function renderCalendarDetailPane(params: {
     )
   }
 
-  const scroll = Math.max(
-    0,
-    Math.min(Math.max(0, lines.length - height), calendar.detailScrollOffset),
-  )
+  const maxScrollOffset = Math.max(0, lines.length - height)
+  const scroll = Math.max(0, Math.min(maxScrollOffset, calendar.detailScrollOffset))
   const sliced = lines.slice(scroll, scroll + height)
   while (sliced.length < height) {
     sliced.push(' '.repeat(width))
   }
-  return sliced
+  return { lines: sliced, maxScrollOffset }
 }
 
-export function renderCalendarView(params: {
+export function renderCalendarViewWithLayout(params: {
   calendar: CalendarViewState
   snapshot: BoardSnapshot
   pages: readonly PageRecord[]
@@ -1377,12 +1512,15 @@ export function renderCalendarView(params: {
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
-}): string[] {
+  originY?: number
+}): { lines: string[]; panes: WorkspacePaneHitTarget[] } {
   const { calendar, snapshot, pages, serverUrl, projectId, width, height, palette, hyperlink } =
     params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const panes: WorkspacePaneHitTarget[] = []
   if (height <= 0) {
-    return lines
+    return { lines, panes }
   }
 
   const model = buildCalendarAgenda(calendar.events, snapshot.tasks, {
@@ -1394,6 +1532,7 @@ export function renderCalendarView(params: {
       ? model.items[Math.max(0, Math.min(model.items.length - 1, calendar.selectedItemIndex))]
       : undefined
   const bodyHeight = Math.max(1, height - 1)
+  const contentOriginY = originY + 1
 
   if (width >= 90) {
     const rightWidth =
@@ -1405,6 +1544,7 @@ export function renderCalendarView(params: {
       width: leftWidth,
       height: bodyHeight,
       palette,
+      originY: contentOriginY,
     })
 
     const rightLines: string[] = []
@@ -1421,7 +1561,7 @@ export function renderCalendarView(params: {
     }
 
     const detailBudget = Math.max(0, bodyHeight - rightLines.length)
-    const detailLines = renderCalendarDetailPane({
+    const detail = renderCalendarDetailPane({
       calendar,
       item: selectedItem,
       pages,
@@ -1433,7 +1573,7 @@ export function renderCalendarView(params: {
       palette,
       hyperlink,
     })
-    rightLines.push(...detailLines)
+    rightLines.push(...detail.lines)
 
     const leftRule = renderSectionRule(leftWidth, palette, 'Agenda', agenda.scrollLabel)
     const rightRule = renderSectionRule(
@@ -1447,9 +1587,24 @@ export function renderCalendarView(params: {
       const r = rightLines[i] ?? ' '.repeat(rightWidth)
       lines.push(`${l} ${palette.border('│')} ${r}`)
     }
-    return lines
-      .slice(0, height)
-      .map((row) => (palette.enabled ? row : stripTerminalSequences(row)))
+    panes.push(
+      {
+        kind: 'calendar_agenda',
+        rect: { x: 0, y: originY, width: leftWidth, height },
+        rows: agenda.rows,
+      },
+      {
+        kind: 'calendar_detail',
+        rect: { x: leftWidth + 3, y: originY, width: rightWidth, height },
+        maxScrollOffset: detail.maxScrollOffset,
+      },
+    )
+    return {
+      lines: lines
+        .slice(0, height)
+        .map((row) => (palette.enabled ? row : stripTerminalSequences(row))),
+      panes,
+    }
   }
 
   // Narrow (< 90 cols): stacked Agenda + compact Detail inspector
@@ -1461,25 +1616,57 @@ export function renderCalendarView(params: {
     width,
     height: agendaHeight,
     palette,
+    originY: contentOriginY,
   })
   lines.push(renderSectionRule(width, palette, 'Agenda', agenda.scrollLabel))
   lines.push(...agenda.lines)
+  const detailStartY = originY + lines.length
   lines.push(renderSectionRule(width, palette, 'Inspector'))
-  lines.push(
-    ...renderCalendarDetailPane({
-      calendar,
-      item: selectedItem,
-      pages,
-      tasks: snapshot.tasks,
-      serverUrl,
-      projectId,
-      width,
-      height: detailHeight,
-      palette,
-      hyperlink,
-    }),
+  const detail = renderCalendarDetailPane({
+    calendar,
+    item: selectedItem,
+    pages,
+    tasks: snapshot.tasks,
+    serverUrl,
+    projectId,
+    width,
+    height: detailHeight,
+    palette,
+    hyperlink,
+  })
+  lines.push(...detail.lines)
+  panes.push(
+    {
+      kind: 'calendar_agenda',
+      rect: { x: 0, y: originY, width, height: agendaHeight + 1 },
+      rows: agenda.rows,
+    },
+    {
+      kind: 'calendar_detail',
+      rect: { x: 0, y: detailStartY, width, height: detailHeight + 1 },
+      maxScrollOffset: detail.maxScrollOffset,
+    },
   )
-  return lines.slice(0, height).map((row) => (palette.enabled ? row : stripTerminalSequences(row)))
+  return {
+    lines: lines
+      .slice(0, height)
+      .map((row) => (palette.enabled ? row : stripTerminalSequences(row))),
+    panes,
+  }
+}
+
+export function renderCalendarView(params: {
+  calendar: CalendarViewState
+  snapshot: BoardSnapshot
+  pages: readonly PageRecord[]
+  serverUrl: string
+  projectId: string
+  width: number
+  height: number
+  palette: WorkspacePalette
+  hyperlink: boolean
+}): string[] {
+  return renderCalendarViewWithLayout(params).lines
 }
 
 export function renderCalendarSnapshot(params: {

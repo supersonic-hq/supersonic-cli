@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { TuiMouseEvent } from '@earendil-works/pi-tui'
 import { buildAgentLaunchSpec } from './agent-clients'
 import { DEFAULT_SERVER_URL, normalizeServerUrl, type CustomAgentTemplate } from './config'
 import {
@@ -28,10 +29,11 @@ import {
   getSelectedDocNode,
   getSelectedDocsTargetId,
   renderCalendarSnapshot,
-  renderCalendarView,
+  renderCalendarViewWithLayout,
   renderDocsSnapshot,
-  renderDocsView,
+  renderDocsViewWithLayout,
   renderWorkspaceSwitcher,
+  renderWorkspaceSwitcherWithLayout,
   type CalendarViewState,
   type CockpitWorkspaceView,
   type DocsViewState,
@@ -108,6 +110,7 @@ export interface CockpitState {
   detailScrollOffset: number
   showDetail: boolean
   showHelp: boolean
+  helpScrollOffset: number
   runnerEnabled: boolean
   runnerConfigured: boolean
   connectionMode: 'connecting' | 'stream' | 'poll' | 'reconnecting' | 'revoked'
@@ -711,6 +714,7 @@ export function createInitialCockpitState(params: {
     detailScrollOffset: 0,
     showDetail: false,
     showHelp: false,
+    helpScrollOffset: 0,
     runnerEnabled: false,
     runnerConfigured: params.runnerConfigured ?? false,
     connectionMode: 'connecting',
@@ -1369,7 +1373,7 @@ export function handleCockpitKey(
 
   if (key === '?') {
     return {
-      state: { ...state, showHelp: !state.showHelp },
+      state: { ...state, showHelp: !state.showHelp, helpScrollOffset: 0 },
       action: { type: 'none' },
     }
   }
@@ -1377,7 +1381,7 @@ export function handleCockpitKey(
   if (key === '\u001b') {
     if (state.showHelp) {
       return {
-        state: { ...state, showHelp: false },
+        state: { ...state, showHelp: false, helpScrollOffset: 0 },
         action: { type: 'none' },
       }
     }
@@ -1400,6 +1404,55 @@ export function handleCockpitKey(
   }
 
   if (state.showHelp) {
+    const halfPage = Math.max(1, Math.floor(pageSize / 2))
+    if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+      return {
+        state: { ...state, helpScrollOffset: state.helpScrollOffset + 1 },
+        action: { type: 'none' },
+      }
+    }
+    if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+      return {
+        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - 1) },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u001b[6~') {
+      return {
+        state: { ...state, helpScrollOffset: state.helpScrollOffset + pageSize },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u001b[5~') {
+      return {
+        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - pageSize) },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u0004') {
+      return {
+        state: { ...state, helpScrollOffset: state.helpScrollOffset + halfPage },
+        action: { type: 'none' },
+      }
+    }
+    if (key === '\u0015') {
+      return {
+        state: { ...state, helpScrollOffset: Math.max(0, state.helpScrollOffset - halfPage) },
+        action: { type: 'none' },
+      }
+    }
+    if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+      return {
+        state: { ...state, helpScrollOffset: 0 },
+        action: { type: 'none' },
+      }
+    }
+    if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+      return {
+        state: { ...state, helpScrollOffset: HELP_ENTRIES.length + 2 },
+        action: { type: 'none' },
+      }
+    }
     return { state, action: { type: 'none' } }
   }
 
@@ -2427,7 +2480,84 @@ function renderBrandMasthead(
   }
 }
 
-function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
+export interface CockpitRect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface CockpitViewTabHitTarget {
+  readonly view: CockpitWorkspaceView
+  readonly rect: CockpitRect
+}
+
+export interface CockpitStageTabHitTarget {
+  readonly columnIndex: number
+  readonly rect: CockpitRect
+}
+
+export interface CockpitRowHitTarget {
+  readonly y: number
+  readonly index: number
+}
+
+export interface CockpitWorkerRowHitTarget {
+  readonly y: number
+  readonly index: number
+  readonly kind: 'worker' | 'paused'
+  readonly role?: string
+  readonly resumeRect?: CockpitRect
+}
+
+export interface CockpitScrollPaneHitTarget {
+  readonly kind:
+    | 'board_list'
+    | 'board_detail'
+    | 'docs_tree'
+    | 'docs_reader'
+    | 'calendar_agenda'
+    | 'calendar_detail'
+    | 'workers_list'
+    | 'workers_log'
+    | 'help_content'
+  readonly rect: CockpitRect
+  readonly maxScrollOffset?: number
+  readonly rows?: readonly CockpitRowHitTarget[]
+  readonly workerRows?: readonly CockpitWorkerRowHitTarget[]
+}
+
+export interface CockpitLayoutHitMap {
+  readonly width: number
+  readonly height: number
+  readonly viewTabs: readonly CockpitViewTabHitTarget[]
+  readonly stageTabs: readonly CockpitStageTabHitTarget[]
+  readonly panes: readonly CockpitScrollPaneHitTarget[]
+  readonly helpBox?: CockpitRect
+  readonly helpMaxScrollOffset?: number
+}
+
+export interface CockpitRenderedFrame {
+  readonly lines: string[]
+  readonly hitMap: CockpitLayoutHitMap
+}
+
+export interface CockpitMouseResult {
+  readonly state: CockpitState
+  readonly action: CockpitAction
+  readonly handled: boolean
+}
+
+function rectContains(rect: CockpitRect, x: number, y: number): boolean {
+  return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+function renderTabStripWithLayout(
+  state: CockpitState,
+  width: number,
+  palette: AnsiPalette,
+  y = 0,
+): { line: string; tabs: CockpitStageTabHitTarget[] } {
   const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const activeIdx = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
 
@@ -2465,7 +2595,17 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
     formattedTabs.reduce((sum, t) => sum + t.width, 0) +
     Math.max(0, formattedTabs.length - 1) * sepWidth
   if (totalWidth <= width) {
-    return formattedTabs.map((t) => t.styled).join(sep)
+    const hitTabs: CockpitStageTabHitTarget[] = []
+    let cursorX = 0
+    for (let i = 0; i < formattedTabs.length; i++) {
+      const t = formattedTabs[i]!
+      hitTabs.push({
+        columnIndex: i,
+        rect: { x: cursorX, y, width: t.width, height: 1 },
+      })
+      cursorX += t.width + sepWidth
+    }
+    return { line: formattedTabs.map((t) => t.styled).join(sep), tabs: hitTabs }
   }
 
   // Window tabs around activeIdx so the active tab is always visible
@@ -2483,10 +2623,18 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
       end < formattedTabs.length - 1 && width > initialInd ? palette.slate(' ›') : ''
     const usedInd = (leftMark ? indicatorWidth : 0) + (rightMark ? indicatorWidth : 0)
     const tabBudget = Math.max(1, width - usedInd)
-    const clippedActive = palette.enabled
-      ? palette.boldOrange(truncateText(activeTab.plain, tabBudget))
-      : truncateText(activeTab.plain, tabBudget)
-    return `${leftMark}${clippedActive}${rightMark}`
+    const clippedPlain = truncateText(activeTab.plain, tabBudget)
+    const clippedActive = palette.enabled ? palette.boldOrange(clippedPlain) : clippedPlain
+    const startX = leftMark ? indicatorWidth : 0
+    return {
+      line: `${leftMark}${clippedActive}${rightMark}`,
+      tabs: [
+        {
+          columnIndex: activeIdx,
+          rect: { x: startX, y, width: visibleLength(clippedPlain), height: 1 },
+        },
+      ],
+    }
   }
 
   let used = activeTab.width
@@ -2518,13 +2666,27 @@ function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette
     }
   }
 
+  const leftMark = start > 0 ? palette.slate('‹ ') : ''
+  const rightMark = end < formattedTabs.length - 1 ? palette.slate(' ›') : ''
+  const hitTabs: CockpitStageTabHitTarget[] = []
+  let cursorX = start > 0 ? indicatorWidth : 0
+  for (let i = start; i <= end; i++) {
+    const t = formattedTabs[i]!
+    hitTabs.push({
+      columnIndex: i,
+      rect: { x: cursorX, y, width: t.width, height: 1 },
+    })
+    cursorX += t.width + sepWidth
+  }
   const slice = formattedTabs
     .slice(start, end + 1)
     .map((t) => t.styled)
     .join(sep)
-  const leftMark = start > 0 ? palette.slate('‹ ') : ''
-  const rightMark = end < formattedTabs.length - 1 ? palette.slate(' ›') : ''
-  return `${leftMark}${slice}${rightMark}`
+  return { line: `${leftMark}${slice}${rightMark}`, tabs: hitTabs }
+}
+
+function renderTabStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
+  return renderTabStripWithLayout(state, width, palette).line
 }
 
 function renderHumanGateBanner(
@@ -2695,15 +2857,17 @@ function renderTaskListLines(params: {
   width: number
   height: number
   palette: AnsiPalette
-}): { lines: string[]; scrollLabel: string } {
+  originY?: number
+}): { lines: string[]; scrollLabel: string; rows: CockpitRowHitTarget[] } {
   const { state, width, height, palette } = params
+  const originY = params.originY ?? 0
   const tasks = getVisibleTasks(state)
   const tabs = getCockpitTabs(state.snapshot, state.workers.length)
   const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
   const showStageBadge = activeTab?.kind === 'all'
 
   if (height <= 0) {
-    return { lines: [], scrollLabel: '' }
+    return { lines: [], scrollLabel: '', rows: [] }
   }
 
   if (tasks.length === 0) {
@@ -2714,7 +2878,7 @@ function renderTaskListLines(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '0/0' }
+    return { lines, scrollLabel: '0/0', rows: [] }
   }
 
   const selectedIdx = Math.max(0, Math.min(tasks.length - 1, state.selectedTaskIndex))
@@ -2730,8 +2894,10 @@ function renderTaskListLines(params: {
   const visibleSlice = tasks.slice(scrollOffset, scrollOffset + height)
   const keyColWidth = visibleSlice.reduce((max, task) => Math.max(max, visibleLength(task.key)), 6)
 
-  const lines = visibleSlice.map((task, offset) =>
-    renderTaskRow({
+  const rows: CockpitRowHitTarget[] = []
+  const lines = visibleSlice.map((task, offset) => {
+    rows.push({ y: originY + offset, index: scrollOffset + offset })
+    return renderTaskRow({
       task,
       snapshot: state.snapshot,
       selected: scrollOffset + offset === selectedIdx,
@@ -2739,8 +2905,8 @@ function renderTaskListLines(params: {
       keyColWidth,
       width,
       palette,
-    }),
-  )
+    })
+  })
 
   while (lines.length < height) {
     lines.push(' '.repeat(width))
@@ -2750,7 +2916,7 @@ function renderTaskListLines(params: {
   const hasBelow = scrollOffset + height < tasks.length
   const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
   const scrollLabel = `${String(selectedIdx + 1)}/${String(tasks.length)}${arrows ? ` ${arrows}` : ''}`
-  return { lines, scrollLabel }
+  return { lines, scrollLabel, rows }
 }
 
 function buildTaskDetailMarkdown(task: BoardTaskSummary): string {
@@ -2770,11 +2936,11 @@ function renderDetailLines(params: {
   height: number
   palette: AnsiPalette
   hyperlink: boolean
-}): { lines: string[]; scrollLabel: string } {
+}): { lines: string[]; scrollLabel: string; maxScrollOffset: number } {
   const { state, width, height, palette, hyperlink } = params
   const lines: string[] = []
   if (height <= 0) {
-    return { lines, scrollLabel: '' }
+    return { lines, scrollLabel: '', maxScrollOffset: 0 }
   }
 
   const task = getSelectedTask(state)
@@ -2788,7 +2954,7 @@ function renderDetailLines(params: {
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
-    return { lines, scrollLabel: '' }
+    return { lines, scrollLabel: '', maxScrollOffset: 0 }
   }
 
   // 1. Pinned Title (up to 2 wrapped lines; key highlighted in Signal Orange on line 1)
@@ -2864,11 +3030,13 @@ function renderDetailLines(params: {
   // 4. Scrollable Markdown body (Checkpoint + Description rendered via @earendil-works/pi-tui)
   const bodyBudget = Math.max(0, height - lines.length)
   let scrollLabel = ''
+  let maxScrollOffset = 0
   if (bodyBudget > 0) {
     const markdownSource = buildTaskDetailMarkdown(task)
     const pane = new SupersonicMarkdownScrollPane(markdownSource, palette.depth, hyperlink)
     const viewport = pane.renderViewport(width, bodyBudget, state.detailScrollOffset)
     scrollLabel = viewport.scrollLabel
+    maxScrollOffset = viewport.maxOffset
     for (const mdLine of viewport.lines) {
       lines.push(padRightVisible(mdLine, width))
     }
@@ -2877,7 +3045,7 @@ function renderDetailLines(params: {
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return { lines, scrollLabel }
+  return { lines, scrollLabel, maxScrollOffset }
 }
 
 const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
@@ -2904,27 +3072,16 @@ const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ...HELP_ACTION_ENTRIES,
 ]
 
-function renderHelpOverlay(width: number, height: number, palette: AnsiPalette): string[] {
+function renderHelpOverlay(
+  width: number,
+  height: number,
+  palette: AnsiPalette,
+  scrollOffset = 0,
+): { lines: string[]; maxScrollOffset: number } {
   const innerWidth = Math.max(10, width - 2)
   const lines: string[] = []
   if (height <= 0) {
-    return lines
-  }
-
-  const title = 'Keyboard Shortcuts'
-  const dismissHint = '? or Esc to close'
-  const showHint = innerWidth >= title.length + dismissHint.length + 8
-  if (showHint) {
-    const fill = Math.max(1, innerWidth - title.length - dismissHint.length - 6)
-    lines.push(
-      `${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(dismissHint)}${palette.border(' ─┐')}`,
-    )
-  } else {
-    const clippedTitle = truncateText(`${title} (? / Esc)`, Math.max(4, innerWidth - 4))
-    const topFill = Math.max(0, innerWidth - visibleLength(clippedTitle) - 3)
-    lines.push(
-      `${palette.border('┌─ ')}${palette.boldOrange(clippedTitle)}${palette.border(` ${'─'.repeat(topFill)}┐`)}`,
-    )
+    return { lines, maxScrollOffset: 0 }
   }
 
   const contentBudget = Math.max(0, height - 2)
@@ -2969,8 +3126,31 @@ function renderHelpOverlay(width: number, height: number, palette: AnsiPalette):
     }
   }
 
+  const maxScrollOffset = Math.max(0, contentLines.length - contentBudget)
+  const clampedOffset = Math.max(0, Math.min(maxScrollOffset, Math.floor(scrollOffset)))
+  const hasAbove = clampedOffset > 0
+  const hasBelow = clampedOffset + contentBudget < contentLines.length
+  const scrollArrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
+
+  const title = 'Keyboard Shortcuts'
+  const dismissHint = scrollArrows ? `${scrollArrows} · ? or Esc to close` : '? or Esc to close'
+  const showHint = innerWidth >= title.length + dismissHint.length + 8
+  if (showHint) {
+    const fill = Math.max(1, innerWidth - title.length - dismissHint.length - 6)
+    lines.push(
+      `${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(dismissHint)}${palette.border(' ─┐')}`,
+    )
+  } else {
+    const shortSuffix = scrollArrows ? `${scrollArrows} ?/Esc` : '? / Esc'
+    const clippedTitle = truncateText(`${title} (${shortSuffix})`, Math.max(4, innerWidth - 4))
+    const topFill = Math.max(0, innerWidth - visibleLength(clippedTitle) - 3)
+    lines.push(
+      `${palette.border('┌─ ')}${palette.boldOrange(clippedTitle)}${palette.border(` ${'─'.repeat(topFill)}┐`)}`,
+    )
+  }
+
   for (let i = 0; i < contentBudget; i++) {
-    const row = contentLines[i] ?? ''
+    const row = contentLines[clampedOffset + i] ?? ''
     const fitted = padRightVisible(row, innerWidth)
     lines.push(`${palette.border('│')}${fitted}${palette.border('│')}`)
   }
@@ -2979,7 +3159,7 @@ function renderHelpOverlay(width: number, height: number, palette: AnsiPalette):
     lines.push(palette.border(`└${'─'.repeat(innerWidth)}┘`))
   }
 
-  return lines.slice(0, height)
+  return { lines: lines.slice(0, height), maxScrollOffset }
 }
 
 function renderStatusToast(
@@ -3182,7 +3362,8 @@ function renderPausedRoleRow(params: {
   selected: boolean
   width: number
   palette: AnsiPalette
-}): string {
+  rowY?: number
+}): { line: string; resumeRect?: CockpitRect } {
   const { paused, selected, width, palette } = params
   const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
   const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
@@ -3218,17 +3399,29 @@ function renderPausedRoleRow(params: {
   }
 
   let line: string
-  if (visibleLength(leftFull) + 1 + visibleLength(actionPlain) + rightPad <= width) {
-    const gap = width - visibleLength(leftFull) - visibleLength(actionPlain) - rightPad
+  let resumeRect: CockpitRect | undefined
+  const actionWidth = visibleLength(actionPlain)
+  if (visibleLength(leftFull) + 1 + actionWidth + rightPad <= width) {
+    const gap = width - visibleLength(leftFull) - actionWidth - rightPad
     line = `${leftFull}${' '.repeat(gap)}${actionStyled}${' '.repeat(rightPad)}`
+    if (params.rowY !== undefined) {
+      resumeRect = {
+        x: width - actionWidth - rightPad,
+        y: params.rowY,
+        width: actionWidth,
+        height: 1,
+      }
+    }
   } else {
     line = truncateText(leftFull, width)
   }
 
-  if (palette.enabled) {
-    return selected ? palette.paintRowSurface(line, width) : palette.paintAmberSurface(line, width)
-  }
-  return padRightVisible(line, width)
+  const styledLine = palette.enabled
+    ? selected
+      ? palette.paintRowSurface(line, width)
+      : palette.paintAmberSurface(line, width)
+    : padRightVisible(line, width)
+  return { line: styledLine, ...(resumeRect ? { resumeRect } : {}) }
 }
 
 function renderActivityLogPane(params: {
@@ -3236,11 +3429,11 @@ function renderActivityLogPane(params: {
   width: number
   height: number
   palette: AnsiPalette
-}): { title: string; meta: string; lines: string[] } {
+}): { title: string; meta: string; lines: string[]; maxScrollOffset: number } {
   const { state, width, height, palette } = params
   const lines: string[] = []
   if (height <= 0) {
-    return { title: 'Activity Log', meta: '', lines }
+    return { title: 'Activity Log', meta: '', lines, maxScrollOffset: 0 }
   }
 
   if (state.activeWorkerLog) {
@@ -3268,7 +3461,7 @@ function renderActivityLogPane(params: {
       lines.push(' '.repeat(width))
     }
     const meta = scroll > 0 ? `-${String(scroll)} · Esc close` : 'live · Esc close'
-    return { title: `Log · ${view.taskKey}`, meta, lines }
+    return { title: `Log · ${view.taskKey}`, meta, lines, maxScrollOffset: maxScroll }
   }
 
   const entries = state.runnerActivity
@@ -3327,7 +3520,7 @@ function renderActivityLogPane(params: {
 
   const scrollArrows = `${start > 0 ? '▲' : ''}${end < total ? '▼' : ''}`
   const meta = total === 0 ? '0' : `${String(total)}${scrollArrows ? ` ${scrollArrows}` : ''}`
-  return { title: 'Activity Log', meta, lines }
+  return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll }
 }
 
 function renderWorkersLeftColumn(params: {
@@ -3335,11 +3528,14 @@ function renderWorkersLeftColumn(params: {
   width: number
   height: number
   palette: AnsiPalette
-}): string[] {
+  originY?: number
+}): { lines: string[]; workerRows: CockpitWorkerRowHitTarget[] } {
   const { state, width, height, palette } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const workerRows: CockpitWorkerRowHitTarget[] = []
   if (height <= 0) {
-    return lines
+    return { lines, workerRows }
   }
 
   const workers = state.workers
@@ -3382,6 +3578,12 @@ function renderWorkersLeftColumn(params: {
       const slice = workers.slice(start, start + workerRowsBudget)
       for (let i = 0; i < slice.length; i++) {
         const w = slice[i]!
+        const rowY = originY + lines.length
+        workerRows.push({
+          y: rowY,
+          index: start + i,
+          kind: 'worker',
+        })
         lines.push(
           renderActiveWorkerRow({
             worker: w,
@@ -3403,49 +3605,62 @@ function renderWorkersLeftColumn(params: {
     const pausedRowsBudget = Math.max(0, height - lines.length)
     for (let i = 0; i < Math.min(paused.length, pausedRowsBudget); i++) {
       const p = paused[i]!
-      lines.push(
-        renderPausedRoleRow({
-          paused: p,
-          selected: workers.length + i === selectedIdx,
-          width,
-          palette,
-        }),
-      )
+      const rowY = originY + lines.length
+      const rendered = renderPausedRoleRow({
+        paused: p,
+        selected: workers.length + i === selectedIdx,
+        width,
+        palette,
+        rowY,
+      })
+      workerRows.push({
+        y: rowY,
+        index: workers.length + i,
+        kind: 'paused',
+        role: p.role,
+        ...(rendered.resumeRect ? { resumeRect: rendered.resumeRect } : {}),
+      })
+      lines.push(rendered.line)
     }
   }
 
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return lines.slice(0, height)
+  return { lines: lines.slice(0, height), workerRows }
 }
 
-function renderWorkersView(params: {
+function renderWorkersViewWithLayout(params: {
   state: CockpitState
   width: number
   height: number
   palette: AnsiPalette
-}): string[] {
+  originY?: number
+}): { lines: string[]; panes: CockpitScrollPaneHitTarget[] } {
   const { state, width, height, palette } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
+  const panes: CockpitScrollPaneHitTarget[] = []
   if (height <= 0) {
-    return lines
+    return { lines, panes }
   }
 
   // 1. Runner ON/OFF + per-role concurrency header strip
   lines.push(renderRunnerHeaderStrip(state, width, palette))
   const remaining = Math.max(1, height - 1)
+  const contentOriginY = originY + 1
 
   if (width >= 110 && remaining >= 4) {
     // Wide layout (e.g. 140x40): side-by-side Active Workers / Paused Roles (left) + Activity / Worker Log (right)
     const leftWidth = Math.floor(width * 0.54)
     const rightInnerWidth = width - leftWidth - 3
 
-    const leftLines = renderWorkersLeftColumn({
+    const leftCol = renderWorkersLeftColumn({
       state,
       width: leftWidth,
       height: remaining,
       palette,
+      originY: contentOriginY,
     })
 
     const logBodyHeight = Math.max(1, remaining - 1)
@@ -3459,12 +3674,24 @@ function renderWorkersView(params: {
     const rightLines = [rightHeader, ...logPane.lines]
 
     for (let i = 0; i < remaining; i++) {
-      const lRow = leftLines[i] ?? ' '.repeat(leftWidth)
+      const lRow = leftCol.lines[i] ?? ' '.repeat(leftWidth)
       const rRow = rightLines[i] ?? ' '.repeat(rightInnerWidth)
       const sep = i === 0 ? palette.border('─┬─') : ` ${palette.border('│')} `
       lines.push(`${lRow}${sep}${rRow}`)
     }
-    return lines.slice(0, height)
+    panes.push(
+      {
+        kind: 'workers_list',
+        rect: { x: 0, y: contentOriginY, width: leftWidth, height: remaining },
+        workerRows: leftCol.workerRows,
+      },
+      {
+        kind: 'workers_log',
+        rect: { x: leftWidth + 3, y: contentOriginY, width: rightInnerWidth, height: remaining },
+        maxScrollOffset: logPane.maxScrollOffset,
+      },
+    )
+    return { lines: lines.slice(0, height), panes }
   }
 
   // Medium (90x28) & Narrow (60x20): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
@@ -3484,15 +3711,16 @@ function renderWorkersView(params: {
   const topHeight = Math.max(2, Math.min(remaining - 2, topDesired))
   const bottomHeight = Math.max(2, remaining - topHeight)
 
-  lines.push(
-    ...renderWorkersLeftColumn({
-      state,
-      width,
-      height: topHeight,
-      palette,
-    }),
-  )
+  const leftCol = renderWorkersLeftColumn({
+    state,
+    width,
+    height: topHeight,
+    palette,
+    originY: contentOriginY,
+  })
+  lines.push(...leftCol.lines)
 
+  const logStartY = contentOriginY + topHeight
   const logPane = renderActivityLogPane({
     state,
     width,
@@ -3505,7 +3733,28 @@ function renderWorkersView(params: {
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return lines.slice(0, height)
+  panes.push(
+    {
+      kind: 'workers_list',
+      rect: { x: 0, y: contentOriginY, width, height: topHeight },
+      workerRows: leftCol.workerRows,
+    },
+    {
+      kind: 'workers_log',
+      rect: { x: 0, y: logStartY, width, height: bottomHeight },
+      maxScrollOffset: logPane.maxScrollOffset,
+    },
+  )
+  return { lines: lines.slice(0, height), panes }
+}
+
+function renderWorkersView(params: {
+  state: CockpitState
+  width: number
+  height: number
+  palette: AnsiPalette
+}): string[] {
+  return renderWorkersViewWithLayout(params).lines
 }
 
 function renderKeyHintsBar(
@@ -3706,38 +3955,49 @@ function renderKeyHintsBar(
   return out || truncateText(pairs.map(([k, l]) => `${k} ${l}`).join(' · '), width)
 }
 
-function renderInteractiveCockpit(
+function renderInteractiveCockpitFrame(
   state: CockpitState,
   width: number,
   height: number,
   palette: AnsiPalette,
   hyperlink: boolean,
-): string {
+): CockpitRenderedFrame {
   const safeWidth = Math.max(30, Math.floor(width))
   const safeHeight = Math.max(10, Math.floor(height))
   const lines: string[] = []
+  const panes: CockpitScrollPaneHitTarget[] = []
+  let stageTabs: CockpitStageTabHitTarget[] = []
+  let helpBox: CockpitRect | undefined
+  let helpMaxScrollOffset: number | undefined
 
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
   const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
   lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
-  lines.push(
-    renderWorkspaceSwitcher({
-      activeView: state.activeView,
-      width: safeWidth,
-      palette,
-      counts: {
-        board: state.snapshot.tasks.length,
-        docs: state.docs.pages.length,
-        calendar: state.calendar.events.length,
-        workers: state.workers.length,
-        pausedRoles: state.pausedRoles.length,
-      },
-    }),
-  )
+
+  const switcherY = lines.length
+  const switcher = renderWorkspaceSwitcherWithLayout({
+    activeView: state.activeView,
+    width: safeWidth,
+    palette,
+    y: switcherY,
+    counts: {
+      board: state.snapshot.tasks.length,
+      docs: state.docs.pages.length,
+      calendar: state.calendar.events.length,
+      workers: state.workers.length,
+      pausedRoles: state.pausedRoles.length,
+    },
+  })
+  lines.push(switcher.line)
+  const viewTabs: CockpitViewTabHitTarget[] = [...switcher.tabs]
+
   if (state.activeView === 'board') {
-    lines.push(renderTabStrip(state, safeWidth, palette))
+    const stageY = lines.length
+    const strip = renderTabStripWithLayout(state, safeWidth, palette, stageY)
+    lines.push(strip.line)
+    stageTabs = strip.tabs
   }
 
   // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
@@ -3752,47 +4012,59 @@ function renderInteractiveCockpit(
   // Bottom chrome: rule (1) + semantic status toast (1) + keycap legend (1) = 3 lines (or 2 if height < 12)
   const showSeparateHints = safeHeight >= 12
   const footerHeight = showSeparateHints ? 3 : 2
-  const bodyHeight = Math.max(3, safeHeight - lines.length - footerHeight)
+  const bodyStartY = lines.length
+  const bodyHeight = Math.max(3, safeHeight - bodyStartY - footerHeight)
 
   const onWorkersTab = isWorkersTabActive(state)
 
   if (state.showHelp) {
-    lines.push(...renderHelpOverlay(safeWidth, bodyHeight, palette))
+    const help = renderHelpOverlay(safeWidth, bodyHeight, palette, state.helpScrollOffset)
+    lines.push(...help.lines)
+    helpBox = { x: 0, y: bodyStartY, width: safeWidth, height: help.lines.length }
+    helpMaxScrollOffset = help.maxScrollOffset
+    panes.push({
+      kind: 'help_content',
+      rect: helpBox,
+      maxScrollOffset: help.maxScrollOffset,
+    })
   } else if (state.activeView === 'docs') {
-    lines.push(
-      ...renderDocsView({
-        docs: state.docs,
-        serverUrl: state.serverUrl,
-        projectId: state.projectId,
-        width: safeWidth,
-        height: bodyHeight,
-        palette,
-        hyperlink,
-      }),
-    )
+    const docsRendered = renderDocsViewWithLayout({
+      docs: state.docs,
+      serverUrl: state.serverUrl,
+      projectId: state.projectId,
+      width: safeWidth,
+      height: bodyHeight,
+      palette,
+      hyperlink,
+      originY: bodyStartY,
+    })
+    lines.push(...docsRendered.lines)
+    panes.push(...docsRendered.panes)
   } else if (state.activeView === 'calendar') {
-    lines.push(
-      ...renderCalendarView({
-        calendar: state.calendar,
-        snapshot: state.snapshot,
-        pages: state.docs.pages,
-        serverUrl: state.serverUrl,
-        projectId: state.projectId,
-        width: safeWidth,
-        height: bodyHeight,
-        palette,
-        hyperlink,
-      }),
-    )
+    const calRendered = renderCalendarViewWithLayout({
+      calendar: state.calendar,
+      snapshot: state.snapshot,
+      pages: state.docs.pages,
+      serverUrl: state.serverUrl,
+      projectId: state.projectId,
+      width: safeWidth,
+      height: bodyHeight,
+      palette,
+      hyperlink,
+      originY: bodyStartY,
+    })
+    lines.push(...calRendered.lines)
+    panes.push(...calRendered.panes)
   } else if (onWorkersTab) {
-    lines.push(
-      ...renderWorkersView({
-        state,
-        width: safeWidth,
-        height: bodyHeight,
-        palette,
-      }),
-    )
+    const workersRendered = renderWorkersViewWithLayout({
+      state,
+      width: safeWidth,
+      height: bodyHeight,
+      palette,
+      originY: bodyStartY,
+    })
+    lines.push(...workersRendered.lines)
+    panes.push(...workersRendered.panes)
   } else {
     const tabs = getCockpitTabs(state.snapshot, state.workers.length)
     const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
@@ -3803,13 +4075,22 @@ function renderInteractiveCockpit(
       const leftWidth = Math.floor(safeWidth * 0.56)
       const rightInnerWidth = safeWidth - leftWidth - 3
       const listInnerHeight = Math.max(1, bodyHeight - 1)
-      const { lines: listLines, scrollLabel } = renderTaskListLines({
+      const {
+        lines: listLines,
+        scrollLabel,
+        rows: listRows,
+      } = renderTaskListLines({
         state,
         width: leftWidth,
         height: listInnerHeight,
         palette,
+        originY: bodyStartY + 1,
       })
-      const { lines: detailLines, scrollLabel: detailScrollLabel } = renderDetailLines({
+      const {
+        lines: detailLines,
+        scrollLabel: detailScrollLabel,
+        maxScrollOffset: detailMaxScrollOffset,
+      } = renderDetailLines({
         state,
         width: rightInnerWidth,
         height: listInnerHeight,
@@ -3830,20 +4111,42 @@ function renderInteractiveCockpit(
         const rightRow = detailLines[i] ?? ' '.repeat(rightInnerWidth)
         lines.push(`${leftRow} ${palette.border('│')} ${rightRow}`)
       }
+      panes.push(
+        {
+          kind: 'board_list',
+          rect: { x: 0, y: bodyStartY, width: leftWidth, height: bodyHeight },
+          rows: listRows,
+        },
+        {
+          kind: 'board_detail',
+          rect: { x: leftWidth + 3, y: bodyStartY, width: rightInnerWidth, height: bodyHeight },
+          maxScrollOffset: detailMaxScrollOffset,
+        },
+      )
     } else if (state.showDetail) {
       // Medium / narrow terminal: stacked list + bottom detail drawer
       const listAreaHeight = Math.max(2, Math.floor((bodyHeight - 2) * 0.45))
       const detailAreaHeight = Math.max(2, bodyHeight - listAreaHeight - 2)
-      const { lines: listLines, scrollLabel } = renderTaskListLines({
+      const {
+        lines: listLines,
+        scrollLabel,
+        rows: listRows,
+      } = renderTaskListLines({
         state,
         width: safeWidth,
         height: listAreaHeight,
         palette,
+        originY: bodyStartY + 1,
       })
       lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
       lines.push(...listLines)
+      const detailStartY = lines.length
       const selectedTask = getSelectedTask(state)
-      const { lines: detailLines, scrollLabel: detailScrollLabel } = renderDetailLines({
+      const {
+        lines: detailLines,
+        scrollLabel: detailScrollLabel,
+        maxScrollOffset: detailMaxScrollOffset,
+      } = renderDetailLines({
         state,
         width: safeWidth,
         height: detailAreaHeight,
@@ -3859,17 +4162,39 @@ function renderInteractiveCockpit(
         ),
       )
       lines.push(...detailLines)
+      panes.push(
+        {
+          kind: 'board_list',
+          rect: { x: 0, y: bodyStartY, width: safeWidth, height: listAreaHeight + 1 },
+          rows: listRows,
+        },
+        {
+          kind: 'board_detail',
+          rect: { x: 0, y: detailStartY, width: safeWidth, height: detailAreaHeight + 1 },
+          maxScrollOffset: detailMaxScrollOffset,
+        },
+      )
     } else {
       // Full-width scrollable task list
       const listInnerHeight = Math.max(1, bodyHeight - 1)
-      const { lines: listLines, scrollLabel } = renderTaskListLines({
+      const {
+        lines: listLines,
+        scrollLabel,
+        rows: listRows,
+      } = renderTaskListLines({
         state,
         width: safeWidth,
         height: listInnerHeight,
         palette,
+        originY: bodyStartY + 1,
       })
       lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
       lines.push(...listLines)
+      panes.push({
+        kind: 'board_list',
+        rect: { x: 0, y: bodyStartY, width: safeWidth, height: bodyHeight },
+        rows: listRows,
+      })
     }
   }
 
@@ -3882,7 +4207,28 @@ function renderInteractiveCockpit(
     lines.push(renderKeyHintsBar(safeWidth, palette, state.activeView, state.showDetail))
   }
 
-  return lines.slice(0, safeHeight).join('\n')
+  return {
+    lines: lines.slice(0, safeHeight),
+    hitMap: {
+      width: safeWidth,
+      height: safeHeight,
+      viewTabs,
+      stageTabs,
+      panes,
+      ...(helpBox ? { helpBox } : {}),
+      ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
+    },
+  }
+}
+
+function renderInteractiveCockpit(
+  state: CockpitState,
+  width: number,
+  height: number,
+  palette: AnsiPalette,
+  hyperlink: boolean,
+): string {
+  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink).lines.join('\n')
 }
 
 function renderSnapshotCockpit(
@@ -4040,15 +4386,380 @@ function renderSnapshotCockpit(
   return `${lines.join('\n')}\n`
 }
 
-export function renderCockpitLines(
+export function renderCockpitFrame(
   state: CockpitState,
   options: CockpitRenderOptions = {},
-): string[] {
+): CockpitRenderedFrame {
   const palette = createPalette(resolveColorDepth(options.color))
   const hyperlink = options.hyperlink ?? false
   const width = options.width ?? 90
   const height = options.height ?? 28
-  return renderInteractiveCockpit(state, width, height, palette, hyperlink).split('\n')
+  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink)
+}
+
+export function renderCockpitLines(
+  state: CockpitState,
+  options: CockpitRenderOptions = {},
+): string[] {
+  return renderCockpitFrame(state, options).lines
+}
+
+function selectDocsIndex(
+  state: CockpitState,
+  targetIndex: number,
+): { state: CockpitState; action: CockpitAction } {
+  const docs = state.docs
+  if (docs.searchResults !== null) {
+    const count = docs.searchResults.length
+    if (count === 0) {
+      return { state, action: { type: 'none' } }
+    }
+    const nextIdx = Math.max(0, Math.min(count - 1, targetIndex))
+    const nextDocs: DocsViewState = {
+      ...docs,
+      selectedSearchIndex: nextIdx,
+      readerScrollOffset: nextIdx !== docs.selectedSearchIndex ? 0 : docs.readerScrollOffset,
+    }
+    const docId = docs.searchResults[nextIdx]?.id
+    if (docId && docId !== docs.activeDocumentId) {
+      return {
+        state: {
+          ...state,
+          docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
+        },
+        action: { type: 'load_document', documentId: docId },
+      }
+    }
+    return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
+  }
+
+  const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
+  if (nodes.length === 0) {
+    return { state, action: { type: 'none' } }
+  }
+  const nextIdx = Math.max(0, Math.min(nodes.length - 1, targetIndex))
+  const nextDocs: DocsViewState = {
+    ...docs,
+    selectedPageIndex: nextIdx,
+    readerScrollOffset: nextIdx !== docs.selectedPageIndex ? 0 : docs.readerScrollOffset,
+  }
+  const docId = nodes[nextIdx]?.page.id
+  if (docId && docId !== docs.activeDocumentId) {
+    return {
+      state: {
+        ...state,
+        docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
+      },
+      action: { type: 'load_document', documentId: docId },
+    }
+  }
+  return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
+}
+
+function selectCalendarIndex(state: CockpitState, targetIndex: number): CockpitState {
+  const calendar = state.calendar
+  const model = buildCalendarAgenda(calendar.events, state.snapshot.tasks, {
+    showPast: calendar.showPast,
+    ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
+  })
+  const count = model.items.length
+  const bounded = Math.max(0, Math.min(Math.max(0, count - 1), targetIndex))
+  return {
+    ...state,
+    calendar: {
+      ...calendar,
+      selectedItemIndex: bounded,
+      detailScrollOffset: bounded !== calendar.selectedItemIndex ? 0 : calendar.detailScrollOffset,
+      selectedLinkIndex: bounded !== calendar.selectedItemIndex ? 0 : calendar.selectedLinkIndex,
+    },
+  }
+}
+
+/**
+ * Pure mouse reducer for `@earendil-works/pi-tui` `TuiMouseEvent` events.
+ * Only handles `wheel` and left-button `click` events so `TuiAltScreen`'s native
+ * drag-to-select clipboard copy and OSC-8 hyperlink clicks remain untouched.
+ */
+export function handleCockpitMouse(
+  state: CockpitState,
+  event: TuiMouseEvent,
+  layout: CockpitLayoutHitMap,
+): CockpitMouseResult {
+  if (event.type === 'wheel') {
+    const rawDelta = event.wheelDelta ?? 0
+    if (rawDelta === 0) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    const direction = Math.sign(rawDelta)
+    const textDelta = direction * Math.max(1, Math.abs(Math.trunc(rawDelta)))
+    const listStep = direction * Math.min(3, Math.max(1, Math.abs(Math.trunc(rawDelta))))
+
+    if (state.showHelp) {
+      const maxOffset = layout.helpMaxScrollOffset ?? 0
+      const nextOffset = Math.max(0, Math.min(maxOffset, state.helpScrollOffset + textDelta))
+      return {
+        state: { ...state, helpScrollOffset: nextOffset },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+
+    const hitPane = layout.panes.find((pane) => rectContains(pane.rect, event.x, event.y))
+    if (!hitPane) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+
+    switch (hitPane.kind) {
+      case 'board_list':
+        return {
+          state: clampTaskNavigation(state, state.selectedTaskIndex + listStep),
+          action: { type: 'none' },
+          handled: true,
+        }
+      case 'board_detail': {
+        const maxOffset = hitPane.maxScrollOffset ?? 0
+        const nextOffset = Math.max(0, Math.min(maxOffset, state.detailScrollOffset + textDelta))
+        return {
+          state: { ...state, detailScrollOffset: nextOffset },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      case 'docs_tree': {
+        const currentIdx =
+          state.docs.searchResults !== null
+            ? state.docs.selectedSearchIndex
+            : state.docs.selectedPageIndex
+        const moved = selectDocsIndex(state, currentIdx + listStep)
+        return { ...moved, handled: true }
+      }
+      case 'docs_reader': {
+        const maxOffset = hitPane.maxScrollOffset ?? 0
+        const nextOffset = Math.max(
+          0,
+          Math.min(maxOffset, state.docs.readerScrollOffset + textDelta),
+        )
+        return {
+          state: {
+            ...state,
+            docs: { ...state.docs, readerScrollOffset: nextOffset },
+          },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      case 'calendar_agenda':
+        return {
+          state: selectCalendarIndex(state, state.calendar.selectedItemIndex + listStep),
+          action: { type: 'none' },
+          handled: true,
+        }
+      case 'calendar_detail': {
+        const maxOffset = hitPane.maxScrollOffset ?? 0
+        const nextOffset = Math.max(
+          0,
+          Math.min(maxOffset, state.calendar.detailScrollOffset + textDelta),
+        )
+        return {
+          state: {
+            ...state,
+            calendar: { ...state.calendar, detailScrollOffset: nextOffset },
+          },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      case 'workers_list':
+        return {
+          state: clampWorkerSelection(state, state.selectedWorkerIndex + listStep),
+          action: { type: 'none' },
+          handled: true,
+        }
+      case 'workers_log': {
+        // Activity / Worker log scroll=0 is bottom (live tail); wheel up (textDelta < 0) increases scroll.
+        const maxOffset = hitPane.maxScrollOffset ?? 0
+        if (state.activeWorkerLog) {
+          const nextScroll = Math.max(
+            0,
+            Math.min(maxOffset, state.activeWorkerLog.scroll - textDelta),
+          )
+          return {
+            state: {
+              ...state,
+              activeWorkerLog: { ...state.activeWorkerLog, scroll: nextScroll },
+            },
+            action: { type: 'none' },
+            handled: true,
+          }
+        }
+        const nextScroll = Math.max(0, Math.min(maxOffset, state.activityLogScroll - textDelta))
+        return {
+          state: { ...state, activityLogScroll: nextScroll },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      case 'help_content': {
+        const maxOffset = hitPane.maxScrollOffset ?? layout.helpMaxScrollOffset ?? 0
+        const nextOffset = Math.max(0, Math.min(maxOffset, state.helpScrollOffset + textDelta))
+        return {
+          state: { ...state, helpScrollOffset: nextOffset },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+    }
+  }
+
+  if (event.type !== 'click' || event.button !== 'left') {
+    return { state, action: { type: 'none' }, handled: false }
+  }
+
+  // Help overlay: tapping outside the modal box closes Help; tapping inside does not dismiss
+  if (state.showHelp) {
+    if (layout.helpBox && !rectContains(layout.helpBox, event.x, event.y)) {
+      return {
+        state: { ...state, showHelp: false, helpScrollOffset: 0 },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    return { state, action: { type: 'none' }, handled: false }
+  }
+
+  // Top workspace switcher tabs (1 Board · 2 Docs · 3 Calendar · 4 Workers)
+  const hitViewTab = layout.viewTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
+  if (hitViewTab) {
+    if (hitViewTab.view === state.activeView) {
+      return { state, action: { type: 'none' }, handled: true }
+    }
+    return {
+      state: { ...state, activeView: hitViewTab.view },
+      action: { type: 'switch_view', view: hitViewTab.view },
+      handled: true,
+    }
+  }
+
+  // Board stage sub-bar tabs
+  if (state.activeView === 'board') {
+    const hitStageTab = layout.stageTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
+    if (hitStageTab) {
+      return {
+        state: switchTab(state, hitStageTab.columnIndex),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+  }
+
+  // Pane row hit-testing
+  const hitPane = layout.panes.find((pane) => rectContains(pane.rect, event.x, event.y))
+  if (!hitPane) {
+    return { state, action: { type: 'none' }, handled: false }
+  }
+
+  const isDoubleClick = (event.clickCount ?? 1) >= 2
+
+  if (hitPane.kind === 'board_list' && hitPane.rows) {
+    const row = hitPane.rows.find((r) => r.y === event.y)
+    if (!row) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    const alreadySelected = row.index === state.selectedTaskIndex
+    const selectedState = clampTaskNavigation(state, row.index)
+    if (alreadySelected || isDoubleClick) {
+      const activated = handleCockpitKey(selectedState, '\r')
+      return { ...activated, handled: true }
+    }
+    return { state: selectedState, action: { type: 'none' }, handled: true }
+  }
+
+  if (hitPane.kind === 'docs_tree' && hitPane.rows) {
+    const row = hitPane.rows.find((r) => r.y === event.y)
+    if (!row) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    const isSearch = state.docs.searchResults !== null
+    const alreadySelected = isSearch
+      ? row.index === state.docs.selectedSearchIndex
+      : row.index === state.docs.selectedPageIndex
+    if (!alreadySelected && !isDoubleClick) {
+      const selected = selectDocsIndex(state, row.index)
+      return { ...selected, handled: true }
+    }
+
+    const selected = selectDocsIndex(state, row.index)
+    if (!isSearch) {
+      const node = getSelectedDocNode(selected.state.docs)
+      if (node && node.hasChildren) {
+        const nextCollapsed = node.collapsed
+          ? selected.state.docs.collapsedIds.filter((id) => id !== node.page.id)
+          : [...selected.state.docs.collapsedIds, node.page.id]
+        return {
+          state: {
+            ...selected.state,
+            docs: { ...selected.state.docs, collapsedIds: nextCollapsed },
+          },
+          action: selected.action,
+          handled: true,
+        }
+      }
+    }
+
+    const activated = handleCockpitKey(selected.state, '\r')
+    return {
+      state: activated.state,
+      action: activated.action.type !== 'none' ? activated.action : selected.action,
+      handled: true,
+    }
+  }
+
+  if (hitPane.kind === 'calendar_agenda' && hitPane.rows) {
+    const row = hitPane.rows.find((r) => r.y === event.y)
+    if (!row) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    const alreadySelected = row.index === state.calendar.selectedItemIndex
+    const selectedState = selectCalendarIndex(state, row.index)
+    if (alreadySelected || isDoubleClick) {
+      const activated = handleCockpitKey(selectedState, '\r')
+      return { ...activated, handled: true }
+    }
+    return { state: selectedState, action: { type: 'none' }, handled: true }
+  }
+
+  if (hitPane.kind === 'workers_list' && hitPane.workerRows) {
+    const row = hitPane.workerRows.find((r) => r.y === event.y)
+    if (!row) {
+      return { state, action: { type: 'none' }, handled: false }
+    }
+    // Single tap on [u] resume affordance immediately resumes that paused role
+    if (
+      row.kind === 'paused' &&
+      row.role &&
+      row.resumeRect &&
+      rectContains(row.resumeRect, event.x, event.y)
+    ) {
+      const selectedState = clampWorkerSelection(state, row.index)
+      return {
+        state: {
+          ...selectedState,
+          statusMessage: `Resuming role "${row.role}"…`,
+        },
+        action: { type: 'resume_role', role: row.role },
+        handled: true,
+      }
+    }
+    const alreadySelected = row.index === state.selectedWorkerIndex
+    const selectedState = clampWorkerSelection(state, row.index)
+    if (alreadySelected || isDoubleClick) {
+      const activated = handleCockpitKey(selectedState, '\r')
+      return { ...activated, handled: true }
+    }
+    return { state: selectedState, action: { type: 'none' }, handled: true }
+  }
+
+  return { state, action: { type: 'none' }, handled: false }
 }
 
 export function renderCockpit(state: CockpitState, options: CockpitRenderOptions = {}): string {

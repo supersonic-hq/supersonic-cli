@@ -20,10 +20,25 @@ import {
   type ProgramStatus,
   type Terminal,
   type TuiAltScreenOptions,
+  type TuiMouseButton,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  type TuiMouseEventType,
+  type WheelScrollLines,
 } from '@earendil-works/pi-tui'
 
-export { ProcessTerminal, TuiAltScreen, type Terminal, type TuiAltScreenOptions }
-import type { ColorDepth } from './tui'
+export {
+  ProcessTerminal,
+  TuiAltScreen,
+  type Terminal,
+  type TuiAltScreenOptions,
+  type TuiMouseButton,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  type TuiMouseEventType,
+  type WheelScrollLines,
+}
+import type { CockpitLayoutHitMap, CockpitRenderedFrame, ColorDepth } from './tui'
 
 function createSgrHelpers(depth: ColorDepth): {
   enabled: boolean
@@ -570,33 +585,50 @@ export class StreamTerminal implements Terminal {
 
 export interface CockpitViewComponentOptions {
   getState: () => unknown
-  renderLines: (width: number, height: number) => string[]
+  renderLines?: (width: number, height: number) => string[]
+  renderFrame?: (width: number, height: number) => CockpitRenderedFrame
   getHeight: () => number
   onKey: (key: string) => void
+  onMouse?: (
+    event: TuiMouseEvent,
+    hitMap: CockpitLayoutHitMap | null,
+  ) => TuiMouseEventResult | undefined
 }
 
 /**
  * Root `@earendil-works/pi-tui` `Component` for the interactive Supersonic cockpit.
- * Caches rendered lines by `(stateRef, width, height)` so unchanged frames reuse
- * the exact same array reference, enabling `TuiAltScreen` differential rendering
- * with zero redundant redraws.
+ * Caches rendered lines (and deterministic layout hit-map) by `(stateRef, width, height)`
+ * so unchanged frames reuse the exact same array reference, enabling `TuiAltScreen`
+ * differential rendering with zero redundant redraws.
  */
 export class CockpitViewComponent implements Component {
   readonly capturesViewportInput = true
   private readonly getState: () => unknown
-  private readonly renderLinesFn: (width: number, height: number) => string[]
+  private readonly renderLinesFn: ((width: number, height: number) => string[]) | undefined
+  private readonly renderFrameFn:
+    | ((width: number, height: number) => CockpitRenderedFrame)
+    | undefined
   private readonly getHeight: () => number
   private readonly onKey: (key: string) => void
+  private readonly onMouseFn:
+    | ((
+        event: TuiMouseEvent,
+        hitMap: CockpitLayoutHitMap | null,
+      ) => TuiMouseEventResult | undefined)
+    | undefined
   private cachedState: unknown
   private cachedWidth = -1
   private cachedHeight = -1
   private cachedLines: readonly string[] = []
+  private cachedHitMap: CockpitLayoutHitMap | null = null
 
   constructor(options: CockpitViewComponentOptions) {
     this.getState = options.getState
     this.renderLinesFn = options.renderLines
+    this.renderFrameFn = options.renderFrame
     this.getHeight = options.getHeight
     this.onKey = options.onKey
+    this.onMouseFn = options.onMouse
   }
 
   invalidate(): void {
@@ -604,6 +636,11 @@ export class CockpitViewComponent implements Component {
     this.cachedWidth = -1
     this.cachedHeight = -1
     this.cachedLines = []
+    this.cachedHitMap = null
+  }
+
+  getLastHitMap(): CockpitLayoutHitMap | null {
+    return this.cachedHitMap
   }
 
   handleInput(data: string): void {
@@ -611,6 +648,33 @@ export class CockpitViewComponent implements Component {
     if (key !== null) {
       this.onKey(key)
     }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    // Only handle wheel and click so TuiAltScreen's native drag-to-select clipboard copy
+    // and OSC-8 hyperlink openUrl clicks remain completely untouched.
+    if (event.type !== 'wheel' && event.type !== 'click') {
+      return undefined
+    }
+    if (!this.onMouseFn) {
+      return undefined
+    }
+    if (
+      this.renderFrameFn &&
+      (this.cachedHitMap === null || this.cachedState !== this.getState())
+    ) {
+      this.render(event.width)
+    }
+    const result = this.onMouseFn(event, this.cachedHitMap)
+    if (!result) {
+      return undefined
+    }
+    // Never capture drag/release gestures
+    if (result.capture) {
+      const { capture: _ignored, ...rest } = result
+      return rest
+    }
+    return result
   }
 
   render(width: number): readonly string[] {
@@ -627,7 +691,18 @@ export class CockpitViewComponent implements Component {
       return this.cachedLines
     }
 
-    const rawLines = this.renderLinesFn(safeWidth, safeHeight)
+    let rawLines: string[]
+    let hitMap: CockpitLayoutHitMap | null = null
+    if (this.renderFrameFn) {
+      const frame = this.renderFrameFn(safeWidth, safeHeight)
+      rawLines = frame.lines
+      hitMap = frame.hitMap
+    } else if (this.renderLinesFn) {
+      rawLines = this.renderLinesFn(safeWidth, safeHeight)
+    } else {
+      rawLines = []
+    }
+
     const clamped = rawLines.map((line) =>
       visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth, '…') : line,
     )
@@ -635,6 +710,7 @@ export class CockpitViewComponent implements Component {
     this.cachedWidth = safeWidth
     this.cachedHeight = safeHeight
     this.cachedLines = clamped
+    this.cachedHitMap = hitMap
     return clamped
   }
 }

@@ -1,12 +1,17 @@
+import { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import {
   McpClient,
   createInitialCockpitState,
   encodeOsc52Clipboard,
+  renderCockpitFrame,
+  saveCredential,
   saveUserConfig,
   stripAnsi,
   type BoardSnapshot,
@@ -1769,4 +1774,506 @@ describe('runInteractiveTuiSession', () => {
     input.write('q')
     await sessionPromise
   })
+
+  it('handles SGR wheel scrolling and SGR click navigation end-to-end in runInteractiveTuiSession', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    let listPagesCalls = 0
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'tools/call') {
+          const name = body.params?.['name']
+          if (name === 'list_pages') {
+            listPagesCalls += 1
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  items: [{ id: 'doc-1', title: 'Mouse Spec', parent_id: null, position: 0 }],
+                  next: null,
+                },
+              },
+            })
+          }
+          if (name === 'read_document') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                structuredContent: {
+                  document: {
+                    id: 'doc-1',
+                    title: 'Mouse Spec',
+                    revision: 1,
+                    markdown: '# Mouse Spec\n\nWheel and tap navigation works.',
+                  },
+                },
+              },
+            })
+          }
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    const multiTaskSnapshot: BoardSnapshot = {
+      ...sampleSnapshot,
+      tasks: [
+        ...sampleSnapshot.tasks,
+        {
+          id: 't-2',
+          key: 'ENG-2',
+          title: 'Second task for mouse test',
+          status: 'Ready',
+          role: 'developer',
+          assignee_kind: 'role',
+          description: Array.from({ length: 20 }, (_, i) => `- Detail item ${String(i + 1)}`).join(
+            '\n',
+          ),
+        },
+      ],
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 26)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: multiTaskSnapshot,
+    })
+
+    // Compute exact deterministic coordinates from renderCockpitFrame
+    const initialFrame = renderCockpitFrame(initialState, {
+      width: 120,
+      height: 26,
+      color: 'none',
+      interactive: true,
+    })
+    const boardList = initialFrame.hitMap.panes.find((p) => p.kind === 'board_list')!
+    const docsTab = initialFrame.hitMap.viewTabs.find((t) => t.view === 'docs')!
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      openBrowser: () => {},
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 25))
+
+    // 1. SGR wheel down on Board task list moves selection from ENG-1 (index 0) to ENG-2 (index 1)
+    const listCol = boardList.rect.x + 5
+    const listRow = boardList.rect.y + 2
+    input.write(`\u001b[<65;${String(listCol + 1)};${String(listRow + 1)}M`)
+    await new Promise((r) => setTimeout(r, 25))
+    expect(stripAnsi(output.allText())).toContain('> ENG-2')
+
+    // 2. SGR click on already-selected ENG-2 row opens task detail pane
+    const row2 = boardList.rows!.find((r) => r.index === 1)!
+    input.write(`\u001b[<0;${String(listCol + 1)};${String(row2.y + 1)}M`)
+    input.write(`\u001b[<0;${String(listCol + 1)};${String(row2.y + 1)}m`)
+    await new Promise((r) => setTimeout(r, 25))
+    expect(stripAnsi(output.allText())).toContain('Detail · ENG-2')
+
+    // 3. SGR click on "2 Docs" top view tab switches view and triggers lazy list_pages + read_document
+    input.write(`\u001b[<0;${String(docsTab.rect.x + 2)};${String(docsTab.rect.y + 1)}M`)
+    input.write(`\u001b[<0;${String(docsTab.rect.x + 2)};${String(docsTab.rect.y + 1)}m`)
+    await new Promise((r) => setTimeout(r, 45))
+    expect(listPagesCalls).toBe(1)
+    expect(stripAnsi(output.allText())).toContain('Mouse Spec')
+
+    // 4. Open Help via '?' then click outside Help modal (row 1, col 2) to dismiss
+    input.write('?')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(stripAnsi(output.allText())).toContain('Keyboard Shortcuts')
+    input.write('\u001b[<0;2;1M')
+    input.write('\u001b[<0;2;1m')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(stripAnsi(output.chunks.at(-1) ?? '')).not.toContain('Keyboard Shortcuts')
+
+    input.write('q')
+    await sessionPromise
+  })
+
+  it('handles real SGR wheel and SGR click sequences against the compiled supersonic CLI binary in a real PTY', async () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const binaryPath = join(repoRoot, 'dist/supersonic')
+    if (!existsSync(binaryPath)) {
+      execFileSync(
+        'bun',
+        ['build', 'packages/cli/src/index.ts', '--compile', '--outfile', binaryPath],
+        { cwd: repoRoot, stdio: 'pipe' },
+      )
+    }
+
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+
+    // Start a real local HTTP mock /mcp server (bypassing MSW for the child process)
+    const mockHttpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => {
+        chunks.push(chunk)
+      })
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        let body: {
+          id?: unknown
+          method?: string
+          params?: Record<string, unknown> | undefined
+        } = {}
+        try {
+          const parsed = McpJsonRpcBodySchema.safeParse(JSON.parse(raw))
+          if (parsed.success) {
+            body = parsed.data
+          }
+        } catch {
+          // ignore
+        }
+
+        if (body.method === 'events/stream') {
+          res.writeHead(501, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'fallback' }))
+          return
+        }
+
+        if (body.method === 'events/poll') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { events: [], cursor: 'c-pty-1', hasMore: false },
+            }),
+          )
+          return
+        }
+
+        if (body.method === 'tools/call') {
+          const name = body.params?.['name']
+          if (name === 'list_projects') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  structuredContent: {
+                    projects: [{ id: projectId, name: 'PTY Demo' }],
+                  },
+                },
+              }),
+            )
+            return
+          }
+          if (name === 'list_boards') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  structuredContent: {
+                    boards: [
+                      {
+                        id: boardId,
+                        name: 'Engineering',
+                        key: 'ENG',
+                        roles: ['developer'],
+                      },
+                    ],
+                  },
+                },
+              }),
+            )
+            return
+          }
+          if (name === 'list_tasks') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  structuredContent: {
+                    board: sampleSnapshot.board,
+                    items: [
+                      {
+                        id: 't-1',
+                        key: 'ENG-1',
+                        title: 'First PTY task',
+                        status: 'Ready',
+                        role: 'developer',
+                        assignee_kind: 'role',
+                      },
+                      {
+                        id: 't-2',
+                        key: 'ENG-2',
+                        title: 'Second PTY task',
+                        status: 'Ready',
+                        role: 'developer',
+                        assignee_kind: 'role',
+                      },
+                    ],
+                    next: null,
+                    total: 2,
+                  },
+                },
+              }),
+            )
+            return
+          }
+          if (name === 'list_pages') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  structuredContent: {
+                    items: [
+                      { id: 'doc-pty', title: 'PTY Architecture', parent_id: null, position: 0 },
+                    ],
+                    next: null,
+                  },
+                },
+              }),
+            )
+            return
+          }
+          if (name === 'read_document') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  structuredContent: {
+                    document: {
+                      id: 'doc-pty',
+                      title: 'PTY Architecture',
+                      revision: 1,
+                      markdown: '# PTY Architecture\n\nVerified real PTY SGR mouse interaction.',
+                    },
+                  },
+                },
+              }),
+            )
+            return
+          }
+        }
+
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }))
+      })
+    })
+
+    await new Promise<void>((resolveListen) => {
+      mockHttpServer.listen(0, '127.0.0.1', () => {
+        resolveListen()
+      })
+    })
+
+    try {
+      const addr = mockHttpServer.address()
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Failed to bind local mock HTTP server')
+      }
+      const serverUrl = `http://127.0.0.1:${String(addr.port)}`
+      const mcpEndpoint = `${serverUrl}/mcp`
+
+      writeFileSync(
+        join(workspaceDir, '.supersonic.json'),
+        JSON.stringify({ project_id: projectId, board_id: boardId }),
+      )
+      saveCredential(
+        {
+          kind: 'api_key',
+          server_url: serverUrl,
+          mcp_endpoint: mcpEndpoint,
+          access_token: 'ss_test_pty_token',
+          token_type: 'Bearer',
+          created_at: new Date().toISOString(),
+        },
+        configDir,
+      )
+
+      // Compute exact hit coordinates for 100x24 NO_COLOR frame
+      const ptyInitialState = createInitialCockpitState({
+        serverUrl,
+        projectId,
+        boardId,
+        snapshot: {
+          board: sampleSnapshot.board,
+          tasks: [
+            {
+              id: 't-1',
+              key: 'ENG-1',
+              title: 'First PTY task',
+              status: 'Ready',
+              role: 'developer',
+              assignee_kind: 'role',
+            },
+            {
+              id: 't-2',
+              key: 'ENG-2',
+              title: 'Second PTY task',
+              status: 'Ready',
+              role: 'developer',
+              assignee_kind: 'role',
+            },
+          ],
+        },
+      })
+      const ptyFrame = renderCockpitFrame(ptyInitialState, {
+        width: 100,
+        height: 24,
+        color: 'none',
+        interactive: true,
+      })
+      const listPane = ptyFrame.hitMap.panes.find((p) => p.kind === 'board_list')!
+      const docsTab = ptyFrame.hitMap.viewTabs.find((t) => t.view === 'docs')!
+
+      const wheelDownSeq = `\u001b[<65;${String(listPane.rect.x + 6)};${String(listPane.rect.y + 3)}M`
+      const docsClickDown = `\u001b[<0;${String(docsTab.rect.x + 2)};${String(docsTab.rect.y + 1)}M`
+      const docsClickUp = `\u001b[<0;${String(docsTab.rect.x + 2)};${String(docsTab.rect.y + 1)}m`
+
+      const pythonDriver = `
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+env = os.environ.copy()
+env["NO_COLOR"] = "1"
+env["SUPERSONIC_CONFIG_DIR"] = sys.argv[2]
+env["SUPERSONIC_SERVER_URL"] = sys.argv[3]
+env["SUPERSONIC_DISABLE_AUTO_UPDATE"] = "1"
+
+proc = subprocess.Popen(
+    [sys.argv[1], "tui"],
+    cwd=sys.argv[4],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+buf = bytearray()
+
+def drain_until(needle, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if needle.encode("utf-8") in buf:
+                    return True
+            except OSError:
+                break
+    return needle.encode("utf-8") in buf
+
+ok1 = drain_until("First PTY task", 6.0)
+os.write(master, sys.argv[5].encode("utf-8"))
+ok2 = drain_until("> ENG-2", 4.0)
+os.write(master, sys.argv[6].encode("utf-8"))
+time.sleep(0.03)
+os.write(master, sys.argv[7].encode("utf-8"))
+ok3 = drain_until("PTY Architecture", 4.0)
+os.write(master, b"q")
+exit_deadline = time.monotonic() + 5.0
+while proc.poll() is None and time.monotonic() < exit_deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 8192)
+            if chunk:
+                buf.extend(chunk)
+        except OSError:
+            break
+if proc.poll() is None:
+    proc.kill()
+proc.wait(timeout=2)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
+`
+
+      const ptyOutput = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolveRun, rejectRun) => {
+          const child = spawn(
+            'python3',
+            [
+              '-c',
+              pythonDriver,
+              binaryPath,
+              configDir,
+              serverUrl,
+              workspaceDir,
+              wheelDownSeq,
+              docsClickDown,
+              docsClickUp,
+            ],
+            { stdio: ['ignore', 'pipe', 'pipe'] },
+          )
+          let out = ''
+          let err = ''
+          child.stdout.on('data', (d: Buffer) => {
+            out += d.toString('utf8')
+          })
+          child.stderr.on('data', (d: Buffer) => {
+            err += d.toString('utf8')
+          })
+          child.once('error', rejectRun)
+          child.once('exit', (code) => {
+            resolveRun({ code, stdout: out, stderr: err })
+          })
+        },
+      )
+
+      const plain = stripAnsi(ptyOutput.stdout)
+      expect(ptyOutput.stderr).toBe('')
+      expect(ptyOutput.code).toBe(0)
+      expect(plain).toContain('First PTY task')
+      expect(plain).toContain('> ENG-2')
+      expect(plain).toContain('PTY Architecture')
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        mockHttpServer.close(() => {
+          resolveClose()
+        })
+      })
+    }
+  }, 20_000)
 })

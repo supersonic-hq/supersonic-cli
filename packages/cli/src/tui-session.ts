@@ -20,17 +20,20 @@ import {
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   handleCockpitKey,
+  handleCockpitMouse,
   launchTaskFromCockpit,
   loadUpdateState,
   loadUserConfig,
   openWebUrl,
   readWorkerLogTail,
-  renderCockpitLines,
+  renderCockpitFrame,
   resolvePassiveUpdateNotice,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
   type AgentSpawner,
+  type CockpitAction,
+  type CockpitLayoutHitMap,
   type CockpitRoleConcurrency,
   type CockpitState,
   type CockpitWorkerItem,
@@ -42,6 +45,8 @@ import {
   type SupersonicUserConfig,
   type Terminal,
   type TerminalEnvironment,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -353,6 +358,7 @@ export async function runInteractiveTuiSession(
 
   const tui = new TuiAltScreen(terminal, false, undefined, {
     mouse: true,
+    wheelScrollLines: 'auto',
     openUrl: (url) => {
       openTaskUrl(url, 'link')
     },
@@ -926,15 +932,8 @@ export async function runInteractiveTuiSession(
     startRunnerWithConfig(latestConfig)
   }
 
-  const handleKey = (key: string) => {
-    if (wizardInProgress || cleanedUp) {
-      return
-    }
-    const pageSize = Math.max(1, terminal.rows - 8)
-    const next = handleCockpitKey(state, key, { pageSize })
-    state = next.state
-
-    if (next.action.type === 'quit') {
+  const applyCockpitAction = (action: CockpitAction) => {
+    if (action.type === 'quit') {
       if (emitOscStatus) {
         emitOsc7501(output, 'done')
       }
@@ -943,17 +942,17 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    if (next.action.type === 'refresh') {
+    if (action.type === 'refresh') {
       redraw()
       triggerRefresh()
       return
     }
 
-    if (next.action.type === 'switch_view') {
+    if (action.type === 'switch_view') {
       redraw()
-      if (next.action.view === 'docs' && !state.docs.loaded && !state.docs.loading) {
+      if (action.view === 'docs' && !state.docs.loaded && !state.docs.loading) {
         void refreshDocsPages()
-      } else if (next.action.view === 'calendar') {
+      } else if (action.view === 'calendar') {
         if (!state.calendar.loaded && !state.calendar.loading) {
           void refreshCalendarEvents()
         }
@@ -964,36 +963,36 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    if (next.action.type === 'load_document') {
+    if (action.type === 'load_document') {
       redraw()
-      void loadDocumentById(next.action.documentId)
+      void loadDocumentById(action.documentId)
       return
     }
 
-    if (next.action.type === 'search_docs') {
+    if (action.type === 'search_docs') {
       redraw()
-      void searchDocsByQuery(next.action.query)
+      void searchDocsByQuery(action.query)
       return
     }
 
-    if (next.action.type === 'open_url') {
-      openTaskUrl(next.action.url, next.action.label)
+    if (action.type === 'open_url') {
+      openTaskUrl(action.url, action.label)
       redraw()
       return
     }
 
-    if (next.action.type === 'toggle_runner') {
-      triggerRunnerToggle(next.action.enabled)
+    if (action.type === 'toggle_runner') {
+      triggerRunnerToggle(action.enabled)
       return
     }
 
-    if (next.action.type === 'configure_runner') {
+    if (action.type === 'configure_runner') {
       void runWizardInPlace()
       return
     }
 
-    if (next.action.type === 'focus_worker') {
-      const worker = next.action.worker
+    if (action.type === 'focus_worker') {
+      const worker = action.worker
       void focusWorkerTarget(
         {
           host: worker.host,
@@ -1043,8 +1042,8 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    if (next.action.type === 'resume_role') {
-      const role = next.action.role
+    if (action.type === 'resume_role') {
+      const role = action.role
       const resumedInRunner = activeRunner?.resumeRole(role) ?? false
       const nextPaused = state.pausedRoles.filter((p) => p.role !== role)
       const msg = resumedInRunner ? `Resumed role "${role}".` : `Cleared paused role "${role}".`
@@ -1062,15 +1061,15 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    if (next.action.type === 'open_link') {
-      const { url, task } = next.action
+    if (action.type === 'open_link') {
+      const { url, task } = action
       openTaskUrl(url, task.key)
       redraw()
       return
     }
 
-    if (next.action.type === 'launch') {
-      const taskToLaunch = next.action.task
+    if (action.type === 'launch') {
+      const taskToLaunch = action.task
       if (emitOscStatus) {
         lastOscSequence = emitOsc7501(output, 'working', {
           taskKey: taskToLaunch.key,
@@ -1154,11 +1153,37 @@ export async function runInteractiveTuiSession(
     redraw()
   }
 
+  const handleKey = (key: string) => {
+    if (wizardInProgress || cleanedUp) {
+      return
+    }
+    const pageSize = Math.max(1, terminal.rows - 8)
+    const next = handleCockpitKey(state, key, { pageSize })
+    state = next.state
+    applyCockpitAction(next.action)
+  }
+
+  const handleMouse = (
+    event: TuiMouseEvent,
+    hitMap: CockpitLayoutHitMap | null,
+  ): TuiMouseEventResult | undefined => {
+    if (wizardInProgress || cleanedUp || !hitMap) {
+      return undefined
+    }
+    const next = handleCockpitMouse(state, event, hitMap)
+    if (!next.handled) {
+      return undefined
+    }
+    state = next.state
+    applyCockpitAction(next.action)
+    return { handled: true }
+  }
+
   const viewComponent = new CockpitViewComponent({
     getState: () => state,
     getHeight: () => terminal.rows,
-    renderLines: (width, height) =>
-      renderCockpitLines(state, {
+    renderFrame: (width, height) =>
+      renderCockpitFrame(state, {
         width,
         height,
         color: colorDepth,
@@ -1166,6 +1191,7 @@ export async function runInteractiveTuiSession(
         interactive: true,
       }),
     onKey: handleKey,
+    onMouse: handleMouse,
   })
 
   tui.setLayoutRoot(viewComponent)
