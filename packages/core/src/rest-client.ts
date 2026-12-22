@@ -454,6 +454,7 @@ export class SupersonicRestClient {
 
     let page = await this.listTasksPage(projectId, boardId, options)
     const board = page.board
+    let stageCounts = page.stage_counts
     let tasks: BoardTaskSummary[] = dedupeById(page.items)
     const seenCursors = new Set<string>()
     let pagesFetched = 1
@@ -467,11 +468,18 @@ export class SupersonicRestClient {
         ...options,
         cursor: page.next,
       })
+      if (page.stage_counts !== undefined) {
+        stageCounts = page.stage_counts
+      }
       pagesFetched += 1
       tasks = mergeDedupeById(tasks, page.items)
     }
 
-    return BoardSnapshotSchema.parse({ board, tasks })
+    return BoardSnapshotSchema.parse({
+      board,
+      tasks,
+      ...(stageCounts !== undefined ? { stage_counts: stageCounts } : {}),
+    })
   }
 
   async readTask(

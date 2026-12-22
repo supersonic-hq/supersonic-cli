@@ -808,4 +808,47 @@ describe('McpClient', () => {
     expect(detail.cursor).toBe(43)
     expect(detail.task.claimable).toBe(true)
   })
+
+  it('parses and preserves optional stage_counts on listTasks() responses', async () => {
+    server.use(
+      createMcpHandler((body) => {
+        const params = body.params as { name?: string } | undefined
+        if (params?.name === 'list_tasks') {
+          return {
+            structuredContent: {
+              board: {
+                id: 'b-1',
+                name: 'Eng',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready', 'Done'],
+                statuses: {
+                  Ready: { kind: 'claimable', role: null },
+                  Done: { kind: 'completed', role: null },
+                },
+              },
+              items: [
+                {
+                  id: 't-1',
+                  key: 'ENG-1',
+                  title: 'Active task',
+                  status: 'Ready',
+                  role: 'developer',
+                },
+              ],
+              next: null,
+              total: 1,
+              stage_counts: { Ready: 1, Done: 250 },
+            },
+          }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const snapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    expect(snapshot.stage_counts).toEqual({ Ready: 1, Done: 250 })
+    expect(snapshot.tasks).toHaveLength(1)
+  })
 })

@@ -85,7 +85,7 @@ export interface CockpitTab {
   label: string
   stage: string | null
   kind: 'all' | 'stage' | 'workers'
-  count: number
+  count: number | null
 }
 
 export interface CockpitUpdateNotice {
@@ -198,6 +198,7 @@ export interface CockpitState {
   boardId: string
   activeView: CockpitWorkspaceView
   snapshot: BoardSnapshot
+  includeDoneInAll: boolean
   stagePagination?: Record<string, PaginationCursorState>
   taskHistory?: Record<string, TaskHistoryState>
   docs: DocsViewState
@@ -393,8 +394,100 @@ export function isCompletedStage(snapshot: BoardSnapshot, stage: string | null):
   return snapshot.board.statuses[stage]?.kind === 'completed'
 }
 
+export function getCompletedStages(snapshot: BoardSnapshot): string[] {
+  return snapshot.board.stage_order.filter((stage) => isCompletedStage(snapshot, stage))
+}
+
+export function getStageDisplayCount(
+  snapshot: BoardSnapshot,
+  stage: string,
+  stagePagination?: Record<string, PaginationCursorState>,
+): number | null {
+  const serverCount = snapshot.stage_counts?.[stage]
+  if (serverCount !== undefined) {
+    return serverCount
+  }
+  const loadedCount = getColumnTasks(snapshot, stage).length
+  if (isCompletedStage(snapshot, stage)) {
+    const pageState = stagePagination?.[stage]
+    if (pageState?.loaded) {
+      return pageState.total ?? loadedCount
+    }
+    if (loadedCount > 0) {
+      return loadedCount
+    }
+    return null
+  }
+  return loadedCount
+}
+
+export function getActiveTasksTotalCount(snapshot: BoardSnapshot): number {
+  if (snapshot.stage_counts !== undefined) {
+    let total = 0
+    for (const [stage, count] of Object.entries(snapshot.stage_counts)) {
+      if (!isCompletedStage(snapshot, stage)) {
+        total += count
+      }
+    }
+    return total
+  }
+  return snapshot.tasks.filter((task) => !isCompletedStage(snapshot, task.status)).length
+}
+
+export function getCompletedTasksTotalCount(
+  snapshot: BoardSnapshot,
+  stagePagination?: Record<string, PaginationCursorState>,
+): number | null {
+  const completedStages = getCompletedStages(snapshot)
+  if (completedStages.length === 0) {
+    return 0
+  }
+  if (snapshot.stage_counts !== undefined) {
+    let total = 0
+    for (const stage of completedStages) {
+      total += snapshot.stage_counts[stage] ?? 0
+    }
+    return total
+  }
+  let total = 0
+  for (const stage of completedStages) {
+    const stageCount = getStageDisplayCount(snapshot, stage, stagePagination)
+    if (stageCount === null) {
+      return null
+    }
+    total += stageCount
+  }
+  return total
+}
+
+export function getAllTabDisplayCount(
+  snapshot: BoardSnapshot,
+  includeDoneInAll: boolean,
+  stagePagination?: Record<string, PaginationCursorState>,
+): number {
+  const activeTotal = getActiveTasksTotalCount(snapshot)
+  if (!includeDoneInAll) {
+    return activeTotal
+  }
+  if (snapshot.stage_counts !== undefined) {
+    let total = 0
+    for (const count of Object.values(snapshot.stage_counts)) {
+      total += count
+    }
+    return total
+  }
+  let completedTotal = 0
+  for (const stage of getCompletedStages(snapshot)) {
+    completedTotal += getStageDisplayCount(snapshot, stage, stagePagination) ?? 0
+  }
+  return activeTotal + completedTotal
+}
+
 export function getActiveBoardStage(state: CockpitState): string | null {
-  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
+    includeDoneInAll: state.includeDoneInAll,
+    ...(state.stagePagination ? { stagePagination: state.stagePagination } : {}),
+  })
   const clampedCol = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
   const activeTab = tabs[clampedCol]
   if (!activeTab || activeTab.kind !== 'stage') {
@@ -412,27 +505,40 @@ export function mergeBoardSnapshotPreservingCompleted(
     (task) => !incomingIds.has(task.id) && isCompletedStage(incoming, task.status),
   )
   const mergedTasks = mergeDedupeById(incoming.tasks, preservedCompleted)
+  const nextStageCounts = incoming.stage_counts ?? state.snapshot.stage_counts
   return updateCockpitSnapshot(state, {
     board: incoming.board,
     tasks: mergedTasks,
+    ...(nextStageCounts !== undefined ? { stage_counts: nextStageCounts } : {}),
   })
 }
 
-export function getCockpitTabs(snapshot: BoardSnapshot, _workerCount = 0): CockpitTab[] {
+export interface CockpitTabsOptions {
+  includeDoneInAll?: boolean
+  stagePagination?: Record<string, PaginationCursorState>
+}
+
+export function getCockpitTabs(
+  snapshot: BoardSnapshot,
+  _workerCount = 0,
+  options?: CockpitTabsOptions,
+): CockpitTab[] {
+  const includeDoneInAll = options?.includeDoneInAll ?? false
+  const stagePagination = options?.stagePagination
   const tabs: CockpitTab[] = [
     {
       id: '__all__',
       label: 'All',
       stage: null,
       kind: 'all',
-      count: snapshot.tasks.length,
+      count: getAllTabDisplayCount(snapshot, includeDoneInAll, stagePagination),
     },
     ...snapshot.board.stage_order.map((stage) => ({
       id: stage,
       label: stage,
       stage,
       kind: 'stage' as const,
-      count: getColumnTasks(snapshot, stage).length,
+      count: getStageDisplayCount(snapshot, stage, stagePagination),
     })),
   ]
   return tabs
@@ -479,10 +585,39 @@ export function appendRunnerActivity(
   }
 }
 
-export function getAllOrderedTasks(snapshot: BoardSnapshot): BoardTaskSummary[] {
+export function getAllOrderedTasks(
+  snapshot: BoardSnapshot,
+  options?: { includeCompleted?: boolean },
+): BoardTaskSummary[] {
+  const includeCompleted = options?.includeCompleted ?? true
   const ordered: BoardTaskSummary[] = []
   const seen = new Set<string>()
+  // Active (non-completed) stages first in stage_order
   for (const stage of snapshot.board.stage_order) {
+    if (isCompletedStage(snapshot, stage)) {
+      continue
+    }
+    for (const task of snapshot.tasks) {
+      if (task.status === stage && !seen.has(task.id)) {
+        ordered.push(task)
+        seen.add(task.id)
+      }
+    }
+  }
+  for (const task of snapshot.tasks) {
+    if (!seen.has(task.id) && !isCompletedStage(snapshot, task.status)) {
+      ordered.push(task)
+      seen.add(task.id)
+    }
+  }
+  if (!includeCompleted) {
+    return ordered
+  }
+  // Completed stages after active stages in stage_order
+  for (const stage of snapshot.board.stage_order) {
+    if (!isCompletedStage(snapshot, stage)) {
+      continue
+    }
     for (const task of snapshot.tasks) {
       if (task.status === stage && !seen.has(task.id)) {
         ordered.push(task)
@@ -500,14 +635,17 @@ export function getAllOrderedTasks(snapshot: BoardSnapshot): BoardTaskSummary[] 
 }
 
 export function getVisibleTasks(state: CockpitState): BoardTaskSummary[] {
-  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
+    includeDoneInAll: state.includeDoneInAll,
+    ...(state.stagePagination ? { stagePagination: state.stagePagination } : {}),
+  })
   const clampedCol = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
   const activeTab = tabs[clampedCol]
   if (!activeTab || activeTab.kind === 'workers') {
     return []
   }
   if (activeTab.kind === 'all' || activeTab.stage === null) {
-    return getAllOrderedTasks(state.snapshot)
+    return getAllOrderedTasks(state.snapshot, { includeCompleted: state.includeDoneInAll })
   }
   return getColumnTasks(state.snapshot, activeTab.stage)
 }
@@ -576,6 +714,7 @@ export function createInitialCockpitState(params: {
     boardId: params.boardId,
     activeView: params.initialView ?? 'board',
     snapshot: params.snapshot,
+    includeDoneInAll: false,
     stagePagination: {},
     taskHistory: {},
     docs: createInitialDocsState(params.docs),
@@ -731,6 +870,80 @@ function resolveSwitchTabAction(nextState: CockpitState): CockpitAction {
   return { type: 'none' }
 }
 
+function resolveNextCompletedStageForAll(state: CockpitState): CockpitAction {
+  for (const stage of getCompletedStages(state.snapshot)) {
+    const pageState = state.stagePagination?.[stage]
+    if (pageState?.nextCursor && !pageState.loading && !pageState.loadingMore) {
+      return { type: 'load_stage_page', stage, cursor: pageState.nextCursor }
+    }
+    if (!pageState || (!pageState.loaded && !pageState.loading)) {
+      return { type: 'load_stage_page', stage }
+    }
+  }
+  return { type: 'none' }
+}
+
+function toggleIncludeDoneInAll(state: CockpitState): {
+  state: CockpitState
+  action: CockpitAction
+} {
+  const previousTaskId = getSelectedTask(state)?.id
+  const nextIncludeDone = !state.includeDoneInAll
+  const toggledBase: CockpitState = {
+    ...state,
+    includeDoneInAll: nextIncludeDone,
+  }
+  const visible = getVisibleTasks(toggledBase)
+  let nextTaskIndex = Math.max(
+    0,
+    Math.min(Math.max(0, visible.length - 1), state.selectedTaskIndex),
+  )
+  if (previousTaskId) {
+    const foundIdx = visible.findIndex((task) => task.id === previousTaskId)
+    if (foundIdx !== -1) {
+      nextTaskIndex = foundIdx
+    }
+  }
+  const taskChanged = previousTaskId !== undefined && visible[nextTaskIndex]?.id !== previousTaskId
+  const nextState: CockpitState = {
+    ...toggledBase,
+    selectedTaskIndex: nextTaskIndex,
+    scrollOffset: Math.max(0, Math.min(state.scrollOffset, nextTaskIndex)),
+    detailScrollOffset: taskChanged ? 0 : state.detailScrollOffset,
+  }
+
+  if (nextIncludeDone) {
+    const firstUnloaded = getCompletedStages(nextState.snapshot).find((stage) => {
+      const pageState = nextState.stagePagination?.[stage]
+      return !pageState || (!pageState.loaded && !pageState.loading)
+    })
+    if (firstUnloaded) {
+      return {
+        state: {
+          ...nextState,
+          statusMessage: `Showing done tasks in All · loading ${firstUnloaded}…`,
+        },
+        action: { type: 'load_stage_page', stage: firstUnloaded },
+      }
+    }
+    return {
+      state: {
+        ...nextState,
+        statusMessage: 'Showing done tasks in All (press d to hide)',
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  return {
+    state: {
+      ...nextState,
+      statusMessage: 'Hiding done tasks in All (press d to show)',
+    },
+    action: { type: 'none' },
+  }
+}
+
 function resolveBoardListPaginationAction(
   nextState: CockpitState,
   movedDown: boolean,
@@ -743,6 +956,20 @@ function resolveBoardListPaginationAction(
       const remaining = tasks.length - 1 - nextState.selectedTaskIndex
       if (remaining <= INFINITE_SCROLL_THRESHOLD) {
         return { type: 'load_stage_page', stage: activeStage, cursor: pageState.nextCursor }
+      }
+    }
+  } else if (
+    movedDown &&
+    !activeStage &&
+    nextState.selectedColumnIndex === 0 &&
+    nextState.includeDoneInAll
+  ) {
+    const tasks = getVisibleTasks(nextState)
+    const remaining = tasks.length - 1 - nextState.selectedTaskIndex
+    if (remaining <= INFINITE_SCROLL_THRESHOLD) {
+      const nextCompletedAction = resolveNextCompletedStageForAll(nextState)
+      if (nextCompletedAction.type !== 'none') {
+        return nextCompletedAction
       }
     }
   }
@@ -1273,12 +1500,17 @@ function jumpToCalendarLink(
   }
 
   // Jump to Board task
-  const orderedTasks = getAllOrderedTasks(state.snapshot)
+  const targetTask = state.snapshot.tasks.find((t) => t.id === target.id)
+  const nextIncludeDone =
+    state.includeDoneInAll ||
+    (targetTask ? isCompletedStage(state.snapshot, targetTask.status) : false)
+  const orderedTasks = getAllOrderedTasks(state.snapshot, { includeCompleted: nextIncludeDone })
   const taskIdx = orderedTasks.findIndex((t) => t.id === target.id)
   return {
     state: {
       ...state,
       activeView: 'board',
+      includeDoneInAll: nextIncludeDone,
       calendar: nextCalendar,
       selectedColumnIndex: 0,
       selectedTaskIndex: taskIdx !== -1 ? taskIdx : 0,
@@ -1851,6 +2083,10 @@ export function handleCockpitKey(
       }
       const nextState = switchTab(state, allIdx)
       return { state: nextState, action: resolveSwitchTabAction(nextState) }
+    }
+
+    if (key === 'd' && state.selectedColumnIndex === 0) {
+      return toggleIncludeDoneInAll(state)
     }
   }
 
@@ -2494,6 +2730,116 @@ function renderRule(width: number, palette: AnsiPalette, title?: string, meta?: 
   return `${palette.border('──')} ${labelStyled} ${palette.border('─'.repeat(remaining))}`
 }
 
+interface PaneHeaderRightAction {
+  plain: string
+  styled: string
+  compactPlain: string
+  compactStyled: string
+}
+
+function renderPaneHeaderRule(params: {
+  width: number
+  palette: AnsiPalette
+  title: string
+  meta?: string
+  rightAction?: PaneHeaderRightAction
+  y?: number
+}): { line: string; actionRect?: CockpitRect } {
+  const { width, palette, title, meta, rightAction, y } = params
+  if (!rightAction) {
+    return { line: renderRule(width, palette, title, meta) }
+  }
+
+  const hasMeta = Boolean(meta && meta.length > 0)
+  const metaSuffix = hasMeta ? ` · ${meta}` : ''
+  const combinedPlain = `${title}${metaSuffix}`
+
+  // Try full right action first, then compact right action; always reserve at least 1 border dash between left and right
+  const candidates: Array<{ plain: string; styled: string }> = [
+    { plain: rightAction.plain, styled: rightAction.styled },
+    { plain: rightAction.compactPlain, styled: rightAction.compactStyled },
+  ]
+
+  for (const cand of candidates) {
+    const actionWidth = visibleLength(cand.plain)
+    // Layout: "── " (3) + left + " " (1) + "─" (>=1) + " " (1) + action + " ─" (2) => overhead 8 + actionWidth
+    const maxLeft = width - actionWidth - 8
+    if (maxLeft < 3) {
+      continue
+    }
+
+    let leftStyled: string
+    let leftWidth: number
+    if (visibleLength(combinedPlain) <= maxLeft) {
+      leftStyled = hasMeta
+        ? `${palette.boldPaper(title)}${palette.slate(` · ${meta}`)}`
+        : palette.boldPaper(title)
+      leftWidth = visibleLength(combinedPlain)
+    } else if (visibleLength(title) <= maxLeft) {
+      leftStyled = palette.boldPaper(title)
+      leftWidth = visibleLength(title)
+    } else {
+      const clipped = truncateText(title, maxLeft)
+      leftStyled = palette.boldPaper(clipped)
+      leftWidth = visibleLength(clipped)
+    }
+
+    const middleDashes = Math.max(1, width - leftWidth - actionWidth - 7)
+    const actionX = 3 + leftWidth + 1 + middleDashes + 1
+    const line = `${palette.border('──')} ${leftStyled} ${palette.border('─'.repeat(middleDashes))} ${cand.styled} ${palette.border('─')}`
+    return {
+      line,
+      ...(y !== undefined ? { actionRect: { x: actionX, y, width: actionWidth, height: 1 } } : {}),
+    }
+  }
+
+  return { line: renderRule(width, palette, title, meta) }
+}
+
+function buildDoneToggleHeaderAction(
+  includeDoneInAll: boolean,
+  palette: AnsiPalette,
+): PaneHeaderRightAction {
+  const fullLabel = includeDoneInAll ? 'hide done' : 'show done'
+  const compactLabel = includeDoneInAll ? 'hide' : 'done'
+  if (!palette.enabled) {
+    return {
+      plain: `d ${fullLabel}`,
+      styled: `d ${fullLabel}`,
+      compactPlain: `d ${compactLabel}`,
+      compactStyled: `d ${compactLabel}`,
+    }
+  }
+  const keyStyled = includeDoneInAll ? palette.boldOrange('d') : palette.boldPaper('d')
+  const textStyled = includeDoneInAll ? palette.paper(fullLabel) : palette.slate(fullLabel)
+  const compactTextStyled = includeDoneInAll
+    ? palette.paper(compactLabel)
+    : palette.slate(compactLabel)
+  return {
+    plain: `d ${fullLabel}`,
+    styled: `${keyStyled} ${textStyled}`,
+    compactPlain: `d ${compactLabel}`,
+    compactStyled: `${keyStyled} ${compactTextStyled}`,
+  }
+}
+
+function renderMutedSectionDivider(
+  stage: string,
+  count: number | null,
+  width: number,
+  palette: AnsiPalette,
+): string {
+  const labelPlain = count !== null ? `${stage} · ${String(count)}` : stage
+  const maxLabel = Math.max(1, width - 5)
+  const fittedPlain = truncateText(labelPlain, maxLabel)
+  const labelWidth = visibleLength(fittedPlain)
+  const remaining = Math.max(0, width - labelWidth - 4)
+  if (!palette.enabled) {
+    return `── ${fittedPlain} ${'─'.repeat(remaining)}`
+  }
+  return `${palette.border('──')} ${palette.slate(fittedPlain)} ${palette.border('─'.repeat(remaining))}`
+}
+
 function renderConnectionBadge(
   mode: CockpitState['connectionMode'],
   compact: boolean,
@@ -2777,7 +3123,11 @@ function renderBrandMasthead(
 ): { lines: string[]; renderedUpdateBadge: boolean } {
   const board = state.snapshot.board
   const humanGatedCount = getHumanGatedTasks(state).length
-  const taskCount = state.snapshot.tasks.length
+  const taskCount = getAllTabDisplayCount(
+    state.snapshot,
+    state.includeDoneInAll,
+    state.stagePagination,
+  )
   const updateNotice = state.updateNotice ?? null
 
   if (layout === 'single') {
@@ -3025,6 +3375,8 @@ export interface CockpitLayoutHitMap {
   readonly height: number
   readonly viewTabs: readonly CockpitViewTabHitTarget[]
   readonly stageTabs: readonly CockpitStageTabHitTarget[]
+  readonly doneToggleRect?: CockpitRect
+  readonly emptyDoneToggleRect?: CockpitRect
   readonly humanGateBanner?: CockpitRect
   readonly panes: readonly CockpitScrollPaneHitTarget[]
   readonly helpBox?: CockpitRect
@@ -3054,31 +3406,35 @@ function renderTabStripWithLayout(
   palette: AnsiPalette,
   y = 0,
 ): { line: string; tabs: CockpitStageTabHitTarget[] } {
-  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
+    includeDoneInAll: state.includeDoneInAll,
+    ...(state.stagePagination ? { stagePagination: state.stagePagination } : {}),
+  })
   const activeIdx = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
 
   const formattedTabs = tabs.map((tab, idx) => {
     const isActive = idx === activeIdx
     const hasPausedBadge = tab.kind === 'workers' && state.pausedRoles.length > 0
+    const countText = tab.count === null ? '·' : String(tab.count)
     if (!palette.enabled) {
       const pauseSuffix = hasPausedBadge ? `!${String(state.pausedRoles.length)}` : ''
       const plain = isActive
-        ? `[${tab.label} (${String(tab.count)}${pauseSuffix})]`
-        : `${tab.label} (${String(tab.count)}${pauseSuffix})`
+        ? `[${tab.label} (${countText}${pauseSuffix})]`
+        : `${tab.label} (${countText}${pauseSuffix})`
       return { plain, styled: plain, width: visibleLength(plain), isActive }
     }
     if (isActive) {
       const pauseSuffix = hasPausedBadge ? ` ▲${String(state.pausedRoles.length)}` : ''
-      const plain = `▸ ${tab.label} ${String(tab.count)}${pauseSuffix}`
-      const styled = `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(tab.label))} ${palette.boldOrange(String(tab.count))}${hasPausedBadge ? ` ${palette.boldAmber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
+      const plain = `▸ ${tab.label} ${countText}${pauseSuffix}`
+      const styled = `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(tab.label))} ${palette.boldOrange(countText)}${hasPausedBadge ? ` ${palette.boldAmber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
       return { plain, styled, width: visibleLength(plain), isActive }
     }
     const pauseSuffix = hasPausedBadge ? ` ▲${String(state.pausedRoles.length)}` : ''
-    const plain = `${tab.label} ${String(tab.count)}${pauseSuffix}`
+    const plain = `${tab.label} ${countText}${pauseSuffix}`
     const countStyled =
-      tab.kind === 'workers' && tab.count > 0
-        ? palette.teal(String(tab.count))
-        : palette.slate(String(tab.count))
+      tab.kind === 'workers' && tab.count !== null && tab.count > 0
+        ? palette.teal(countText)
+        : palette.slate(countText)
     const styled = `${palette.slate(tab.label)} ${countStyled}${hasPausedBadge ? ` ${palette.amber(`▲${String(state.pausedRoles.length)}`)}` : ''}`
     return { plain, styled, width: visibleLength(plain), isActive }
   })
@@ -3358,13 +3714,22 @@ function renderTaskListLines(params: {
   height: number
   palette: AnsiPalette
   originY?: number
-}): { lines: string[]; scrollLabel: string; rows: CockpitRowHitTarget[] } {
+}): {
+  lines: string[]
+  scrollLabel: string
+  rows: CockpitRowHitTarget[]
+  emptyDoneToggleRect?: CockpitRect
+} {
   const { state, width, height, palette } = params
   const originY = params.originY ?? 0
   const tasks = getVisibleTasks(state)
-  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
+    includeDoneInAll: state.includeDoneInAll,
+    ...(state.stagePagination ? { stagePagination: state.stagePagination } : {}),
+  })
   const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
-  const showStageBadge = activeTab?.kind === 'all'
+  const isAllTab = activeTab?.kind === 'all'
+  const showStageBadge = isAllTab
 
   const activeStage = activeTab?.kind === 'stage' ? activeTab.stage : null
   const pageState = activeStage ? state.stagePagination?.[activeStage] : undefined
@@ -3373,7 +3738,135 @@ function renderTaskListLines(params: {
     return { lines: [], scrollLabel: '', rows: [] }
   }
 
+  // Build display rows when on All tab with includeDoneInAll enabled so we can interleave
+  // subtle muted `Done · N` section dividers (supporting multiple completed stages in stage_order).
+  type TaskListDisplayRow =
+    | { kind: 'task'; task: BoardTaskSummary; taskIndex: number }
+    | { kind: 'divider'; stage: string; count: number | null }
+    | { kind: 'status'; text: string; tone: 'slate' | 'coral' }
+
+  const completedStages = isAllTab ? getCompletedStages(state.snapshot) : []
+  let displayRows: TaskListDisplayRow[] | null = null
+  if (isAllTab && state.includeDoneInAll) {
+    displayRows = []
+    let taskIndex = 0
+    for (const task of tasks) {
+      if (!isCompletedStage(state.snapshot, task.status)) {
+        displayRows.push({ kind: 'task', task, taskIndex })
+        taskIndex += 1
+      }
+    }
+    const seenCompletedStages = new Set<string>()
+    for (const stage of completedStages) {
+      seenCompletedStages.add(stage)
+      const stageTasks: Array<{ task: BoardTaskSummary; taskIndex: number }> = []
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i]!
+        if (t.status === stage) {
+          stageTasks.push({ task: t, taskIndex: i })
+        }
+      }
+      const stagePage = state.stagePagination?.[stage]
+      if (stageTasks.length > 0 || stagePage?.loading || stagePage?.error) {
+        displayRows.push({
+          kind: 'divider',
+          stage,
+          count: getStageDisplayCount(state.snapshot, stage, state.stagePagination),
+        })
+        if (stageTasks.length > 0) {
+          for (const entry of stageTasks) {
+            displayRows.push({ kind: 'task', task: entry.task, taskIndex: entry.taskIndex })
+          }
+        } else if (stagePage?.loading) {
+          displayRows.push({ kind: 'status', text: `Loading ${stage} tasks…`, tone: 'slate' })
+        } else if (stagePage?.error) {
+          displayRows.push({ kind: 'status', text: stagePage.error, tone: 'coral' })
+        }
+      }
+    }
+    // Include any completed tasks whose stage was not listed in stage_order
+    const extraCompleted = tasks
+      .map((task, idx) => ({ task, taskIndex: idx }))
+      .filter(
+        ({ task }) =>
+          isCompletedStage(state.snapshot, task.status) && !seenCompletedStages.has(task.status),
+      )
+    if (extraCompleted.length > 0) {
+      const extraStage = extraCompleted[0]!.task.status
+      displayRows.push({
+        kind: 'divider',
+        stage: extraStage,
+        count: extraCompleted.length,
+      })
+      for (const entry of extraCompleted) {
+        displayRows.push({ kind: 'task', task: entry.task, taskIndex: entry.taskIndex })
+      }
+    }
+  }
+
   if (tasks.length === 0) {
+    // If All + includeDoneInAll has loading/error divider rows, render them cleanly
+    if (displayRows && displayRows.length > 0) {
+      const lines: string[] = []
+      for (let i = 0; i < Math.min(height, displayRows.length); i++) {
+        const row = displayRows[i]!
+        if (row.kind === 'divider') {
+          lines.push(renderMutedSectionDivider(row.stage, row.count, width, palette))
+        } else if (row.kind === 'status') {
+          const clipped = truncateText(row.text, Math.max(1, width - 2))
+          const styled = row.tone === 'coral' ? palette.coral(clipped) : palette.slate(clipped)
+          lines.push(padRightVisible(`  ${styled}`, width))
+        }
+      }
+      while (lines.length < height) {
+        lines.push(' '.repeat(width))
+      }
+      const hasError = displayRows.some((r) => r.kind === 'status' && r.tone === 'coral')
+      return { lines, scrollLabel: hasError ? 'err' : '', rows: [] }
+    }
+
+    // Calm empty active state on All tab when completed tasks are available
+    if (isAllTab && !state.includeDoneInAll) {
+      const completedTotal = getCompletedTasksTotalCount(state.snapshot, state.stagePagination)
+      const hasAvailableCompleted =
+        (completedTotal !== null && completedTotal > 0) ||
+        (completedTotal === null && completedStages.length > 0)
+      if (hasAvailableCompleted) {
+        const lines: string[] = []
+        const heading = truncateText('No active tasks.', Math.max(1, width - 2))
+        lines.push(padRightVisible(`  ${palette.slate(heading)}`, width))
+
+        let emptyDoneToggleRect: CockpitRect | undefined
+        if (height >= 2) {
+          const promptPlain =
+            completedTotal !== null
+              ? `[d] Show ${String(completedTotal)} done ${completedTotal === 1 ? 'task' : 'tasks'}`
+              : '[d] Show done tasks'
+          const fittedPlain = truncateText(promptPlain, Math.max(1, width - 2))
+          const promptStyled =
+            palette.enabled && fittedPlain.startsWith('[d] ')
+              ? `${palette.orange('[')}${palette.boldPaper('d')}${palette.orange(']')} ${palette.paper(fittedPlain.slice(4))}`
+              : fittedPlain
+          lines.push(padRightVisible(`  ${promptStyled}`, width))
+          emptyDoneToggleRect = {
+            x: 2,
+            y: originY + 1,
+            width: visibleLength(fittedPlain),
+            height: 1,
+          }
+        }
+        while (lines.length < height) {
+          lines.push(' '.repeat(width))
+        }
+        return {
+          lines,
+          scrollLabel: '0/0',
+          rows: [],
+          ...(emptyDoneToggleRect ? { emptyDoneToggleRect } : {}),
+        }
+      }
+    }
+
     const stageLabel = activeTab?.label ?? 'stage'
     if (pageState?.loading) {
       const lines = [padRightVisible(`  ${palette.slate(`Loading ${stageLabel} tasks…`)}`, width)]
@@ -3406,11 +3899,100 @@ function renderTaskListLines(params: {
     return { lines, scrollLabel: '0/0', rows: [] }
   }
 
-  const hasFooterIndicator =
-    height >= 3 && (Boolean(pageState?.loadingMore) || Boolean(pageState?.error))
+  const allCompletedPageStates =
+    isAllTab && state.includeDoneInAll
+      ? completedStages
+          .map((stage) => state.stagePagination?.[stage])
+          .filter((p): p is PaginationCursorState => Boolean(p))
+      : []
+  const loadingMore =
+    Boolean(pageState?.loadingMore) || allCompletedPageStates.some((p) => p.loadingMore)
+  const loadMoreError = Boolean(
+    pageState?.error || allCompletedPageStates.some((p) => Boolean(p.error)),
+  )
+  const hasNextCursor = Boolean(
+    pageState?.nextCursor || allCompletedPageStates.some((p) => Boolean(p.nextCursor)),
+  )
+
+  const hasFooterIndicator = height >= 3 && (loadingMore || loadMoreError)
   const listHeight = hasFooterIndicator ? height - 1 : height
 
   const selectedIdx = Math.max(0, Math.min(tasks.length - 1, state.selectedTaskIndex))
+
+  if (displayRows) {
+    const selectedDisplayIdx = Math.max(
+      0,
+      displayRows.findIndex((row) => row.kind === 'task' && row.taskIndex === selectedIdx),
+    )
+    let scrollOffset = Math.max(0, Math.min(state.scrollOffset, displayRows.length - 1))
+    if (selectedDisplayIdx < scrollOffset) {
+      scrollOffset = selectedDisplayIdx
+    } else if (selectedDisplayIdx >= scrollOffset + listHeight) {
+      scrollOffset = selectedDisplayIdx - listHeight + 1
+    }
+    // Keep the section divider directly above the first completed task visible when landing on it
+    if (
+      selectedDisplayIdx > 0 &&
+      selectedDisplayIdx === scrollOffset &&
+      displayRows[selectedDisplayIdx - 1]?.kind === 'divider' &&
+      listHeight >= 2
+    ) {
+      scrollOffset = selectedDisplayIdx - 1
+    }
+    const maxOffset = Math.max(0, displayRows.length - listHeight)
+    scrollOffset = Math.min(scrollOffset, maxOffset)
+
+    const visibleSlice = displayRows.slice(scrollOffset, scrollOffset + listHeight)
+    const keyColWidth = visibleSlice.reduce(
+      (max, row) => (row.kind === 'task' ? Math.max(max, visibleLength(row.task.key)) : max),
+      6,
+    )
+
+    const rows: CockpitRowHitTarget[] = []
+    const lines = visibleSlice.map((row, offset) => {
+      if (row.kind === 'divider') {
+        return renderMutedSectionDivider(row.stage, row.count, width, palette)
+      }
+      if (row.kind === 'status') {
+        const clipped = truncateText(row.text, Math.max(1, width - 2))
+        const styled = row.tone === 'coral' ? palette.coral(clipped) : palette.slate(clipped)
+        return padRightVisible(`  ${styled}`, width)
+      }
+      rows.push({ y: originY + offset, index: row.taskIndex })
+      return renderTaskRow({
+        task: row.task,
+        snapshot: state.snapshot,
+        selected: row.taskIndex === selectedIdx,
+        showStageBadge,
+        keyColWidth,
+        width,
+        palette,
+      })
+    })
+
+    while (lines.length < listHeight) {
+      lines.push(' '.repeat(width))
+    }
+    if (hasFooterIndicator) {
+      const footerText = loadingMore
+        ? palette.slate('Loading more…')
+        : palette.amber(
+            truncateText('! Failed to load more — press r or ↓ to retry', Math.max(1, width - 2)),
+          )
+      lines.push(padRightVisible(`  ${footerText}`, width))
+    }
+    while (lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+
+    const hasAbove = scrollOffset > 0
+    const hasBelow = scrollOffset + listHeight < displayRows.length
+    const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
+    const moreSuffix = hasNextCursor ? '+' : ''
+    const scrollLabel = `${String(selectedIdx + 1)}/${String(tasks.length)}${moreSuffix}${arrows ? ` ${arrows}` : ''}`
+    return { lines, scrollLabel, rows }
+  }
+
   let scrollOffset = Math.max(0, Math.min(state.scrollOffset, tasks.length - 1))
   if (selectedIdx < scrollOffset) {
     scrollOffset = selectedIdx
@@ -3441,8 +4023,8 @@ function renderTaskListLines(params: {
     lines.push(' '.repeat(width))
   }
 
-  if (hasFooterIndicator && pageState) {
-    const footerText = pageState.loadingMore
+  if (hasFooterIndicator) {
+    const footerText = loadingMore
       ? palette.slate('Loading more…')
       : palette.amber(
           truncateText('! Failed to load more — press r or ↓ to retry', Math.max(1, width - 2)),
@@ -3457,7 +4039,7 @@ function renderTaskListLines(params: {
   const hasAbove = scrollOffset > 0
   const hasBelow = scrollOffset + listHeight < tasks.length
   const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
-  const moreSuffix = pageState?.nextCursor ? '+' : ''
+  const moreSuffix = hasNextCursor ? '+' : ''
   const scrollLabel = `${String(selectedIdx + 1)}/${String(tasks.length)}${moreSuffix}${arrows ? ` ${arrows}` : ''}`
   return { lines, scrollLabel, rows }
 }
@@ -3675,6 +4257,7 @@ const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['J/K, ^D/^U', 'Scroll detail / log pane'],
   ['/ , t', 'Docs search / toggle sidebar'],
   ['a / w', 'All stages or past / Workers'],
+  ['d', 'Show/hide done tasks (All)'],
   ['⏎ / Space', 'Toggle detail / jump linked'],
   ['Click / Wheel', 'Select, open gate, or scroll'],
 ]
@@ -4615,8 +5198,14 @@ function renderKeyHintsBar(
   activeView: CockpitWorkspaceView = 'board',
   showDetail = false,
   hasActiveWorkerOutput = false,
+  options?: { isAllTab?: boolean; includeDoneInAll?: boolean },
 ): string {
   const onWorkersTab = activeView === 'workers'
+  const showDoneHint = activeView === 'board' && Boolean(options?.isAllTab)
+  const doneHintPair: readonly [string, string] = [
+    'd',
+    options?.includeDoneInAll ? 'hide done' : 'show done',
+  ]
   const pairs: ReadonlyArray<readonly [string, string]> =
     activeView === 'docs'
       ? width >= 110
@@ -4794,6 +5383,7 @@ function renderKeyHintsBar(
                   ['1-4', 'view'],
                   ['←/→/Tab', 'stage'],
                   ['↑/↓/jk', 'move'],
+                  ...(showDoneHint ? [doneHintPair] : []),
                   ['⏎', 'detail'],
                   ['x', 'launch'],
                   ['o', 'open'],
@@ -4808,6 +5398,7 @@ function renderKeyHintsBar(
                     ['1-4', 'view'],
                     ['←→/Tab', 'stage'],
                     ['↑↓', 'move'],
+                    ...(showDoneHint ? [doneHintPair] : []),
                     ['⏎', 'detail'],
                     ['x', 'run'],
                     ['o', 'open'],
@@ -4818,6 +5409,7 @@ function renderKeyHintsBar(
                 : [
                     ['1-4', 'view'],
                     ['←→', 'stage'],
+                    ...(showDoneHint ? [['d', 'done'] as const] : []),
                     ['↑↓', 'nav'],
                     ['⏎', 'info'],
                     ['x', 'run'],
@@ -4889,6 +5481,8 @@ function renderInteractiveCockpitFrame(
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
   let stageTabs: CockpitStageTabHitTarget[] = []
+  let doneToggleRect: CockpitRect | undefined
+  let emptyDoneToggleRect: CockpitRect | undefined
   let helpBox: CockpitRect | undefined
   let helpMaxScrollOffset: number | undefined
   let confirmStopRect: CockpitRect | undefined
@@ -4907,7 +5501,7 @@ function renderInteractiveCockpitFrame(
     palette,
     y: switcherY,
     counts: {
-      board: state.snapshot.tasks.length,
+      board: getAllTabDisplayCount(state.snapshot, state.includeDoneInAll, state.stagePagination),
       docs: state.docs.pages.length,
       calendar: state.calendar.events.length,
       workers: state.workers.length,
@@ -4994,9 +5588,16 @@ function renderInteractiveCockpitFrame(
     lines.push(...workersRendered.lines)
     panes.push(...workersRendered.panes)
   } else {
-    const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+    const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
+      includeDoneInAll: state.includeDoneInAll,
+      ...(state.stagePagination ? { stagePagination: state.stagePagination } : {}),
+    })
     const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
     const tabTitle = activeTab ? activeTab.label : 'Tasks'
+    const isAllTab = activeTab?.kind === 'all'
+    const doneToggleAction = isAllTab
+      ? buildDoneToggleHeaderAction(state.includeDoneInAll, palette)
+      : undefined
 
     if (state.showDetail && safeWidth >= 110) {
       // Wide terminal: crisp side-by-side split (left = task list, right = detail inspector)
@@ -5007,6 +5608,7 @@ function renderInteractiveCockpitFrame(
         lines: listLines,
         scrollLabel,
         rows: listRows,
+        emptyDoneToggleRect: listEmptyToggleRect,
       } = renderTaskListLines({
         state,
         width: leftWidth,
@@ -5014,6 +5616,7 @@ function renderInteractiveCockpitFrame(
         palette,
         originY: bodyStartY + 1,
       })
+      emptyDoneToggleRect = listEmptyToggleRect
       const {
         lines: detailLines,
         scrollLabel: detailScrollLabel,
@@ -5026,14 +5629,21 @@ function renderInteractiveCockpitFrame(
         hyperlink,
       })
       const selectedTask = getSelectedTask(state)
-      const leftHeader = renderRule(leftWidth, palette, tabTitle, scrollLabel)
+      const leftHeaderRule = renderPaneHeaderRule({
+        width: leftWidth,
+        palette,
+        title: tabTitle,
+        meta: scrollLabel,
+        ...(doneToggleAction ? { rightAction: doneToggleAction, y: bodyStartY } : {}),
+      })
+      doneToggleRect = leftHeaderRule.actionRect
       const rightHeader = renderRule(
         rightInnerWidth + 1,
         palette,
         selectedTask ? `Detail · ${selectedTask.key}` : 'Detail',
         detailScrollLabel || undefined,
       )
-      lines.push(`${leftHeader}${palette.border('─┬')}${rightHeader}`)
+      lines.push(`${leftHeaderRule.line}${palette.border('─┬')}${rightHeader}`)
       for (let i = 0; i < listInnerHeight; i++) {
         const leftRow = listLines[i] ?? ' '.repeat(leftWidth)
         const rightRow = detailLines[i] ?? ' '.repeat(rightInnerWidth)
@@ -5090,6 +5700,7 @@ function renderInteractiveCockpitFrame(
           lines: listLines,
           scrollLabel,
           rows: listRows,
+          emptyDoneToggleRect: listEmptyToggleRect,
         } = renderTaskListLines({
           state,
           width: safeWidth,
@@ -5097,7 +5708,16 @@ function renderInteractiveCockpitFrame(
           palette,
           originY: bodyStartY + 1,
         })
-        lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
+        emptyDoneToggleRect = listEmptyToggleRect
+        const headerRule = renderPaneHeaderRule({
+          width: safeWidth,
+          palette,
+          title: tabTitle,
+          meta: scrollLabel,
+          ...(doneToggleAction ? { rightAction: doneToggleAction, y: bodyStartY } : {}),
+        })
+        doneToggleRect = headerRule.actionRect
+        lines.push(headerRule.line)
         lines.push(...listLines)
         const detailStartY = lines.length
         const {
@@ -5133,6 +5753,7 @@ function renderInteractiveCockpitFrame(
         lines: listLines,
         scrollLabel,
         rows: listRows,
+        emptyDoneToggleRect: listEmptyToggleRect,
       } = renderTaskListLines({
         state,
         width: safeWidth,
@@ -5140,7 +5761,16 @@ function renderInteractiveCockpitFrame(
         palette,
         originY: bodyStartY + 1,
       })
-      lines.push(renderRule(safeWidth, palette, tabTitle, scrollLabel))
+      emptyDoneToggleRect = listEmptyToggleRect
+      const headerRule = renderPaneHeaderRule({
+        width: safeWidth,
+        palette,
+        title: tabTitle,
+        meta: scrollLabel,
+        ...(doneToggleAction ? { rightAction: doneToggleAction, y: bodyStartY } : {}),
+      })
+      doneToggleRect = headerRule.actionRect
+      lines.push(headerRule.line)
       lines.push(...listLines)
       panes.push({
         kind: 'board_list',
@@ -5180,6 +5810,10 @@ function renderInteractiveCockpitFrame(
         state.activeView,
         state.showDetail,
         Boolean(state.activeWorkerLog),
+        {
+          isAllTab: state.activeView === 'board' && state.selectedColumnIndex === 0,
+          includeDoneInAll: state.includeDoneInAll,
+        },
       ),
     )
   }
@@ -5191,6 +5825,8 @@ function renderInteractiveCockpitFrame(
       height: safeHeight,
       viewTabs,
       stageTabs,
+      ...(doneToggleRect ? { doneToggleRect } : {}),
+      ...(emptyDoneToggleRect ? { emptyDoneToggleRect } : {}),
       ...(humanGateBanner ? { humanGateBanner } : {}),
       panes,
       ...(helpBox ? { helpBox } : {}),
@@ -5240,7 +5876,7 @@ function renderSnapshotCockpit(
       width: safeWidth,
       palette,
       counts: {
-        board: state.snapshot.tasks.length,
+        board: getAllTabDisplayCount(state.snapshot, state.includeDoneInAll, state.stagePagination),
         docs: state.docs.pages.length,
         calendar: state.calendar.events.length,
         workers: state.workers.length,
@@ -5328,9 +5964,11 @@ function renderSnapshotCockpit(
   for (let colIdx = 0; colIdx < board.stage_order.length; colIdx++) {
     const stage = board.stage_order[colIdx]!
     const tasks = getColumnTasks(state.snapshot, stage)
+    const stageCount = getStageDisplayCount(state.snapshot, stage, state.stagePagination)
+    const stageCountLabel = stageCount === null ? '·' : String(stageCount)
     const isActiveStage = colIdx + 1 === state.selectedColumnIndex
     const activeColMarker = isActiveStage ? '*' : ' '
-    const stageHeader = `${activeColMarker} [${stage}] (${String(tasks.length)})`
+    const stageHeader = `${activeColMarker} [${stage}] (${stageCountLabel})`
     lines.push(isActiveStage ? palette.boldOrange(stageHeader) : stageHeader)
     const keyColWidth = tasks.reduce((max, t) => Math.max(max, visibleLength(t.key)), 6)
     for (let taskIdx = 0; taskIdx < tasks.length; taskIdx++) {
@@ -5717,7 +6355,7 @@ export function handleCockpitMouse(
     }
   }
 
-  // Board stage sub-bar tabs & Human Gate banner
+  // Board stage sub-bar tabs, inline Done toggle, & Human Gate banner
   if (state.activeView === 'board') {
     const hitStageTab = layout.stageTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
     if (hitStageTab) {
@@ -5725,6 +6363,17 @@ export function handleCockpitMouse(
       return {
         state: nextState,
         action: resolveSwitchTabAction(nextState),
+        handled: true,
+      }
+    }
+    if (
+      state.selectedColumnIndex === 0 &&
+      ((layout.doneToggleRect && rectContains(layout.doneToggleRect, event.x, event.y)) ||
+        (layout.emptyDoneToggleRect && rectContains(layout.emptyDoneToggleRect, event.x, event.y)))
+    ) {
+      const toggled = toggleIncludeDoneInAll(state)
+      return {
+        ...toggled,
         handled: true,
       }
     }

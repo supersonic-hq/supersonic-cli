@@ -3140,8 +3140,11 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(leasedRes.state.statusMessage).toContain('already leased')
     expect(leasedRes.state.statusMessage).toContain('run-abcd')
 
-    // Completed task refuses launch
-    const doneRes = handleCockpitKey({ ...baseState, selectedTaskIndex: 3 }, 'x')
+    // Completed task refuses launch (visible in All once includeDoneInAll is enabled)
+    const doneRes = handleCockpitKey(
+      { ...baseState, includeDoneInAll: true, selectedTaskIndex: 3 },
+      'x',
+    )
     expect(doneRes.action.type).toBe('none')
     expect(doneRes.state.statusMessage).toContain('already completed')
   })
@@ -4313,5 +4316,345 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         reason: 'Trust this folder?',
       },
     })
+  })
+
+  it('uses server stage_counts on frame 1, falls back cleanly on older servers, isolates Done from All, and toggles Done via d + click with dividers & infinite scroll (ENG-260)', () => {
+    const board = {
+      id: 'b-260',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Backlog', 'Ready', 'In progress', 'In review', 'Done'],
+      statuses: {
+        Backlog: { kind: 'waiting', role: null },
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        'In review': { kind: 'claimable', role: 'reviewer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    const activeTasks: BoardTaskSummary[] = [
+      {
+        id: 't-1',
+        key: 'ENG-260',
+        title: 'Stage counts and Done toggle',
+        status: 'In progress',
+        role: 'developer',
+        assignee_kind: 'role',
+        leased: true,
+        blockers: [],
+        prerequisites: [],
+      },
+      {
+        id: 't-2',
+        key: 'ENG-261',
+        title: 'Audit narrow mobile tab strip',
+        status: 'Ready',
+        role: 'developer',
+        assignee_kind: 'role',
+        blockers: [],
+        prerequisites: [],
+      },
+    ]
+
+    const doneTasks: BoardTaskSummary[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `t-done-${String(i + 1)}`,
+      key: `ENG-${String(250 - i)}`,
+      title: `Completed work item ${String(i + 1)}`,
+      status: 'Done',
+      role: 'reviewer',
+      assignee_kind: 'role',
+      blockers: [],
+      prerequisites: [],
+    }))
+
+    // 1. Frame 1 with server stage_counts (include_completed=false -> 0 completed tasks in snapshot.tasks)
+    const serverState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-260',
+      snapshot: {
+        board,
+        tasks: activeTasks,
+        stage_counts: {
+          Backlog: 0,
+          Ready: 1,
+          'In progress': 1,
+          'In review': 0,
+          Done: 250,
+        },
+      },
+    })
+    expect(serverState.includeDoneInAll).toBe(false)
+
+    const tabsFrame1 = getCockpitTabs(serverState.snapshot, 0, {
+      includeDoneInAll: serverState.includeDoneInAll,
+      ...(serverState.stagePagination ? { stagePagination: serverState.stagePagination } : {}),
+    })
+    expect(tabsFrame1.map((t) => [t.label, t.count])).toEqual([
+      ['All', 2],
+      ['Backlog', 0],
+      ['Ready', 1],
+      ['In progress', 1],
+      ['In review', 0],
+      ['Done', 250],
+    ])
+
+    const frameDesktop1 = renderCockpitFrame(serverState, {
+      width: 120,
+      height: 36,
+      color: 'truecolor',
+    })
+    assertFitsViewport(frameDesktop1.lines.join('\n'), 120, 36)
+    const desktopPlain1 = stripAnsi(frameDesktop1.lines.join('\n'))
+    expect(desktopPlain1).toContain('All 2')
+    expect(desktopPlain1).toContain('Done 250')
+    expect(desktopPlain1).toContain('d show done')
+    expect(frameDesktop1.hitMap.doneToggleRect).toBeDefined()
+
+    // 2. Older server without stage_counts: unloaded Done never shows fake "Done 0"
+    const olderState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-260',
+      snapshot: { board, tasks: activeTasks },
+    })
+    const olderTabsUnloaded = getCockpitTabs(olderState.snapshot, 0, {
+      includeDoneInAll: olderState.includeDoneInAll,
+      ...(olderState.stagePagination ? { stagePagination: olderState.stagePagination } : {}),
+    })
+    expect(olderTabsUnloaded.find((t) => t.stage === 'Done')?.count).toBeNull()
+    const olderFrameUnloaded = stripAnsi(
+      renderCockpit(olderState, { width: 120, height: 28, color: 'truecolor', interactive: true }),
+    )
+    expect(olderFrameUnloaded).toContain('Done ·')
+    expect(olderFrameUnloaded).not.toContain('Done 0')
+
+    // Once Done is loaded on an older server, tab count uses page.total
+    const olderLoaded: CockpitState = {
+      ...olderState,
+      snapshot: { ...olderState.snapshot, tasks: [...activeTasks, ...doneTasks] },
+      stagePagination: {
+        Done: {
+          loaded: true,
+          loading: false,
+          loadingMore: false,
+          nextCursor: 'c-2',
+          error: null,
+          total: 88,
+        },
+      },
+    }
+    const olderTabsLoaded = getCockpitTabs(olderLoaded.snapshot, 0, {
+      includeDoneInAll: olderLoaded.includeDoneInAll,
+      ...(olderLoaded.stagePagination ? { stagePagination: olderLoaded.stagePagination } : {}),
+    })
+    expect(olderTabsLoaded.find((t) => t.stage === 'Done')?.count).toBe(88)
+    // Visiting Done never pollutes All while includeDoneInAll is false
+    expect(olderTabsLoaded.find((t) => t.kind === 'all')?.count).toBe(2)
+    expect(getVisibleTasks(olderLoaded).map((t) => t.key)).toEqual(['ENG-261', 'ENG-260'])
+
+    // 3. Pressing 'd' on All toggles includeDoneInAll ON and emits load_stage_page for unloaded Done
+    const toggledOn = handleCockpitKey(serverState, 'd')
+    expect(toggledOn.state.includeDoneInAll).toBe(true)
+    expect(toggledOn.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+
+    // Simulate Done page 1 loaded into shared cache
+    const withDoneLoaded: CockpitState = {
+      ...toggledOn.state,
+      snapshot: {
+        ...toggledOn.state.snapshot,
+        tasks: [...activeTasks, ...doneTasks],
+      },
+      stagePagination: {
+        Done: {
+          loaded: true,
+          loading: false,
+          loadingMore: false,
+          nextCursor: 'done-p2',
+          error: null,
+          total: 250,
+        },
+      },
+    }
+
+    // All label stays "All" while count switches from 2 -> 252
+    const tabsToggledOn = getCockpitTabs(withDoneLoaded.snapshot, 0, {
+      includeDoneInAll: withDoneLoaded.includeDoneInAll,
+      ...(withDoneLoaded.stagePagination
+        ? { stagePagination: withDoneLoaded.stagePagination }
+        : {}),
+    })
+    expect(tabsToggledOn[0]).toMatchObject({ label: 'All', count: 252 })
+
+    // Active tasks render first, followed by muted "Done · 250" divider and completed tasks
+    const frameOnDesktop = renderCockpitFrame(withDoneLoaded, {
+      width: 120,
+      height: 36,
+      color: 'truecolor',
+    })
+    assertFitsViewport(frameOnDesktop.lines.join('\n'), 120, 36)
+    const onDesktopPlain = stripAnsi(frameOnDesktop.lines.join('\n'))
+    expect(onDesktopPlain).toContain('All 252')
+    expect(onDesktopPlain).toContain('d hide done')
+    expect(onDesktopPlain).toContain('Done · 250')
+    expect(onDesktopPlain.indexOf('ENG-260')).toBeLessThan(onDesktopPlain.indexOf('Done · 250'))
+    expect(onDesktopPlain.indexOf('Done · 250')).toBeLessThan(onDesktopPlain.indexOf('ENG-250'))
+
+    // Narrow mobile (42 cols) stays within width bounds and shows stable All tab + inline toggle + divider
+    const frameOnMobile = renderCockpitFrame(withDoneLoaded, {
+      width: 42,
+      height: 24,
+      color: 'truecolor',
+    })
+    assertFitsViewport(frameOnMobile.lines.join('\n'), 42, 24)
+    const onMobilePlain = stripAnsi(frameOnMobile.lines.join('\n'))
+    expect(onMobilePlain).toContain('All 252')
+    expect(onMobilePlain).toContain('d hide done')
+    expect(onMobilePlain).toContain('Done · 250')
+
+    // Scrolling near bottom in All with includeDoneInAll=true triggers infinite scroll for Done
+    const nearBottom = handleCockpitKey(withDoneLoaded, 'G')
+    expect(nearBottom.action).toEqual({
+      type: 'load_stage_page',
+      stage: 'Done',
+      cursor: 'done-p2',
+    })
+
+    // Clicking the inline toggle rect toggles includeDoneInAll back OFF
+    const toggleRect = frameOnDesktop.hitMap.doneToggleRect!
+    const clickedOff = handleCockpitMouse(
+      withDoneLoaded,
+      {
+        type: 'click',
+        button: 'left',
+        x: toggleRect.x + 1,
+        y: toggleRect.y,
+        screenX: toggleRect.x + 1,
+        screenY: toggleRect.y,
+        width: 120,
+        height: 36,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+      frameOnDesktop.hitMap,
+    )
+    expect(clickedOff.handled).toBe(true)
+    expect(clickedOff.state.includeDoneInAll).toBe(false)
+    expect(getVisibleTasks(clickedOff.state).map((t) => t.key)).toEqual(['ENG-261', 'ENG-260'])
+
+    // Pressing 'd' again reuses the already-loaded Done cache without re-fetching page 1
+    const toggledBackOn = handleCockpitKey(clickedOff.state, 'd')
+    expect(toggledBackOn.state.includeDoneInAll).toBe(true)
+    expect(toggledBackOn.action).toEqual({ type: 'none' })
+
+    // 4. Calm empty active state on All with completed tasks available
+    const emptyActiveState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-260',
+      snapshot: {
+        board,
+        tasks: [],
+        stage_counts: {
+          Backlog: 0,
+          Ready: 0,
+          'In progress': 0,
+          'In review': 0,
+          Done: 250,
+        },
+      },
+    })
+    const emptyFrameMobile = renderCockpitFrame(emptyActiveState, {
+      width: 42,
+      height: 20,
+      color: 'truecolor',
+    })
+    assertFitsViewport(emptyFrameMobile.lines.join('\n'), 42, 20)
+    const emptyPlain = stripAnsi(emptyFrameMobile.lines.join('\n'))
+    expect(emptyPlain).toContain('No active tasks.')
+    expect(emptyPlain).toContain('[d] Show 250 done tasks')
+    expect(emptyFrameMobile.hitMap.emptyDoneToggleRect).toBeDefined()
+
+    // Clicking the empty-state prompt toggles includeDoneInAll ON and triggers Done load
+    const emptyRect = emptyFrameMobile.hitMap.emptyDoneToggleRect!
+    const clickedEmptyPrompt = handleCockpitMouse(
+      emptyActiveState,
+      {
+        type: 'click',
+        button: 'left',
+        x: emptyRect.x + 1,
+        y: emptyRect.y,
+        screenX: emptyRect.x + 1,
+        screenY: emptyRect.y,
+        width: 42,
+        height: 20,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+      emptyFrameMobile.hitMap,
+    )
+    expect(clickedEmptyPrompt.handled).toBe(true)
+    expect(clickedEmptyPrompt.state.includeDoneInAll).toBe(true)
+    expect(clickedEmptyPrompt.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+
+    // 5. Multiple completed stages in stage_order render separate dividers
+    const multiDoneBoard = {
+      ...board,
+      stage_order: ['Ready', 'Done', 'Cancelled'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+        Cancelled: { kind: 'completed', role: null },
+      },
+    }
+    const multiDoneState: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-multi',
+        snapshot: {
+          board: multiDoneBoard,
+          tasks: [
+            activeTasks[1]!,
+            doneTasks[0]!,
+            {
+              id: 't-can-1',
+              key: 'ENG-99',
+              title: 'Superseded spike',
+              status: 'Cancelled',
+              role: null,
+              assignee_kind: 'role',
+              blockers: [],
+              prerequisites: [],
+            },
+          ],
+          stage_counts: { Ready: 1, Done: 10, Cancelled: 3 },
+        },
+      }),
+      includeDoneInAll: true,
+    }
+    const multiFrame = stripAnsi(
+      renderCockpit(multiDoneState, {
+        width: 100,
+        height: 24,
+        color: false,
+        interactive: true,
+      }),
+    )
+    expect(multiFrame).toContain('All (14)')
+    expect(multiFrame).toContain('Done · 10')
+    expect(multiFrame).toContain('Cancelled · 3')
+    expect(multiFrame.indexOf('Done · 10')).toBeLessThan(multiFrame.indexOf('Cancelled · 3'))
+
+    // 6. Help overlay documents 'd'
+    const helpFrame = stripAnsi(
+      renderCockpit(handleCockpitKey(serverState, '?').state, {
+        width: 120,
+        height: 36,
+        color: false,
+        interactive: true,
+      }),
+    )
+    expect(helpFrame).toContain('Show/hide done tasks (All)')
   })
 })
