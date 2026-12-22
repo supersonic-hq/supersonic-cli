@@ -579,7 +579,8 @@ export function createSupersonicHandlers(
     ...createRestHandlers(
       {
         listProjects: (req) => invokeTool('list_projects', {}, req),
-        listBoards: (projectId, req) => invokeTool('list_boards', { project_id: projectId }, req),
+        listBoards: (projectId, req) =>
+          invokeTool('get_project_context', { project_id: projectId }, req),
         openBoard: (projectId, boardId, req) =>
           invokeTool('open_board', { project_id: projectId, board_id: boardId }, req),
         listTasks: (projectId, url, req) => {

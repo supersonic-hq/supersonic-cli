@@ -236,7 +236,7 @@ describe('resolveProjectAndBoard', () => {
     expect(tty.readOutput()).toBe('')
   })
 
-  it('prompts interactively in TTY mode for project and board and optionally saves .supersonic.json', async () => {
+  it('prompts interactively in TTY mode for project and board and optionally saves .supersonic/config.json', async () => {
     const cwd = makeTempDir()
     mockWorkspaceMcp({
       projects: [
@@ -287,7 +287,7 @@ describe('resolveProjectAndBoard', () => {
     expect(out).toContain(`Saved ${savedPath}`)
   })
 
-  it('does not write .supersonic.json when interactive user declines saving', async () => {
+  it('does not write .supersonic/config.json when interactive user declines saving', async () => {
     const cwd = makeTempDir()
     mockWorkspaceMcp({
       projects: [
@@ -321,7 +321,7 @@ describe('resolveProjectAndBoard', () => {
     expect(existsSync(join(cwd, PROJECT_CONFIG_FILENAME))).toBe(false)
   })
 
-  it('validates .supersonic.json and rejects stale, foreign, or archived project/board targets', async () => {
+  it('validates .supersonic/config.json and rejects stale, foreign, or archived project/board targets', async () => {
     const cwd = makeTempDir()
     const configPath = join(cwd, PROJECT_CONFIG_FILENAME)
     mockWorkspaceMcp({

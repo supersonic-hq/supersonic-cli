@@ -164,7 +164,6 @@ function handleToolCall(name, args) {
       return wrapToolResult({
         projects: [{ id: PROJECT_ID, name: 'Supersonic Verify' }],
       })
-    case 'list_boards':
     case 'get_project_context':
       return wrapToolResult({
         project_id: PROJECT_ID,
@@ -341,7 +340,7 @@ function handleRpc(body) {
       result: {
         tools: [
           { name: 'list_projects', description: 'List accessible Supersonic projects' },
-          { name: 'list_boards', description: 'List boards in a project' },
+          { name: 'get_project_context', description: 'Get project context and boards' },
           { name: 'open_board', description: 'Read board metadata and workflow' },
           { name: 'list_tasks', description: 'List non-archived tasks on a board' },
           { name: 'read_task', description: 'Read a task' },
@@ -434,7 +433,7 @@ const server = createServer((req, res) => {
 
     if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/boards`) {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(handleToolCall('list_boards', {}).structuredContent))
+      res.end(JSON.stringify(handleToolCall('get_project_context', {}).structuredContent))
       return
     }
 

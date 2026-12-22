@@ -70,7 +70,7 @@ function resolveDefaultProjectBoardTool(
       ],
     }
   }
-  if (name === 'list_boards') {
+  if (name === 'get_project_context') {
     return {
       content: [
         {
@@ -2055,7 +2055,7 @@ describe('runCli', () => {
             ],
           }
         }
-        if (body.method === 'tools/call' && body.params?.['name'] === 'list_boards') {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'get_project_context') {
           return {
             content: [
               {
@@ -2956,7 +2956,7 @@ describe('supersonic update & hybrid auto-update', () => {
             ],
           }
         }
-        if (name === 'list_boards') {
+        if (name === 'get_project_context') {
           return {
             content: [
               {
