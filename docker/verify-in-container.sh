@@ -252,15 +252,18 @@ verify_cli() {
   assert_fails "removed supersonic runner command" supersonic runner
 
   # Verify autonomous queue runner one-shot headless poll against SEP-3415 mock /mcp
-  mkdir -p "${XDG_CONFIG_HOME}/supersonic"
-  cat > "${XDG_CONFIG_HOME}/supersonic/config.json" <<EOF
+  cat > "${FIXTURE_REPO}/.supersonic/config.local.json" <<EOF
 {
   "runner": {
-    "roles": {
-      "developer": {
-        "agent": "claude-code",
-        "max_concurrency": 1,
-        "worktree": true
+    "boards": {
+      "${BOARD_ID}": {
+        "roles": {
+          "developer": {
+            "agent": "claude-code",
+            "max_concurrency": 1,
+            "worktree": true
+          }
+        }
       }
     }
   }
