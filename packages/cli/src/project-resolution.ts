@@ -1,7 +1,8 @@
-import { join } from 'node:path'
-import { createInterface } from 'node:readline'
+import { basename, join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import {
+  DEFAULT_PROJECT_WORKFLOW,
+  DEFAULT_SERVER_URL,
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
   loadWorkspaceConfig,
@@ -10,22 +11,52 @@ import {
   type ProjectSummary,
   type SupersonicProjectConfig,
   type SupersonicRestClient,
+  type TuiPalette,
+  type TuiThemePreference,
+  type WebOpenerCommandRunner,
 } from '@supersonic/core'
-import { isTtyStream } from './runner-wizard'
+import {
+  findRepoMatchedProjectIndex,
+  formatDisplayPath,
+  handleCreateProjectForbidden,
+  isForbiddenCreateProjectError,
+  shortUuid,
+} from './onboarding'
+import {
+  clampLine,
+  promptConfirm,
+  promptSelect,
+  promptText,
+  readPromptWidth,
+  resolvePromptPaletteSync,
+  type SelectOption,
+} from './prompt-ui'
 
 export type ProjectResolutionClient = Pick<
   SupersonicRestClient,
   'listProjects' | 'listBoardOptions'
->
+> & {
+  createProject?: SupersonicRestClient['createProject']
+}
 
 export interface ResolveProjectOnlyOptions {
-  client: Pick<SupersonicRestClient, 'listProjects'>
+  client: Pick<SupersonicRestClient, 'listProjects'> & {
+    createProject?: SupersonicRestClient['createProject']
+  }
   cwd: string
   projectIdArg?: string
   interactive: boolean
   jsonMode: boolean
   input?: Readable
   output?: Writable
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  homeDir?: string
+  theme?: TuiThemePreference
+  palette?: TuiPalette
+  width?: number
+  serverUrl?: string
+  onboardingStep?: string
   signal?: AbortSignal
 }
 
@@ -44,6 +75,18 @@ export interface ResolveProjectAndBoardOptions {
   jsonMode: boolean
   input?: Readable
   output?: Writable
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  homeDir?: string
+  theme?: TuiThemePreference
+  palette?: TuiPalette
+  width?: number
+  serverUrl?: string
+  onboardingStep?: string
+  autoSaveConfig?: boolean
+  openBrowser?: (url: string) => void | Promise<void>
+  runOpenerCommand?: WebOpenerCommandRunner
+  onReauthenticateWithOAuth?: () => Promise<ProjectResolutionClient | null>
   signal?: AbortSignal
   pickProjectBoard?: (client: ProjectResolutionClient) => Promise<SupersonicProjectConfig>
 }
@@ -52,112 +95,15 @@ export interface ResolvedProjectAndBoard {
   projectId: string
   boardId: string
   projectSource: 'override' | 'file' | 'inferred' | 'picker'
+  projectName?: string
+  boardName?: string
+  boardKey?: string
+  savedConfigPath?: string
+  linkedInSession?: boolean
   worktreeBootstrap?: string
 }
 
-interface PromptSession {
-  ask(prompt: string): Promise<string>
-  close(): void
-}
-
-function createSelectionPromptSession(options: {
-  input: Readable
-  output: Writable
-  signal?: AbortSignal
-}): PromptSession {
-  const terminal = isTtyStream(options.input)
-  const rl = createInterface({
-    input: options.input,
-    output: options.output,
-    terminal,
-  })
-
-  const lineQueue: string[] = []
-  let waiter: { resolve: (line: string) => void; reject: (err: Error) => void } | null = null
-  let cancelled = false
-  let closed = false
-
-  const failWaiter = (err: Error) => {
-    const active = waiter
-    waiter = null
-    active?.reject(err)
-  }
-
-  const onLine = (line: string) => {
-    if (cancelled) {
-      return
-    }
-    if (waiter) {
-      const active = waiter
-      waiter = null
-      active.resolve(line)
-      return
-    }
-    lineQueue.push(line)
-  }
-
-  const onSigint = () => {
-    cancelled = true
-    lineQueue.length = 0
-    rl.close()
-    failWaiter(new Error('Project/board selection cancelled (Ctrl+C).'))
-  }
-
-  const onClose = () => {
-    closed = true
-    if (waiter) {
-      failWaiter(
-        new Error(
-          cancelled
-            ? 'Project/board selection cancelled (Ctrl+C).'
-            : 'Input closed before project/board selection completed.',
-        ),
-      )
-    }
-  }
-
-  const onAbort = () => {
-    cancelled = true
-    lineQueue.length = 0
-    rl.close()
-    failWaiter(new Error('Project/board selection cancelled.'))
-  }
-
-  rl.on('line', onLine)
-  rl.on('SIGINT', onSigint)
-  rl.on('close', onClose)
-  options.signal?.addEventListener('abort', onAbort, { once: true })
-
-  return {
-    ask(prompt: string): Promise<string> {
-      if (cancelled || options.signal?.aborted) {
-        return Promise.reject(new Error('Project/board selection cancelled.'))
-      }
-      if (lineQueue.length > 0) {
-        options.output.write(prompt)
-        return Promise.resolve(lineQueue.shift()!)
-      }
-      if (closed) {
-        options.output.write(prompt)
-        return Promise.reject(new Error('Input closed before project/board selection completed.'))
-      }
-      return new Promise<string>((resolveLine, rejectLine) => {
-        waiter = { resolve: resolveLine, reject: rejectLine }
-        rl.setPrompt(prompt)
-        rl.prompt(true)
-      })
-    },
-    close(): void {
-      options.signal?.removeEventListener('abort', onAbort)
-      rl.off('line', onLine)
-      rl.off('SIGINT', onSigint)
-      rl.off('close', onClose)
-      if (!closed) {
-        rl.close()
-      }
-    },
-  }
-}
+const CREATE_NEW_PROJECT_SENTINEL = '__supersonic_create_new_project__'
 
 function formatProjectList(projects: readonly ProjectSummary[]): string {
   return projects.map((project) => `  - ${project.name} (${project.id})`).join('\n')
@@ -181,172 +127,221 @@ function formatAvailableBoardsSection(activeBoards: readonly BoardListItem[]): s
   return `\nActive boards:\n${formatBoardList(activeBoards)}`
 }
 
-function parseProjectChoice(
-  raw: string,
-  projects: readonly ProjectSummary[],
-): { ok: true; value: ProjectSummary } | { ok: false; error: string } {
-  const trimmed = raw.trim()
-  if (trimmed === '') {
-    return {
-      ok: false,
-      error: `Enter 1-${String(projects.length)}, a project ID, or a project name.`,
-    }
-  }
+function resolvePromptStyle(options: {
+  palette?: TuiPalette
+  width?: number
+  env?: NodeJS.ProcessEnv
+  theme?: TuiThemePreference
+  output?: Writable
+}): { palette: TuiPalette; width: number } {
+  const palette =
+    options.palette ??
+    resolvePromptPaletteSync({
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.theme ? { theme: options.theme } : {}),
+      ...(options.output ? { output: options.output } : {}),
+    })
+  const width = options.width ?? readPromptWidth(options.output)
+  return { palette, width }
+}
 
-  if (/^\d+$/.test(trimmed)) {
-    const index = Number(trimmed)
-    if (index >= 1 && index <= projects.length) {
-      return { ok: true, value: projects[index - 1]! }
-    }
-    return {
-      ok: false,
-      error: `Invalid selection "${trimmed}". Enter 1-${String(projects.length)}, a project ID, or a project name.`,
-    }
-  }
+async function runInlineCreateProjectFlow(params: {
+  client: { createProject?: SupersonicRestClient['createProject'] }
+  repoRoot: string
+  hasExistingProjects: boolean
+  serverUrl: string
+  onboardingStep?: string
+  palette: TuiPalette
+  width: number
+  input: Readable
+  output: Writable
+  env: NodeJS.ProcessEnv
+  platform: NodeJS.Platform
+  openBrowser?: (url: string) => void | Promise<void>
+  runOpenerCommand?: WebOpenerCommandRunner
+  onReauthenticateWithOAuth?: () => Promise<ProjectResolutionClient | null>
+  signal?: AbortSignal
+}): Promise<{ project: ProjectSummary; client?: ProjectResolutionClient } | null> {
+  const defaultName = basename(params.repoRoot) || 'my-project'
+  let activeClient = params.client
+  let replacedClient: ProjectResolutionClient | undefined
 
-  const byId = projects.find((project) => project.id === trimmed)
-  if (byId) {
-    return { ok: true, value: byId }
-  }
+  for (;;) {
+    const projectName = await promptText({
+      header: {
+        title: 'Create project',
+        subtitle: 'Creates a project with a default workflow board',
+        ...(params.onboardingStep ? { step: params.onboardingStep } : {}),
+      },
+      label: 'Project name',
+      defaultValue: defaultName,
+      placeholder: defaultName,
+      validate: (val) => (val.trim().length === 0 ? 'Project name must not be empty.' : undefined),
+      palette: params.palette,
+      width: params.width,
+      input: params.input,
+      output: params.output,
+      ...(params.signal ? { signal: params.signal } : {}),
+    })
 
-  const lower = trimmed.toLowerCase()
-  const byName = projects.filter((project) => project.name.toLowerCase() === lower)
-  if (byName.length === 1) {
-    return { ok: true, value: byName[0]! }
-  }
-  if (byName.length > 1) {
-    return {
-      ok: false,
-      error: `Project name "${trimmed}" is ambiguous. Enter 1-${String(projects.length)} or a project ID.`,
+    if (!activeClient.createProject) {
+      throw new Error('Project creation is not supported by this client.')
     }
-  }
 
-  return {
-    ok: false,
-    error: `Unknown project "${trimmed}". Enter 1-${String(projects.length)}, a project ID, or a project name.`,
+    try {
+      const created = await activeClient.createProject(
+        projectName,
+        DEFAULT_PROJECT_WORKFLOW,
+        params.signal,
+      )
+      params.output.write(
+        `${clampLine(`${params.palette.teal('✓')} ${params.palette.boldPaper(`Created project ${created.name}`)} ${params.palette.slate(`(${shortUuid(created.id)})`)}`, params.width)}\n`,
+      )
+      return {
+        project: { id: created.id, name: created.name },
+        ...(replacedClient ? { client: replacedClient } : {}),
+      }
+    } catch (err) {
+      if (!isForbiddenCreateProjectError(err)) {
+        throw err
+      }
+      const action = await handleCreateProjectForbidden({
+        serverUrl: params.serverUrl,
+        hasExistingProjects: params.hasExistingProjects,
+        canReauthOAuth: Boolean(params.onReauthenticateWithOAuth),
+        palette: params.palette,
+        width: params.width,
+        input: params.input,
+        output: params.output,
+        env: params.env,
+        platform: params.platform,
+        ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
+        ...(params.runOpenerCommand ? { runOpenerCommand: params.runOpenerCommand } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+      })
+      if (action === 'oauth' && params.onReauthenticateWithOAuth) {
+        const nextClient = await params.onReauthenticateWithOAuth()
+        if (nextClient) {
+          activeClient = nextClient
+          replacedClient = nextClient
+          continue
+        }
+      }
+      if (action === 'back') {
+        return null
+      }
+      throw new Error(
+        `Your API key is scoped to selected projects and cannot create new projects. Create one at ${params.serverUrl}/projects or sign in with OAuth.`,
+        { cause: err },
+      )
+    }
   }
 }
 
-function parseBoardChoice(
-  raw: string,
-  boards: readonly BoardListItem[],
-): { ok: true; value: BoardListItem } | { ok: false; error: string } {
-  const trimmed = raw.trim()
-  if (trimmed === '') {
-    return {
-      ok: false,
-      error: `Enter 1-${String(boards.length)}, a board ID, key, or name.`,
-    }
+async function promptForProject(params: {
+  projects: readonly ProjectSummary[]
+  repoRoot: string
+  homeDir?: string
+  onboardingStep?: string
+  canCreate: boolean
+  palette: TuiPalette
+  width: number
+  input: Readable
+  output: Writable
+  signal?: AbortSignal
+}): Promise<{ kind: 'selected'; project: ProjectSummary } | { kind: 'create' }> {
+  const matchedIndex = findRepoMatchedProjectIndex(params.projects, params.repoRoot)
+  const displayPath = formatDisplayPath(params.repoRoot, params.homeDir)
+
+  const items: SelectOption<string>[] = params.projects.map((project, idx) => ({
+    value: project.id,
+    label: project.name,
+    ...(idx === matchedIndex ? { badge: 'matched repo name', badgeTone: 'teal' as const } : {}),
+    meta: shortUuid(project.id),
+    aliases: [project.id],
+  }))
+
+  if (params.canCreate) {
+    items.push({
+      value: CREATE_NEW_PROJECT_SENTINEL,
+      label: 'Create a new project…',
+      ...(params.projects.length === 0
+        ? { description: 'No active projects yet — create your first workspace' }
+        : {}),
+      aliases: ['create', 'new', '+'],
+      isAction: true,
+    })
   }
 
-  if (/^\d+$/.test(trimmed)) {
-    const index = Number(trimmed)
-    if (index >= 1 && index <= boards.length) {
-      return { ok: true, value: boards[index - 1]! }
-    }
-    return {
-      ok: false,
-      error: `Invalid selection "${trimmed}". Enter 1-${String(boards.length)}, a board ID, key, or name.`,
-    }
-  }
-
-  const byId = boards.find((board) => board.id === trimmed)
-  if (byId) {
-    return { ok: true, value: byId }
-  }
-
-  const lower = trimmed.toLowerCase()
-  const byKey = boards.filter((board) => board.key.toLowerCase() === lower)
-  if (byKey.length === 1) {
-    return { ok: true, value: byKey[0]! }
-  }
-
-  const byName = boards.filter((board) => board.name.toLowerCase() === lower)
-  if (byName.length === 1) {
-    return { ok: true, value: byName[0]! }
-  }
-  if (byName.length > 1 || byKey.length > 1) {
-    return {
-      ok: false,
-      error: `Board "${trimmed}" is ambiguous. Enter 1-${String(boards.length)} or a board ID.`,
-    }
-  }
-
-  return {
-    ok: false,
-    error: `Unknown board "${trimmed}". Enter 1-${String(boards.length)}, a board ID, key, or name.`,
-  }
-}
-
-function parseSaveYesNo(raw: string): { ok: true; value: boolean } | { ok: false; error: string } {
-  const trimmed = raw.trim().toLowerCase()
-  if (trimmed === '' || trimmed === 'n' || trimmed === 'no') {
-    return { ok: true, value: false }
-  }
-  if (trimmed === 'y' || trimmed === 'yes') {
-    return { ok: true, value: true }
-  }
-  return { ok: false, error: `Invalid answer "${raw.trim()}". Enter y or n.` }
-}
-
-async function promptForProject(
-  projects: readonly ProjectSummary[],
-  prompt: PromptSession,
-  output: Writable,
-): Promise<ProjectSummary> {
-  output.write('Select a Supersonic project:\n')
-  projects.forEach((project, idx) => {
-    output.write(`  ${String(idx + 1)}. ${project.name} (${project.id})\n`)
+  const chosenValue = await promptSelect<string>({
+    header: {
+      title: 'Link workspace',
+      subtitle:
+        params.projects.length === 0
+          ? 'No active projects found — create one to get started'
+          : 'Select a Supersonic project for this repository',
+      ...(params.onboardingStep ? { step: params.onboardingStep } : {}),
+    },
+    contextLine: `Repository: ${displayPath}`,
+    items,
+    initialIndex: matchedIndex >= 0 ? matchedIndex : 0,
+    palette: params.palette,
+    width: params.width,
+    input: params.input,
+    output: params.output,
+    ...(params.signal ? { signal: params.signal } : {}),
   })
-  for (;;) {
-    const answer = await prompt.ask(`Project [1-${String(projects.length)}]: `)
-    const parsed = parseProjectChoice(answer, projects)
-    if (parsed.ok) {
-      return parsed.value
-    }
-    output.write(`${parsed.error}\n`)
+
+  if (chosenValue === CREATE_NEW_PROJECT_SENTINEL) {
+    return { kind: 'create' }
   }
+
+  const matched = params.projects.find((project) => project.id === chosenValue)
+  if (!matched) {
+    throw new Error(`Selected project "${chosenValue}" not found.`)
+  }
+  return { kind: 'selected', project: matched }
 }
 
-async function promptForBoard(
-  boards: readonly BoardListItem[],
-  prompt: PromptSession,
-  output: Writable,
-): Promise<BoardListItem> {
-  output.write('Select a board:\n')
-  boards.forEach((board, idx) => {
-    output.write(`  ${String(idx + 1)}. ${board.name} [${board.key}] (${board.id})\n`)
+async function promptForBoard(params: {
+  boards: readonly BoardListItem[]
+  projectName: string
+  onboardingStep?: string
+  palette: TuiPalette
+  width: number
+  input: Readable
+  output: Writable
+  signal?: AbortSignal
+}): Promise<BoardListItem> {
+  const items: SelectOption<string>[] = params.boards.map((board) => ({
+    value: board.id,
+    label: board.name,
+    badge: `[${board.key}]`,
+    badgeTone: 'teal',
+    meta: shortUuid(board.id),
+    aliases: [board.id, board.key],
+  }))
+
+  const chosenId = await promptSelect<string>({
+    header: {
+      title: 'Select board',
+      subtitle: `Project: ${params.projectName}`,
+      ...(params.onboardingStep ? { step: params.onboardingStep } : {}),
+    },
+    items,
+    initialIndex: 0,
+    palette: params.palette,
+    width: params.width,
+    input: params.input,
+    output: params.output,
+    ...(params.signal ? { signal: params.signal } : {}),
   })
-  for (;;) {
-    const answer = await prompt.ask(`Board [1-${String(boards.length)}]: `)
-    const parsed = parseBoardChoice(answer, boards)
-    if (parsed.ok) {
-      return parsed.value
-    }
-    output.write(`${parsed.error}\n`)
-  }
-}
 
-async function promptSaveProjectConfig(
-  repoRoot: string,
-  targetPath: string,
-  payload: SupersonicProjectConfig,
-  prompt: PromptSession,
-  output: Writable,
-): Promise<void> {
-  for (;;) {
-    const answer = await prompt.ask(`Save selection to ${targetPath}? [y/N]: `)
-    const parsed = parseSaveYesNo(answer)
-    if (!parsed.ok) {
-      output.write(`${parsed.error}\n`)
-      continue
-    }
-    if (parsed.value) {
-      const savedPath = saveProjectConfig(repoRoot, payload)
-      output.write(`Saved ${savedPath}\n`)
-    }
-    return
+  const matched = params.boards.find((board) => board.id === chosenId)
+  if (!matched) {
+    throw new Error(`Selected board "${chosenId}" not found.`)
   }
+  return matched
 }
 
 export async function resolveProjectOnly(
@@ -372,68 +367,109 @@ export async function resolveProjectOnly(
 
   const canPrompt =
     options.interactive && !options.jsonMode && Boolean(options.input && options.output)
-  let promptSession: PromptSession | undefined
-  const getPromptSession = (): PromptSession => {
-    if (!promptSession) {
-      promptSession = createSelectionPromptSession({
+  const { palette, width } = resolvePromptStyle(options)
+
+  const allProjects = await options.client.listProjects(options.signal)
+  const activeProjects = allProjects.filter((project) => !project.archived)
+  const archivedProjects = allProjects.filter((project) => project.archived === true)
+
+  let projectId: string
+
+  if (requestedProjectId) {
+    const matchedActive = activeProjects.find((project) => project.id === requestedProjectId)
+    if (matchedActive) {
+      projectId = matchedActive.id
+    } else {
+      const matchedArchived = archivedProjects.find((project) => project.id === requestedProjectId)
+      const originLabel = projectOrigin ?? 'selection'
+      const availableSection = formatAvailableProjectsSection(activeProjects)
+      if (matchedArchived) {
+        throw new Error(
+          `Project "${requestedProjectId}" (from ${originLabel}) is archived.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+        )
+      }
+      throw new Error(
+        `Project "${requestedProjectId}" (from ${originLabel}) was not found or is not accessible with the current credential.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+      )
+    }
+  } else if (activeProjects.length === 0) {
+    if (canPrompt && options.client.createProject) {
+      const created = await runInlineCreateProjectFlow({
+        client: options.client,
+        repoRoot: loaded.rootDir,
+        hasExistingProjects: false,
+        serverUrl: options.serverUrl ?? DEFAULT_SERVER_URL,
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        palette,
+        width,
+        input: options.input!,
+        output: options.output!,
+        env: options.env ?? process.env,
+        platform: options.platform ?? process.platform,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (!created) {
+        throw new Error('No active Supersonic projects found for the current credential.')
+      }
+      projectId = created.project.id
+      projectSource = 'picker'
+    } else {
+      throw new Error('No active Supersonic projects found for the current credential.')
+    }
+  } else if (activeProjects.length === 1) {
+    projectId = activeProjects[0]!.id
+    projectSource = 'inferred'
+  } else if (canPrompt) {
+    for (;;) {
+      const choice = await promptForProject({
+        projects: activeProjects,
+        repoRoot: loaded.rootDir,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        canCreate: Boolean(options.client.createProject),
+        palette,
+        width,
         input: options.input!,
         output: options.output!,
         ...(options.signal ? { signal: options.signal } : {}),
       })
+      if (choice.kind === 'selected') {
+        projectId = choice.project.id
+        projectSource = 'picker'
+        break
+      }
+      const created = await runInlineCreateProjectFlow({
+        client: options.client,
+        repoRoot: loaded.rootDir,
+        hasExistingProjects: true,
+        serverUrl: options.serverUrl ?? DEFAULT_SERVER_URL,
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        palette,
+        width,
+        input: options.input!,
+        output: options.output!,
+        env: options.env ?? process.env,
+        platform: options.platform ?? process.platform,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (created) {
+        projectId = created.project.id
+        projectSource = 'picker'
+        break
+      }
     }
-    return promptSession
+  } else {
+    throw new Error(
+      `Multiple active Supersonic projects are accessible; specify one explicitly:\n${formatProjectList(activeProjects)}\nPass --project <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
+    )
   }
 
-  try {
-    const allProjects = await options.client.listProjects(options.signal)
-    const activeProjects = allProjects.filter((project) => !project.archived)
-    const archivedProjects = allProjects.filter((project) => project.archived === true)
-
-    let projectId: string
-
-    if (requestedProjectId) {
-      const matchedActive = activeProjects.find((project) => project.id === requestedProjectId)
-      if (matchedActive) {
-        projectId = matchedActive.id
-      } else {
-        const matchedArchived = archivedProjects.find(
-          (project) => project.id === requestedProjectId,
-        )
-        const originLabel = projectOrigin ?? 'selection'
-        const availableSection = formatAvailableProjectsSection(activeProjects)
-        if (matchedArchived) {
-          throw new Error(
-            `Project "${requestedProjectId}" (from ${originLabel}) is archived.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-          )
-        }
-        throw new Error(
-          `Project "${requestedProjectId}" (from ${originLabel}) was not found or is not accessible with the current credential.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-        )
-      }
-    } else if (activeProjects.length === 0) {
-      throw new Error('No active Supersonic projects found for the current credential.')
-    } else if (activeProjects.length === 1) {
-      projectId = activeProjects[0]!.id
-      projectSource = 'inferred'
-    } else if (canPrompt) {
-      const chosen = await promptForProject(activeProjects, getPromptSession(), options.output!)
-      projectId = chosen.id
-      projectSource = 'picker'
-    } else {
-      throw new Error(
-        `Multiple active Supersonic projects are accessible; specify one explicitly:\n${formatProjectList(activeProjects)}\nPass --project <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
-      )
-    }
-
-    return {
-      projectId,
-      projectSource,
-      ...(loaded.config.worktree_bootstrap
-        ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
-        : {}),
-    }
-  } finally {
-    promptSession?.close()
+  return {
+    projectId,
+    projectSource,
+    ...(loaded.config.worktree_bootstrap
+      ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
+      : {}),
   }
 }
 
@@ -487,127 +523,255 @@ export async function resolveProjectAndBoard(
 
   const canPrompt =
     options.interactive && !options.jsonMode && Boolean(options.input && options.output)
-  let promptSession: PromptSession | undefined
-  const getPromptSession = (): PromptSession => {
-    if (!promptSession) {
-      promptSession = createSelectionPromptSession({
+  const { palette, width } = resolvePromptStyle(options)
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const serverUrl = options.serverUrl ?? DEFAULT_SERVER_URL
+
+  let activeClient: ProjectResolutionClient = options.client
+  let prompted = false
+
+  const allProjects = await activeClient.listProjects(options.signal)
+  const activeProjects = allProjects.filter((project) => !project.archived)
+  const archivedProjects = allProjects.filter((project) => project.archived === true)
+
+  let projectId: string
+  let projectName: string | undefined
+
+  if (requestedProjectId) {
+    const matchedActive = activeProjects.find((project) => project.id === requestedProjectId)
+    if (matchedActive) {
+      projectId = matchedActive.id
+      projectName = matchedActive.name
+    } else {
+      const matchedArchived = archivedProjects.find((project) => project.id === requestedProjectId)
+      const originLabel = projectOrigin ?? 'selection'
+      const availableSection = formatAvailableProjectsSection(activeProjects)
+      if (matchedArchived) {
+        throw new Error(
+          `Project "${requestedProjectId}" (from ${originLabel}) is archived.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+        )
+      }
+      throw new Error(
+        `Project "${requestedProjectId}" (from ${originLabel}) was not found or is not accessible with the current credential.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+      )
+    }
+  } else if (activeProjects.length === 0) {
+    if (canPrompt && activeClient.createProject) {
+      const choice = await promptForProject({
+        projects: [],
+        repoRoot: loaded.rootDir,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        canCreate: true,
+        palette,
+        width,
         input: options.input!,
         output: options.output!,
         ...(options.signal ? { signal: options.signal } : {}),
       })
-    }
-    return promptSession
-  }
-
-  let prompted = false
-
-  try {
-    const allProjects = await options.client.listProjects(options.signal)
-    const activeProjects = allProjects.filter((project) => !project.archived)
-    const archivedProjects = allProjects.filter((project) => project.archived === true)
-
-    let projectId: string
-
-    if (requestedProjectId) {
-      const matchedActive = activeProjects.find((project) => project.id === requestedProjectId)
-      if (matchedActive) {
-        projectId = matchedActive.id
-      } else {
-        const matchedArchived = archivedProjects.find(
-          (project) => project.id === requestedProjectId,
-        )
-        const originLabel = projectOrigin ?? 'selection'
-        const availableSection = formatAvailableProjectsSection(activeProjects)
-        if (matchedArchived) {
-          throw new Error(
-            `Project "${requestedProjectId}" (from ${originLabel}) is archived.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-          )
-        }
-        throw new Error(
-          `Project "${requestedProjectId}" (from ${originLabel}) was not found or is not accessible with the current credential.${availableSection}\nPass --project <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-        )
+      if (choice.kind !== 'create') {
+        throw new Error('No active Supersonic projects found for the current credential.')
       }
-    } else if (activeProjects.length === 0) {
-      throw new Error('No active Supersonic projects found for the current credential.')
-    } else if (activeProjects.length === 1) {
-      projectId = activeProjects[0]!.id
-      projectSource = 'inferred'
-    } else if (canPrompt) {
-      const chosen = await promptForProject(activeProjects, getPromptSession(), options.output!)
-      projectId = chosen.id
+      const created = await runInlineCreateProjectFlow({
+        client: activeClient,
+        repoRoot: loaded.rootDir,
+        hasExistingProjects: false,
+        serverUrl,
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        palette,
+        width,
+        input: options.input!,
+        output: options.output!,
+        env,
+        platform,
+        ...(options.openBrowser ? { openBrowser: options.openBrowser } : {}),
+        ...(options.runOpenerCommand ? { runOpenerCommand: options.runOpenerCommand } : {}),
+        ...(options.onReauthenticateWithOAuth
+          ? { onReauthenticateWithOAuth: options.onReauthenticateWithOAuth }
+          : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (!created) {
+        throw new Error('No active Supersonic projects found for the current credential.')
+      }
+      if (created.client) {
+        activeClient = created.client
+      }
+      projectId = created.project.id
+      projectName = created.project.name
       projectSource = 'picker'
       prompted = true
     } else {
-      throw new Error(
-        `Multiple active Supersonic projects are accessible; specify one explicitly:\n${formatProjectList(activeProjects)}\nPass --project <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
-      )
+      throw new Error('No active Supersonic projects found for the current credential.')
     }
-
-    const { boards: activeBoards, archivedBoards } = await options.client.listBoardOptions(
-      projectId,
-      options.signal,
-    )
-
-    let boardId: string
-
-    if (requestedBoardId) {
-      const matchedActive = activeBoards.find((board) => board.id === requestedBoardId)
-      if (matchedActive) {
-        boardId = matchedActive.id
-      } else {
-        const matchedArchived = archivedBoards.find((board) => board.id === requestedBoardId)
-        const originLabel = boardOrigin ?? 'selection'
-        const availableSection = formatAvailableBoardsSection(activeBoards)
-        if (matchedArchived) {
-          throw new Error(
-            `Board "${requestedBoardId}" (from ${originLabel}) in project ${projectId} is archived.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-          )
-        }
-        throw new Error(
-          `Board "${requestedBoardId}" (from ${originLabel}) was not found in project ${projectId}.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
-        )
-      }
-    } else if (activeBoards.length === 0) {
-      throw new Error(`No active boards found in project ${projectId}.`)
-    } else if (activeBoards.length === 1) {
-      boardId = activeBoards[0]!.id
-    } else if (canPrompt) {
-      const chosen = await promptForBoard(activeBoards, getPromptSession(), options.output!)
-      boardId = chosen.id
-      prompted = true
-    } else {
-      throw new Error(
-        `Multiple active boards exist in project ${projectId}; specify one explicitly:\n${formatBoardList(activeBoards)}\nPass --board <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
-      )
-    }
-
-    if (prompted && canPrompt) {
-      const candidate = SupersonicProjectConfigSchema.safeParse({
-        ...fileConfig,
-        project_id: projectId,
-        board_id: boardId,
+  } else if (activeProjects.length === 1) {
+    projectId = activeProjects[0]!.id
+    projectName = activeProjects[0]!.name
+    projectSource = 'inferred'
+  } else if (canPrompt) {
+    for (;;) {
+      const choice = await promptForProject({
+        projects: activeProjects,
+        repoRoot: loaded.rootDir,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        canCreate: Boolean(activeClient.createProject),
+        palette,
+        width,
+        input: options.input!,
+        output: options.output!,
+        ...(options.signal ? { signal: options.signal } : {}),
       })
-      if (candidate.success) {
-        const targetPath = configPath ?? join(loaded.rootDir, PROJECT_CONFIG_FILENAME)
-        await promptSaveProjectConfig(
-          loaded.rootDir,
-          targetPath,
-          candidate.data,
-          getPromptSession(),
-          options.output!,
-        )
+      if (choice.kind === 'selected') {
+        projectId = choice.project.id
+        projectName = choice.project.name
+        projectSource = 'picker'
+        prompted = true
+        break
+      }
+      const created = await runInlineCreateProjectFlow({
+        client: activeClient,
+        repoRoot: loaded.rootDir,
+        hasExistingProjects: true,
+        serverUrl,
+        ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+        palette,
+        width,
+        input: options.input!,
+        output: options.output!,
+        env,
+        platform,
+        ...(options.openBrowser ? { openBrowser: options.openBrowser } : {}),
+        ...(options.runOpenerCommand ? { runOpenerCommand: options.runOpenerCommand } : {}),
+        ...(options.onReauthenticateWithOAuth
+          ? { onReauthenticateWithOAuth: options.onReauthenticateWithOAuth }
+          : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (created) {
+        if (created.client) {
+          activeClient = created.client
+        }
+        projectId = created.project.id
+        projectName = created.project.name
+        projectSource = 'picker'
+        prompted = true
+        break
       }
     }
+  } else {
+    throw new Error(
+      `Multiple active Supersonic projects are accessible; specify one explicitly:\n${formatProjectList(activeProjects)}\nPass --project <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
+    )
+  }
 
-    return {
-      projectId,
-      boardId,
-      projectSource,
-      ...(loaded.config.worktree_bootstrap
-        ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
-        : {}),
+  const { boards: activeBoards, archivedBoards } = await activeClient.listBoardOptions(
+    projectId,
+    options.signal,
+  )
+
+  let boardId: string
+  let boardName: string | undefined
+  let boardKey: string | undefined
+
+  if (requestedBoardId) {
+    const matchedActive = activeBoards.find((board) => board.id === requestedBoardId)
+    if (matchedActive) {
+      boardId = matchedActive.id
+      boardName = matchedActive.name
+      boardKey = matchedActive.key
+    } else {
+      const matchedArchived = archivedBoards.find((board) => board.id === requestedBoardId)
+      const originLabel = boardOrigin ?? 'selection'
+      const availableSection = formatAvailableBoardsSection(activeBoards)
+      if (matchedArchived) {
+        throw new Error(
+          `Board "${requestedBoardId}" (from ${originLabel}) in project ${projectId} is archived.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+        )
+      }
+      throw new Error(
+        `Board "${requestedBoardId}" (from ${originLabel}) was not found in project ${projectId}.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+      )
     }
-  } finally {
-    promptSession?.close()
+  } else if (activeBoards.length === 0) {
+    throw new Error(`No active boards found in project ${projectId}.`)
+  } else if (activeBoards.length === 1) {
+    boardId = activeBoards[0]!.id
+    boardName = activeBoards[0]!.name
+    boardKey = activeBoards[0]!.key
+  } else if (canPrompt) {
+    const chosen = await promptForBoard({
+      boards: activeBoards,
+      projectName: projectName ?? shortUuid(projectId),
+      ...(options.onboardingStep ? { onboardingStep: options.onboardingStep } : {}),
+      palette,
+      width,
+      input: options.input!,
+      output: options.output!,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    boardId = chosen.id
+    boardName = chosen.name
+    boardKey = chosen.key
+    prompted = true
+  } else {
+    throw new Error(
+      `Multiple active boards exist in project ${projectId}; specify one explicitly:\n${formatBoardList(activeBoards)}\nPass --board <id> or save ${PROJECT_CONFIG_FILENAME} with {"project_id": "<uuid>", "board_id": "<uuid>"}.`,
+    )
+  }
+
+  let savedConfigPath: string | undefined
+  let linkedInSession = false
+
+  const shouldPersistUnlinked =
+    canPrompt &&
+    !fileConfig &&
+    !options.projectIdArg &&
+    (options.autoSaveConfig === true || prompted)
+
+  if (shouldPersistUnlinked) {
+    const baseConfig: Partial<SupersonicProjectConfig> = fileConfig ?? {}
+    const candidate = SupersonicProjectConfigSchema.safeParse({
+      ...baseConfig,
+      project_id: projectId,
+      board_id: boardId,
+    })
+    if (candidate.success) {
+      const targetPath = configPath ?? join(loaded.rootDir, PROJECT_CONFIG_FILENAME)
+      if (options.autoSaveConfig) {
+        savedConfigPath = saveProjectConfig(loaded.rootDir, candidate.data)
+        linkedInSession = true
+      } else {
+        const shouldSave = await promptConfirm({
+          message: `Save selection to ${targetPath}?`,
+          defaultValue: true,
+          palette,
+          width,
+          input: options.input!,
+          output: options.output!,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (shouldSave) {
+          savedConfigPath = saveProjectConfig(loaded.rootDir, candidate.data)
+          linkedInSession = true
+          options.output!.write(`${palette.teal('✓')} Saved ${savedConfigPath}\n`)
+        }
+      }
+    }
+  }
+
+  return {
+    projectId,
+    boardId,
+    projectSource,
+    ...(projectName ? { projectName } : {}),
+    ...(boardName ? { boardName } : {}),
+    ...(boardKey ? { boardKey } : {}),
+    ...(savedConfigPath ? { savedConfigPath } : {}),
+    ...(linkedInSession ? { linkedInSession } : {}),
+    ...(loaded.config.worktree_bootstrap
+      ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
+      : {}),
   }
 }

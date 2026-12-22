@@ -175,6 +175,52 @@ export function loadCredential(
   return store.servers[defaultKey] ?? Object.values(store.servers)[0]
 }
 
+export type CredentialLoadResult =
+  | { status: 'ok'; credential: StoredCredential }
+  | { status: 'missing' }
+  | { status: 'corrupt'; filePath: string; reason: string }
+
+function describeCredentialStoreError(err: unknown): string {
+  if (err instanceof SyntaxError) {
+    return 'invalid JSON syntax'
+  }
+  if (err instanceof z.ZodError) {
+    const firstIssue = err.issues[0]
+    if (firstIssue) {
+      const path = firstIssue.path.length > 0 ? firstIssue.path.join('.') : 'root'
+      return `incompatible credential format at "${path}" (${firstIssue.message})`
+    }
+    return 'incompatible credential format'
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim()
+  }
+  return 'unreadable or incompatible credential store'
+}
+
+export function loadCredentialSafe(
+  configDir: string = resolveConfigDir(),
+  serverUrl?: string,
+): CredentialLoadResult {
+  const filePath = credentialsFilePath(configDir)
+  if (!existsSync(filePath)) {
+    return { status: 'missing' }
+  }
+  try {
+    const credential = loadCredential(configDir, serverUrl)
+    if (!credential) {
+      return { status: 'missing' }
+    }
+    return { status: 'ok', credential }
+  } catch (err) {
+    return {
+      status: 'corrupt',
+      filePath,
+      reason: describeCredentialStoreError(err),
+    }
+  }
+}
+
 export function clearCredential(
   configDir: string = resolveConfigDir(),
   serverUrl?: string,

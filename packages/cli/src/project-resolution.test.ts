@@ -146,10 +146,13 @@ describe('resolveProjectAndBoard', () => {
       jsonMode: false,
     })
 
-    expect(resolved).toEqual({
+    expect(resolved).toMatchObject({
       projectId: PROJECT_A,
       boardId: BOARD_ENG,
       projectSource: 'inferred',
+      projectName: 'Supersonic',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
     })
   })
 
@@ -265,10 +268,14 @@ describe('resolveProjectAndBoard', () => {
       output: tty.output,
     })
 
-    expect(resolved).toEqual({
+    expect(resolved).toMatchObject({
       projectId: PROJECT_B,
       boardId: BOARD_PRD,
       projectSource: 'picker',
+      projectName: 'Marketing',
+      boardName: 'Product',
+      boardKey: 'PRD',
+      linkedInSession: true,
     })
 
     const savedPath = join(cwd, PROJECT_CONFIG_FILENAME)
@@ -279,10 +286,10 @@ describe('resolveProjectAndBoard', () => {
     })
 
     const out = tty.readOutput()
-    expect(out).toContain('Select a Supersonic project:')
+    expect(out).toContain('Link workspace')
     expect(out).toContain('Invalid selection "99"')
-    expect(out).toContain('Select a board:')
-    expect(out).toContain('Unknown board "invalid"')
+    expect(out).toContain('Select board')
+    expect(out).toContain('Unknown selection "invalid"')
     expect(out).toContain('Invalid answer "maybe"')
     expect(out).toContain(`Saved ${savedPath}`)
   })
@@ -301,7 +308,7 @@ describe('resolveProjectAndBoard', () => {
       },
     })
 
-    const tty = makeTtyPair(['1', ''])
+    const tty = makeTtyPair(['1', 'n'])
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
     const resolved = await resolveProjectAndBoard({
@@ -313,7 +320,7 @@ describe('resolveProjectAndBoard', () => {
       output: tty.output,
     })
 
-    expect(resolved).toEqual({
+    expect(resolved).toMatchObject({
       projectId: PROJECT_A,
       boardId: BOARD_ENG,
       projectSource: 'picker',
@@ -347,7 +354,7 @@ describe('resolveProjectAndBoard', () => {
     })
     await expect(
       resolveProjectAndBoard({ client, cwd, interactive: false, jsonMode: false }),
-    ).resolves.toEqual({
+    ).resolves.toMatchObject({
       projectId: PROJECT_A,
       boardId: BOARD_ENG,
       projectSource: 'file',
@@ -422,7 +429,7 @@ describe('resolveProjectAndBoard', () => {
       jsonMode: false,
     })
 
-    expect(resolved).toEqual({
+    expect(resolved).toMatchObject({
       projectId: PROJECT_B,
       boardId: BOARD_PRD,
       projectSource: 'override',
@@ -476,14 +483,14 @@ describe('resolveProjectAndBoard', () => {
         input: eofTty.input,
         output: eofTty.output,
       }),
-    ).rejects.toThrow(/Input closed before project\/board selection completed/)
+    ).rejects.toThrow(/Input closed before prompt completed/)
 
     const controller = new AbortController()
     const abortInput = Object.assign(new PassThrough(), { isTTY: true })
     const abortOutput = Object.assign(new PassThrough(), { isTTY: true })
     abortOutput.on('data', (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-      if (text.includes('Project [1-2]:')) {
+      if (text.includes('Select [1-')) {
         controller.abort()
       }
     })
@@ -497,6 +504,6 @@ describe('resolveProjectAndBoard', () => {
         output: abortOutput,
         signal: controller.signal,
       }),
-    ).rejects.toThrow(/Project\/board selection cancelled/)
+    ).rejects.toThrow(/Cancelled/)
   })
 })

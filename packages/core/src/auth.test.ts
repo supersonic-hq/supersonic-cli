@@ -10,6 +10,7 @@ import {
   credentialsFilePath,
   isCredentialFileSecure,
   loadCredential,
+  loadCredentialSafe,
   loadCredentialStore,
   loginWithApiKey,
   loginWithOAuthDevice,
@@ -411,5 +412,39 @@ describe('OAuth device and loopback flows', () => {
 
     expect(() => validateCallbackPort(0)).toThrow(/Invalid callback port/)
     expect(() => validateCallbackPort(70000)).toThrow(/Invalid callback port/)
+  })
+
+  it('loadCredentialSafe returns missing, ok, or clean corrupt diagnostics for malformed credentials.json', async () => {
+    const { writeFileSync } = await import('node:fs')
+    const configDir = makeConfigDir()
+    expect(loadCredentialSafe(configDir, TEST_SERVER)).toEqual({ status: 'missing' })
+
+    const filePath = credentialsFilePath(configDir)
+    writeFileSync(filePath, '{not valid json', 'utf8')
+    const syntaxCorrupt = loadCredentialSafe(configDir, TEST_SERVER)
+    expect(syntaxCorrupt.status).toBe('corrupt')
+    if (syntaxCorrupt.status === 'corrupt') {
+      expect(syntaxCorrupt.reason).toContain('invalid JSON')
+    }
+
+    writeFileSync(filePath, JSON.stringify({ default_server_url: 'bad', servers: [] }), 'utf8')
+    const schemaCorrupt = loadCredentialSafe(configDir, TEST_SERVER)
+    expect(schemaCorrupt.status).toBe('corrupt')
+    if (schemaCorrupt.status === 'corrupt') {
+      expect(schemaCorrupt.reason).toContain('incompatible credential format')
+    }
+
+    saveCredential(
+      {
+        kind: 'oauth',
+        server_url: TEST_SERVER,
+        access_token: 'tok_safe_1234',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    const ok = loadCredentialSafe(configDir, TEST_SERVER)
+    expect(ok.status).toBe('ok')
   })
 })
