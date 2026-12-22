@@ -1,6 +1,6 @@
 {
   "name": "@supersonic/plugin-rex",
-  "version": "0.33.3",
+  "version": "0.34.0",
   "private": true,
   "type": "module"
 }
