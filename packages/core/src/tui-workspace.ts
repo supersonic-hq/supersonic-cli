@@ -570,7 +570,7 @@ function renderDocsTreePane(params: {
     return { lines: lines.slice(0, height), scrollLabel: label, headerTitle: 'Search', rows }
   }
 
-  if (docs.loading && !docs.loaded) {
+  if (!docs.loaded && !docs.error) {
     lines.push(fitLine(`  ${palette.slate('Loading pages…')}`, width))
     while (lines.length < height) {
       lines.push(' '.repeat(width))
@@ -675,8 +675,9 @@ function renderDocsReaderPane(params: {
     return { lines, scrollLabel: '', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
-  if (docs.documentLoading && !docs.activeDocument) {
-    lines.push(fitLine(`  ${palette.slate('Loading document…')}`, width))
+  if ((!docs.loaded && !docs.error) || (docs.documentLoading && !docs.activeDocument)) {
+    const loadingLabel = !docs.loaded ? 'Loading pages…' : 'Loading document…'
+    lines.push(fitLine(`  ${palette.slate(loadingLabel)}`, width))
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }

@@ -316,7 +316,28 @@ describe('Docs & Calendar TUI views (tui-workspace)', () => {
     expect(noColor).toContain('[2 Docs]')
     expect(noColor).toContain('[rev 4]')
 
-    // Purposeful empty state
+    // Purposeful empty state only after pages have finished loading
+    const unloadedDocsState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-eng',
+      snapshot: SAMPLE_BOARD,
+      initialView: 'docs',
+      docs: { pages: [], loaded: false, loading: false },
+    })
+    for (const [w, h] of [
+      [120, 24],
+      [52, 24],
+      [42, 20],
+    ] as const) {
+      const unloadedRender = stripAnsi(
+        renderCockpit(unloadedDocsState, { width: w, height: h, color: 'none', interactive: true }),
+      )
+      assertFitsViewport(unloadedRender, w, h)
+      expect(unloadedRender).toContain('Loading pages…')
+      expect(unloadedRender).not.toContain('No documents yet')
+      expect(unloadedRender).not.toContain('No documents in this project yet')
+    }
+
     const emptyState = createInitialCockpitState({
       projectId: 'p-1',
       boardId: 'b-eng',

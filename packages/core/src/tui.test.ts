@@ -4656,4 +4656,72 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(helpFrame).toContain('Show/hide done tasks (All)')
   })
+
+  it('disambiguates the a shortcut across Board/Cal vs Workers in Help and prevents mid-key truncation at 42x24 (ENG-276)', () => {
+    const state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-276',
+      snapshot: sampleSnapshot,
+    })
+
+    // Pressing 'a' on Board from All explains the stage switch and how to return / open Workers
+    const toStage = handleCockpitKey(state, 'a')
+    expect(toStage.state.selectedColumnIndex).toBe(1)
+    expect(toStage.state.statusMessage).toContain('press a for All, w for Workers')
+    const backToAll = handleCockpitKey(toStage.state, 'a')
+    expect(backToAll.state.selectedColumnIndex).toBe(0)
+    expect(backToAll.state.statusMessage).toContain('Showing All stages')
+
+    // Wide desktop Help (120x36) disambiguates a (Board/Cal), w, and a (Workers)
+    const wideHelp = stripAnsi(
+      renderCockpit(
+        { ...state, showHelp: true },
+        { width: 120, height: 36, color: 'none', interactive: true },
+      ),
+    )
+    assertFitsViewport(wideHelp, 120, 36)
+    expect(wideHelp).toContain('a (Board/Cal)')
+    expect(wideHelp).toContain('Toggle Workers view')
+    expect(wideHelp).toContain('a (Workers)')
+    expect(wideHelp).toContain('Take over worker interactively')
+
+    // Narrow 42x24 Help (top and scrolled bottom) uses compact keys with zero mid-key truncation
+    for (const offset of [0, 99]) {
+      const narrowHelp = stripAnsi(
+        renderCockpit(
+          { ...state, showHelp: true, helpScrollOffset: offset },
+          { width: 42, height: 24, color: 'none', interactive: true },
+        ),
+      )
+      assertFitsViewport(narrowHelp, 42, 24)
+      const boxLines = narrowHelp
+        .split('\n')
+        .filter((line) => line.startsWith('│') && line.endsWith('│'))
+      expect(boxLines.length).toBeGreaterThan(0)
+      for (const row of boxLines) {
+        expect(row).not.toContain('…')
+      }
+    }
+
+    const narrowTop = stripAnsi(
+      renderCockpit(
+        { ...state, showHelp: true, helpScrollOffset: 0 },
+        { width: 42, height: 24, color: 'none', interactive: true },
+      ),
+    )
+    expect(narrowTop).toContain('1-4')
+    expect(narrowTop).toContain('←→/hl/Tab')
+    expect(narrowTop).toContain('a (B/Cal)')
+    expect(narrowTop).toContain('a (Work)')
+
+    const narrowBottom = stripAnsi(
+      renderCockpit(
+        { ...state, showHelp: true, helpScrollOffset: 99 },
+        { width: 42, height: 24, color: 'none', interactive: true },
+      ),
+    )
+    expect(narrowBottom).toContain('f / s / X')
+    expect(narrowBottom).toContain('u/G/[/]')
+    expect(narrowBottom).toContain('?/Esc/q')
+  })
 })
