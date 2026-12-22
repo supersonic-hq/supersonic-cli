@@ -2228,7 +2228,7 @@ describe('runInteractiveTuiSession', () => {
             )
             return
           }
-          if (name === 'list_boards') {
+          if (name === 'get_project_context') {
             res.writeHead(200, { 'content-type': 'application/json' })
             res.end(
               JSON.stringify({

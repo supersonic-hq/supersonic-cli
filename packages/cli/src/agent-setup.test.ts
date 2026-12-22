@@ -71,7 +71,7 @@ describe('supersonic agent setup', () => {
     expect(existsSync(join(cwd, PROJECT_CONFIG_FILENAME))).toBe(false)
   })
 
-  it('writes Remote Streamable HTTP MCP configs for claude-code, codex, antigravity, opencode, CLI+Skills for pi, installs skills, and writes .supersonic.json', async () => {
+  it('writes Remote Streamable HTTP MCP configs for claude-code, codex, antigravity, opencode, CLI+Skills for pi, installs skills, and writes .supersonic/config.json', async () => {
     const { cwd, homeDir } = makeWorkspace()
     // Seed existing Codex TOML and Claude JSON to verify non-destructive merging
     mkdirSync(join(cwd, '.codex'), { recursive: true })
