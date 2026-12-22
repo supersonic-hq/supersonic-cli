@@ -4207,4 +4207,111 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       cursor: 'hist-p2',
     })
   })
+
+  it('keeps ^Q detach visible on narrow 42-col mobile Workers tab and surfaces OSC 7501 blocked prompt reasons', () => {
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+    const stateWithBlockedWorker: CockpitState = {
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-261',
+          taskKey: 'ENG-261',
+          role: 'developer',
+          agent: 'antigravity',
+          runId: 'run-261',
+          worktreePath: '.supersonic/worktrees/ENG-261',
+          state: 'blocked',
+          host: 'pty',
+          target: 'ENG-261-run261',
+          attentionReason: 'Trust this folder?',
+          startedAt: Date.now(),
+        },
+      ],
+    }
+
+    // 1. Narrow 42x24 mobile Workers tab keeps ^Q detach in header + key-hints and surfaces prompt reason
+    const mobileList = renderCockpit(stateWithBlockedWorker, {
+      width: 42,
+      height: 24,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(mobileList, 42, 24)
+    const mobileListPlain = stripAnsi(mobileList)
+    expect(mobileListPlain).toContain('^Q detach')
+    expect(mobileListPlain).toContain('[Attention]')
+    expect(mobileListPlain).toContain('Trust this')
+
+    // 2. Narrow 42x24 mobile Workers tab with active worker output open still shows ^Q detach
+    const mobileLog = renderCockpit(
+      {
+        ...stateWithBlockedWorker,
+        activeWorkerLog: {
+          taskId: 't-261',
+          taskKey: 'ENG-261',
+          host: 'pty',
+          target: 'ENG-261-run261',
+          logPath: '.supersonic/runs/ENG-261.log',
+          lines: ['Do you trust the contents of this project?'],
+          scroll: 0,
+          followBottom: true,
+          live: true,
+          loading: false,
+          error: null,
+        },
+      },
+      {
+        width: 42,
+        height: 24,
+        color: 'none',
+        interactive: true,
+      },
+    )
+    assertFitsViewport(mobileLog, 42, 24)
+    expect(stripAnsi(mobileLog)).toContain('^Q detach')
+
+    // 3. Wide 120x36 Workers tab renders [Needs attention] and full prompt reason
+    const wide = renderCockpit(stateWithBlockedWorker, {
+      width: 120,
+      height: 36,
+      color: 'truecolor',
+      interactive: true,
+    })
+    assertFitsViewport(wide, 120, 36)
+    const widePlain = stripAnsi(wide)
+    expect(widePlain).toContain('[Needs attention]')
+    expect(widePlain).toContain('Trust this folder?')
+
+    // 4. Outer OSC 7501 state derives blocked with the prompt reason when no human-gated task preempts it
+    const nonGatedSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-1',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready'],
+        statuses: { Ready: { kind: 'claimable', role: null } },
+      },
+      tasks: [],
+    }
+    expect(
+      deriveCockpitOsc7501State({
+        ...stateWithBlockedWorker,
+        snapshot: nonGatedSnapshot,
+      }),
+    ).toEqual({
+      state: 'blocked',
+      meta: {
+        taskKey: 'ENG-261',
+        role: 'developer',
+        runId: 'run-261',
+        reason: 'Trust this folder?',
+      },
+    })
+  })
 })

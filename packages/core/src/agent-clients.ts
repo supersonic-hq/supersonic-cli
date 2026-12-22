@@ -349,6 +349,11 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 
     switch (options.agent) {
       case 'claude-code': {
+        // Claude Code has no documented session-scoped CLI flag to bypass its
+        // interactive folder-trust dialog (even --dangerously-skip-permissions
+        // prompts on unseen worktrees), and Supersonic never mutates ~/.claude.json.
+        // Use --headless (-p / --print) for zero-prompt Claude worktrees, or rely on
+        // OSC 7501 / Workers tab attention surfacing in interactive PTY mode.
         const autoFlags = permissions === 'auto' ? ['--dangerously-skip-permissions'] : []
         const bridgeFlags = autoWiredBridge ? ['--mcp-config', bridgeConfigJson] : []
         const promptFlags = mode === 'headless' ? ['--print', prompt] : [prompt]
@@ -374,6 +379,13 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
               `mcp_servers.supersonic.args=${JSON.stringify(['mcp', '--run-id', options.task.runId])}`,
             ]
           : []
+        const trustFlags =
+          permissions === 'auto' && mode === 'interactive'
+            ? [
+                '-c',
+                `projects={${JSON.stringify(options.task.worktreePath)}={trust_level="trusted"}}`,
+              ]
+            : []
         const permissionFlags =
           permissions === 'auto'
             ? ['--dangerously-bypass-approvals-and-sandbox']
@@ -383,7 +395,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
         const args =
           mode === 'headless'
             ? ['exec', ...permissionFlags, ...bridgeFlags, prompt]
-            : [...permissionFlags, ...bridgeFlags, prompt]
+            : [...permissionFlags, ...trustFlags, ...bridgeFlags, prompt]
         return {
           agent: options.agent,
           mode,
@@ -400,6 +412,10 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
       case 'antigravity': {
         const autoFlags =
           permissions === 'auto' ? ['--dangerously-skip-permissions', '--mode', 'auto'] : []
+        const trustFlags =
+          permissions === 'auto' && mode === 'interactive'
+            ? ['--settings', JSON.stringify({ trustedWorkspaces: [options.task.worktreePath] })]
+            : []
         const promptFlags =
           mode === 'headless' ? ['--print', prompt] : ['--prompt-interactive', prompt]
         return {
@@ -407,7 +423,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
           mode,
           permissions,
           command: 'agy',
-          args: [...autoFlags, ...promptFlags],
+          args: [...autoFlags, ...trustFlags, ...promptFlags],
           cwd: options.task.worktreePath,
           env,
           prompt,
@@ -558,20 +574,32 @@ export function toHeadlessLaunchSpec(spec: AgentLaunchSpec): AgentLaunchSpec {
           i += 1
           continue
         }
+        if (spec.args[i] === '-c' && spec.args[i + 1]?.startsWith('projects=')) {
+          i += 1
+          continue
+        }
         filtered.push(spec.args[i]!)
       }
       nextArgs = filtered[0] === 'exec' ? filtered : ['exec', ...filtered]
       break
     }
     case 'antigravity': {
-      const idx = spec.args.indexOf('--prompt-interactive')
+      const stripped: string[] = []
+      for (let i = 0; i < spec.args.length; i += 1) {
+        if (spec.args[i] === '--settings' && i + 1 < spec.args.length) {
+          i += 1
+          continue
+        }
+        stripped.push(spec.args[i]!)
+      }
+      const idx = stripped.indexOf('--prompt-interactive')
       if (idx !== -1) {
-        nextArgs = [...spec.args]
+        nextArgs = [...stripped]
         nextArgs[idx] = '--print'
-      } else if (spec.args.includes('--print')) {
-        nextArgs = [...spec.args]
+      } else if (stripped.includes('--print')) {
+        nextArgs = [...stripped]
       } else {
-        nextArgs = insertBeforePrompt(spec.args, spec.prompt, '--print')
+        nextArgs = insertBeforePrompt(stripped, spec.prompt, '--print')
       }
       break
     }

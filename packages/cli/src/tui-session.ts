@@ -11,12 +11,17 @@ import {
   TuiAltScreen,
   appendRunnerActivity,
   buildDocsTreeNodes,
+  createAttachedOscTitleSanitizer,
+  createOsc7501StreamParser,
   createUniversalPtySpawner,
   dedupeById,
   deriveCockpitOsc7501State,
+  derivePtyAttentionFromOsc7501,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
+  encodeOsc7501Title,
+  encodeOscWindowTitle,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   getActiveBoardStage,
@@ -49,6 +54,7 @@ import {
   type SupersonicRestClient,
   type OpenWebUrlResult,
   type ProcessKillFn,
+  type PtyAttentionState,
   type PtySession,
   type SubscribeEventsOptions,
   type SupersonicUserConfig,
@@ -81,15 +87,7 @@ export const TERMINAL_MODE_RESET_SEQUENCE =
   '\u001b[0m\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1015l\u001b[?2004l\u001b[?1004l\u001b[<u\u001b[?1049l\u001b[?25h'
 export const DEFAULT_DOC_LOAD_DEBOUNCE_MS = 135
 
-export function encodeOscWindowTitle(title: string): string {
-  let safe = ''
-  for (let i = 0; i < title.length; i += 1) {
-    const code = title.charCodeAt(i)
-    safe += code <= 0x1f || code === 0x7f ? ' ' : title[i]!
-  }
-  const trimmed = safe.trim()
-  return `\u001b]0;${trimmed}\u0007\u001b]2;${trimmed}\u0007`
-}
+export { encodeOscWindowTitle }
 
 const KITTY_DETACH_CSI_U_BODY_RE = /^(?:113|81|17|93|29)(?::[0-9]+)?;5(?::[0-9]+)?u/
 
@@ -326,6 +324,19 @@ export async function runInteractiveTuiSession(
           isTty: useAltScreen,
           headless: Boolean(options.headless),
           ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+          onAttentionChange: ({ session, attention }) => {
+            if (controller.signal.aborted || cleanedUp) {
+              return
+            }
+            const key = session.taskId ?? session.id
+            if (attention) {
+              workerAttentionByKey.set(key, attention)
+            } else {
+              workerAttentionByKey.delete(key)
+            }
+            syncWorkersState()
+            redraw()
+          },
         })
       : null
   const effectiveSpawner: AgentSpawner =
@@ -369,6 +380,8 @@ export async function runInteractiveTuiSession(
   const manualWorkers = new Map<string, CockpitWorkerItem>(
     options.initialState.workers.map((w) => [w.taskId, w]),
   )
+  const workerAttentionByKey = new Map<string, PtyAttentionState>()
+  const workerAttentionUnsubs = new Map<string, { session: PtySession; unsub: () => void }>()
   const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
   const handedOffTaskKeys = new Set<string>()
@@ -487,6 +500,115 @@ export async function runInteractiveTuiSession(
     },
   })
 
+  const applyPtyAttentionToWorker = (worker: CockpitWorkerItem): CockpitWorkerItem => {
+    if (worker.host !== 'pty' || worker.state === 'done') {
+      return worker
+    }
+    const session = resolvePtySessionForWorker(worker)
+    const attention =
+      session?.getAttentionState?.() ??
+      workerAttentionByKey.get(worker.taskId) ??
+      workerAttentionByKey.get(worker.target)
+    if (!attention) {
+      return worker
+    }
+    return {
+      ...worker,
+      state: attention.state,
+      attentionReason:
+        attention.message ?? (attention.kind ? `${attention.kind} prompt` : 'Waiting for input'),
+    }
+  }
+
+  const syncPtyAttentionSubscriptions = (workers: readonly CockpitWorkerItem[]) => {
+    const activeKeys = new Set<string>()
+    for (const w of workers) {
+      if (w.host !== 'pty' || w.state === 'done') {
+        continue
+      }
+      const session = resolvePtySessionForWorker(w)
+      if (!session || session.closed) {
+        continue
+      }
+      const key = w.taskId
+      activeKeys.add(key)
+      const existing = workerAttentionUnsubs.get(key)
+      if (existing && existing.session === session) {
+        continue
+      }
+      if (existing) {
+        existing.unsub()
+        workerAttentionUnsubs.delete(key)
+      }
+
+      if (typeof session.onAttentionChange === 'function') {
+        const current = session.getAttentionState?.() ?? null
+        if (current) {
+          workerAttentionByKey.set(key, current)
+        } else {
+          workerAttentionByKey.delete(key)
+        }
+        const unsub = session.onAttentionChange((next) => {
+          if (controller.signal.aborted || cleanedUp) {
+            return
+          }
+          if (next) {
+            workerAttentionByKey.set(key, next)
+          } else {
+            workerAttentionByKey.delete(key)
+          }
+          syncWorkersState()
+          redraw()
+        })
+        workerAttentionUnsubs.set(key, { session, unsub })
+      } else {
+        let lastAttention: PtyAttentionState | null = null
+        const parser = createOsc7501StreamParser((event) => {
+          const derived = derivePtyAttentionFromOsc7501(event)
+          if (derived === undefined) {
+            return
+          }
+          const same =
+            lastAttention === derived ||
+            (lastAttention !== null &&
+              derived !== null &&
+              lastAttention.state === derived.state &&
+              lastAttention.kind === derived.kind &&
+              lastAttention.message === derived.message)
+          if (same) {
+            return
+          }
+          lastAttention = derived
+          if (derived) {
+            workerAttentionByKey.set(key, derived)
+          } else {
+            workerAttentionByKey.delete(key)
+          }
+          if (!controller.signal.aborted && !cleanedUp) {
+            syncWorkersState()
+            redraw()
+          }
+        })
+        const initialRaw = session.getRawBuffer()
+        if (initialRaw) {
+          parser.feed(initialRaw)
+        }
+        const unsub = session.onData((chunk) => {
+          parser.feed(chunk)
+        })
+        workerAttentionUnsubs.set(key, { session, unsub })
+      }
+    }
+
+    for (const [key, entry] of workerAttentionUnsubs.entries()) {
+      if (!activeKeys.has(key)) {
+        entry.unsub()
+        workerAttentionUnsubs.delete(key)
+        workerAttentionByKey.delete(key)
+      }
+    }
+  }
+
   const syncWorkersState = (configOverride?: SupersonicUserConfig) => {
     const cfg = configOverride ?? loadUserConfig(configDir)
     const runnerWorkers: CockpitWorkerItem[] = (activeRunner?.getActiveSlots() ?? []).map(
@@ -539,11 +661,14 @@ export async function runInteractiveTuiSession(
       }
     }
 
-    const roleSlots = buildRoleSlots(cfg, mergedWorkers)
+    syncPtyAttentionSubscriptions(mergedWorkers)
+    const workersWithAttention = mergedWorkers.map((w) => applyPtyAttentionToWorker(w))
+
+    const roleSlots = buildRoleSlots(cfg, workersWithAttention)
 
     let activeWorkerLog = state.activeWorkerLog ?? null
     if (activeWorkerLog) {
-      const isLive = mergedWorkers.some(
+      const isLive = workersWithAttention.some(
         (w) =>
           (activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
           w.taskKey === activeWorkerLog?.taskKey,
@@ -557,7 +682,7 @@ export async function runInteractiveTuiSession(
     state = {
       ...state,
       runnerConfigured: Object.keys(cfg.runner.roles).length > 0,
-      workers: mergedWorkers,
+      workers: workersWithAttention,
       pausedRoles,
       roleSlots,
       activeWorkerLog,
@@ -1693,7 +1818,9 @@ export async function runInteractiveTuiSession(
     }
 
     const attachedTitle = `${worker.taskKey} · ^Q detach`
-    output.write(`${ATTACH_ALT_SCREEN_SEQUENCE}${encodeOscWindowTitle(attachedTitle)}`)
+    const pinnedTitleSeq = `${encodeOscWindowTitle(attachedTitle)}${encodeOsc7501Title(attachedTitle)}`
+    const titleSanitizer = createAttachedOscTitleSanitizer(attachedTitle)
+    output.write(`${ATTACH_ALT_SCREEN_SEQUENCE}${pinnedTitleSeq}`)
 
     const cachedRaw = session.getRawBuffer()
     if (cachedRaw.trim().length === 0) {
@@ -1701,7 +1828,11 @@ export async function runInteractiveTuiSession(
         `\r\nSupersonic · Attached to ${worker.taskKey} (${worker.agent}) — press Ctrl+Q to detach\r\n`,
       )
     } else {
-      output.write(cachedRaw)
+      const sanitizedCached = `${titleSanitizer.feed(cachedRaw)}${titleSanitizer.flush()}`
+      if (sanitizedCached) {
+        output.write(sanitizedCached)
+      }
+      output.write(pinnedTitleSeq)
     }
 
     if (isRawCapable) {
@@ -1753,7 +1884,10 @@ export async function runInteractiveTuiSession(
           return
         }
         try {
-          output.write(chunk)
+          const sanitized = titleSanitizer.feed(chunk)
+          if (sanitized) {
+            output.write(sanitized)
+          }
         } catch {
           // Ignore output stream errors during attach
         }
@@ -1836,7 +1970,13 @@ export async function runInteractiveTuiSession(
 
     // Cleanly reset terminal modes & restore Supersonic window title before returning to pi-tui
     try {
-      output.write(`${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}`)
+      const trailing = titleSanitizer.flush()
+      if (trailing) {
+        output.write(trailing)
+      }
+      output.write(
+        `${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}${encodeOsc7501Title(defaultWindowTitle)}`,
+      )
     } catch {
       // Ignore write errors during restore
     }
@@ -1884,6 +2024,7 @@ export async function runInteractiveTuiSession(
     tui.start()
     tui.setFocus(viewComponent)
     tuiRunning = true
+    syncWorkersState()
     redraw(true)
 
     if (hadActiveWorkerLog && state.activeWorkerLog) {
@@ -2326,6 +2467,11 @@ export async function runInteractiveTuiSession(
     cleanedUp = true
     clearPendingDocLoadTimer()
     stopWorkerOutputPolling()
+    for (const entry of workerAttentionUnsubs.values()) {
+      entry.unsub()
+    }
+    workerAttentionUnsubs.clear()
+    workerAttentionByKey.clear()
     const activePtysRemaining = state.workers.filter((w) => w.host === 'pty' && w.state !== 'done')
     if (stoppedPtyCountOnExit === 0 && activePtysRemaining.length > 0) {
       stoppedPtyCountOnExit = activePtysRemaining.length
@@ -2385,6 +2531,7 @@ export async function runInteractiveTuiSession(
     tui.start()
     tui.setFocus(viewComponent)
     tuiRunning = true
+    syncWorkersState()
     redraw(true)
 
     if (options.onBeforeLoop) {

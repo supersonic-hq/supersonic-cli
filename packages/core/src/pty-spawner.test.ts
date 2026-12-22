@@ -460,4 +460,92 @@ describe('createUniversalPtySpawner', () => {
     const missingPid = stopWorkerTarget({ host: 'headless', target: logPath })
     expect(missingPid.stopped).toBe(false)
   })
+
+  it('tracks OSC 7501 state=blocked attention state and clears on state=working or exit', async () => {
+    const repoRoot = makeTempDir()
+    let terminalInit: BunTerminalInit | undefined
+    let resolveExited!: (code: number) => void
+
+    const fakeBunApi: BunRuntimePtyApi = {
+      createTerminal(init) {
+        terminalInit = init
+        return {
+          write: () => 0,
+          resize: () => undefined,
+          close: () => undefined,
+        }
+      },
+      spawn() {
+        return {
+          pid: 5151,
+          exited: new Promise<number>((res) => {
+            resolveExited = res
+          }),
+          kill: () => undefined,
+        }
+      },
+    }
+
+    const spawnerEvents: Array<{ sessionId: string; state: string | null; message?: string }> = []
+    const spawner = createUniversalPtySpawner({
+      repoRoot,
+      isTty: true,
+      platform: 'darwin',
+      env: {},
+      bunPtyApi: fakeBunApi,
+      onAttentionChange({ session, attention }) {
+        spawnerEvents.push({
+          sessionId: session.id,
+          state: attention?.state ?? null,
+          ...(attention?.message ? { message: attention.message } : {}),
+        })
+      },
+    })
+
+    const handle = await spawner.spawn(makeSpec(repoRoot))
+    const session = spawner.getSession(handle.target!.target)!
+    const sessionEvents: Array<string | null> = []
+    const unsub = session.onAttentionChange?.((a) => sessionEvents.push(a?.message ?? null))
+
+    const encoder = new TextEncoder()
+    const send = (text: string) =>
+      terminalInit?.data?.(
+        { write: () => 0, resize: () => undefined, close: () => undefined },
+        encoder.encode(text),
+      )
+
+    // Split OSC 7501 blocked prompt across chunks
+    send('Do you trust this folder?\r\n\u001b]7501;state=blocked:kind=permission:')
+    expect(session.getAttentionState?.()).toBeNull()
+    send('msg="Trust this folder?"\u0007')
+    expect(session.getAttentionState?.()).toMatchObject({
+      state: 'blocked',
+      kind: 'permission',
+      message: 'Trust this folder?',
+    })
+
+    // Title-only OSC 7501 does NOT clear blocked state
+    send('\u001b]7501;title=Antigravity\u0007')
+    expect(session.getAttentionState?.()?.message).toBe('Trust this folder?')
+
+    // Resuming working clears attention
+    send('\u001b]7501;state=working\u0007')
+    expect(session.getAttentionState?.()).toBeNull()
+
+    // Another blocked prompt is cleared when process exits
+    send('\u001b]7501;state=blocked:msg="Approve bash?"\u0007')
+    expect(session.getAttentionState?.()?.message).toBe('Approve bash?')
+    resolveExited(0)
+    await handle.waitForExit()
+    expect(session.getAttentionState?.()).toBeNull()
+
+    unsub?.()
+    expect(sessionEvents).toEqual(['Trust this folder?', null, 'Approve bash?', null])
+    expect(spawnerEvents).toEqual([
+      { sessionId: session.id, state: 'blocked', message: 'Trust this folder?' },
+      { sessionId: session.id, state: null },
+      { sessionId: session.id, state: 'blocked', message: 'Approve bash?' },
+      { sessionId: session.id, state: null },
+    ])
+  })
 })

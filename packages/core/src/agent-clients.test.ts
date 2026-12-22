@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { parse as parseToml } from 'smol-toml'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildAgentLaunchSpec,
@@ -204,6 +205,8 @@ describe('buildAgentLaunchSpec', () => {
     expect(codex.args).toEqual([
       '--dangerously-bypass-approvals-and-sandbox',
       '-c',
+      `projects={${JSON.stringify(sampleTask.worktreePath)}={trust_level="trusted"}}`,
+      '-c',
       'mcp_servers.supersonic.command="supersonic"',
       '-c',
       `mcp_servers.supersonic.args=["mcp","--run-id","${sampleTask.runId}"]`,
@@ -228,13 +231,15 @@ describe('buildAgentLaunchSpec', () => {
     ])
     expect(codexPrompt.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
 
-    // 3. Antigravity interactive (--prompt-interactive, never --print)
+    // 3. Antigravity interactive (--prompt-interactive, session-scoped --settings trust, never --print)
     const agy = specFor('antigravity')
     expect(agy.command).toBe('agy')
     expect(agy.args).toEqual([
       '--dangerously-skip-permissions',
       '--mode',
       'auto',
+      '--settings',
+      JSON.stringify({ trustedWorkspaces: [sampleTask.worktreePath] }),
       '--prompt-interactive',
       agy.prompt,
     ])
@@ -242,6 +247,7 @@ describe('buildAgentLaunchSpec', () => {
 
     const agyPrompt = specFor('antigravity', 'prompt')
     expect(agyPrompt.args).toEqual(['--prompt-interactive', agyPrompt.prompt])
+    expect(agyPrompt.args).not.toContain('--settings')
 
     // 4. Pi interactive (positional after --, no -p)
     const pi = specFor('pi')
@@ -445,7 +451,15 @@ describe('buildAgentLaunchSpec', () => {
       expect(autoSpec.autoWiredBridge).toBe(false)
       expect(autoSpec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
       expect(autoSpec.args).not.toContain('--mcp-config')
-      expect(autoSpec.args).not.toContain('-c')
+      expect(autoSpec.args.some((arg) => arg.startsWith('mcp_servers.supersonic'))).toBe(false)
+      if (client === 'codex') {
+        expect(autoSpec.args).toContain('-c')
+        expect(autoSpec.args).toContain(
+          `projects={${JSON.stringify(sampleTask.worktreePath)}={trust_level="trusted"}}`,
+        )
+      } else {
+        expect(autoSpec.args).not.toContain('-c')
+      }
       if (client === 'opencode') {
         expect(JSON.parse(autoSpec.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
           permissions: [{ action: '*', resource: '*', effect: 'allow' }],
@@ -517,5 +531,84 @@ describe('buildAgentLaunchSpec', () => {
         expect(toHeadlessLaunchSpec(interactiveSpec)).toEqual(expectedHeadless)
       }
     }
+  })
+
+  it('passes valid session-scoped worktree trust args for agy and codex with dots and spaces in paths (auto only)', () => {
+    const homeDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const trickyWorktree = '/Users/alice/My Projects/repo.v2/.supersonic/worktrees/ENG-261'
+    const trickyTask = { ...sampleTask, worktreePath: trickyWorktree }
+
+    // Antigravity: interactive + auto passes inline --settings JSON; prompt & headless omit it
+    const agyAuto = buildAgentLaunchSpec({
+      agent: 'antigravity',
+      mode: 'interactive',
+      permissions: 'auto',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    const settingsIdx = agyAuto.args.indexOf('--settings')
+    expect(settingsIdx).toBeGreaterThanOrEqual(0)
+    expect(JSON.parse(agyAuto.args[settingsIdx + 1] ?? '{}')).toEqual({
+      trustedWorkspaces: [trickyWorktree],
+    })
+
+    const agyPrompt = buildAgentLaunchSpec({
+      agent: 'antigravity',
+      mode: 'interactive',
+      permissions: 'prompt',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    expect(agyPrompt.args).not.toContain('--settings')
+
+    const agyHeadless = buildAgentLaunchSpec({
+      agent: 'antigravity',
+      mode: 'headless',
+      permissions: 'auto',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    expect(agyHeadless.args).not.toContain('--settings')
+
+    // Codex: interactive + auto passes valid inline TOML -c projects={...}; prompt & headless omit it
+    const codexAuto = buildAgentLaunchSpec({
+      agent: 'codex',
+      mode: 'interactive',
+      permissions: 'auto',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    const trustArg = codexAuto.args.find((a) => a.startsWith('projects='))
+    expect(trustArg).toBeDefined()
+    expect(parseToml(trustArg!)).toEqual({
+      projects: {
+        [trickyWorktree]: { trust_level: 'trusted' },
+      },
+    })
+
+    const codexPrompt = buildAgentLaunchSpec({
+      agent: 'codex',
+      mode: 'interactive',
+      permissions: 'prompt',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    expect(codexPrompt.args.some((a) => a.startsWith('projects='))).toBe(false)
+
+    const codexHeadless = buildAgentLaunchSpec({
+      agent: 'codex',
+      mode: 'headless',
+      permissions: 'auto',
+      task: trickyTask,
+      homeDir,
+      workspaceDir,
+    })
+    expect(codexHeadless.args.some((a) => a.startsWith('projects='))).toBe(false)
   })
 })
