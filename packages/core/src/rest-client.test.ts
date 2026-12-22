@@ -1,6 +1,13 @@
 import { HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { RestApiError, SupersonicRestClient, serverUrlFromEndpoint } from './rest-client'
+import {
+  DEFAULT_MAX_PAGES,
+  RestApiError,
+  SupersonicRestClient,
+  dedupeById,
+  mergeDedupeById,
+  serverUrlFromEndpoint,
+} from './rest-client'
 import { createRestHandlers, createTestServer } from './testing/msw'
 
 const SERVER_URL = 'https://rest-client.supersonic.test'
@@ -325,5 +332,235 @@ describe('SupersonicRestClient (MSW)', () => {
     expect(await client.listEvents('proj-1')).toHaveLength(1)
 
     await expect(client.listProjects()).rejects.toThrow(RestApiError)
+  })
+
+  it('exposes listEventsPage, deduplicates shifting page boundaries, enforces maxPages, and detects seenCursors cycles', async () => {
+    const taskCursors: Array<string | null> = []
+    const eventCursors: Array<string | null> = []
+    const linkCursors: Array<string | null> = []
+    const pageCursors: Array<string | null> = []
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: (_projectId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            taskCursors.push(cursor)
+            if (url.searchParams.get('stage') === 'loop') {
+              return {
+                board: BOARD,
+                items: [{ id: 't-loop', key: 'ENG-99', title: 'Loop', status: 'Ready' }],
+                next: cursor === 'c-1' ? 'c-1' : 'c-1',
+              }
+            }
+            if (!cursor) {
+              return {
+                board: BOARD,
+                items: [
+                  { id: 't-1', key: 'ENG-1', title: 'Task 1 v1', status: 'Ready' },
+                  { id: 't-2', key: 'ENG-2', title: 'Task 2 v1', status: 'Ready' },
+                ],
+                next: 'p2',
+              }
+            }
+            if (cursor === 'p2') {
+              return {
+                board: BOARD,
+                items: [
+                  // Overlapping item shifted across page boundary with newer title
+                  { id: 't-2', key: 'ENG-2', title: 'Task 2 v2', status: 'In progress' },
+                  { id: 't-3', key: 'ENG-3', title: 'Task 3', status: 'Ready' },
+                ],
+                next: 'p3',
+              }
+            }
+            return {
+              board: BOARD,
+              items: [{ id: 't-4', key: 'ENG-4', title: 'Task 4', status: 'Ready' }],
+              next: 'p4',
+            }
+          },
+          listEvents: (_projectId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            eventCursors.push(cursor)
+            if (!cursor) {
+              return {
+                items: [
+                  {
+                    id: 'ev-1',
+                    title: 'Standup v1',
+                    starts_at: '2026-12-22T10:00:00Z',
+                    ends_at: '2026-12-22T10:30:00Z',
+                    document_id: null,
+                    task_ids: [],
+                  },
+                ],
+                next: 'ev-p2',
+              }
+            }
+            if (cursor === 'ev-p2') {
+              return {
+                items: [
+                  {
+                    id: 'ev-1',
+                    title: 'Standup v2',
+                    starts_at: '2026-12-22T10:00:00Z',
+                    ends_at: '2026-12-22T10:30:00Z',
+                    document_id: null,
+                    task_ids: [],
+                  },
+                  {
+                    id: 'ev-2',
+                    title: 'Retro',
+                    starts_at: '2026-12-23T10:00:00Z',
+                    ends_at: '2026-12-23T11:00:00Z',
+                    document_id: null,
+                    task_ids: [],
+                  },
+                ],
+                next: 'ev-p3',
+              }
+            }
+            return {
+              items: [
+                {
+                  id: 'ev-3',
+                  title: 'Planning',
+                  starts_at: '2026-12-24T10:00:00Z',
+                  ends_at: '2026-12-24T11:00:00Z',
+                  document_id: null,
+                  task_ids: [],
+                },
+              ],
+              next: null,
+            }
+          },
+          searchLinks: (_projectId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            linkCursors.push(cursor)
+            if (url.searchParams.get('q') === 'cycle') {
+              return {
+                items: [{ kind: 'document', id: 'd-1', title: 'Cycle', path: '/cycle' }],
+                next: 'same-cursor',
+              }
+            }
+            if (!cursor) {
+              return {
+                items: [{ kind: 'document', id: 'd-1', title: 'Spec v1', path: '/spec' }],
+                next: 'l-p2',
+              }
+            }
+            return {
+              items: [
+                { kind: 'document', id: 'd-1', title: 'Spec v2', path: '/spec' },
+                { kind: 'document', id: 'd-2', title: 'Guide', path: '/guide' },
+              ],
+              next: 'l-p3',
+            }
+          },
+          listPages: (_projectId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            pageCursors.push(cursor)
+            if (!cursor) {
+              return {
+                items: [{ id: 'p-1', title: 'Root v1', parent_id: null, position: 0 }],
+                next: 'pg-2',
+              }
+            }
+            return {
+              items: [
+                { id: 'p-1', title: 'Root v2', parent_id: null, position: 0 },
+                { id: 'p-2', title: 'Child', parent_id: 'p-1', position: 1 },
+              ],
+              next: 'pg-3',
+            }
+          },
+        },
+        SERVER_URL,
+      ),
+    )
+
+    expect(DEFAULT_MAX_PAGES).toBeGreaterThanOrEqual(10)
+    expect(
+      dedupeById([
+        { id: 'a', v: 1 },
+        { id: 'b', v: 1 },
+        { id: 'a', v: 2 },
+      ]),
+    ).toEqual([
+      { id: 'a', v: 2 },
+      { id: 'b', v: 1 },
+    ])
+    expect(
+      mergeDedupeById(
+        [
+          { id: 1, label: 'old' },
+          { id: 2, label: 'keep' },
+        ],
+        [
+          { id: 1, label: 'new' },
+          { id: 3, label: 'added' },
+        ],
+      ),
+    ).toEqual([
+      { id: 1, label: 'new' },
+      { id: 2, label: 'keep' },
+      { id: 3, label: 'added' },
+    ])
+
+    const client = new SupersonicRestClient({ serverUrl: SERVER_URL, token: 'tok-123' })
+
+    // listEventsPage fetches a single page without draining
+    const evPage1 = await client.listEventsPage('proj-1')
+    expect(evPage1.items.map((e) => e.id)).toEqual(['ev-1'])
+    expect(evPage1.next).toBe('ev-p2')
+    const evPage2 = await client.listEventsPage('proj-1', { cursor: 'ev-p2' })
+    expect(evPage2.items.map((e) => e.title)).toEqual(['Standup v2', 'Retro'])
+    expect(evPage2.next).toBe('ev-p3')
+
+    // listEvents with maxPages cap and id dedupe
+    eventCursors.length = 0
+    const cappedEvents = await client.listEvents('proj-1', { maxPages: 2 })
+    expect(eventCursors).toEqual([null, 'ev-p2'])
+    expect(cappedEvents.map((e) => ({ id: e.id, title: e.title }))).toEqual([
+      { id: 'ev-1', title: 'Standup v2' },
+      { id: 'ev-2', title: 'Retro' },
+    ])
+
+    // listTasks with maxPages cap and id dedupe (updates t-2 in place, stops after 2 pages)
+    const cappedTasks = await client.listTasks('proj-1', 'board-1', { maxPages: 2 })
+    expect(taskCursors).toEqual([null, 'p2'])
+    expect(cappedTasks.tasks.map((t) => ({ id: t.id, title: t.title }))).toEqual([
+      { id: 't-1', title: 'Task 1 v1' },
+      { id: 't-2', title: 'Task 2 v2' },
+      { id: 't-3', title: 'Task 3' },
+    ])
+
+    // seenCursors cycle detection in listTasks
+    await expect(
+      client.listTasks('proj-1', 'board-1', { stage: 'loop', maxPages: 10 }),
+    ).rejects.toThrow('Pagination cursor loop detected in listTasks')
+
+    // searchLinks with maxPages cap + dedupe + cycle detection
+    const cappedLinks = await client.searchLinks('proj-1', 'Spec', {
+      kind: 'document',
+      maxPages: 2,
+    })
+    expect(linkCursors).toEqual([null, 'l-p2'])
+    expect(cappedLinks.map((l) => ({ id: l.id, title: l.title }))).toEqual([
+      { id: 'd-1', title: 'Spec v2' },
+      { id: 'd-2', title: 'Guide' },
+    ])
+    await expect(client.searchLinks('proj-1', 'cycle', { maxPages: 10 })).rejects.toThrow(
+      'Pagination cursor loop detected in searchLinks',
+    )
+
+    // listPages with maxPages cap + dedupe
+    const cappedPages = await client.listPages('proj-1', { maxPages: 2 })
+    expect(pageCursors).toEqual([null, 'pg-2'])
+    expect(cappedPages.map((p) => ({ id: p.id, title: p.title }))).toEqual([
+      { id: 'p-1', title: 'Root v2' },
+      { id: 'p-2', title: 'Child' },
+    ])
   })
 })

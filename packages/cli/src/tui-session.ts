@@ -12,17 +12,23 @@ import {
   appendRunnerActivity,
   buildDocsTreeNodes,
   createUniversalPtySpawner,
+  dedupeById,
   deriveCockpitOsc7501State,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
+  getActiveBoardStage,
+  getSelectedTask,
   handleCockpitKey,
   handleCockpitMouse,
+  isCompletedStage,
   launchTaskFromCockpit,
   loadUpdateState,
   loadUserConfig,
+  mergeBoardSnapshotPreservingCompleted,
+  mergeDedupeById,
   openWebUrl,
   readWorkerOutput,
   renderCockpitFrame,
@@ -135,7 +141,13 @@ export interface InteractiveTuiSessionOptions {
   client: Pick<
     SupersonicRestClient,
     'listTasks' | 'readDocument' | 'listPages' | 'searchLinks' | 'listEvents'
-  >
+  > &
+    Partial<
+      Pick<
+        SupersonicRestClient,
+        'listTasksPage' | 'searchLinksPage' | 'listEventsPage' | 'readTask'
+      >
+    >
   endpoint: string
   token: string
   projectId: string
@@ -731,11 +743,16 @@ export async function runInteractiveTuiSession(
           const shouldReportStatus = refreshReportStatus
           refreshReportStatus = false
           try {
-            const updated = await client.listTasks(projectId, boardId, controller.signal)
+            const updated = await client.listTasks(projectId, boardId, {
+              includeCompleted: false,
+              signal: controller.signal,
+            })
             if (controller.signal.aborted) {
               return
             }
-            const nextState = refreshPassiveUpdateNotice(updateCockpitSnapshot(state, updated))
+            const nextState = refreshPassiveUpdateNotice(
+              mergeBoardSnapshotPreservingCompleted(state, updated),
+            )
             state = shouldReportStatus
               ? {
                   ...nextState,
@@ -759,17 +776,250 @@ export async function runInteractiveTuiSession(
     })()
   }
 
+  const stagePageInFlight = new Set<string>()
+  const loadCompletedStagePage = async (stage: string, cursor: string | null = null) => {
+    if (controller.signal.aborted) {
+      return
+    }
+    const flightKey = `${stage}:${cursor ?? '__initial__'}`
+    if (stagePageInFlight.has(flightKey)) {
+      return
+    }
+    stagePageInFlight.add(flightKey)
+
+    const prevPage = state.stagePagination?.[stage]
+    state = {
+      ...state,
+      stagePagination: {
+        ...state.stagePagination,
+        [stage]: {
+          loaded: prevPage?.loaded ?? false,
+          loading: !cursor,
+          loadingMore: Boolean(cursor),
+          nextCursor: prevPage?.nextCursor ?? null,
+          error: null,
+          ...(prevPage?.total !== undefined ? { total: prevPage.total } : {}),
+        },
+      },
+    }
+    redraw()
+
+    try {
+      const page = client.listTasksPage
+        ? await client.listTasksPage(projectId, boardId, {
+            stage,
+            ...(cursor ? { cursor } : {}),
+            signal: controller.signal,
+          })
+        : await client
+            .listTasks(projectId, boardId, { stage, signal: controller.signal })
+            .then((snap) => ({
+              board: snap.board,
+              items: snap.tasks,
+              next: null as string | null,
+              total: snap.tasks.length,
+            }))
+
+      if (controller.signal.aborted) {
+        return
+      }
+
+      const nextTasks = cursor
+        ? mergeDedupeById(state.snapshot.tasks, page.items)
+        : mergeDedupeById(
+            state.snapshot.tasks.filter((task) => task.status !== stage),
+            page.items,
+          )
+
+      const updatedState = updateCockpitSnapshot(state, {
+        board: page.board,
+        tasks: nextTasks,
+      })
+
+      state = {
+        ...updatedState,
+        stagePagination: {
+          ...updatedState.stagePagination,
+          [stage]: {
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+            nextCursor: page.next ?? null,
+            error: null,
+            ...(page.total !== undefined ? { total: page.total } : {}),
+          },
+        },
+      }
+      syncWorkersState()
+      redraw()
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      const latestPage = state.stagePagination?.[stage]
+      state = {
+        ...state,
+        stagePagination: {
+          ...state.stagePagination,
+          [stage]: {
+            loaded: latestPage?.loaded ?? Boolean(cursor),
+            loading: false,
+            loadingMore: false,
+            nextCursor: latestPage?.nextCursor ?? cursor,
+            error: `Failed to load ${stage}: ${msg}`,
+            ...(latestPage?.total !== undefined ? { total: latestPage.total } : {}),
+          },
+        },
+        statusMessage: `Failed to load ${stage}: ${msg}`,
+      }
+      redraw()
+    } finally {
+      stagePageInFlight.delete(flightKey)
+    }
+  }
+
+  const taskHistoryInFlight = new Set<string>()
+  const loadTaskHistory = async (taskId: string, cursor: string | null = null) => {
+    if (controller.signal.aborted || !client.readTask) {
+      return
+    }
+    const flightKey = `${taskId}:${cursor ?? '__initial__'}`
+    if (taskHistoryInFlight.has(flightKey)) {
+      return
+    }
+    taskHistoryInFlight.add(flightKey)
+
+    const prev = state.taskHistory?.[taskId]
+    state = {
+      ...state,
+      taskHistory: {
+        ...state.taskHistory,
+        [taskId]: {
+          taskId,
+          items: prev?.items ?? [],
+          nextCursor: prev?.nextCursor ?? null,
+          loaded: prev?.loaded ?? false,
+          loading: !cursor,
+          loadingMore: Boolean(cursor),
+          error: null,
+        },
+      },
+    }
+    redraw()
+
+    try {
+      const detail = await client.readTask(projectId, boardId, taskId, {
+        ...(cursor ? { cursor } : {}),
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) {
+        return
+      }
+      const latest = state.taskHistory?.[taskId]
+      const incomingItems = detail.history?.items ?? []
+      const toKeyedHistory = (
+        entries: readonly (typeof incomingItems)[number][],
+      ): Array<{ id: string; entry: (typeof incomingItems)[number] }> =>
+        entries.map((entry, idx) => ({
+          id:
+            entry.id !== undefined
+              ? String(entry.id)
+              : `${entry.action}:${entry.inserted_at ?? ''}:${entry.status ?? ''}:${String(idx)}`,
+          entry,
+        }))
+      const mergedItems = cursor
+        ? mergeDedupeById(toKeyedHistory(latest?.items ?? []), toKeyedHistory(incomingItems)).map(
+            (x) => x.entry,
+          )
+        : dedupeById(toKeyedHistory(incomingItems)).map((x) => x.entry)
+      state = {
+        ...state,
+        taskHistory: {
+          ...state.taskHistory,
+          [taskId]: {
+            taskId,
+            items: mergedItems,
+            nextCursor: detail.history?.next ?? null,
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+            error: null,
+          },
+        },
+      }
+      redraw()
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      const latest = state.taskHistory?.[taskId]
+      state = {
+        ...state,
+        taskHistory: {
+          ...state.taskHistory,
+          [taskId]: {
+            taskId,
+            items: latest?.items ?? [],
+            nextCursor: latest?.nextCursor ?? cursor,
+            loaded: latest?.loaded ?? Boolean(cursor),
+            loading: false,
+            loadingMore: false,
+            error: msg,
+          },
+        },
+        statusMessage: `Task history load failed: ${msg}`,
+      }
+      redraw()
+    } finally {
+      taskHistoryInFlight.delete(flightKey)
+    }
+  }
+
   const triggerRefresh = () => {
     if (state.activeView === 'docs') {
+      if (
+        state.docs.searchResults !== null &&
+        state.docs.searchLoadMoreError &&
+        state.docs.searchNextCursor
+      ) {
+        void loadMoreDocsSearch(state.docs.searchQuery.trim(), state.docs.searchNextCursor)
+        return
+      }
       void refreshDocsPages({ reportStatus: true, reloadActiveDoc: true })
       return
     }
     if (state.activeView === 'calendar') {
+      if (state.calendar.loadMoreError && state.calendar.nextCursor) {
+        void loadMoreCalendarEvents(state.calendar.nextCursor)
+        return
+      }
       void refreshCalendarEvents({ reportStatus: true })
       scheduleBoardRefresh()
       return
     }
     scheduleBoardRefresh({ reportStatus: true })
+    const activeStage = getActiveBoardStage(state)
+    if (activeStage && isCompletedStage(state.snapshot, activeStage)) {
+      const pageState = state.stagePagination?.[activeStage]
+      if (pageState?.error && pageState.nextCursor) {
+        void loadCompletedStagePage(activeStage, pageState.nextCursor)
+      } else {
+        void loadCompletedStagePage(activeStage, null)
+      }
+    }
+    if (state.showDetail) {
+      const selected = getSelectedTask(state)
+      if (selected) {
+        const hist = state.taskHistory?.[selected.id]
+        if (hist?.error && hist.nextCursor) {
+          void loadTaskHistory(selected.id, hist.nextCursor)
+        } else if (!hist || hist.error) {
+          void loadTaskHistory(selected.id, null)
+        }
+      }
+    }
   }
 
   let latestDocRequestId = 0
@@ -932,15 +1182,28 @@ export async function runInteractiveTuiSession(
     }
   }
 
+  let docsSearchGeneration = 0
+  const docsSearchPageInFlight = new Set<string>()
+
   const searchDocsByQuery = async (query: string) => {
     if (controller.signal.aborted) {
       return
     }
+    const gen = ++docsSearchGeneration
+    docsSearchPageInFlight.clear()
     try {
-      const results = await client.searchLinks(projectId, query, 'document', controller.signal)
-      if (controller.signal.aborted) {
+      const page = client.searchLinksPage
+        ? await client.searchLinksPage(projectId, query, {
+            kind: 'document',
+            signal: controller.signal,
+          })
+        : await client
+            .searchLinks(projectId, query, 'document', controller.signal)
+            .then((items) => ({ items, next: null as string | null }))
+      if (controller.signal.aborted || gen !== docsSearchGeneration) {
         return
       }
+      const results = dedupeById(page.items)
       state = {
         ...state,
         docs: {
@@ -948,9 +1211,12 @@ export async function runInteractiveTuiSession(
           searchResults: results,
           searchLoading: false,
           searchError: null,
+          searchNextCursor: page.next ?? null,
+          searchLoadingMore: false,
+          searchLoadMoreError: null,
           selectedSearchIndex: 0,
         },
-        statusMessage: `Found ${String(results.length)} ${results.length === 1 ? 'document' : 'documents'} matching "${query}".`,
+        statusMessage: `Found ${String(results.length)}${page.next ? '+' : ''} ${results.length === 1 ? 'document' : 'documents'} matching "${query}".`,
       }
       redraw()
       const first = results[0]
@@ -958,7 +1224,7 @@ export async function runInteractiveTuiSession(
         await loadDocumentById(first.id)
       }
     } catch (err: unknown) {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || gen !== docsSearchGeneration) {
         return
       }
       const msg = err instanceof Error ? err.message : String(err)
@@ -969,12 +1235,87 @@ export async function runInteractiveTuiSession(
           searchResults: [],
           searchLoading: false,
           searchError: `Search failed: ${msg}`,
+          searchNextCursor: null,
+          searchLoadingMore: false,
+          searchLoadMoreError: null,
         },
         statusMessage: `Docs search failed: ${msg}`,
       }
       redraw()
     }
   }
+
+  const loadMoreDocsSearch = async (query: string, cursor: string) => {
+    if (controller.signal.aborted || !client.searchLinksPage) {
+      return
+    }
+    const flightKey = `${query}:${cursor}`
+    if (docsSearchPageInFlight.has(flightKey)) {
+      return
+    }
+    docsSearchPageInFlight.add(flightKey)
+    const gen = docsSearchGeneration
+
+    state = {
+      ...state,
+      docs: {
+        ...state.docs,
+        searchLoadingMore: true,
+        searchLoadMoreError: null,
+      },
+    }
+    redraw()
+
+    try {
+      const page = await client.searchLinksPage(projectId, query, {
+        kind: 'document',
+        cursor,
+        signal: controller.signal,
+      })
+      if (
+        controller.signal.aborted ||
+        gen !== docsSearchGeneration ||
+        state.docs.searchResults === null
+      ) {
+        return
+      }
+      const merged = mergeDedupeById(state.docs.searchResults, page.items)
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          searchResults: merged,
+          searchNextCursor: page.next ?? null,
+          searchLoadingMore: false,
+          searchLoadMoreError: null,
+        },
+      }
+      redraw()
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        gen !== docsSearchGeneration ||
+        state.docs.searchResults === null
+      ) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        docs: {
+          ...state.docs,
+          searchLoadingMore: false,
+          searchLoadMoreError: msg,
+        },
+        statusMessage: `Docs search load more failed: ${msg}`,
+      }
+      redraw()
+    } finally {
+      docsSearchPageInFlight.delete(flightKey)
+    }
+  }
+
+  const calendarPageInFlight = new Set<string>()
 
   const refreshCalendarEvents = async (opts: { reportStatus?: boolean } = {}) => {
     if (controller.signal.aborted) {
@@ -985,10 +1326,16 @@ export async function runInteractiveTuiSession(
       redraw()
     }
     try {
-      const events = await client.listEvents(projectId, controller.signal)
+      const page = client.listEventsPage
+        ? await client.listEventsPage(projectId, { signal: controller.signal })
+        : await client
+            .listEvents(projectId, controller.signal)
+            .then((items) => ({ items, next: null as string | null }))
       if (controller.signal.aborted) {
         return
       }
+      const events = dedupeById(page.items)
+      calendarPageInFlight.clear()
       state = {
         ...state,
         calendar: {
@@ -997,10 +1344,13 @@ export async function runInteractiveTuiSession(
           loaded: true,
           loading: false,
           error: null,
+          nextCursor: page.next ?? null,
+          loadingMore: false,
+          loadMoreError: null,
         },
         ...(opts.reportStatus
           ? {
-              statusMessage: `Calendar refreshed (${String(events.length)} ${events.length === 1 ? 'event' : 'events'}).`,
+              statusMessage: `Calendar refreshed (${String(events.length)}${page.next ? '+' : ''} ${events.length === 1 ? 'event' : 'events'}).`,
             }
           : {}),
       }
@@ -1020,6 +1370,64 @@ export async function runInteractiveTuiSession(
         statusMessage: `Calendar refresh failed: ${msg}`,
       }
       redraw()
+    }
+  }
+
+  const loadMoreCalendarEvents = async (cursor: string) => {
+    if (controller.signal.aborted || !client.listEventsPage) {
+      return
+    }
+    if (calendarPageInFlight.has(cursor)) {
+      return
+    }
+    calendarPageInFlight.add(cursor)
+    state = {
+      ...state,
+      calendar: {
+        ...state.calendar,
+        loadingMore: true,
+        loadMoreError: null,
+      },
+    }
+    redraw()
+
+    try {
+      const page = await client.listEventsPage(projectId, {
+        cursor,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) {
+        return
+      }
+      const merged = mergeDedupeById(state.calendar.events, page.items)
+      state = {
+        ...state,
+        calendar: {
+          ...state.calendar,
+          events: merged,
+          nextCursor: page.next ?? null,
+          loadingMore: false,
+          loadMoreError: null,
+        },
+      }
+      redraw()
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        calendar: {
+          ...state.calendar,
+          loadingMore: false,
+          loadMoreError: msg,
+        },
+        statusMessage: `Calendar load more failed: ${msg}`,
+      }
+      redraw()
+    } finally {
+      calendarPageInFlight.delete(cursor)
     }
   }
 
@@ -1513,6 +1921,36 @@ export async function runInteractiveTuiSession(
     if (action.type === 'search_docs') {
       redraw()
       void searchDocsByQuery(action.query)
+      return
+    }
+
+    if (action.type === 'load_stage_page') {
+      redraw()
+      void loadCompletedStagePage(action.stage, action.cursor ?? null)
+      return
+    }
+
+    if (action.type === 'load_more_docs_search') {
+      redraw()
+      void loadMoreDocsSearch(action.query, action.cursor)
+      if (
+        state.docs.activeDocumentId &&
+        state.docs.activeDocument?.id !== state.docs.activeDocumentId
+      ) {
+        scheduleDebouncedDocumentLoad(state.docs.activeDocumentId)
+      }
+      return
+    }
+
+    if (action.type === 'load_more_calendar') {
+      redraw()
+      void loadMoreCalendarEvents(action.cursor)
+      return
+    }
+
+    if (action.type === 'load_task_history') {
+      redraw()
+      void loadTaskHistory(action.taskId, action.cursor ?? null)
       return
     }
 

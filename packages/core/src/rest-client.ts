@@ -24,6 +24,7 @@ import {
   type DocumentSnapshot,
   type LinkSearchItem,
   type LinkSearchKind,
+  type ListEventsResponse,
   type ListPagesResponse,
   type ListTasksOptions,
   type ListTasksResponse,
@@ -32,6 +33,60 @@ import {
   type SearchLinksResponse,
   type TaskDetailResponse,
 } from './mcp-client'
+
+export const DEFAULT_MAX_PAGES = 50
+
+export function dedupeById<T extends { readonly id: string | number }>(items: readonly T[]): T[] {
+  const result: T[] = []
+  const indexById = new Map<string, number>()
+  for (const item of items) {
+    const key = String(item.id)
+    const existingIdx = indexById.get(key)
+    if (existingIdx !== undefined) {
+      result[existingIdx] = item
+    } else {
+      indexById.set(key, result.length)
+      result.push(item)
+    }
+  }
+  return result
+}
+
+export function mergeDedupeById<T extends { readonly id: string | number }>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const result: T[] = []
+  const indexById = new Map<string, number>()
+  for (const item of existing) {
+    const key = String(item.id)
+    const existingIdx = indexById.get(key)
+    if (existingIdx !== undefined) {
+      result[existingIdx] = item
+    } else {
+      indexById.set(key, result.length)
+      result.push(item)
+    }
+  }
+  for (const item of incoming) {
+    const key = String(item.id)
+    const existingIdx = indexById.get(key)
+    if (existingIdx !== undefined) {
+      result[existingIdx] = item
+    } else {
+      indexById.set(key, result.length)
+      result.push(item)
+    }
+  }
+  return result
+}
+
+function resolveMaxPages(maxPages?: number): number {
+  if (maxPages === undefined || !Number.isFinite(maxPages)) {
+    return DEFAULT_MAX_PAGES
+  }
+  return Math.max(1, Math.floor(maxPages))
+}
 
 export const DocumentPassageResponseSchema = z.object({
   id: z.string(),
@@ -79,6 +134,32 @@ export interface SupersonicRestClientOptions {
 export interface ListTasksPageOptions extends ListTasksOptions {
   cursor?: string
   format?: 'full' | 'compact'
+}
+
+export interface ListTasksDrainOptions extends ListTasksOptions {
+  maxPages?: number
+}
+
+export interface ListPagesDrainOptions {
+  includeArchived?: boolean
+  signal?: AbortSignal
+  maxPages?: number
+}
+
+export interface SearchLinksDrainOptions {
+  kind?: LinkSearchKind
+  signal?: AbortSignal
+  maxPages?: number
+}
+
+export interface ListEventsPageOptions {
+  cursor?: string
+  signal?: AbortSignal
+}
+
+export interface ListEventsDrainOptions {
+  signal?: AbortSignal
+  maxPages?: number
 }
 
 export interface CreateTaskInput {
@@ -361,21 +442,23 @@ export class SupersonicRestClient {
   async listTasks(
     projectId: string,
     boardId: string,
-    signalOrOptions?: AbortSignal | ListTasksOptions,
+    signalOrOptions?: AbortSignal | ListTasksDrainOptions,
   ): Promise<BoardSnapshot> {
-    const options: ListTasksOptions =
+    const options: ListTasksDrainOptions =
       signalOrOptions === undefined
         ? {}
         : 'aborted' in signalOrOptions
           ? { signal: signalOrOptions }
           : signalOrOptions
+    const maxPages = resolveMaxPages(options.maxPages)
 
     let page = await this.listTasksPage(projectId, boardId, options)
     const board = page.board
-    const tasks: BoardTaskSummary[] = [...page.items]
+    let tasks: BoardTaskSummary[] = dedupeById(page.items)
     const seenCursors = new Set<string>()
+    let pagesFetched = 1
 
-    while (page.next) {
+    while (page.next && pagesFetched < maxPages) {
       if (seenCursors.has(page.next)) {
         throw new Error('Pagination cursor loop detected in listTasks')
       }
@@ -384,7 +467,8 @@ export class SupersonicRestClient {
         ...options,
         cursor: page.next,
       })
-      tasks.push(...page.items)
+      pagesFetched += 1
+      tasks = mergeDedupeById(tasks, page.items)
     }
 
     return BoardSnapshotSchema.parse({ board, tasks })
@@ -593,20 +677,22 @@ export class SupersonicRestClient {
 
   async listPages(
     projectId: string,
-    signalOrOptions?: AbortSignal | { includeArchived?: boolean; signal?: AbortSignal },
+    signalOrOptions?: AbortSignal | ListPagesDrainOptions,
   ): Promise<PageRecord[]> {
-    const options =
+    const options: ListPagesDrainOptions =
       signalOrOptions === undefined
         ? {}
         : 'aborted' in signalOrOptions
           ? { signal: signalOrOptions }
           : signalOrOptions
+    const maxPages = resolveMaxPages(options.maxPages)
 
     let page = await this.listPagesPage(projectId, options)
-    const items: PageRecord[] = [...page.items]
+    let items: PageRecord[] = dedupeById(page.items)
     const seenCursors = new Set<string>()
+    let pagesFetched = 1
 
-    while (page.next) {
+    while (page.next && pagesFetched < maxPages) {
       if (seenCursors.has(page.next)) {
         throw new Error('Pagination cursor loop detected in listPages')
       }
@@ -615,7 +701,8 @@ export class SupersonicRestClient {
         ...options,
         cursor: page.next,
       })
-      items.push(...page.items)
+      pagesFetched += 1
+      items = mergeDedupeById(items, page.items)
     }
 
     return items
@@ -776,56 +863,89 @@ export class SupersonicRestClient {
   async searchLinks(
     projectId: string,
     query: string,
-    kind?: LinkSearchKind,
+    kindOrOptions?: LinkSearchKind | SearchLinksDrainOptions,
     signal?: AbortSignal,
   ): Promise<LinkSearchItem[]> {
-    let page = await this.searchLinksPage(projectId, query, {
-      ...(kind ? { kind } : {}),
-      ...(signal ? { signal } : {}),
-    })
-    const items: LinkSearchItem[] = [...page.items]
-    const seenCursors = new Set<string>()
+    const options: SearchLinksDrainOptions =
+      typeof kindOrOptions === 'string'
+        ? { kind: kindOrOptions, ...(signal ? { signal } : {}) }
+        : {
+            ...kindOrOptions,
+            ...(signal && !kindOrOptions?.signal ? { signal } : {}),
+          }
+    const maxPages = resolveMaxPages(options.maxPages)
 
-    while (page.next) {
+    let page = await this.searchLinksPage(projectId, query, {
+      ...(options.kind ? { kind: options.kind } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    let items: LinkSearchItem[] = dedupeById(page.items)
+    const seenCursors = new Set<string>()
+    let pagesFetched = 1
+
+    while (page.next && pagesFetched < maxPages) {
       if (seenCursors.has(page.next)) {
         throw new Error('Pagination cursor loop detected in searchLinks')
       }
       seenCursors.add(page.next)
       page = await this.searchLinksPage(projectId, query, {
-        ...(kind ? { kind } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
         cursor: page.next,
-        ...(signal ? { signal } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       })
-      items.push(...page.items)
+      pagesFetched += 1
+      items = mergeDedupeById(items, page.items)
     }
 
     return items
   }
 
-  async listEvents(projectId: string, signal?: AbortSignal): Promise<CalendarEvent[]> {
-    const fetchPage = async (cursor?: string) => {
-      const raw = await this.requestJson(
-        'GET',
-        `/api/v1/projects/${encodeURIComponent(projectId)}/calendar/events`,
-        {
-          ...(cursor !== undefined ? { query: { cursor } } : {}),
-          ...(signal ? { signal } : {}),
-        },
-      )
-      return ListEventsResponseSchema.parse(raw)
-    }
+  async listEventsPage(
+    projectId: string,
+    options: ListEventsPageOptions = {},
+  ): Promise<ListEventsResponse> {
+    const raw = await this.requestJson(
+      'GET',
+      `/api/v1/projects/${encodeURIComponent(projectId)}/calendar/events`,
+      {
+        ...(options.cursor !== undefined ? { query: { cursor: options.cursor } } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    )
+    return ListEventsResponseSchema.parse(raw)
+  }
 
-    let page = await fetchPage()
-    const items: CalendarEvent[] = [...page.items]
+  async listEvents(
+    projectId: string,
+    signalOrOptions?: AbortSignal | ListEventsDrainOptions,
+  ): Promise<CalendarEvent[]> {
+    const options: ListEventsDrainOptions =
+      signalOrOptions === undefined
+        ? {}
+        : 'aborted' in signalOrOptions
+          ? { signal: signalOrOptions }
+          : signalOrOptions
+    const maxPages = resolveMaxPages(options.maxPages)
+
+    let page = await this.listEventsPage(
+      projectId,
+      options.signal ? { signal: options.signal } : {},
+    )
+    let items: CalendarEvent[] = dedupeById(page.items)
     const seenCursors = new Set<string>()
+    let pagesFetched = 1
 
-    while (page.next) {
+    while (page.next && pagesFetched < maxPages) {
       if (seenCursors.has(page.next)) {
         throw new Error('Pagination cursor loop detected in listEvents')
       }
       seenCursors.add(page.next)
-      page = await fetchPage(page.next)
-      items.push(...page.items)
+      page = await this.listEventsPage(projectId, {
+        cursor: page.next,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      pagesFetched += 1
+      items = mergeDedupeById(items, page.items)
     }
 
     return items

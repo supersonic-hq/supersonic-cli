@@ -143,10 +143,34 @@ export interface BoardListResult {
   archivedBoards: BoardListItem[]
 }
 
+export const TaskHistoryEntrySchema = z.object({
+  id: z.union([z.number(), z.string()]).optional(),
+  action: z.string(),
+  status: z.string().nullable().optional(),
+  role: z.string().nullable().optional(),
+  checkpoint: z.string().nullable().optional(),
+  assignee_kind: z.enum(['role', 'human']).nullable().optional(),
+  assignee_handle: z.string().nullable().optional(),
+  assignee_account_id: z.string().nullable().optional(),
+  run_id: z.string().nullable().optional(),
+  credential_id: z.string().nullable().optional(),
+  inserted_at: z.string().nullable().optional(),
+})
+
+export type TaskHistoryEntry = z.infer<typeof TaskHistoryEntrySchema>
+
+export const TaskHistoryPageSchema = z.object({
+  items: z.array(TaskHistoryEntrySchema).default([]),
+  next: z.string().nullable().optional(),
+})
+
+export type TaskHistoryPage = z.infer<typeof TaskHistoryPageSchema>
+
 export const TaskDetailResponseSchema = z.object({
   task: BoardTaskSummarySchema,
   board: BoardSnapshotSchema.shape.board.optional(),
   prerequisites: z.array(z.string()).optional(),
+  history: TaskHistoryPageSchema.optional(),
   cursor: z.union([z.number(), z.string()]).nullable().optional(),
 })
 

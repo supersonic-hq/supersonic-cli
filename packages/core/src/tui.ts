@@ -22,7 +22,8 @@ import {
   documentsWebUrl,
   taskWebUrl,
 } from './web'
-import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
+import type { BoardSnapshot, BoardTaskSummary, TaskHistoryEntry } from './mcp-client'
+import { mergeDedupeById } from './rest-client'
 import {
   defaultAgentSpawner,
   type AgentSpawner,
@@ -170,12 +171,35 @@ export interface CockpitWorkerLogView {
   error?: string | null
 }
 
+export const INFINITE_SCROLL_THRESHOLD = 5
+
+export interface PaginationCursorState {
+  loaded: boolean
+  loading: boolean
+  loadingMore: boolean
+  nextCursor: string | null
+  error: string | null
+  total?: number | undefined
+}
+
+export interface TaskHistoryState {
+  taskId: string
+  items: TaskHistoryEntry[]
+  nextCursor: string | null
+  loaded: boolean
+  loading: boolean
+  loadingMore: boolean
+  error: string | null
+}
+
 export interface CockpitState {
   serverUrl: string
   projectId: string
   boardId: string
   activeView: CockpitWorkspaceView
   snapshot: BoardSnapshot
+  stagePagination?: Record<string, PaginationCursorState>
+  taskHistory?: Record<string, TaskHistoryState>
   docs: DocsViewState
   calendar: CalendarViewState
   selectedColumnIndex: number
@@ -362,6 +386,38 @@ export function getColumnTasks(snapshot: BoardSnapshot, stage: string): BoardTas
   return snapshot.tasks.filter((task) => task.status === stage)
 }
 
+export function isCompletedStage(snapshot: BoardSnapshot, stage: string | null): boolean {
+  if (!stage) {
+    return false
+  }
+  return snapshot.board.statuses[stage]?.kind === 'completed'
+}
+
+export function getActiveBoardStage(state: CockpitState): string | null {
+  const tabs = getCockpitTabs(state.snapshot, state.workers.length)
+  const clampedCol = Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))
+  const activeTab = tabs[clampedCol]
+  if (!activeTab || activeTab.kind !== 'stage') {
+    return null
+  }
+  return activeTab.stage
+}
+
+export function mergeBoardSnapshotPreservingCompleted(
+  state: CockpitState,
+  incoming: BoardSnapshot,
+): CockpitState {
+  const incomingIds = new Set(incoming.tasks.map((task) => task.id))
+  const preservedCompleted = state.snapshot.tasks.filter(
+    (task) => !incomingIds.has(task.id) && isCompletedStage(incoming, task.status),
+  )
+  const mergedTasks = mergeDedupeById(incoming.tasks, preservedCompleted)
+  return updateCockpitSnapshot(state, {
+    board: incoming.board,
+    tasks: mergedTasks,
+  })
+}
+
 export function getCockpitTabs(snapshot: BoardSnapshot, _workerCount = 0): CockpitTab[] {
   const tabs: CockpitTab[] = [
     {
@@ -520,6 +576,8 @@ export function createInitialCockpitState(params: {
     boardId: params.boardId,
     activeView: params.initialView ?? 'board',
     snapshot: params.snapshot,
+    stagePagination: {},
+    taskHistory: {},
     docs: createInitialDocsState(params.docs),
     calendar: createInitialCalendarState(params.calendar),
     selectedColumnIndex: 0,
@@ -554,6 +612,10 @@ export type CockpitAction =
   | { type: 'switch_view'; view: CockpitWorkspaceView }
   | { type: 'load_document'; documentId: string; debounce?: boolean }
   | { type: 'search_docs'; query: string }
+  | { type: 'load_stage_page'; stage: string; cursor?: string | null }
+  | { type: 'load_more_docs_search'; query: string; cursor: string }
+  | { type: 'load_more_calendar'; cursor: string }
+  | { type: 'load_task_history'; taskId: string; cursor?: string | null }
   | { type: 'launch'; task: BoardTaskSummary }
   | { type: 'open_link'; url: string; task: BoardTaskSummary }
   | { type: 'open_url'; url: string; label: string }
@@ -657,6 +719,115 @@ function switchTab(state: CockpitState, nextCol: number): CockpitState {
   }
 }
 
+function resolveSwitchTabAction(nextState: CockpitState): CockpitAction {
+  const activeStage = getActiveBoardStage(nextState)
+  if (!isCompletedStage(nextState.snapshot, activeStage) || !activeStage) {
+    return { type: 'none' }
+  }
+  const pageState = nextState.stagePagination?.[activeStage]
+  if (!pageState || (!pageState.loaded && !pageState.loading)) {
+    return { type: 'load_stage_page', stage: activeStage }
+  }
+  return { type: 'none' }
+}
+
+function resolveBoardListPaginationAction(
+  nextState: CockpitState,
+  movedDown: boolean,
+): CockpitAction {
+  const activeStage = getActiveBoardStage(nextState)
+  if (movedDown && activeStage && isCompletedStage(nextState.snapshot, activeStage)) {
+    const pageState = nextState.stagePagination?.[activeStage]
+    if (pageState && pageState.nextCursor && !pageState.loading && !pageState.loadingMore) {
+      const tasks = getVisibleTasks(nextState)
+      const remaining = tasks.length - 1 - nextState.selectedTaskIndex
+      if (remaining <= INFINITE_SCROLL_THRESHOLD) {
+        return { type: 'load_stage_page', stage: activeStage, cursor: pageState.nextCursor }
+      }
+    }
+  }
+  if (nextState.showDetail) {
+    const selected = getSelectedTask(nextState)
+    if (selected) {
+      const history = nextState.taskHistory?.[selected.id]
+      if (!history || (!history.loaded && !history.loading)) {
+        return { type: 'load_task_history', taskId: selected.id }
+      }
+    }
+  }
+  return { type: 'none' }
+}
+
+function resolveDetailScrollPaginationAction(
+  nextState: CockpitState,
+  maxScrollOffset: number | undefined,
+  movedDown: boolean,
+): CockpitAction {
+  if (!movedDown || !nextState.showDetail) {
+    return { type: 'none' }
+  }
+  const selected = getSelectedTask(nextState)
+  if (!selected) {
+    return { type: 'none' }
+  }
+  const history = nextState.taskHistory?.[selected.id]
+  if (!history || !history.nextCursor || history.loading || history.loadingMore) {
+    return { type: 'none' }
+  }
+  if (
+    maxScrollOffset !== undefined &&
+    maxScrollOffset - nextState.detailScrollOffset <= INFINITE_SCROLL_THRESHOLD
+  ) {
+    return { type: 'load_task_history', taskId: selected.id, cursor: history.nextCursor }
+  }
+  return { type: 'none' }
+}
+
+function resolveDocsSearchPaginationAction(
+  nextState: CockpitState,
+  movedDown: boolean,
+): CockpitAction | null {
+  if (!movedDown) {
+    return null
+  }
+  const docs = nextState.docs
+  if (
+    docs.searchResults === null ||
+    !docs.searchNextCursor ||
+    docs.searchLoading ||
+    docs.searchLoadingMore
+  ) {
+    return null
+  }
+  const remaining = docs.searchResults.length - 1 - docs.selectedSearchIndex
+  if (remaining <= INFINITE_SCROLL_THRESHOLD) {
+    const query = docs.searchQuery.trim()
+    if (query) {
+      return { type: 'load_more_docs_search', query, cursor: docs.searchNextCursor }
+    }
+  }
+  return null
+}
+
+function resolveCalendarPaginationAction(
+  nextState: CockpitState,
+  itemCount: number,
+  movedDown: boolean,
+): CockpitAction {
+  if (!movedDown) {
+    return { type: 'none' }
+  }
+  const calendar = nextState.calendar
+  if (!calendar.nextCursor || calendar.loading || calendar.loadingMore) {
+    return { type: 'none' }
+  }
+  const remaining = itemCount - 1 - calendar.selectedItemIndex
+  if (remaining <= INFINITE_SCROLL_THRESHOLD) {
+    return { type: 'load_more_calendar', cursor: calendar.nextCursor }
+  }
+  return { type: 'none' }
+}
+
 function handleDocsKey(
   state: CockpitState,
   key: string,
@@ -698,7 +869,14 @@ function handleDocsKey(
             searchQuery: nextQuery,
             searchInput,
             ...(nextQuery.trim() === ''
-              ? { searchResults: null, searchError: null, selectedSearchIndex: 0 }
+              ? {
+                  searchResults: null,
+                  searchError: null,
+                  searchNextCursor: null,
+                  searchLoadingMore: false,
+                  searchLoadMoreError: null,
+                  selectedSearchIndex: 0,
+                }
               : {}),
           },
           statusMessage: 'Closed docs search.',
@@ -721,6 +899,9 @@ function handleDocsKey(
               searchInput,
               searchResults: null,
               searchError: null,
+              searchNextCursor: null,
+              searchLoadingMore: false,
+              searchLoadMoreError: null,
               selectedSearchIndex: 0,
             },
             statusMessage: 'Cleared docs search.',
@@ -738,6 +919,9 @@ function handleDocsKey(
             searchInput,
             searchLoading: true,
             searchError: null,
+            searchNextCursor: null,
+            searchLoadingMore: false,
+            searchLoadMoreError: null,
             selectedSearchIndex: 0,
           },
           statusMessage: `Searching docs for "${q}"…`,
@@ -807,6 +991,9 @@ function handleDocsKey(
             searchQuery: '',
             searchResults: null,
             searchError: null,
+            searchNextCursor: null,
+            searchLoadingMore: false,
+            searchLoadMoreError: null,
             selectedSearchIndex: 0,
           },
           statusMessage: 'Cleared docs search filter.',
@@ -920,16 +1107,24 @@ function handleDocsKey(
         readerScrollOffset: nextIdx !== docs.selectedSearchIndex ? 0 : docs.readerScrollOffset,
       }
       const docId = docs.searchResults[nextIdx]?.id
+      const nextState: CockpitState =
+        docId && docId !== docs.activeDocumentId
+          ? {
+              ...state,
+              docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
+            }
+          : { ...state, docs: nextDocs }
+      const loadMoreAction = resolveDocsSearchPaginationAction(nextState, delta > 0)
+      if (loadMoreAction) {
+        return { state: nextState, action: loadMoreAction }
+      }
       if (docId && docId !== docs.activeDocumentId) {
         return {
-          state: {
-            ...state,
-            docs: { ...nextDocs, activeDocumentId: docId, documentLoading: true },
-          },
+          state: nextState,
           action: { type: 'load_document', documentId: docId, debounce: true },
         }
       }
-      return { state: { ...state, docs: nextDocs }, action: { type: 'none' } }
+      return { state: nextState, action: { type: 'none' } }
     }
 
     const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
@@ -1130,35 +1325,38 @@ function handleCalendarKey(
     }
   }
 
-  const moveItem = (nextIdx: number): { state: CockpitState; action: CockpitAction } => {
+  const moveItem = (
+    nextIdx: number,
+    movedDown = false,
+  ): { state: CockpitState; action: CockpitAction } => {
     const bounded = Math.max(0, Math.min(Math.max(0, count - 1), nextIdx))
-    return {
-      state: {
-        ...state,
-        calendar: {
-          ...calendar,
-          selectedItemIndex: bounded,
-          detailScrollOffset:
-            bounded !== calendar.selectedItemIndex ? 0 : calendar.detailScrollOffset,
-          selectedLinkIndex:
-            bounded !== calendar.selectedItemIndex ? 0 : calendar.selectedLinkIndex,
-        },
+    const nextState: CockpitState = {
+      ...state,
+      calendar: {
+        ...calendar,
+        selectedItemIndex: bounded,
+        detailScrollOffset:
+          bounded !== calendar.selectedItemIndex ? 0 : calendar.detailScrollOffset,
+        selectedLinkIndex: bounded !== calendar.selectedItemIndex ? 0 : calendar.selectedLinkIndex,
       },
-      action: { type: 'none' },
+    }
+    return {
+      state: nextState,
+      action: resolveCalendarPaginationAction(nextState, count, movedDown),
     }
   }
 
   if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
-    return moveItem(calendar.selectedItemIndex + 1)
+    return moveItem(calendar.selectedItemIndex + 1, true)
   }
   if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
-    return moveItem(calendar.selectedItemIndex - 1)
+    return moveItem(calendar.selectedItemIndex - 1, false)
   }
   if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
-    return moveItem(0)
+    return moveItem(0, false)
   }
   if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
-    return moveItem(Math.max(0, count - 1))
+    return moveItem(Math.max(0, count - 1), true)
   }
 
   // Detail scrolling
@@ -1619,22 +1817,26 @@ export function handleCockpitKey(
   if (state.activeView === 'board') {
     if (key === 'h' || key === '\u001b[D' || key === '\u001bOD') {
       const nextCol = Math.max(0, state.selectedColumnIndex - 1)
-      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+      const nextState = switchTab(state, nextCol)
+      return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
 
     if (key === 'l' || key === '\u001b[C' || key === '\u001bOC') {
       const nextCol = Math.min(maxCol, state.selectedColumnIndex + 1)
-      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+      const nextState = switchTab(state, nextCol)
+      return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
 
     if (key === '\t') {
       const nextCol = (state.selectedColumnIndex + 1) % tabCount
-      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+      const nextState = switchTab(state, nextCol)
+      return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
 
     if (key === '\u001b[Z') {
       const nextCol = (state.selectedColumnIndex - 1 + tabCount) % tabCount
-      return { state: switchTab(state, nextCol), action: { type: 'none' } }
+      const nextState = switchTab(state, nextCol)
+      return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
 
     if (key === 'a') {
@@ -1644,9 +1846,11 @@ export function handleCockpitKey(
           1,
           Math.min(state.snapshot.board.stage_order.length, state.lastStageColumnIndex),
         )
-        return { state: switchTab(state, targetStage), action: { type: 'none' } }
+        const nextState = switchTab(state, targetStage)
+        return { state: nextState, action: resolveSwitchTabAction(nextState) }
       }
-      return { state: switchTab(state, allIdx), action: { type: 'none' } }
+      const nextState = switchTab(state, allIdx)
+      return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
   }
 
@@ -1908,31 +2112,35 @@ export function handleCockpitKey(
 
   // Task list navigation
   if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+    const nextState = clampTaskNavigation(state, state.selectedTaskIndex + 1)
     return {
-      state: clampTaskNavigation(state, state.selectedTaskIndex + 1),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, true),
     }
   }
 
   if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+    const nextState = clampTaskNavigation(state, state.selectedTaskIndex - 1)
     return {
-      state: clampTaskNavigation(state, state.selectedTaskIndex - 1),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, false),
     }
   }
 
   if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+    const nextState = clampTaskNavigation(state, 0)
     return {
-      state: clampTaskNavigation(state, 0),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, false),
     }
   }
 
   if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
     const count = getVisibleTasks(state).length
+    const nextState = clampTaskNavigation(state, Math.max(0, count - 1))
     return {
-      state: clampTaskNavigation(state, Math.max(0, count - 1)),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, true),
     }
   }
 
@@ -1941,12 +2149,13 @@ export function handleCockpitKey(
     const detailHalfPage = Math.max(1, Math.floor(pageSize / 2))
     const detailMaxScroll = getPaneMaxScrollOffset(options.hitMap, 'board_detail')
     if (key === 'J') {
+      const nextState: CockpitState = {
+        ...state,
+        detailScrollOffset: stepScrollOffset(state.detailScrollOffset, 1, detailMaxScroll),
+      }
       return {
-        state: {
-          ...state,
-          detailScrollOffset: stepScrollOffset(state.detailScrollOffset, 1, detailMaxScroll),
-        },
-        action: { type: 'none' },
+        state: nextState,
+        action: resolveDetailScrollPaginationAction(nextState, detailMaxScroll, true),
       }
     }
     if (key === 'K') {
@@ -1959,16 +2168,17 @@ export function handleCockpitKey(
       }
     }
     if (key === '\u0004') {
+      const nextState: CockpitState = {
+        ...state,
+        detailScrollOffset: stepScrollOffset(
+          state.detailScrollOffset,
+          detailHalfPage,
+          detailMaxScroll,
+        ),
+      }
       return {
-        state: {
-          ...state,
-          detailScrollOffset: stepScrollOffset(
-            state.detailScrollOffset,
-            detailHalfPage,
-            detailMaxScroll,
-          ),
-        },
-        action: { type: 'none' },
+        state: nextState,
+        action: resolveDetailScrollPaginationAction(nextState, detailMaxScroll, true),
       }
     }
     if (key === '\u0015') {
@@ -1985,12 +2195,13 @@ export function handleCockpitKey(
       }
     }
     if (key === '\u001b[6~') {
+      const nextState: CockpitState = {
+        ...state,
+        detailScrollOffset: stepScrollOffset(state.detailScrollOffset, pageSize, detailMaxScroll),
+      }
       return {
-        state: {
-          ...state,
-          detailScrollOffset: stepScrollOffset(state.detailScrollOffset, pageSize, detailMaxScroll),
-        },
-        action: { type: 'none' },
+        state: nextState,
+        action: resolveDetailScrollPaginationAction(nextState, detailMaxScroll, true),
       }
     }
     if (key === '\u001b[5~') {
@@ -2009,23 +2220,39 @@ export function handleCockpitKey(
   }
 
   if (key === '\u001b[5~') {
+    const nextState = clampTaskNavigation(state, state.selectedTaskIndex - pageSize)
     return {
-      state: clampTaskNavigation(state, state.selectedTaskIndex - pageSize),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, false),
     }
   }
 
   if (key === '\u001b[6~') {
+    const nextState = clampTaskNavigation(state, state.selectedTaskIndex + pageSize)
     return {
-      state: clampTaskNavigation(state, state.selectedTaskIndex + pageSize),
-      action: { type: 'none' },
+      state: nextState,
+      action: resolveBoardListPaginationAction(nextState, true),
     }
   }
 
   // Detail pane toggle
   if (key === '\r' || key === '\n' || key === ' ') {
+    const nextShowDetail = !state.showDetail
+    const nextState: CockpitState = { ...state, showDetail: nextShowDetail, detailScrollOffset: 0 }
+    if (nextShowDetail) {
+      const selected = getSelectedTask(nextState)
+      if (selected) {
+        const history = nextState.taskHistory?.[selected.id]
+        if (!history || (!history.loaded && !history.loading)) {
+          return {
+            state: nextState,
+            action: { type: 'load_task_history', taskId: selected.id },
+          }
+        }
+      }
+    }
     return {
-      state: { ...state, showDetail: !state.showDetail, detailScrollOffset: 0 },
+      state: nextState,
       action: { type: 'none' },
     }
   }
@@ -3124,12 +3351,37 @@ function renderTaskListLines(params: {
   const activeTab = tabs[Math.max(0, Math.min(tabs.length - 1, state.selectedColumnIndex))]
   const showStageBadge = activeTab?.kind === 'all'
 
+  const activeStage = activeTab?.kind === 'stage' ? activeTab.stage : null
+  const pageState = activeStage ? state.stagePagination?.[activeStage] : undefined
+
   if (height <= 0) {
     return { lines: [], scrollLabel: '', rows: [] }
   }
 
   if (tasks.length === 0) {
     const stageLabel = activeTab?.label ?? 'stage'
+    if (pageState?.loading) {
+      const lines = [padRightVisible(`  ${palette.slate(`Loading ${stageLabel} tasks…`)}`, width)]
+      while (lines.length < height) {
+        lines.push(' '.repeat(width))
+      }
+      return { lines, scrollLabel: '', rows: [] }
+    }
+    if (pageState?.error) {
+      const errLines = [
+        padRightVisible(
+          `  ${palette.coral(truncateText(pageState.error, Math.max(1, width - 2)))}`,
+          width,
+        ),
+      ]
+      if (height >= 2) {
+        errLines.push(padRightVisible(`  ${palette.slate('Press r to retry.')}`, width))
+      }
+      while (errLines.length < height) {
+        errLines.push(' '.repeat(width))
+      }
+      return { lines: errLines, scrollLabel: 'err', rows: [] }
+    }
     const emptyMsg = `No tasks in ${stageLabel}. Use ←/→ or Tab to switch stages, or "a" for All.`
     const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
     const lines = wrapped.map((line) => padRightVisible(`  ${palette.slate(line)}`, width))
@@ -3139,17 +3391,21 @@ function renderTaskListLines(params: {
     return { lines, scrollLabel: '0/0', rows: [] }
   }
 
+  const hasFooterIndicator =
+    height >= 3 && (Boolean(pageState?.loadingMore) || Boolean(pageState?.error))
+  const listHeight = hasFooterIndicator ? height - 1 : height
+
   const selectedIdx = Math.max(0, Math.min(tasks.length - 1, state.selectedTaskIndex))
   let scrollOffset = Math.max(0, Math.min(state.scrollOffset, tasks.length - 1))
   if (selectedIdx < scrollOffset) {
     scrollOffset = selectedIdx
-  } else if (selectedIdx >= scrollOffset + height) {
-    scrollOffset = selectedIdx - height + 1
+  } else if (selectedIdx >= scrollOffset + listHeight) {
+    scrollOffset = selectedIdx - listHeight + 1
   }
-  const maxOffset = Math.max(0, tasks.length - height)
+  const maxOffset = Math.max(0, tasks.length - listHeight)
   scrollOffset = Math.min(scrollOffset, maxOffset)
 
-  const visibleSlice = tasks.slice(scrollOffset, scrollOffset + height)
+  const visibleSlice = tasks.slice(scrollOffset, scrollOffset + listHeight)
   const keyColWidth = visibleSlice.reduce((max, task) => Math.max(max, visibleLength(task.key)), 6)
 
   const rows: CockpitRowHitTarget[] = []
@@ -3166,24 +3422,82 @@ function renderTaskListLines(params: {
     })
   })
 
+  while (lines.length < listHeight) {
+    lines.push(' '.repeat(width))
+  }
+
+  if (hasFooterIndicator && pageState) {
+    const footerText = pageState.loadingMore
+      ? palette.slate('Loading more…')
+      : palette.amber(
+          truncateText('! Failed to load more — press r or ↓ to retry', Math.max(1, width - 2)),
+        )
+    lines.push(padRightVisible(`  ${footerText}`, width))
+  }
+
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
 
   const hasAbove = scrollOffset > 0
-  const hasBelow = scrollOffset + height < tasks.length
+  const hasBelow = scrollOffset + listHeight < tasks.length
   const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
-  const scrollLabel = `${String(selectedIdx + 1)}/${String(tasks.length)}${arrows ? ` ${arrows}` : ''}`
+  const moreSuffix = pageState?.nextCursor ? '+' : ''
+  const scrollLabel = `${String(selectedIdx + 1)}/${String(tasks.length)}${moreSuffix}${arrows ? ` ${arrows}` : ''}`
   return { lines, scrollLabel, rows }
 }
 
-function buildTaskDetailMarkdown(task: BoardTaskSummary): string {
+function formatTaskHistoryEntry(entry: TaskHistoryEntry): string {
+  const parts: string[] = [`**${entry.action}**`]
+  if (entry.status) {
+    parts.push(`→ ${entry.status}`)
+  }
+  if (entry.assignee_handle) {
+    parts.push(`(@${entry.assignee_handle})`)
+  } else if (entry.role) {
+    parts.push(`(${entry.role})`)
+  }
+  if (entry.inserted_at) {
+    parts.push(`· ${entry.inserted_at.replace('T', ' ').slice(0, 16)}`)
+  }
+  const checkpoint = entry.checkpoint?.trim()
+  if (checkpoint) {
+    const firstLine = checkpoint.split(/\r?\n/)[0]?.trim() ?? ''
+    if (firstLine) {
+      parts.push(`— ${firstLine.slice(0, 100)}`)
+    }
+  }
+  return `- ${parts.join(' ')}`
+}
+
+function buildTaskDetailMarkdown(task: BoardTaskSummary, historyState?: TaskHistoryState): string {
   const sections: string[] = []
   const checkpointText = task.checkpoint?.trim()
   sections.push(`## Checkpoint\n\n${checkpointText || '_None recorded yet._'}`)
   const descText = task.description?.trim()
   if (descText) {
     sections.push(`## Description\n\n${descText}`)
+  }
+  if (historyState) {
+    if (historyState.loading && historyState.items.length === 0) {
+      sections.push('## History\n\n_Loading history…_')
+    } else if (historyState.error && historyState.items.length === 0) {
+      sections.push(
+        `## History\n\n_Failed to load history: ${historyState.error} (press r to retry)_`,
+      )
+    } else if (historyState.items.length > 0) {
+      const historyLines = historyState.items.map(formatTaskHistoryEntry)
+      if (historyState.loadingMore) {
+        historyLines.push('\n_Loading more…_')
+      } else if (historyState.error) {
+        historyLines.push('\n_Failed to load more history — press r or scroll down to retry._')
+      } else if (historyState.nextCursor) {
+        historyLines.push('\n_Scroll down for more history…_')
+      }
+      sections.push(`## History\n\n${historyLines.join('\n')}`)
+    } else if (historyState.loaded) {
+      sections.push('## History\n\n_No history recorded yet._')
+    }
   }
   return sections.join('\n\n')
 }
@@ -3317,7 +3631,7 @@ function renderDetailLines(params: {
   let scrollLabel = ''
   let maxScrollOffset = 0
   if (bodyBudget > 0) {
-    const markdownSource = buildTaskDetailMarkdown(task)
+    const markdownSource = buildTaskDetailMarkdown(task, state.taskHistory?.[task.id])
     const pane = getSharedMarkdownScrollPane(
       'board_detail',
       palette.depth,
@@ -5158,18 +5472,21 @@ export function handleCockpitMouse(
     }
 
     switch (hitPane.kind) {
-      case 'board_list':
+      case 'board_list': {
+        const nextState = clampTaskNavigation(state, state.selectedTaskIndex + listStep)
         return {
-          state: clampTaskNavigation(state, state.selectedTaskIndex + listStep),
-          action: { type: 'none' },
+          state: nextState,
+          action: resolveBoardListPaginationAction(nextState, listStep > 0),
           handled: true,
         }
+      }
       case 'board_detail': {
         const maxOffset = hitPane.maxScrollOffset ?? 0
         const nextOffset = Math.max(0, Math.min(maxOffset, state.detailScrollOffset + textDelta))
+        const nextState: CockpitState = { ...state, detailScrollOffset: nextOffset }
         return {
-          state: { ...state, detailScrollOffset: nextOffset },
-          action: { type: 'none' },
+          state: nextState,
+          action: resolveDetailScrollPaginationAction(nextState, maxOffset, textDelta > 0),
           handled: true,
         }
       }
@@ -5179,7 +5496,12 @@ export function handleCockpitMouse(
             ? state.docs.selectedSearchIndex
             : state.docs.selectedPageIndex
         const moved = selectDocsIndex(state, currentIdx + listStep, { debounce: true })
-        return { ...moved, handled: true }
+        const loadMoreAction = resolveDocsSearchPaginationAction(moved.state, listStep > 0)
+        return {
+          state: moved.state,
+          action: loadMoreAction ?? moved.action,
+          handled: true,
+        }
       }
       case 'docs_reader': {
         const maxOffset = hitPane.maxScrollOffset ?? 0
@@ -5196,12 +5518,18 @@ export function handleCockpitMouse(
           handled: true,
         }
       }
-      case 'calendar_agenda':
+      case 'calendar_agenda': {
+        const model = buildCalendarAgenda(state.calendar.events, state.snapshot.tasks, {
+          showPast: state.calendar.showPast,
+          ...(state.calendar.nowIso ? { nowIso: state.calendar.nowIso } : {}),
+        })
+        const nextState = selectCalendarIndex(state, state.calendar.selectedItemIndex + listStep)
         return {
-          state: selectCalendarIndex(state, state.calendar.selectedItemIndex + listStep),
-          action: { type: 'none' },
+          state: nextState,
+          action: resolveCalendarPaginationAction(nextState, model.items.length, listStep > 0),
           handled: true,
         }
+      }
       case 'calendar_detail': {
         const maxOffset = hitPane.maxScrollOffset ?? 0
         const nextOffset = Math.max(
@@ -5348,9 +5676,10 @@ export function handleCockpitMouse(
   if (state.activeView === 'board') {
     const hitStageTab = layout.stageTabs.find((tab) => rectContains(tab.rect, event.x, event.y))
     if (hitStageTab) {
+      const nextState = switchTab(state, hitStageTab.columnIndex)
       return {
-        state: switchTab(state, hitStageTab.columnIndex),
-        action: { type: 'none' },
+        state: nextState,
+        action: resolveSwitchTabAction(nextState),
         handled: true,
       }
     }
