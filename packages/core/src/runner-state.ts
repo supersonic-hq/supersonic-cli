@@ -2,18 +2,16 @@ import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 
 export const DEFAULT_RUNNER_COOLDOWN_MS = 30_000
-export const DEFAULT_UNCLAIMED_STARTUP_TIMEOUT_MS = 90_000
 export const DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS = 2
 export const DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES = 3
 export const DEFAULT_CIRCUIT_BREAKER_WINDOW_MS = 5 * 60_000
 export const DEFAULT_CIRCUIT_BREAKER_BACKOFF_MS = 5 * 60_000
 
 export interface WorkerTargetInfo {
-  host: 'pty' | 'headless'
+  host: 'headless'
   target: string
   logPath?: string
   pid?: number
-  backend?: 'bun-pty' | 'node-pty' | 'headless'
 }
 
 export interface RunnerSlot {
@@ -25,19 +23,12 @@ export interface RunnerSlot {
   worktreePath: string
   inPlace: boolean
   startedAt: number
-  interactive?: boolean
-  claimedSeen?: boolean
   dispatchedStatus?: string
   dispatchedCursor?: string
   target?: WorkerTargetInfo
 }
 
-export type RunnerPauseReason =
-  | 'blocked'
-  | 'crash_without_handoff'
-  | 'exit_without_handoff'
-  | 'unclaimed_timeout'
-  | 'lease_expired'
+export type RunnerPauseReason = 'blocked' | 'crash_without_handoff' | 'exit_without_handoff'
 
 export interface RunnerPausedRole {
   role: string
@@ -49,7 +40,6 @@ export interface RunnerPausedRole {
   exitCode?: number | null
   lastStderrLine?: string
   target?: WorkerTargetInfo
-  ptyPreserved?: boolean
 }
 
 export type CircuitBreakerReason = 'consecutive_no_progress' | 'dispatch_rate_limit'
@@ -512,35 +502,10 @@ export function tryBeginDispatch(
   }
 }
 
-export interface InteractiveSlotCheckInput {
-  slot: RunnerSlot
-  observation: SlotExitTaskObservation
-  unclaimedStartupTimeoutMs?: number
-}
-
-export type InteractiveSlotCheckAction = 'continue' | 'handoff' | 'task_locked' | 'paused'
-
-export interface InteractiveSlotCheckResolution {
-  state: RunnerState
-  action: InteractiveSlotCheckAction
-  closePty: boolean
-  preserveWorktree: boolean
-  rolesToDrain: string[]
-  statusChange?: {
-    state: Osc7501State
-    meta?: Osc7501Metadata
-  }
-  pausedRole?: RunnerPausedRole
-  otherLeaseRun?: string | null
-  taskStatus?: string
-}
-
 export function updateSlotDetails(
   state: RunnerState,
   taskId: string,
-  patch: Partial<
-    Pick<RunnerSlot, 'worktreePath' | 'inPlace' | 'target' | 'interactive' | 'claimedSeen'>
-  >,
+  patch: Partial<Pick<RunnerSlot, 'worktreePath' | 'inPlace' | 'target'>>,
 ): RunnerState {
   const existing = state.activeSlots.get(taskId)
   if (!existing) {
@@ -611,245 +576,6 @@ function releaseSlotFromState(
       activeSlots,
     },
     deferredRoles,
-  }
-}
-
-export function isCleanInteractiveHandoff(
-  slot: RunnerSlot,
-  observation: SlotExitTaskObservation,
-  boardStatuses: BoardSnapshot['board']['statuses'],
-): boolean {
-  const statusMeta = observation.status ? boardStatuses[observation.status] : undefined
-  if (statusMeta?.kind === 'completed') {
-    return true
-  }
-  if (observation.assigneeKind === 'human') {
-    return true
-  }
-  if (observation.role && observation.role !== slot.role) {
-    return true
-  }
-  if (
-    observation.status &&
-    slot.dispatchedStatus &&
-    observation.status !== slot.dispatchedStatus &&
-    statusMeta?.kind !== 'working'
-  ) {
-    return true
-  }
-  if (
-    !slot.dispatchedStatus &&
-    observation.status &&
-    statusMeta?.kind !== 'working' &&
-    hasTaskAdvanced(slot, observation, boardStatuses)
-  ) {
-    return true
-  }
-  return false
-}
-
-export function evaluateInteractiveSlotObservation(
-  state: RunnerState,
-  input: InteractiveSlotCheckInput,
-  config: RunnerFsmConfig,
-  now: number,
-): InteractiveSlotCheckResolution {
-  const { slot, observation } = input
-  const unclaimedTimeoutMs = input.unclaimedStartupTimeoutMs ?? DEFAULT_UNCLAIMED_STARTUP_TIMEOUT_MS
-
-  let nextState = state
-  if (observation.boardStatuses) {
-    nextState = updateBoardStatuses(nextState, observation.boardStatuses)
-  }
-
-  const boardStatuses = observation.boardStatuses ?? nextState.lastBoardStatuses
-  const taskStatus = observation.status
-  const handoffTargetRole = observation.role ?? undefined
-
-  const isBlocked = taskStatus?.toLowerCase() === 'blocked'
-  const leasedByUs = observation.leaseRun === slot.runId
-  const leasedByOther =
-    (typeof observation.leaseRun === 'string' &&
-      observation.leaseRun.length > 0 &&
-      observation.leaseRun !== slot.runId) ||
-    (!leasedByUs && observation.leased === true)
-  const otherLeaseRun =
-    observation.leaseRun && observation.leaseRun !== slot.runId ? observation.leaseRun : null
-
-  const buildRolesToDrain = (deferredRoles: string[]): string[] => {
-    const ordered = new Set<string>()
-    if (handoffTargetRole && config.roles[handoffTargetRole]) {
-      ordered.add(handoffTargetRole)
-    }
-    for (const deferredRole of deferredRoles) {
-      if (config.roles[deferredRole]) {
-        ordered.add(deferredRole)
-      }
-    }
-    if (config.roles[slot.role]) {
-      ordered.add(slot.role)
-    }
-    for (const configuredRole of Object.keys(config.roles)) {
-      ordered.add(configuredRole)
-    }
-    return [...ordered]
-  }
-
-  const pauseInteractiveRole = (reason: RunnerPauseReason): InteractiveSlotCheckResolution => {
-    const pausedRole: RunnerPausedRole = {
-      role: slot.role,
-      taskId: slot.taskId,
-      taskKey: slot.taskKey,
-      runId: slot.runId,
-      worktreePath: slot.worktreePath,
-      reason,
-      ptyPreserved: true,
-      ...(slot.target ? { target: slot.target } : {}),
-    }
-    const released = releaseSlotFromState(nextState, slot.taskId)
-    const pausedRoles = new Map(released.state.pausedRoles)
-    pausedRoles.set(slot.role, pausedRole)
-
-    return {
-      state: { ...released.state, pausedRoles },
-      action: 'paused',
-      closePty: false,
-      preserveWorktree: true,
-      rolesToDrain: [],
-      pausedRole,
-      ...(taskStatus !== undefined ? { taskStatus } : {}),
-      statusChange: {
-        state: 'blocked',
-        meta: {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason,
-        },
-      },
-    }
-  }
-
-  const completeInteractiveHandoff = (): InteractiveSlotCheckResolution => {
-    const released = releaseSlotFromState(nextState, slot.taskId)
-    nextState = released.state
-    const deferredRoles = released.deferredRoles
-
-    const slotKey = taskRoleKey(slot.taskId, slot.role)
-    const circuitBreakers = new Map(nextState.circuitBreakers)
-    const prevBreaker = circuitBreakers.get(slotKey)
-    if (prevBreaker) {
-      circuitBreakers.set(slotKey, {
-        taskId: prevBreaker.taskId,
-        taskKey: prevBreaker.taskKey,
-        role: prevBreaker.role,
-        consecutiveNoProgress: 0,
-        recentDispatches: prevBreaker.recentDispatches,
-      })
-    }
-
-    const lastLaunchByTaskRole = new Map(nextState.lastLaunchByTaskRole)
-    if (handoffTargetRole && handoffTargetRole !== slot.role) {
-      lastLaunchByTaskRole.delete(taskRoleKey(slot.taskId, handoffTargetRole))
-    }
-    for (const deferredRole of deferredRoles) {
-      if (deferredRole !== slot.role) {
-        lastLaunchByTaskRole.delete(taskRoleKey(slot.taskId, deferredRole))
-      }
-    }
-
-    return {
-      state: {
-        ...nextState,
-        circuitBreakers,
-        lastLaunchByTaskRole,
-      },
-      action: 'handoff',
-      closePty: true,
-      preserveWorktree: true,
-      rolesToDrain: buildRolesToDrain(deferredRoles),
-      ...(taskStatus !== undefined ? { taskStatus } : {}),
-      statusChange: {
-        state: 'done',
-        meta: {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-        },
-      },
-    }
-  }
-
-  if (isBlocked) {
-    return pauseInteractiveRole('blocked')
-  }
-
-  if (leasedByUs) {
-    if (!slot.claimedSeen) {
-      nextState = updateSlotDetails(nextState, slot.taskId, { claimedSeen: true })
-    }
-    return {
-      state: nextState,
-      action: 'continue',
-      closePty: false,
-      preserveWorktree: true,
-      rolesToDrain: [],
-      ...(taskStatus !== undefined ? { taskStatus } : {}),
-    }
-  }
-
-  if (leasedByOther) {
-    if (slot.claimedSeen) {
-      // If the task moved to another role and that role already claimed it, we handed off cleanly.
-      if (observation.role && observation.role !== slot.role) {
-        return completeInteractiveHandoff()
-      }
-      // Same role re-claimed it after our lease expired.
-      return pauseInteractiveRole('lease_expired')
-    }
-    const released = releaseSlotFromState(nextState, slot.taskId)
-    return {
-      state: released.state,
-      action: 'task_locked',
-      closePty: true,
-      preserveWorktree: false,
-      rolesToDrain: buildRolesToDrain(released.deferredRoles),
-      otherLeaseRun,
-      ...(taskStatus !== undefined ? { taskStatus } : {}),
-      statusChange: {
-        state: 'idle',
-        meta: {
-          taskKey: slot.taskKey,
-          role: slot.role,
-          runId: slot.runId,
-          reason: 'task_locked',
-        },
-      },
-    }
-  }
-
-  // Neither leased by us nor by another worker: check for clean handoff / completion.
-  if (isCleanInteractiveHandoff(slot, observation, boardStatuses)) {
-    return completeInteractiveHandoff()
-  }
-
-  // We previously saw our own lease, and now it is gone without handoff -> lease expiry.
-  if (slot.claimedSeen) {
-    return pauseInteractiveRole('lease_expired')
-  }
-
-  // Never claimed yet: check unclaimed startup grace window (~90s).
-  if (now - slot.startedAt >= unclaimedTimeoutMs) {
-    return pauseInteractiveRole('unclaimed_timeout')
-  }
-
-  return {
-    state: nextState,
-    action: 'continue',
-    closePty: false,
-    preserveWorktree: true,
-    rolesToDrain: [],
-    ...(taskStatus !== undefined ? { taskStatus } : {}),
   }
 }
 
@@ -935,7 +661,6 @@ export function resolveSlotExit(
       reason,
       ...(exitCode !== undefined ? { exitCode } : {}),
       ...(lastStderrLine ? { lastStderrLine } : {}),
-      ...(slot.interactive ? { ptyPreserved: true } : {}),
       ...(slot.target ? { target: slot.target } : {}),
     }
 
@@ -1024,47 +749,8 @@ export function resolveSlotExit(
     }
   }
 
-  const advanced = observation
-    ? slot.interactive
-      ? isCleanInteractiveHandoff(slot, observation, boardStatuses)
-      : hasTaskAdvanced(slot, observation, boardStatuses)
-    : false
+  const advanced = observation ? hasTaskAdvanced(slot, observation, boardStatuses) : false
   if (!advanced) {
-    if (slot.interactive) {
-      const reason: RunnerPauseReason = slot.claimedSeen ? 'lease_expired' : 'exit_without_handoff'
-      const pausedRole: RunnerPausedRole = {
-        role: slot.role,
-        taskId: slot.taskId,
-        taskKey: slot.taskKey,
-        runId: slot.runId,
-        worktreePath: slot.worktreePath,
-        reason,
-        ...(exitCode !== undefined ? { exitCode } : {}),
-        ...(lastStderrLine ? { lastStderrLine } : {}),
-        ptyPreserved: true,
-        ...(slot.target ? { target: slot.target } : {}),
-      }
-      const pausedRoles = new Map(nextState.pausedRoles)
-      pausedRoles.set(slot.role, pausedRole)
-      return {
-        state: { ...nextState, pausedRoles },
-        outcome: 'paused',
-        removeWorktree: false,
-        rolesToDrain: [],
-        pausedRole,
-        ...(taskStatus !== undefined ? { taskStatus } : {}),
-        statusChange: {
-          state: 'blocked',
-          meta: {
-            taskKey: slot.taskKey,
-            role: slot.role,
-            runId: slot.runId,
-            reason,
-          },
-        },
-      }
-    }
-
     const key = taskRoleKey(slot.taskId, slot.role)
     const windowMs = config.circuitBreakerWindowMs ?? DEFAULT_CIRCUIT_BREAKER_WINDOW_MS
     const maxNoProgress =
@@ -1150,7 +836,7 @@ export function resolveSlotExit(
       lastLaunchByTaskRole,
     },
     outcome: 'handoff',
-    removeWorktree: !slot.interactive,
+    removeWorktree: true,
     rolesToDrain: buildRolesToDrain(),
     ...(taskStatus !== undefined ? { taskStatus } : {}),
     statusChange: {

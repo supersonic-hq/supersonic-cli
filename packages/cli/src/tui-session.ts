@@ -10,17 +10,14 @@ import {
   StreamTerminal,
   TuiAltScreen,
   appendRunnerActivity,
+  buildAgentResumeSpec,
   buildDocsTreeNodes,
-  createAttachedOscTitleSanitizer,
-  createOsc7501StreamParser,
-  createUniversalPtySpawner,
+  createHeadlessSpawner,
   dedupeById,
   deriveCockpitOsc7501State,
-  derivePtyAttentionFromOsc7501,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
-  encodeOsc7501Title,
   encodeOscWindowTitle,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
@@ -43,7 +40,6 @@ import {
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
-  type AgentLaunchMode,
   type AgentLaunchSpec,
   type AgentSpawner,
   type CockpitAction,
@@ -51,17 +47,16 @@ import {
   type CockpitRoleConcurrency,
   type CockpitState,
   type CockpitWorkerItem,
+  type HeadlessSpawner,
   type InstallChannel,
   type SupersonicRestClient,
   type OpenWebUrlResult,
   type ProcessKillFn,
-  type PtyAttentionState,
-  type PtySession,
+  type SpawnedAgentHandle,
   type SubscribeEventsOptions,
   type SupersonicUserConfig,
   type Terminal,
   type TerminalEnvironment,
-  type UniversalPtySpawner,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   type TuiThemePreference,
@@ -80,38 +75,13 @@ export const HIDE_CURSOR = '\u001b[?25l'
 export const SHOW_CURSOR = '\u001b[?25h'
 export const BEGIN_SYNC_OUTPUT = '\u001b[?2026h'
 export const END_SYNC_OUTPUT = '\u001b[?2026l'
-export const CTRL_Q = '\u0011'
-export const CTRL_CLOSE_BRACKET = '\u001d'
-export const ATTACH_ALT_SCREEN_SEQUENCE = `${ENTER_ALT_SCREEN}\u001b[2J\u001b[H`
-export const ATTACH_RESIZE_NUDGE_DELAY_MS = 40
+export const TAKEOVER_CLEAR_SCREEN_SEQUENCE = '\u001b[2J\u001b[H'
+export const TAKEOVER_STOP_TIMEOUT_MS = 2_000
 export const TERMINAL_MODE_RESET_SEQUENCE =
   '\u001b[0m\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1015l\u001b[?2004l\u001b[?1004l\u001b[<u\u001b[?1049l\u001b[?25h'
 export const DEFAULT_DOC_LOAD_DEBOUNCE_MS = 135
 
 export { encodeOscWindowTitle }
-
-const KITTY_DETACH_CSI_U_BODY_RE = /^(?:113|81|17|93|29)(?::[0-9]+)?;5(?::[0-9]+)?u/
-
-export function isDetachKeySequence(chunk: string | Uint8Array): boolean {
-  const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
-  if (text.includes(CTRL_Q) || text.includes(CTRL_CLOSE_BRACKET)) {
-    return true
-  }
-  // Kitty keyboard protocol CSI-u encoding for Ctrl+Q (113/'q', 81/'Q', 17/0x11)
-  // and Ctrl+] (93/']', 29/0x1d) with Ctrl modifier 5
-  let searchFrom = 0
-  while (searchFrom < text.length) {
-    const escIdx = text.indexOf('\u001b[', searchFrom)
-    if (escIdx === -1) {
-      return false
-    }
-    if (KITTY_DETACH_CSI_U_BODY_RE.test(text.slice(escIdx + 2))) {
-      return true
-    }
-    searchFrom = escIdx + 2
-  }
-  return false
-}
 
 export type TtyReadable = Readable & {
   isTTY?: boolean
@@ -142,10 +112,10 @@ export type BackgroundSpawnFn = (
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: 'ignore' },
 ) => BackgroundChildProcess
 
-export type InteractiveAttachFn = (
+export type InteractiveTakeoverFn = (
   command: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; stdio: 'inherit' },
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdio: 'inherit' },
 ) => BackgroundChildProcess
 
 export interface InteractiveTuiSessionOptions {
@@ -176,14 +146,13 @@ export interface InteractiveTuiSessionOptions {
   input: TtyReadable
   output: TtyWritable
   autoStartRunner?: boolean
-  headless?: boolean
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
-  getPtySession?: (worker: CockpitWorkerItem) => PtySession | undefined
   spawnProcess?: BackgroundSpawnFn
-  attachProcess?: InteractiveAttachFn
+  takeoverProcess?: InteractiveTakeoverFn
+  takeoverStopTimeoutMs?: number
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
   docLoadDebounceMs?: number
@@ -265,11 +234,10 @@ function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): string 
     return ''
   }
   const lines = [
-    `Stopped claiming new tasks. ${String(workers.length)} in-flight ${workers.length === 1 ? 'worker remains' : 'workers remain'} running:`,
+    `Stopped claiming new tasks. ${String(workers.length)} detached ${workers.length === 1 ? 'worker remains' : 'workers remain'} running:`,
   ]
   for (const w of workers) {
-    const targetDesc = w.host === 'pty' ? `PTY ${w.target}` : `log ${w.logPath ?? w.target}`
-    lines.push(`  - ${w.taskKey} (${w.role} · ${w.agent}) → ${targetDesc}`)
+    lines.push(`  - ${w.taskKey} (${w.role} · ${w.agent}) → log ${w.logPath ?? w.target}`)
   }
   return `${lines.join('\n')}\n`
 }
@@ -316,40 +284,19 @@ export async function runInteractiveTuiSession(
   const isRawCapable = Boolean(input.isTTY && typeof input.setRawMode === 'function')
   const isOutputTty = Boolean(output.isTTY)
   const useAltScreen = isRawCapable || isOutputTty
-  const ptySpawner: UniversalPtySpawner | null =
+  const headlessSpawner: HeadlessSpawner | null =
     !spawner && !options.spawnProcess
-      ? createUniversalPtySpawner({
+      ? createHeadlessSpawner({
           repoRoot: cwd,
           env,
-          platform,
-          isTty: useAltScreen,
-          headless: Boolean(options.headless),
           ...(options.killProcess ? { killProcess: options.killProcess } : {}),
-          onAttentionChange: ({ session, attention }) => {
-            if (controller.signal.aborted || cleanedUp) {
-              return
-            }
-            const key = session.taskId ?? session.id
-            if (attention) {
-              workerAttentionByKey.set(key, attention)
-            } else {
-              workerAttentionByKey.delete(key)
-            }
-            syncWorkersState()
-            redraw()
-          },
         })
       : null
   const effectiveSpawner: AgentSpawner =
     spawner ??
-    (options.spawnProcess ? createTuiBackgroundSpawner(options.spawnProcess) : ptySpawner!.spawn)
-  const effectiveLaunchMode: AgentLaunchMode = options.headless
-    ? 'headless'
-    : ptySpawner
-      ? ptySpawner.resolveLaunchMode()
-      : useAltScreen
-        ? 'interactive'
-        : 'headless'
+    (options.spawnProcess
+      ? createTuiBackgroundSpawner(options.spawnProcess)
+      : headlessSpawner!.spawn)
 
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
   const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
@@ -381,59 +328,23 @@ export async function runInteractiveTuiSession(
   const manualWorkers = new Map<string, CockpitWorkerItem>(
     options.initialState.workers.map((w) => [w.taskId, w]),
   )
-  const workerAttentionByKey = new Map<string, PtyAttentionState>()
-  const workerAttentionUnsubs = new Map<string, { session: PtySession; unsub: () => void }>()
+  const manualWorkerHandles = new Map<string, SpawnedAgentHandle>()
   const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
-  const handedOffTaskKeys = new Set<string>()
   let refreshInFlight = false
   let refreshDirty = false
   let refreshReportStatus = false
   let wizardInProgress = false
-  let attachInProgress = false
+  let takeoverInProgress = false
   let workerOutputTimer: ReturnType<typeof setInterval> | null = null
-  let workerOutputUnsubscribe: (() => void) | null = null
-  let workerOutputFlushTimer: ReturnType<typeof setTimeout> | null = null
   let workerOutputRefreshInFlight = false
   let tuiRunning = false
   let cleanedUp = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
-  let stoppedPtyCountOnExit = 0
   let resolveSessionLoop: (() => void) | null = null
   let rejectSessionLoop: ((err: Error) => void) | null = null
 
   const defaultWindowTitle = `Supersonic · ${state.snapshot.board.name}`
-
-  const resolvePtySessionForWorker = (worker: {
-    taskId?: string
-    target?: string
-    host?: 'pty' | 'headless'
-  }): PtySession | undefined => {
-    if (worker.host !== 'pty') {
-      return undefined
-    }
-    if (options.getPtySession && worker.taskId && worker.target) {
-      const matched = state.workers.find(
-        (w) => w.taskId === worker.taskId || w.target === worker.target,
-      )
-      if (matched) {
-        const injected = options.getPtySession(matched)
-        if (injected) {
-          return injected
-        }
-      }
-    }
-    if (worker.target) {
-      const byTarget = ptySpawner?.getSession(worker.target)
-      if (byTarget) {
-        return byTarget
-      }
-    }
-    if (worker.taskId) {
-      return ptySpawner?.getSessionByTaskId(worker.taskId)
-    }
-    return undefined
-  }
 
   const terminal = createTerminalForSession(input, output, env)
 
@@ -501,115 +412,6 @@ export async function runInteractiveTuiSession(
     },
   })
 
-  const applyPtyAttentionToWorker = (worker: CockpitWorkerItem): CockpitWorkerItem => {
-    if (worker.host !== 'pty' || worker.state === 'done') {
-      return worker
-    }
-    const session = resolvePtySessionForWorker(worker)
-    const attention =
-      session?.getAttentionState?.() ??
-      workerAttentionByKey.get(worker.taskId) ??
-      workerAttentionByKey.get(worker.target)
-    if (!attention) {
-      return worker
-    }
-    return {
-      ...worker,
-      state: attention.state,
-      attentionReason:
-        attention.message ?? (attention.kind ? `${attention.kind} prompt` : 'Waiting for input'),
-    }
-  }
-
-  const syncPtyAttentionSubscriptions = (workers: readonly CockpitWorkerItem[]) => {
-    const activeKeys = new Set<string>()
-    for (const w of workers) {
-      if (w.host !== 'pty' || w.state === 'done') {
-        continue
-      }
-      const session = resolvePtySessionForWorker(w)
-      if (!session || session.closed) {
-        continue
-      }
-      const key = w.taskId
-      activeKeys.add(key)
-      const existing = workerAttentionUnsubs.get(key)
-      if (existing && existing.session === session) {
-        continue
-      }
-      if (existing) {
-        existing.unsub()
-        workerAttentionUnsubs.delete(key)
-      }
-
-      if (typeof session.onAttentionChange === 'function') {
-        const current = session.getAttentionState?.() ?? null
-        if (current) {
-          workerAttentionByKey.set(key, current)
-        } else {
-          workerAttentionByKey.delete(key)
-        }
-        const unsub = session.onAttentionChange((next) => {
-          if (controller.signal.aborted || cleanedUp) {
-            return
-          }
-          if (next) {
-            workerAttentionByKey.set(key, next)
-          } else {
-            workerAttentionByKey.delete(key)
-          }
-          syncWorkersState()
-          redraw()
-        })
-        workerAttentionUnsubs.set(key, { session, unsub })
-      } else {
-        let lastAttention: PtyAttentionState | null = null
-        const parser = createOsc7501StreamParser((event) => {
-          const derived = derivePtyAttentionFromOsc7501(event)
-          if (derived === undefined) {
-            return
-          }
-          const same =
-            lastAttention === derived ||
-            (lastAttention !== null &&
-              derived !== null &&
-              lastAttention.state === derived.state &&
-              lastAttention.kind === derived.kind &&
-              lastAttention.message === derived.message)
-          if (same) {
-            return
-          }
-          lastAttention = derived
-          if (derived) {
-            workerAttentionByKey.set(key, derived)
-          } else {
-            workerAttentionByKey.delete(key)
-          }
-          if (!controller.signal.aborted && !cleanedUp) {
-            syncWorkersState()
-            redraw()
-          }
-        })
-        const initialRaw = session.getRawBuffer()
-        if (initialRaw) {
-          parser.feed(initialRaw)
-        }
-        const unsub = session.onData((chunk) => {
-          parser.feed(chunk)
-        })
-        workerAttentionUnsubs.set(key, { session, unsub })
-      }
-    }
-
-    for (const [key, entry] of workerAttentionUnsubs.entries()) {
-      if (!activeKeys.has(key)) {
-        entry.unsub()
-        workerAttentionUnsubs.delete(key)
-        workerAttentionByKey.delete(key)
-      }
-    }
-  }
-
   const syncWorkersState = (configOverride?: SupersonicUserConfig) => {
     const cfg = configOverride ?? loadUserConfig(configDir)
     const runnerWorkers: CockpitWorkerItem[] = (activeRunner?.getActiveSlots() ?? []).map(
@@ -621,12 +423,10 @@ export async function runInteractiveTuiSession(
         runId: slot.runId,
         worktreePath: slot.worktreePath,
         state: 'working',
-        host: slot.target?.host ?? 'headless',
+        host: 'headless',
         target: slot.target?.target ?? slot.worktreePath,
         ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
-        ...(slot.target?.backend ? { backend: slot.target.backend } : {}),
         ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
-        ...(slot.interactive !== undefined ? { claimedSeen: Boolean(slot.claimedSeen) } : {}),
         startedAt: slot.startedAt,
       }),
     )
@@ -634,45 +434,21 @@ export async function runInteractiveTuiSession(
     const seenTaskIds = new Set(runnerWorkers.map((w) => w.taskId))
     const mergedWorkers = [...runnerWorkers]
     const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
-    for (const paused of pausedRoles) {
-      if (paused.ptyPreserved && paused.target?.host === 'pty' && !seenTaskIds.has(paused.taskId)) {
-        seenTaskIds.add(paused.taskId)
-        mergedWorkers.push({
-          taskId: paused.taskId,
-          taskKey: paused.taskKey,
-          role: paused.role,
-          agent: cfg.runner.roles[paused.role]?.agent ?? cfg.default_agent ?? 'agent',
-          runId: paused.runId,
-          worktreePath: paused.worktreePath,
-          state: 'blocked',
-          host: 'pty',
-          target: paused.target.target,
-          ...(paused.target.logPath ? { logPath: paused.target.logPath } : {}),
-          ...(paused.target.backend ? { backend: paused.target.backend } : {}),
-          ...(paused.target.pid !== undefined ? { pid: paused.target.pid } : {}),
-          ...(paused.exitCode !== undefined ? { exitCode: paused.exitCode } : {}),
-          attentionReason: paused.reason,
-          startedAt: Date.now(),
-        })
-      }
-    }
     for (const mw of manualWorkers.values()) {
       if (!seenTaskIds.has(mw.taskId)) {
         mergedWorkers.push(mw)
       }
     }
 
-    syncPtyAttentionSubscriptions(mergedWorkers)
-    const workersWithAttention = mergedWorkers.map((w) => applyPtyAttentionToWorker(w))
-
-    const roleSlots = buildRoleSlots(cfg, workersWithAttention)
+    const roleSlots = buildRoleSlots(cfg, mergedWorkers)
 
     let activeWorkerLog = state.activeWorkerLog ?? null
     if (activeWorkerLog) {
-      const isLive = workersWithAttention.some(
+      const isLive = mergedWorkers.some(
         (w) =>
-          (activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
-          w.taskKey === activeWorkerLog?.taskKey,
+          w.state === 'working' &&
+          ((activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
+            w.taskKey === activeWorkerLog?.taskKey),
       )
       activeWorkerLog = {
         ...activeWorkerLog,
@@ -683,7 +459,7 @@ export async function runInteractiveTuiSession(
     state = {
       ...state,
       runnerConfigured: Object.keys(cfg.runner.roles).length > 0,
-      workers: workersWithAttention,
+      workers: mergedWorkers,
       pausedRoles,
       roleSlots,
       activeWorkerLog,
@@ -713,7 +489,7 @@ export async function runInteractiveTuiSession(
   }
 
   const redraw = (force = false) => {
-    if (cleanedUp || wizardInProgress || attachInProgress || !tuiRunning) {
+    if (cleanedUp || wizardInProgress || takeoverInProgress || !tuiRunning) {
       return
     }
     tui.renderNow(force)
@@ -725,14 +501,6 @@ export async function runInteractiveTuiSession(
       clearInterval(workerOutputTimer)
       workerOutputTimer = null
     }
-    if (workerOutputFlushTimer !== null) {
-      clearTimeout(workerOutputFlushTimer)
-      workerOutputFlushTimer = null
-    }
-    if (workerOutputUnsubscribe !== null) {
-      workerOutputUnsubscribe()
-      workerOutputUnsubscribe = null
-    }
   }
 
   const refreshActiveWorkerOutput = async () => {
@@ -742,7 +510,7 @@ export async function runInteractiveTuiSession(
       workerOutputRefreshInFlight ||
       cleanedUp ||
       controller.signal.aborted ||
-      attachInProgress ||
+      takeoverInProgress ||
       wizardInProgress
     ) {
       return
@@ -750,25 +518,17 @@ export async function runInteractiveTuiSession(
     workerOutputRefreshInFlight = true
     const targetKey = view.taskKey
     const targetId = view.taskId
-    const host = view.host ?? 'headless'
     const target = view.target ?? view.logPath
 
     try {
-      const ptySession = resolvePtySessionForWorker({
-        ...(targetId ? { taskId: targetId } : {}),
-        target,
-        host,
-      })
       const targetInfo = {
-        host,
+        host: 'headless' as const,
         target,
         ...(view.logPath ? { logPath: view.logPath } : {}),
       }
-      const result = ptySession
-        ? { lines: ptySession.getOutputTail(200), source: 'pty' as const }
-        : ptySpawner
-          ? ptySpawner.readOutput(targetInfo, 200)
-          : readWorkerOutput(targetInfo, { maxLines: 200 })
+      const result = headlessSpawner
+        ? headlessSpawner.readOutput(targetInfo, 200)
+        : readWorkerOutput(targetInfo, { maxLines: 200 })
       if (controller.signal.aborted || cleanedUp) {
         return
       }
@@ -782,7 +542,8 @@ export async function runInteractiveTuiSession(
       }
       const isLive = state.workers.some(
         (w) =>
-          (current.taskId ? w.taskId === current.taskId : false) || w.taskKey === current.taskKey,
+          w.state === 'working' &&
+          ((current.taskId ? w.taskId === current.taskId : false) || w.taskKey === current.taskKey),
       )
       const followBottom = current.followBottom ?? current.scroll === 0
       let nextScroll = 0
@@ -811,41 +572,13 @@ export async function runInteractiveTuiSession(
 
   const startWorkerOutputPolling = () => {
     stopWorkerOutputPolling()
-    const currentView = state.activeWorkerLog
-    if (currentView) {
-      const ptySession = resolvePtySessionForWorker({
-        ...(currentView.taskId ? { taskId: currentView.taskId } : {}),
-        ...(currentView.target ? { target: currentView.target } : {}),
-        ...(currentView.host ? { host: currentView.host } : {}),
-      })
-      if (ptySession && !ptySession.closed) {
-        workerOutputUnsubscribe = ptySession.onData(() => {
-          if (
-            workerOutputFlushTimer !== null ||
-            cleanedUp ||
-            controller.signal.aborted ||
-            attachInProgress ||
-            wizardInProgress
-          ) {
-            return
-          }
-          workerOutputFlushTimer = setTimeout(() => {
-            workerOutputFlushTimer = null
-            void refreshActiveWorkerOutput()
-          }, 50)
-          if (typeof workerOutputFlushTimer.unref === 'function') {
-            workerOutputFlushTimer.unref()
-          }
-        })
-      }
-    }
     const intervalMs = Math.max(50, options.workerOutputRefreshMs ?? 1_000)
     workerOutputTimer = setInterval(() => {
       if (!state.activeWorkerLog || cleanedUp || controller.signal.aborted) {
         stopWorkerOutputPolling()
         return
       }
-      if (attachInProgress || wizardInProgress) {
+      if (takeoverInProgress || wizardInProgress) {
         return
       }
       void refreshActiveWorkerOutput()
@@ -1613,8 +1346,6 @@ export async function runInteractiveTuiSession(
       roles: latestConfig.runner.roles,
       cooldownMs: latestConfig.runner.cooldown_ms,
       permissions: latestConfig.runner.permissions,
-      headless: effectiveLaunchMode === 'headless',
-      launchMode: effectiveLaunchMode,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
@@ -1623,10 +1354,6 @@ export async function runInteractiveTuiSession(
       onLog: (msg) => {
         if (controller.signal.aborted) {
           return
-        }
-        const handoffMatch = /^Completed interactive handoff for ([^;]+);/.exec(msg)
-        if (handoffMatch?.[1]) {
-          handedOffTaskKeys.add(handoffMatch[1].trim())
         }
         state = appendRunnerActivity({ ...state, statusMessage: `Runner: ${msg}` }, msg)
         syncWorkersState(latestConfig)
@@ -1823,203 +1550,131 @@ export async function runInteractiveTuiSession(
     startRunnerWithConfig(latestConfig)
   }
 
-  const attachToPtyWorker = async (worker: CockpitWorkerItem) => {
-    if (attachInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
-      return
-    }
-    const session = options.getPtySession?.(worker) ?? resolvePtySessionForWorker(worker)
-    if (!session || session.closed) {
-      state = {
-        ...state,
-        statusMessage: `${worker.taskKey} PTY session is no longer active — press f to view log output.`,
-      }
-      redraw()
+  const takeoverWorker = async (worker: CockpitWorkerItem, stopRunning: boolean) => {
+    if (takeoverInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
       return
     }
 
     const savedSelectedWorkerIndex = state.selectedWorkerIndex
     const hadActiveWorkerLog = Boolean(state.activeWorkerLog)
-    attachInProgress = true
+    takeoverInProgress = true
     stopWorkerOutputPolling()
+
+    if (stopRunning) {
+      activeRunner?.markWorkerStopped(worker.taskId)
+      if (manualWorkers.has(worker.taskId)) {
+        operatorStoppedManualTaskIds.add(worker.taskId)
+      }
+      const targetInfo = {
+        host: 'headless' as const,
+        target: worker.target,
+        ...(worker.logPath ? { logPath: worker.logPath } : {}),
+        ...(worker.pid !== undefined ? { pid: worker.pid } : {}),
+      }
+      const trackedWorker =
+        headlessSpawner?.getWorkerByTaskId(worker.taskId) ??
+        headlessSpawner?.getWorker(worker.target)
+      const trackedManualHandle = manualWorkerHandles.get(worker.taskId)
+
+      if (headlessSpawner) {
+        headlessSpawner.stopTarget(targetInfo)
+      } else if (trackedManualHandle?.kill) {
+        trackedManualHandle.kill('SIGTERM')
+      } else {
+        stopWorkerTarget(
+          targetInfo,
+          options.killProcess ? { killProcess: options.killProcess } : undefined,
+        )
+      }
+
+      const waitPromise = trackedWorker?.waitForExit() ?? trackedManualHandle?.waitForExit()
+      if (waitPromise) {
+        const stopTimeoutMs = Math.max(0, options.takeoverStopTimeoutMs ?? TAKEOVER_STOP_TIMEOUT_MS)
+        await Promise.race([
+          waitPromise.catch(() => undefined),
+          new Promise<void>((resolveWait) => {
+            const timer = setTimeout(resolveWait, stopTimeoutMs)
+            if (typeof timer.unref === 'function') {
+              timer.unref()
+            }
+          }),
+        ])
+      }
+      manualWorkers.delete(worker.taskId)
+      manualWorkerHandles.delete(worker.taskId)
+    }
 
     if (tuiRunning) {
       tuiRunning = false
       tui.stop({ preserveScreen: true })
     }
 
-    const attachedTitle = `${worker.taskKey} · ^Q detach`
-    const pinnedTitleSeq = `${encodeOscWindowTitle(attachedTitle)}${encodeOsc7501Title(attachedTitle)}`
-    const titleSanitizer = createAttachedOscTitleSanitizer(attachedTitle)
-    output.write(`${ATTACH_ALT_SCREEN_SEQUENCE}${pinnedTitleSeq}`)
-
-    const cachedRaw = session.getRawBuffer()
-    if (cachedRaw.trim().length === 0) {
-      output.write(
-        `\r\nSupersonic · Attached to ${worker.taskKey} (${worker.agent}) — press Ctrl+Q to detach\r\n`,
-      )
-    } else {
-      const sanitizedCached = `${titleSanitizer.feed(cachedRaw)}${titleSanitizer.flush()}`
-      if (sanitizedCached) {
-        output.write(sanitizedCached)
-      }
-      output.write(pinnedTitleSeq)
-    }
-
-    if (isRawCapable) {
+    if (useAltScreen) {
       try {
-        input.setRawMode?.(true)
+        output.write(TAKEOVER_CLEAR_SCREEN_SEQUENCE)
       } catch {
-        // Ignore raw mode errors on virtual streams
+        // Ignore clear-screen write errors on virtual streams
       }
     }
-    input.resume?.()
 
-    type AttachExitReason =
-      | { kind: 'detached' }
-      | { kind: 'handed_off' }
-      | { kind: 'exited'; exitCode: number | null; signal?: string | null }
-      | { kind: 'aborted' }
-
-    const exitReason = await new Promise<AttachExitReason>((resolveAttach) => {
-      let settled = false
-      let lastCols = 0
-      let lastRows = 0
-      let nudgeTimer: ReturnType<typeof setTimeout> | null = null
-
-      const clearNudgeTimer = () => {
-        if (nudgeTimer !== null) {
-          clearTimeout(nudgeTimer)
-          nudgeTimer = null
-        }
-      }
-
-      const finish = (reason: AttachExitReason) => {
-        if (settled) {
-          return
-        }
-        settled = true
-        clearNudgeTimer()
-        unsubscribeData()
-        input.off('data', onAttachedInput)
-        output.off('resize', onAttachedResize)
-        if (output === process.stdout) {
-          signalTarget.off('SIGWINCH', onAttachedResize)
-        }
-        controller.signal.removeEventListener('abort', onSessionAbort)
-        resolveAttach(reason)
-      }
-
-      const unsubscribeData = session.onData((chunk) => {
-        if (settled) {
-          return
-        }
-        try {
-          const sanitized = titleSanitizer.feed(chunk)
-          if (sanitized) {
-            output.write(sanitized)
-          }
-        } catch {
-          // Ignore output stream errors during attach
-        }
-      })
-
-      const onAttachedInput = (chunk: Buffer | string) => {
-        if (settled) {
-          return
-        }
-        if (isDetachKeySequence(chunk)) {
-          finish({ kind: 'detached' })
-          return
-        }
-        session.write(typeof chunk === 'string' ? chunk : new Uint8Array(chunk))
-      }
-
-      const onAttachedResize = () => {
-        if (settled) {
-          return
-        }
-        clearNudgeTimer()
-        const { width: nextCols, height: nextRows } = readViewportSize(output)
-        if (nextCols === lastCols && nextRows === lastRows) {
-          return
-        }
-        lastCols = nextCols
-        lastRows = nextRows
-        session.resize(nextCols, nextRows)
-      }
-
-      const onSessionAbort = () => {
-        finish({ kind: 'aborted' })
-      }
-
-      input.on('data', onAttachedInput)
-      output.on('resize', onAttachedResize)
-      if (output === process.stdout) {
-        signalTarget.on('SIGWINCH', onAttachedResize)
-      }
-      controller.signal.addEventListener('abort', onSessionAbort, { once: true })
-
-      // Delayed SIGWINCH resize nudge (cols - 1 -> cols) so the kernel does not coalesce
-      // both signals before the attached agent redraws a crisp full frame
-      const { width: initialCols, height: initialRows } = readViewportSize(output)
-      const nudgeCols = initialCols > 1 ? initialCols - 1 : 1
-      lastCols = nudgeCols
-      lastRows = initialRows
-      session.resize(nudgeCols, initialRows)
-      nudgeTimer = setTimeout(() => {
-        nudgeTimer = null
-        if (settled || session.closed) {
-          return
-        }
-        const { width: restoreCols, height: restoreRows } = readViewportSize(output)
-        lastCols = restoreCols
-        lastRows = restoreRows
-        session.resize(restoreCols, restoreRows)
-      }, ATTACH_RESIZE_NUDGE_DELAY_MS)
-      if (typeof nudgeTimer.unref === 'function') {
-        nudgeTimer.unref()
-      }
-
-      void session
-        .waitForExit()
-        .then((exit) => {
-          if (handedOffTaskKeys.has(worker.taskKey) || exit.signal === 'HANDOFF') {
-            finish({ kind: 'handed_off' })
-          } else {
-            finish({
-              kind: 'exited',
-              exitCode: exit.exitCode,
-              ...(exit.signal !== undefined ? { signal: exit.signal } : {}),
-            })
-          }
-        })
-        .catch(() => {
-          finish({ kind: 'exited', exitCode: 1, signal: null })
-        })
+    const latestConfig = loadUserConfig(configDir)
+    const roleConfig = latestConfig.runner.roles[worker.role]
+    const resumeSpec = buildAgentResumeSpec({
+      agent: worker.agent,
+      worktreePath: worker.worktreePath,
+      permissions: roleConfig?.permissions ?? latestConfig.runner.permissions,
+      env,
+      platform,
+      customTemplates: latestConfig.custom_templates,
+      taskContext: {
+        projectId,
+        boardId,
+        taskId: worker.taskId,
+        taskKey: worker.taskKey,
+        runId: worker.runId,
+        role: worker.role,
+      },
     })
 
-    // Cleanly reset terminal modes & restore Supersonic window title before returning to pi-tui
+    const spawnTakeover: InteractiveTakeoverFn = options.takeoverProcess ?? spawn
+    let takeoverError: string | null = null
+
     try {
-      const trailing = titleSanitizer.flush()
-      if (trailing) {
-        output.write(trailing)
-      }
-      output.write(
-        `${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}${encodeOsc7501Title(defaultWindowTitle)}`,
-      )
-    } catch {
-      // Ignore write errors during restore
-    }
-    if (isRawCapable) {
-      try {
-        input.setRawMode?.(false)
-      } catch {
-        // Ignore raw mode reset errors on virtual streams
-      }
+      await new Promise<void>((resolveTakeover) => {
+        let settled = false
+        const finish = () => {
+          if (settled) {
+            return
+          }
+          settled = true
+          resolveTakeover()
+        }
+
+        const child = spawnTakeover(resumeSpec.command, resumeSpec.args, {
+          cwd: resumeSpec.cwd,
+          env: { ...env, ...resumeSpec.env },
+          stdio: 'inherit',
+        })
+        child.once('exit', () => {
+          finish()
+        })
+        child.once('error', (err) => {
+          takeoverError = err instanceof Error ? err.message : String(err)
+          finish()
+        })
+      })
+    } catch (err) {
+      takeoverError = err instanceof Error ? err.message : String(err)
     }
 
-    attachInProgress = false
-    if (cleanedUp || controller.signal.aborted || exitReason.kind === 'aborted') {
+    try {
+      output.write(`${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}`)
+    } catch {
+      // Ignore restore errors on virtual streams
+    }
+
+    takeoverInProgress = false
+    if (cleanedUp || controller.signal.aborted) {
       return
     }
 
@@ -2030,25 +1685,20 @@ export async function runInteractiveTuiSession(
         ? 0
         : Math.max(0, Math.min(totalSelectable - 1, savedSelectedWorkerIndex))
 
-    let toastMessage: string
-    if (exitReason.kind === 'detached') {
-      toastMessage = `Detached from ${worker.taskKey} — still running in background`
-    } else if (exitReason.kind === 'handed_off') {
-      toastMessage = `${worker.taskKey} handed off — returned to Supersonic`
-    } else if (exitReason.exitCode !== null) {
-      toastMessage = `${worker.taskKey} exited (code ${String(exitReason.exitCode)}) — returned to Supersonic`
-    } else if (exitReason.signal) {
-      toastMessage = `${worker.taskKey} exited (signal ${exitReason.signal}) — returned to Supersonic`
-    } else {
-      toastMessage = `${worker.taskKey} exited — returned to Supersonic`
-    }
+    const toastMessage = takeoverError
+      ? `Takeover failed for ${worker.taskKey}: ${takeoverError}`
+      : `Returned from ${worker.taskKey} takeover`
 
-    state = {
-      ...state,
-      activeView: 'workers',
-      selectedWorkerIndex: restoredIndex,
-      statusMessage: toastMessage,
-    }
+    state = appendRunnerActivity(
+      {
+        ...state,
+        activeView: 'workers',
+        selectedWorkerIndex: restoredIndex,
+        statusMessage: toastMessage,
+      },
+      toastMessage,
+      takeoverError ? 'error' : 'info',
+    )
 
     viewComponent.invalidate()
     tui.start()
@@ -2056,6 +1706,7 @@ export async function runInteractiveTuiSession(
     tuiRunning = true
     syncWorkersState()
     redraw(true)
+    triggerRefresh()
 
     if (hadActiveWorkerLog && state.activeWorkerLog) {
       void refreshActiveWorkerOutput()
@@ -2066,22 +1717,6 @@ export async function runInteractiveTuiSession(
   const applyCockpitAction = (action: CockpitAction) => {
     if (action.type === 'quit') {
       clearPendingDocLoadTimer()
-      if (action.stopActivePtys) {
-        const activePtyWorkers = state.workers.filter((w) => w.host === 'pty' && w.state !== 'done')
-        stoppedPtyCountOnExit = activePtyWorkers.length
-        for (const w of activePtyWorkers) {
-          activeRunner?.markWorkerStopped(w.taskId)
-          if (manualWorkers.has(w.taskId)) {
-            operatorStoppedManualTaskIds.add(w.taskId)
-            manualWorkers.delete(w.taskId)
-          }
-          const injectedSession = options.getPtySession?.(w)
-          if (injectedSession && !injectedSession.closed) {
-            injectedSession.kill('SIGTERM')
-          }
-        }
-        ptySpawner?.stopAll()
-      }
       if (emitOscStatus) {
         emitOsc7501(output, 'done')
       }
@@ -2202,8 +1837,8 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    if (action.type === 'attach_worker') {
-      void attachToPtyWorker(action.worker)
+    if (action.type === 'takeover_worker') {
+      void takeoverWorker(action.worker, action.stopRunning)
       return
     }
 
@@ -2214,13 +1849,13 @@ export async function runInteractiveTuiSession(
         operatorStoppedManualTaskIds.add(worker.taskId)
       }
       const targetInfo = {
-        host: worker.host,
+        host: 'headless' as const,
         target: worker.target,
         ...(worker.logPath ? { logPath: worker.logPath } : {}),
         ...(worker.pid !== undefined ? { pid: worker.pid } : {}),
       }
-      const res = ptySpawner
-        ? ptySpawner.stopTarget(targetInfo)
+      const res = headlessSpawner
+        ? headlessSpawner.stopTarget(targetInfo)
         : stopWorkerTarget(
             targetInfo,
             options.killProcess ? { killProcess: options.killProcess } : undefined,
@@ -2228,6 +1863,7 @@ export async function runInteractiveTuiSession(
       if (!controller.signal.aborted) {
         if (res.stopped) {
           manualWorkers.delete(worker.taskId)
+          manualWorkerHandles.delete(worker.taskId)
           if (
             state.activeWorkerLog &&
             (state.activeWorkerLog.taskId === worker.taskId ||
@@ -2345,7 +1981,6 @@ export async function runInteractiveTuiSession(
         boardId,
         task: taskToLaunch,
         agent: resolvedAgent,
-        mode: effectiveLaunchMode,
         ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
         repoRoot: cwd,
         ...(homeDir ? { homeDir } : {}),
@@ -2367,29 +2002,40 @@ export async function runInteractiveTuiSession(
             runId: res.runId,
             worktreePath: res.worktreePath,
             state: 'working',
-            host: res.target?.host ?? 'headless',
+            host: 'headless',
             target: res.target?.target ?? res.worktreePath,
             ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
-            ...(res.target?.backend ? { backend: res.target.backend } : {}),
             ...(workerPid !== undefined ? { pid: workerPid } : {}),
             startedAt: Date.now(),
           }
           manualWorkers.set(taskToLaunch.id, workerEntry)
 
           if (res.handle) {
-            void res.handle.waitForExit().then(({ signal: exitSig }) => {
+            manualWorkerHandles.set(taskToLaunch.id, res.handle)
+            void res.handle.waitForExit().then(({ exitCode, signal: exitSig }) => {
+              manualWorkerHandles.delete(taskToLaunch.id)
               if (exitSig === 'DETACHED') {
                 return
               }
               const wasOperatorStopped = operatorStoppedManualTaskIds.delete(taskToLaunch.id)
-              manualWorkers.delete(taskToLaunch.id)
+              if (!wasOperatorStopped && exitCode !== 0) {
+                manualWorkers.set(taskToLaunch.id, {
+                  ...workerEntry,
+                  state: 'error',
+                  exitCode,
+                  attentionReason:
+                    exitCode !== null ? `exit ${String(exitCode)}` : (exitSig ?? 'failed'),
+                })
+              } else {
+                manualWorkers.delete(taskToLaunch.id)
+              }
               if (!controller.signal.aborted) {
                 if (!wasOperatorStopped) {
-                  state = appendRunnerActivity(
-                    state,
-                    `Worker finished for ${taskToLaunch.key}.`,
-                    'info',
-                  )
+                  const finishMsg =
+                    exitCode !== 0
+                      ? `Worker for ${taskToLaunch.key} exited (${exitCode !== null ? `code ${String(exitCode)}` : (exitSig ?? 'failed')}) — press a to take over.`
+                      : `Worker finished for ${taskToLaunch.key}.`
+                  state = appendRunnerActivity(state, finishMsg, exitCode !== 0 ? 'warn' : 'info')
                 }
                 syncWorkersState()
                 redraw()
@@ -2399,6 +2045,9 @@ export async function runInteractiveTuiSession(
 
           const launchMsg = `Launched ${taskToLaunch.key} (${resolvedAgent}) in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
           state = appendRunnerActivity({ ...state, statusMessage: launchMsg }, launchMsg, 'success')
+          if (res.mcpSetupHint) {
+            state = appendRunnerActivity(state, res.mcpSetupHint, 'warn')
+          }
           syncWorkersState(latestConfig)
           redraw()
         })
@@ -2425,7 +2074,7 @@ export async function runInteractiveTuiSession(
   }
 
   const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
-    if (wizardInProgress || attachInProgress || cleanedUp) {
+    if (wizardInProgress || takeoverInProgress || cleanedUp) {
       return
     }
     const pageSize = Math.max(1, terminal.rows - 8)
@@ -2441,7 +2090,7 @@ export async function runInteractiveTuiSession(
     event: TuiMouseEvent,
     hitMap: CockpitLayoutHitMap | null,
   ): TuiMouseEventResult | undefined => {
-    if (wizardInProgress || attachInProgress || cleanedUp || !hitMap) {
+    if (wizardInProgress || takeoverInProgress || cleanedUp || !hitMap) {
       return undefined
     }
     const next = handleCockpitMouse(state, event, hitMap)
@@ -2497,23 +2146,7 @@ export async function runInteractiveTuiSession(
     cleanedUp = true
     clearPendingDocLoadTimer()
     stopWorkerOutputPolling()
-    for (const entry of workerAttentionUnsubs.values()) {
-      entry.unsub()
-    }
-    workerAttentionUnsubs.clear()
-    workerAttentionByKey.clear()
-    const activePtysRemaining = state.workers.filter((w) => w.host === 'pty' && w.state !== 'done')
-    if (stoppedPtyCountOnExit === 0 && activePtysRemaining.length > 0) {
-      stoppedPtyCountOnExit = activePtysRemaining.length
-      for (const w of activePtysRemaining) {
-        const injectedSession = options.getPtySession?.(w)
-        if (injectedSession && !injectedSession.closed) {
-          injectedSession.kill('SIGTERM')
-        }
-      }
-      ptySpawner?.stopAll()
-    }
-    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working' && w.host !== 'pty')
+    remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     stopActiveRunner()
     controller.abort()
     signal?.removeEventListener('abort', onExternalAbort)
@@ -2525,17 +2158,6 @@ export async function runInteractiveTuiSession(
       tuiRunning = false
       try {
         tui.stop({ preserveScreen: true })
-      } catch {
-        // Ignore write errors during terminal teardown
-      }
-    }
-
-    if (stoppedPtyCountOnExit > 0) {
-      try {
-        const noun = stoppedPtyCountOnExit === 1 ? 'worker' : 'workers'
-        output.write(
-          `Stopped ${String(stoppedPtyCountOnExit)} interactive PTY ${noun}; Git worktrees preserved.\n`,
-        )
       } catch {
         // Ignore write errors during terminal teardown
       }

@@ -14,6 +14,7 @@ import {
   acquireUpdateLock,
   buildWebAppUrl,
   calendarEventWebUrl,
+  createHeadlessSpawner,
   createInitialCockpitState,
   detectAllMcpClients,
   detectColorDepth,
@@ -274,7 +275,7 @@ Usage:
   supersonic [command] [options]
 
 Commands:
-  tui       Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --headless, --once, --json, --open-human-gates)
+  tui       Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --once, --json, --open-human-gates)
   projects  List accessible projects (list [--json])
   boards    Inspect project boards and workflows (list|open [--json])
   tasks     Scriptable task CRUD & lease lifecycle (list|read|create|update|claim|renew|checkpoint|handoff|archive [--json])
@@ -299,9 +300,8 @@ const TUI_HELP_TEXT = `Usage:
 
 Description:
   Open the unified Supersonic TUI app with live board stages, Workers tab,
-  in-place role setup wizard (press R or C), and universal interactive PTY
-  worker spawning with full-screen attach/detach (a / Ctrl+Q) and detached
-  headless fallback (.supersonic/runs/*.log).
+  in-place role setup wizard (press R or C), detached headless workers
+  (.supersonic/runs/*.log), and on-demand native interactive takeover (a).
   The autonomous queue runner starts OFF by default unless --run is passed.
 
 Options:
@@ -310,8 +310,7 @@ Options:
   --theme THEME        Color theme: auto (default), dark, or light (or SUPERSONIC_THEME)
   --run                Start with the autonomous queue runner ON immediately
   --configure-runner   Open the interactive role-mapping setup wizard directly
-  --headless           Force detached headless one-shot workers (even in a TTY; combinable with --run and --once)
-  --once               Render one snapshot (or run a single poll cycle with --run --headless)
+  --once               Render one snapshot (or run a single poll cycle with --run)
   --json               Output machine-readable JSON snapshot (supports --view board|docs|calendar)
   --open-human-gates   Open or list pending human-gated tasks
   --external           Bypass web_opener and embedded browser when opening links
@@ -1419,22 +1418,12 @@ async function runTuiCommand(
 
   const runRequested = hasFlag(args, '--run')
   const configureRequested = hasFlag(args, '--configure-runner')
-  const headlessRequested = hasFlag(args, '--headless')
   const runOnce = hasFlag(args, '--once')
   const jsonRequested = hasFlag(args, '--json')
   const docIdFlag = parseFlagValue(args, '--doc')?.trim() || undefined
   const initialView = parseTuiViewFlag(args, Boolean(docIdFlag))
   const themePreference = parseTuiThemeFlag(args)
   const resolvedTheme = resolveTuiTheme({ theme: themePreference, env: ctx.env })
-
-  if (headlessRequested && configureRequested) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr:
-        'Cannot combine --headless with --configure-runner. Run "supersonic tui --configure-runner" in an interactive terminal.\n',
-    }
-  }
 
   const cred = loadCredential(ctx.configDir)
   if (!cred) {
@@ -1448,7 +1437,7 @@ async function runTuiCommand(
   const input = (ctx.stdin ?? process.stdin) as TtyReadable
   const output = (ctx.stdout ?? process.stdout) as TtyWritable
   const interactive = isInteractiveTty(input, output)
-  const runHeadlessWithoutTui = headlessRequested && runRequested && (!interactive || runOnce)
+  const runWithoutTui = runRequested && (!interactive || runOnce)
   const configPath = join(ctx.configDir, 'config.json')
   let userConfig = loadUserConfig(ctx.configDir)
   const hasRoles = Object.keys(userConfig.runner.roles).length > 0
@@ -1461,7 +1450,7 @@ async function runTuiCommand(
     }
   }
 
-  if (runHeadlessWithoutTui && !hasRoles) {
+  if (runWithoutTui && !hasRoles) {
     return {
       exitCode: 1,
       stdout: '',
@@ -1469,7 +1458,7 @@ async function runTuiCommand(
     }
   }
 
-  if (runRequested && !headlessRequested && !hasRoles && !interactive && !runOnce) {
+  if (runRequested && !hasRoles && !interactive && !runOnce) {
     return {
       exitCode: 1,
       stdout: '',
@@ -1488,7 +1477,7 @@ async function runTuiCommand(
     cwd: ctx.cwd,
     ...(projectIdArg ? { projectIdArg } : {}),
     ...(boardIdArg ? { boardIdArg } : {}),
-    interactive: interactive && !runHeadlessWithoutTui,
+    interactive: interactive && !runWithoutTui,
     jsonMode: jsonRequested,
     input,
     output,
@@ -1498,13 +1487,19 @@ async function runTuiCommand(
 
   const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
 
-  // Headless autonomous queue runner mode without TUI (non-TTY or --once with --run --headless)
-  if (runHeadlessWithoutTui) {
+  // Autonomous queue runner mode without TUI (non-TTY or --run --once)
+  if (runWithoutTui) {
     const logs: string[] = []
     const streamLogsLive = interactive && !runOnce
     const runnerUpdateNotice = ctx.updateNotice
       ? formatRunnerUpdateNotice(ctx.updateNotice, ctx.currentVersion ?? SUPERSONIC_VERSION)
       : undefined
+    const effectiveSpawner =
+      ctx.spawner ??
+      createHeadlessSpawner({
+        repoRoot: ctx.cwd,
+        env: ctx.env,
+      }).spawn
     const runner = new AutonomousQueueRunner({
       endpoint,
       token: cred.access_token,
@@ -1515,11 +1510,10 @@ async function runTuiCommand(
       roles: userConfig.runner.roles,
       cooldownMs: userConfig.runner.cooldown_ms,
       permissions: userConfig.runner.permissions,
-      headless: true,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: userConfig.custom_templates,
       ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
-      ...(ctx.spawner ? { spawner: ctx.spawner } : {}),
+      spawner: effectiveSpawner,
       ...(runnerUpdateNotice ? { updateNotice: runnerUpdateNotice } : {}),
       onLog: (msg) => {
         logs.push(msg)
@@ -1783,7 +1777,6 @@ async function runTuiCommand(
     input,
     output,
     autoStartRunner,
-    headless: headlessRequested,
     ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),

@@ -882,14 +882,13 @@ describe('AutonomousQueueRunner', () => {
 
     const handle = defaultAgentSpawner({
       agent: 'custom',
-      mode: 'headless',
       permissions: 'auto',
       command: process.execPath,
       args: ['-e', 'console.error("first line"); console.error("fatal boom"); process.exit(2)'],
       cwd: process.cwd(),
       env: {},
       prompt: '',
-      autoWiredBridge: false,
+      mcpConfigured: true,
     })
     const result = await handle.waitForExit()
     expect(result.exitCode).toBe(2)
@@ -1936,12 +1935,10 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
       const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run'
       return {
         pid: 10_000 + handles.length,
-        interactive: spec.mode === 'interactive',
         target: {
-          host: spec.mode === 'interactive' ? ('pty' as const) : ('headless' as const),
-          target: `${taskKey}-${runId.slice(0, 8)}`,
+          host: 'headless' as const,
+          target: `/tmp/repo/.supersonic/runs/${taskKey}-${runId.slice(0, 8)}.log`,
           logPath: `/tmp/repo/.supersonic/runs/${taskKey}-${runId.slice(0, 8)}.log`,
-          backend: spec.mode === 'interactive' ? ('bun-pty' as const) : ('headless' as const),
         },
         kill: (sig?: NodeJS.Signals | number) => {
           killedSignals.push(sig)
@@ -1953,13 +1950,13 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     return { handles, spawner }
   }
 
-  it('claim -> handoff frees concurrency slot immediately, auto-closes idle PTY, preserves worktree, and drains next role', async () => {
+  it('headless-first lifecycle: claim -> handoff -> exit removes clean worktree and drains next role', async () => {
     const board = new FakeBoard({
       tasks: [
         {
-          id: 't-pty-1',
-          key: 'ENG-253',
-          title: 'Universal PTY spawner',
+          id: 't-hl-1',
+          key: 'ENG-262',
+          title: 'Headless-first runner',
           status: 'Ready',
           role: 'developer',
         },
@@ -1970,6 +1967,7 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     const wt = makeMemoryWorktreeProvider(true)
     const { handles, spawner } = createFakeInteractiveSpawner()
     const statuses: string[] = []
+    const logs: string[] = []
     const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
     const runner = new AutonomousQueueRunner({
@@ -1982,35 +1980,26 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
         developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
         reviewer: { agent: 'codex', max_concurrency: 1, worktree: true },
       },
-      interactivePollIntervalMs: 60_000,
-      unclaimedStartupTimeoutMs: 90_000,
       worktreeProvider: wt,
       spawner,
+      onLog: (msg) => logs.push(msg),
       onStatusChange: (s) => statuses.push(s),
     })
 
     expect(await runner.drainAllRoles()).toBe(1)
     expect(handles).toHaveLength(1)
-    expect(handles[0]?.spec.mode).toBe('interactive')
+    expect(handles[0]?.spec.command).toBe('claude')
+    expect(handles[0]?.spec.args).toContain('--print')
     expect(runner.getActiveSlots()).toHaveLength(1)
 
     const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
-
-    // 1. Agent claims task -> board.updated notifies runner -> PTY stays alive
-    const claimRes = await workerClient.claimTask(board.projectId, board.boardId, 't-pty-1', runId)
+    const claimRes = await workerClient.claimTask(board.projectId, board.boardId, 't-hl-1', runId)
     expect(claimRes.outcome).toBe('claimed')
-    const claimEvt = board.emitBoardUpdated(board.getTask('t-pty-1')!)
-    await runner.handleWorkspaceEvent(claimEvt)
-    // Wait a tick for async readTask confirmation
-    await new Promise((r) => setTimeout(r, 25))
-    expect(handles[0]!.killedSignals).toEqual([])
-    expect(runner.getActiveSlots()).toHaveLength(1)
 
-    // 2. Agent hands off to reviewer in In review (PTY process itself stays idle/open!)
     await workerClient.callTool('handoff', {
       project_id: board.projectId,
       board_id: board.boardId,
-      task_id: 't-pty-1',
+      task_id: 't-hl-1',
       lease_id: claimRes.lease_id!,
       run_id: runId,
       status: 'In review',
@@ -2018,20 +2007,17 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
       checkpoint: 'PR opened and verified',
     })
 
-    // Deliver the board.updated event to the runner
-    const boardEvents = board.getEvents().filter((e) => e.event === 'board.updated')
-    const lastBoardEvt = boardEvents[boardEvents.length - 1]!
-    await runner.handleWorkspaceEvent(lastBoardEvt)
-
-    // Wait for developer slot completion + reviewer drain
+    // Exit-driven FSM: slot remains active until the headless process exits
+    expect(runner.getActiveSlots()).toHaveLength(1)
+    handles[0]!.exit(0)
     await new Promise((r) => setTimeout(r, 50))
 
-    // Developer PTY was auto-closed, slot freed, worktree preserved, and reviewer was dispatched!
-    expect(handles[0]!.killedSignals).toEqual(['SIGTERM'])
-    expect(wt.removedPaths).toEqual([])
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-262'])
     expect(runner.getPausedRoles()).toHaveLength(0)
     expect(statuses).toContain('done')
     expect(handles).toHaveLength(2)
+    expect(handles[1]!.spec.command).toBe('codex')
+    expect(handles[1]!.spec.args[0]).toBe('exec')
     expect(handles[1]!.spec.env['SUPERSONIC_ROLE']).toBe('reviewer')
 
     // Complete reviewer handoff so waitForIdle settles
@@ -2039,152 +2025,45 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     const revClaim = await workerClient.claimTask(
       board.projectId,
       board.boardId,
-      't-pty-1',
+      't-hl-1',
       revRunId,
     )
     await workerClient.callTool('handoff', {
       project_id: board.projectId,
       board_id: board.boardId,
-      task_id: 't-pty-1',
+      task_id: 't-hl-1',
       lease_id: revClaim.lease_id!,
       run_id: revRunId,
       status: 'Done',
       checkpoint: 'Approved',
     })
-    const doneEvts = board.getEvents().filter((e) => e.event === 'board.updated')
-    await runner.handleWorkspaceEvent(doneEvts[doneEvts.length - 1]!)
+    handles[1]!.exit(0)
     await runner.waitForIdle()
-    expect(wt.removedPaths).toEqual([])
-  })
-
-  it('unclaimed ~90s startup timeout preserves PTY and worktree and pauses role', async () => {
-    const board = new FakeBoard({
-      tasks: [
-        {
-          id: 't-timeout',
-          key: 'ENG-254',
-          title: 'Stuck startup task',
-          status: 'Ready',
-          role: 'developer',
-        },
-      ],
-    })
-    server.use(...board.createHandlers())
-
-    const wt = makeMemoryWorktreeProvider(true)
-    const { handles, spawner } = createFakeInteractiveSpawner()
-    const statuses: Array<{ state: string; reason?: string }> = []
-    let nowMs = 1_000
-
-    const runner = new AutonomousQueueRunner({
-      endpoint: DEFAULT_MCP_ENDPOINT,
-      token: 'tok',
-      projectId: board.projectId,
-      boardId: board.boardId,
-      repoRoot: '/tmp/repo',
-      roles: { developer: { agent: 'claude-code', max_concurrency: 1, worktree: true } },
-      unclaimedStartupTimeoutMs: 40,
-      interactivePollIntervalMs: 60_000,
-      worktreeProvider: wt,
-      spawner,
-      now: () => nowMs,
-      onStatusChange: (state, meta) =>
-        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) }),
-    })
-
-    expect(await runner.drainAllRoles()).toBe(1)
-    expect(handles).toHaveLength(1)
-
-    // Advance logical clock past the 90s/configured startup window without claiming
-    nowMs += 90_000
-    await runner.waitForIdle()
-
-    // PTY MUST NOT be auto-closed; worktree MUST be preserved; role MUST be paused!
-    expect(handles[0]!.killedSignals).toEqual([])
-    expect(wt.removedPaths).toEqual([])
     expect(runner.getActiveSlots()).toHaveLength(0)
-    const paused = runner.getPausedRoles()
-    expect(paused).toHaveLength(1)
-    expect(paused[0]?.reason).toBe('unclaimed_timeout')
-    expect(paused[0]?.ptyPreserved).toBe(true)
-    expect(paused[0]?.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-254')
-    expect(statuses).toContainEqual({ state: 'blocked', reason: 'unclaimed_timeout' })
   })
 
-  it('lease expiry preserves PTY and worktree and pauses role', async () => {
+  it('preserves dirty worktree on handoff and preserves worktree + pauses role on crash without handoff', async () => {
     const board = new FakeBoard({
       tasks: [
         {
-          id: 't-expire',
-          key: 'ENG-255',
-          title: 'Lease expiry task',
+          id: 't-dirty',
+          key: 'ENG-263',
+          title: 'Dirty worktree handoff',
           status: 'Ready',
           role: 'developer',
         },
-      ],
-    })
-    server.use(...board.createHandlers())
-
-    const wt = makeMemoryWorktreeProvider(true)
-    const { handles, spawner } = createFakeInteractiveSpawner()
-    const statuses: Array<{ state: string; reason?: string }> = []
-    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-
-    const runner = new AutonomousQueueRunner({
-      endpoint: DEFAULT_MCP_ENDPOINT,
-      token: 'tok',
-      projectId: board.projectId,
-      boardId: board.boardId,
-      repoRoot: '/tmp/repo',
-      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
-      interactivePollIntervalMs: 60_000,
-      unclaimedStartupTimeoutMs: 90_000,
-      worktreeProvider: wt,
-      spawner,
-      onStatusChange: (state, meta) =>
-        statuses.push({ state, ...(meta?.reason ? { reason: meta.reason } : {}) }),
-    })
-
-    expect(await runner.drainAllRoles()).toBe(1)
-    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
-
-    // 1. Agent claims task -> runner observes lease_run === runId (claimedSeen = true)
-    await workerClient.claimTask(board.projectId, board.boardId, 't-expire', runId)
-    await runner.handleWorkspaceEvent(board.emitBoardUpdated(board.getTask('t-expire')!))
-    await new Promise((r) => setTimeout(r, 25))
-    expect(runner.getPausedRoles()).toHaveLength(0)
-
-    // 2. Lease expires without handoff (task remains in "In progress" with leased: false)
-    board.expireLease('t-expire')
-    const evts = board.getEvents().filter((e) => e.event === 'board.updated')
-    await runner.handleWorkspaceEvent(evts[evts.length - 1]!)
-    await runner.waitForIdle()
-
-    // PTY MUST NOT be auto-closed; worktree preserved; role paused with lease_expired!
-    expect(handles[0]!.killedSignals).toEqual([])
-    expect(wt.removedPaths).toEqual([])
-    const paused = runner.getPausedRoles()
-    expect(paused).toHaveLength(1)
-    expect(paused[0]?.reason).toBe('lease_expired')
-    expect(paused[0]?.ptyPreserved).toBe(true)
-    expect(statuses).toContainEqual({ state: 'blocked', reason: 'lease_expired' })
-  })
-
-  it('crash without handoff preserves PTY state and worktree and pauses role', async () => {
-    const board = new FakeBoard({
-      tasks: [
         {
           id: 't-crash',
-          key: 'ENG-256',
-          title: 'Crashing interactive task',
+          key: 'ENG-264',
+          title: 'Crashing headless task',
           status: 'Ready',
-          role: 'developer',
+          role: 'reviewer',
         },
       ],
     })
     server.use(...board.createHandlers())
 
-    const wt = makeMemoryWorktreeProvider(true)
+    const dirtyWt = makeMemoryWorktreeProvider(false)
     const { handles, spawner } = createFakeInteractiveSpawner()
     const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
@@ -2194,89 +2073,50 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
       projectId: board.projectId,
       boardId: board.boardId,
       repoRoot: '/tmp/repo',
-      roles: { developer: { agent: 'antigravity', max_concurrency: 1, worktree: true } },
-      interactivePollIntervalMs: 60_000,
-      unclaimedStartupTimeoutMs: 90_000,
-      worktreeProvider: wt,
+      roles: {
+        developer: { agent: 'pi', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'antigravity', max_concurrency: 1, worktree: true },
+      },
+      worktreeProvider: dirtyWt,
       spawner,
     })
 
-    expect(await runner.drainAllRoles()).toBe(1)
-    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
-    await workerClient.claimTask(board.projectId, board.boardId, 't-crash', runId)
+    expect(await runner.drainAllRoles()).toBe(2)
+    expect(handles).toHaveLength(2)
 
-    // Interactive PTY crashes with exitCode 1 without calling handoff
-    handles[0]!.exit(1, 'Error: segmentation fault')
-    await runner.waitForIdle()
+    const devHandle = handles.find((h) => h.spec.env['SUPERSONIC_TASK_KEY'] === 'ENG-263')!
+    const revHandle = handles.find((h) => h.spec.env['SUPERSONIC_TASK_KEY'] === 'ENG-264')!
 
-    expect(handles[0]!.killedSignals).toEqual([])
-    expect(wt.removedPaths).toEqual([])
-    const paused = runner.getPausedRoles()
-    expect(paused).toHaveLength(1)
-    expect(paused[0]?.reason).toBe('crash_without_handoff')
-    expect(paused[0]?.ptyPreserved).toBe(true)
-    expect(paused[0]?.lastStderrLine).toContain('segmentation fault')
-  })
-
-  it('headless fallback uses exit-driven lifecycle and removes clean worktree on handoff', async () => {
-    const board = new FakeBoard({
-      tasks: [
-        {
-          id: 't-headless',
-          key: 'ENG-257',
-          title: 'Headless fallback task',
-          status: 'Ready',
-          role: 'developer',
-        },
-      ],
-    })
-    server.use(...board.createHandlers())
-
-    const wt = makeMemoryWorktreeProvider(true)
-    const { handles, spawner } = createFakeInteractiveSpawner()
-    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
-
-    const runner = new AutonomousQueueRunner({
-      endpoint: DEFAULT_MCP_ENDPOINT,
-      token: 'tok',
-      projectId: board.projectId,
-      boardId: board.boardId,
-      repoRoot: '/tmp/repo',
-      headless: true,
-      roles: { developer: { agent: 'pi', max_concurrency: 1, worktree: true } },
-      worktreeProvider: wt,
-      spawner,
-    })
-
-    expect(await runner.drainAllRoles()).toBe(1)
-    expect(handles).toHaveLength(1)
-    expect(handles[0]!.spec.mode).toBe('headless')
-    expect(handles[0]!.spec.args).toContain('-p')
-
-    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
-    const claimRes = await workerClient.claimTask(
+    const devRunId = devHandle.spec.env['SUPERSONIC_RUN_ID']!
+    const devClaim = await workerClient.claimTask(
       board.projectId,
       board.boardId,
-      't-headless',
-      runId,
+      't-dirty',
+      devRunId,
     )
     await workerClient.callTool('handoff', {
       project_id: board.projectId,
       board_id: board.boardId,
-      task_id: 't-headless',
-      lease_id: claimRes.lease_id!,
-      run_id: runId,
+      task_id: 't-dirty',
+      lease_id: devClaim.lease_id!,
+      run_id: devRunId,
       status: 'Done',
-      checkpoint: 'Headless run completed',
+      checkpoint: 'Handed off with dirty files',
     })
+    devHandle.exit(0)
 
-    // Exit-driven: slot stays active until headless process exits
-    expect(runner.getActiveSlots()).toHaveLength(1)
-    handles[0]!.exit(0)
+    const revRunId = revHandle.spec.env['SUPERSONIC_RUN_ID']!
+    await workerClient.claimTask(board.projectId, board.boardId, 't-crash', revRunId)
+    revHandle.exit(1, 'Error: segmentation fault')
+
     await runner.waitForIdle()
 
-    expect(runner.getActiveSlots()).toHaveLength(0)
-    expect(runner.getPausedRoles()).toHaveLength(0)
-    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-257'])
+    // Dirty worktree is preserved even on handoff; crashed worktree is preserved and role paused
+    expect(dirtyWt.removedPaths).toEqual([])
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.role).toBe('reviewer')
+    expect(paused[0]?.reason).toBe('crash_without_handoff')
+    expect(paused[0]?.lastStderrLine).toContain('segmentation fault')
   })
 })

@@ -1335,25 +1335,23 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(spawnedSpec?.env['SUPERSONIC_LEASE_ID']).toBeUndefined()
     expect(result.worktreePath).toBe('/tmp/repo/.supersonic/worktrees/ENG-1')
 
-    // Forwarding mode and permissions through launchTaskFromCockpit
-    let headlessSpec: { mode: string; permissions: string; args: string[] } | undefined
+    // Forwarding permissions through launchTaskFromCockpit (always headless)
+    let headlessSpec: { permissions: string; args: string[] } | undefined
     await launchTaskFromCockpit({
       client,
       projectId: 'p-1',
       boardId: 'b-1',
       task: sampleSnapshot.tasks[0]!,
       agent: 'claude-code',
-      mode: 'headless',
       permissions: 'prompt',
       repoRoot: '/tmp/repo',
       homeDir: '/tmp/no-home',
       worktreeProvider: wtProvider,
       spawner: (spec) => {
-        headlessSpec = { mode: spec.mode, permissions: spec.permissions, args: spec.args }
+        headlessSpec = { permissions: spec.permissions, args: spec.args }
         return { waitForExit: async () => ({ exitCode: 0 }) }
       },
     })
-    expect(headlessSpec?.mode).toBe('headless')
     expect(headlessSpec?.permissions).toBe('prompt')
     expect(headlessSpec?.args).toContain('--print')
     expect(headlessSpec?.args).not.toContain('--dangerously-skip-permissions')
@@ -1464,8 +1462,9 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-12345678-abcd',
           worktreePath: '/repo/.supersonic/worktrees/eng-119',
           state: 'working',
-          host: 'pty',
-          target: 'vps/t7',
+          host: 'headless',
+          target: '/repo/.supersonic/runs/eng-119-run12345678.log',
+          logPath: '/repo/.supersonic/runs/eng-119-run12345678.log',
           startedAt: Date.now() - 45_000,
         },
         {
@@ -1668,24 +1667,31 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(resumedBottom.activeWorkerLog?.scroll).toBe(0)
     expect(resumedBottom.activeWorkerLog?.followBottom).toBe(true)
 
-    // Interactive attach (`a`): Herdr emits attach_worker; standalone shows non-error toast
-    const attachHerdr = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'a')
-    expect(attachHerdr.action.type).toBe('attach_worker')
-    if (attachHerdr.action.type === 'attach_worker') {
-      expect(attachHerdr.action.worker.host).toBe('pty')
-      expect(attachHerdr.action.worker.target).toBe('vps/t7')
-    }
-    const attachStandalone = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, 'a')
-    expect(attachStandalone.action.type).toBe('none')
-    expect(attachStandalone.state.statusMessage).toBe(
-      'Headless worker — live output is shown inline (press Enter); press s to stop.',
+    // Interactive takeover (`a`) on running headless worker: prompts y/N, cancels on n, confirms on y
+    const promptTakeover = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'a')
+    expect(promptTakeover.action.type).toBe('none')
+    expect(promptTakeover.state.confirmTakeoverWorker?.taskKey).toBe('ENG-119')
+    expect(promptTakeover.state.statusMessage).toContain(
+      'Stop headless run and take over interactively in .supersonic/worktrees/eng-119? [y/N]',
     )
+
+    const cancelledTakeover = handleCockpitKey(promptTakeover.state, 'n')
+    expect(cancelledTakeover.action.type).toBe('none')
+    expect(cancelledTakeover.state.confirmTakeoverWorker).toBeNull()
+
+    const confirmedTakeover = handleCockpitKey(promptTakeover.state, 'y')
+    expect(confirmedTakeover.action.type).toBe('takeover_worker')
+    expect(confirmedTakeover.state.confirmTakeoverWorker).toBeNull()
+    if (confirmedTakeover.action.type === 'takeover_worker') {
+      expect(confirmedTakeover.action.worker.taskKey).toBe('ENG-119')
+      expect(confirmedTakeover.action.stopRunning).toBe(true)
+    }
 
     // Confirmed stop (`X`): prompts y/N, cancels on n/Esc, emits stop_worker on y
     const promptStop = handleCockpitKey({ ...state, selectedWorkerIndex: 0 }, 'X')
     expect(promptStop.action.type).toBe('none')
     expect(promptStop.state.confirmStopWorker?.taskKey).toBe('ENG-119')
-    expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119 (pty:vps/t7)? [y/N]')
+    expect(promptStop.state.statusMessage).toContain('Stop worker ENG-119')
 
     const cancelledStop = handleCockpitKey(promptStop.state, 'n')
     expect(cancelledStop.action.type).toBe('none')
@@ -1734,8 +1740,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-245-2',
           worktreePath: '/repo/.supersonic/worktrees/eng-246',
           state: 'working' as const,
-          host: 'pty' as const,
-          target: 'vps/t8',
+          host: 'headless' as const,
+          target: '/repo/.supersonic/runs/eng-246.log',
           startedAt: Date.now() - 15_000,
         },
       ],
@@ -1925,7 +1931,8 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(helpRendered).toContain('Scroll detail / log pane')
     expect(helpRendered).toContain('Move / scroll narrow log')
-    expect(helpRendered).toContain('a / ⏎, Ctrl+Q')
+    expect(helpRendered).toContain('Take over worker')
+    expect(helpRendered).not.toContain('Ctrl+Q')
   })
 
   it('renders styled Markdown in scrollable task detail pane, supports J/K/^D/^U/PgUp/PgDn, and resets scroll on task or stage switch', () => {
@@ -2597,9 +2604,9 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       activeWorkerLog: {
         taskId: 't-herdr',
         taskKey: 'ENG-228',
-        host: 'pty' as const,
-        target: 'mac-mini/t7',
-        logPath: 'mac-mini/t7',
+        host: 'headless' as const,
+        target: '.supersonic/runs/eng-240.log',
+        logPath: '.supersonic/runs/eng-240.log',
         lines: Array.from({ length: 40 }, (_, i) => `output line ${String(i + 1)}`),
         scroll: 0,
         followBottom: true,
@@ -3506,8 +3513,9 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       runId: 'run-243',
       worktreePath: '/repo/.supersonic/worktrees/ENG-243',
       state: 'working' as const,
-      host: 'pty' as const,
-      target: 'mac-mini/t7',
+      host: 'headless' as const,
+      target: '.supersonic/runs/ENG-243.log',
+      logPath: '.supersonic/runs/ENG-243.log',
       startedAt: Date.now(),
     }
 
@@ -3843,22 +3851,9 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-1',
           worktreePath: '.supersonic/worktrees/ENG-254',
           state: 'working',
-          host: 'pty',
-          target: 'pty-1',
-          claimedSeen: true,
-          startedAt: Date.now(),
-        },
-        {
-          taskId: 't-wait',
-          taskKey: 'ENG-255',
-          role: 'reviewer',
-          agent: 'codex',
-          runId: 'run-2',
-          worktreePath: '.supersonic/worktrees/ENG-255',
-          state: 'working',
-          host: 'pty',
-          target: 'pty-2',
-          claimedSeen: false,
+          host: 'headless',
+          target: '.supersonic/runs/ENG-254.log',
+          logPath: '.supersonic/runs/ENG-254.log',
           startedAt: Date.now(),
         },
         {
@@ -3869,21 +3864,23 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           runId: 'run-3',
           worktreePath: '.supersonic/worktrees/ENG-256',
           state: 'blocked',
-          host: 'pty',
-          target: 'pty-3',
-          attentionReason: 'unclaimed_timeout',
+          host: 'headless',
+          target: '.supersonic/runs/ENG-256.log',
+          logPath: '.supersonic/runs/ENG-256.log',
+          attentionReason: 'crash_without_handoff',
           startedAt: Date.now(),
         },
         {
           taskId: 't-done',
           taskKey: 'ENG-257',
           role: 'developer',
-          agent: 'agy',
+          agent: 'antigravity',
           runId: 'run-4',
           worktreePath: '.supersonic/worktrees/ENG-257',
           state: 'done',
           host: 'headless',
           target: '.supersonic/runs/ENG-257.log',
+          logPath: '.supersonic/runs/ENG-257.log',
           startedAt: Date.now(),
         },
       ],
@@ -3899,10 +3896,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(wide, 120, 36)
     const widePlain = stripAnsi(wide)
     expect(widePlain).toContain('[Running]')
-    expect(widePlain).toContain('[Waiting to claim]')
     expect(widePlain).toContain('[Needs attention]')
     expect(widePlain).toContain('[Exited]')
-    expect(widePlain).toContain('a Attach · Ctrl+Q Detach · s Stop')
+    expect(widePlain).toContain('f log · a take over · s stop')
+    expect(widePlain).not.toContain('Ctrl+Q')
 
     const narrow = renderCockpit(state, {
       width: 80,
@@ -3913,76 +3910,74 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(narrow, 80, 24)
     const narrowPlain = stripAnsi(narrow)
     expect(narrowPlain).toContain('ENG-254')
-    expect(narrowPlain).toContain('Ctrl+Q')
+    expect(narrowPlain).toContain('take over')
     expect(narrowPlain).toContain('s stop')
+    expect(narrowPlain).not.toContain('Ctrl+Q')
 
-    // Enter on active PTY worker emits attach_worker; f opens inline output; s prompts stop
-    const enterPty = handleCockpitKey(state, '\r')
-    expect(enterPty.action.type).toBe('attach_worker')
-    expect(enterPty.state.statusMessage).toContain('Ctrl+Q to detach')
-    const attachKeyPty = handleCockpitKey(state, 'a')
-    expect(attachKeyPty.action.type).toBe('attach_worker')
-    expect(attachKeyPty.state.statusMessage).toContain('Ctrl+Q to detach')
-    const fPty = handleCockpitKey(state, 'f')
-    expect(fPty.action.type).toBe('focus_worker')
+    // Enter on running headless worker opens log; a prompts takeover confirmation; f opens log; s prompts stop
+    const enterRunning = handleCockpitKey(state, '\r')
+    expect(enterRunning.action.type).toBe('focus_worker')
+    const takeoverPrompt = handleCockpitKey(state, 'a')
+    expect(takeoverPrompt.action.type).toBe('none')
+    expect(takeoverPrompt.state.confirmTakeoverWorker?.taskKey).toBe('ENG-254')
+    expect(takeoverPrompt.state.statusMessage).toContain(
+      'Stop headless run and take over interactively in .supersonic/worktrees/ENG-254? [y/N]',
+    )
+    const fKey = handleCockpitKey(state, 'f')
+    expect(fKey.action.type).toBe('focus_worker')
     const stopPrompt = handleCockpitKey(state, 's')
     expect(stopPrompt.state.confirmStopWorker?.taskKey).toBe('ENG-254')
 
-    // Enter on exited/headless worker opens inline output rather than attach
-    const enterExited = handleCockpitKey({ ...state, selectedWorkerIndex: 3 }, '\r')
-    expect(enterExited.action.type).toBe('focus_worker')
+    // Enter or a on exited/blocked worker immediately emits takeover_worker (stopRunning: false)
+    const enterBlocked = handleCockpitKey({ ...state, selectedWorkerIndex: 1 }, '\r')
+    expect(enterBlocked.action).toEqual({
+      type: 'takeover_worker',
+      worker: state.workers[1],
+      stopRunning: false,
+    })
+    const enterExited = handleCockpitKey({ ...state, selectedWorkerIndex: 2 }, '\r')
+    expect(enterExited.action).toEqual({
+      type: 'takeover_worker',
+      worker: state.workers[2],
+      stopRunning: false,
+    })
+    const aExited = handleCockpitKey({ ...state, selectedWorkerIndex: 2 }, 'a')
+    expect(aExited.action).toEqual({
+      type: 'takeover_worker',
+      worker: state.workers[2],
+      stopRunning: false,
+    })
 
-    // Active-worker quit guard: q prompts when active PTY workers exist (3 active PTYs, 1 exited headless)
-    const quitGuard = handleCockpitKey(state, 'q')
-    expect(quitGuard.action.type).toBe('none')
-    expect(quitGuard.state.confirmQuitActiveWorkers).toBe(3)
-    expect(quitGuard.state.statusMessage).toContain('3 interactive workers running')
-    expect(quitGuard.state.statusMessage).toContain('press y/q again to stop & quit, Esc to cancel')
-
-    // Guard banner renders cleanly at 120x36 and 80x24
-    const guardWide = renderCockpit(quitGuard.state, {
+    // Takeover confirmation banner renders cleanly at desktop 120x36 and phone 42x24 / 80x24
+    const bannerWide = renderCockpit(takeoverPrompt.state, {
       width: 120,
       height: 36,
       color: 'truecolor',
       interactive: true,
     })
-    assertFitsViewport(guardWide, 120, 36)
-    expect(stripAnsi(guardWide)).toContain('[y/q] Stop & quit')
-    expect(stripAnsi(guardWide)).toContain('[Esc] Cancel')
+    assertFitsViewport(bannerWide, 120, 36)
+    expect(stripAnsi(bannerWide)).toContain('[y] Take over')
+    expect(stripAnsi(bannerWide)).toContain('[n/Esc] Cancel')
 
-    const guardNarrow = renderCockpit(quitGuard.state, {
-      width: 80,
+    const bannerPhone = renderCockpit(takeoverPrompt.state, {
+      width: 42,
       height: 24,
       color: 'none',
       interactive: true,
     })
-    assertFitsViewport(guardNarrow, 80, 24)
-    expect(stripAnsi(guardNarrow)).toContain('[y/q] Stop & quit')
+    assertFitsViewport(bannerPhone, 42, 24)
+    expect(stripAnsi(bannerPhone)).toContain('[y/N]')
 
-    // Esc cancels quit guard
-    const cancelled = handleCockpitKey(quitGuard.state, '\u001b')
-    expect(cancelled.action.type).toBe('none')
-    expect(cancelled.state.confirmQuitActiveWorkers).toBeNull()
+    // Quitting with detached headless workers quits immediately with zero confirmation blocker
+    expect(handleCockpitKey(state, 'q').action).toEqual({ type: 'quit' })
 
-    // Pressing y or q again confirms quit with stopActivePtys: true
-    const confirmedY = handleCockpitKey(quitGuard.state, 'y')
-    expect(confirmedY.action).toEqual({ type: 'quit', stopActivePtys: true })
-    const confirmedQ = handleCockpitKey(quitGuard.state, 'q')
-    expect(confirmedQ.action).toEqual({ type: 'quit', stopActivePtys: true })
-
-    // With only headless workers, q quits immediately without guard
-    const headlessOnly: CockpitState = {
-      ...state,
-      workers: [state.workers[3]!],
-    }
-    expect(handleCockpitKey(headlessOnly, 'q').action).toEqual({ type: 'quit' })
-
-    // Help overlay documents attach/detach and has no stale hc/rex focus-block copy
+    // Help overlay documents takeover and removes all Ctrl+Q / Ctrl+] PTY detach copy
     const helpFrame = stripAnsi(
       renderCockpit({ ...state, showHelp: true }, { width: 120, height: 36, color: 'none' }),
     )
-    expect(helpFrame).toContain('Ctrl+Q')
-    expect(helpFrame).toContain('Attach PTY / detach to TUI')
+    expect(helpFrame).toContain('Take over worker interactively')
+    expect(helpFrame).not.toContain('Ctrl+Q')
+    expect(helpFrame).not.toContain('Ctrl+]')
     expect(helpFrame).not.toContain('hc ')
     expect(helpFrame).not.toContain('rex ')
   })
@@ -4211,7 +4206,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
   })
 
-  it('keeps ^Q detach visible on narrow 42-col mobile Workers tab and surfaces OSC 7501 blocked prompt reasons', () => {
+  it('keeps take over hints visible on narrow 42-col mobile Workers tab and renders post-takeover return toast cleanly', () => {
     const baseState = createInitialCockpitState({
       projectId: 'p-1',
       boardId: 'b-1',
@@ -4220,24 +4215,26 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const stateWithBlockedWorker: CockpitState = {
       ...baseState,
+      statusMessage: 'Returned from ENG-262 takeover',
       workers: [
         {
-          taskId: 't-261',
-          taskKey: 'ENG-261',
+          taskId: 't-262',
+          taskKey: 'ENG-262',
           role: 'developer',
           agent: 'antigravity',
-          runId: 'run-261',
-          worktreePath: '.supersonic/worktrees/ENG-261',
+          runId: 'run-262',
+          worktreePath: '.supersonic/worktrees/ENG-262',
           state: 'blocked',
-          host: 'pty',
-          target: 'ENG-261-run261',
-          attentionReason: 'Trust this folder?',
+          host: 'headless',
+          target: '.supersonic/runs/ENG-262.log',
+          logPath: '.supersonic/runs/ENG-262.log',
+          attentionReason: 'crash_without_handoff',
           startedAt: Date.now(),
         },
       ],
     }
 
-    // 1. Narrow 42x24 mobile Workers tab keeps ^Q detach in header + key-hints and surfaces prompt reason
+    // 1. Narrow 42x24 mobile Workers tab keeps take over hints visible and fits viewport
     const mobileList = renderCockpit(stateWithBlockedWorker, {
       width: 42,
       height: 24,
@@ -4246,24 +4243,25 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     assertFitsViewport(mobileList, 42, 24)
     const mobileListPlain = stripAnsi(mobileList)
-    expect(mobileListPlain).toContain('^Q detach')
-    expect(mobileListPlain).toContain('[Attention]')
-    expect(mobileListPlain).toContain('Trust this')
+    expect(mobileListPlain).toContain('take over')
+    expect(mobileListPlain).toContain('[Failed]')
+    expect(mobileListPlain).toContain('Returned from ENG-262 takeover')
+    expect(mobileListPlain).not.toContain('^Q')
 
-    // 2. Narrow 42x24 mobile Workers tab with active worker output open still shows ^Q detach
+    // 2. Narrow 42x24 mobile Workers tab with active worker log open shows take over & stop hints
     const mobileLog = renderCockpit(
       {
         ...stateWithBlockedWorker,
         activeWorkerLog: {
-          taskId: 't-261',
-          taskKey: 'ENG-261',
-          host: 'pty',
-          target: 'ENG-261-run261',
-          logPath: '.supersonic/runs/ENG-261.log',
-          lines: ['Do you trust the contents of this project?'],
+          taskId: 't-262',
+          taskKey: 'ENG-262',
+          host: 'headless',
+          target: '.supersonic/runs/ENG-262.log',
+          logPath: '.supersonic/runs/ENG-262.log',
+          lines: ['Running verification suite...'],
           scroll: 0,
           followBottom: true,
-          live: true,
+          live: false,
           loading: false,
           error: null,
         },
@@ -4276,9 +4274,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       },
     )
     assertFitsViewport(mobileLog, 42, 24)
-    expect(stripAnsi(mobileLog)).toContain('^Q detach')
+    expect(stripAnsi(mobileLog)).toContain('take over')
+    expect(stripAnsi(mobileLog)).not.toContain('^Q')
 
-    // 3. Wide 120x36 Workers tab renders [Needs attention] and full prompt reason
+    // 3. Wide 120x36 Workers tab renders [Needs attention] and post-takeover return toast
     const wide = renderCockpit(stateWithBlockedWorker, {
       width: 120,
       height: 36,
@@ -4288,9 +4287,9 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(wide, 120, 36)
     const widePlain = stripAnsi(wide)
     expect(widePlain).toContain('[Needs attention]')
-    expect(widePlain).toContain('Trust this folder?')
+    expect(widePlain).toContain('Returned from ENG-262 takeover')
 
-    // 4. Outer OSC 7501 state derives blocked with the prompt reason when no human-gated task preempts it
+    // 4. Outer OSC 7501 state derives blocked with the reason when no human-gated task preempts it
     const nonGatedSnapshot: BoardSnapshot = {
       board: {
         id: 'b-1',
@@ -4310,10 +4309,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     ).toEqual({
       state: 'blocked',
       meta: {
-        taskKey: 'ENG-261',
+        taskKey: 'ENG-262',
         role: 'developer',
-        runId: 'run-261',
-        reason: 'Trust this folder?',
+        runId: 'run-262',
+        reason: 'crash_without_handoff',
       },
     })
   })
