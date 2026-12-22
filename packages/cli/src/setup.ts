@@ -14,6 +14,18 @@ import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+let registeredEmbeddedPluginAssets: Readonly<Record<string, string>> | undefined
+
+export function registerEmbeddedPluginAssets(
+  assets: Readonly<Record<string, string>> | undefined,
+): void {
+  registeredEmbeddedPluginAssets = assets
+}
+
+function getEmbeddedPluginAssets(): Readonly<Record<string, string>> | undefined {
+  return registeredEmbeddedPluginAssets
+}
+
 export type SetupTarget = 'herdr' | 'orca' | 'rex'
 
 export const SETUP_TARGETS: readonly SetupTarget[] = ['herdr', 'orca', 'rex']
@@ -45,6 +57,7 @@ export interface SetupOptions {
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   assetsDir?: string
+  embeddedAssets?: Readonly<Record<string, string>>
   runCommand?: SetupCommandRunner
 }
 
@@ -55,7 +68,8 @@ export interface SetupResult {
 }
 
 interface PlannedCopy {
-  src: string
+  src?: string
+  content?: Buffer
   dest: string
   action: 'create' | 'unchanged' | 'overwrite' | 'conflict'
 }
@@ -402,10 +416,56 @@ function collectFilesRecursive(rootDir: string): string[] {
   return results.toSorted()
 }
 
-function planDirectoryCopies(srcDir: string, destDir: string, force: boolean): PlannedCopy[] {
+function planEmbeddedCopies(
+  assetsSubdir: string,
+  destDir: string,
+  force: boolean,
+  embeddedAssets: Readonly<Record<string, string>>,
+): PlannedCopy[] {
+  const prefix = `${assetsSubdir.replace(/\/+$/, '')}/`
+  const matched = Object.entries(embeddedAssets)
+    .filter(([key]) => key.startsWith(prefix))
+    .toSorted(([a], [b]) => a.localeCompare(b))
+
+  if (matched.length === 0) {
+    throw new Error(`Embedded plugin assets not found for prefix "${assetsSubdir}".`)
+  }
+
+  return matched.map(([key, text]) => {
+    const rel = key.slice(prefix.length)
+    const dest = join(destDir, rel)
+    const content = Buffer.from(text, 'utf8')
+    if (!existsSync(dest)) {
+      return { content, dest, action: 'create' }
+    }
+    const destBuf = readFileSync(dest)
+    if (content.equals(destBuf)) {
+      return { content, dest, action: 'unchanged' }
+    }
+    return { content, dest, action: force ? 'overwrite' : 'conflict' }
+  })
+}
+
+function planDirectoryCopies(
+  srcDir: string,
+  destDir: string,
+  force: boolean,
+  embeddedFallback?: {
+    assetsSubdir: string
+    embeddedAssets: Readonly<Record<string, string>>
+  },
+): PlannedCopy[] {
   if (!existsSync(srcDir) || !statSync(srcDir).isDirectory()) {
+    if (embeddedFallback) {
+      return planEmbeddedCopies(
+        embeddedFallback.assetsSubdir,
+        destDir,
+        force,
+        embeddedFallback.embeddedAssets,
+      )
+    }
     throw new Error(
-      `Bundled plugin assets not found at ${srcDir}. Reinstall @supersonic-hq/cli or run "bun run build:npm" in a source checkout.`,
+      `Bundled plugin assets not found at ${srcDir}. Reinstall @supersonic-hq/cli or rebuild with "bun run build:cli" / "bun run build:npm" in a source checkout.`,
     )
   }
 
@@ -652,6 +712,9 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const configHome = resolveConfigHome(homeDir, env)
   const dataHome = resolveDataHome(homeDir, env)
   const assetsRoot = resolveAssetsDir(options.assetsDir)
+  const embeddedAssets = options.assetsDir
+    ? undefined
+    : (options.embeddedAssets ?? getEmbeddedPluginAssets())
   const runCommand = options.runCommand ?? defaultSetupCommandRunner
 
   if (load && options.target !== 'orca') {
@@ -678,7 +741,14 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     const keysPath = join(herdrAppDir, 'keys.json')
     const toggleChord = defaultHerdrToggleChord(platform)
 
-    plan.push(...planDirectoryCopies(modSrc, modDest, force))
+    plan.push(
+      ...planDirectoryCopies(
+        modSrc,
+        modDest,
+        force,
+        embeddedAssets ? { assetsSubdir: 'herdr/mods/supersonic', embeddedAssets } : undefined,
+      ),
+    )
     prunes.push(...planStalePrunes(modDest, HERDR_STALE_MOD_FILES))
     herdrKeysPlan = planHerdrKeysUpdate(keysPath, toggleChord)
 
@@ -702,7 +772,14 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     const orcaDest = join(dataHome, 'supersonic', 'plugins', 'orca')
     orcaLoadDest = orcaDest
 
-    plan.push(...planDirectoryCopies(orcaSrc, orcaDest, force))
+    plan.push(
+      ...planDirectoryCopies(
+        orcaSrc,
+        orcaDest,
+        force,
+        embeddedAssets ? { assetsSubdir: 'orca', embeddedAssets } : undefined,
+      ),
+    )
     prunes.push(...planStalePrunes(orcaDest, ORCA_STALE_FILES))
 
     checks.push(
@@ -737,7 +814,14 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     const rexDest = join(configHome, 'rex', 'plugins', 'supersonic', 'lua')
     const initLuaPath = resolveRexInitPath(configHome, env)
 
-    plan.push(...planDirectoryCopies(rexSrc, rexDest, force))
+    plan.push(
+      ...planDirectoryCopies(
+        rexSrc,
+        rexDest,
+        force,
+        embeddedAssets ? { assetsSubdir: 'rex/lua', embeddedAssets } : undefined,
+      ),
+    )
     prunes.push(...planStalePrunes(rexDest, REX_STALE_LUA_FILES))
     emptyDirsToPrune.push(join(rexDest, 'supersonic'))
     rexInitPlan = planRexInitUpdate(initLuaPath, rexDest, writeInit, force)
@@ -854,7 +938,11 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   for (const item of plan) {
     if (item.action === 'create' || item.action === 'overwrite') {
       mkdirSync(dirname(item.dest), { recursive: true })
-      copyFileSync(item.src, item.dest)
+      if (item.content !== undefined) {
+        writeFileSync(item.dest, item.content)
+      } else if (item.src !== undefined) {
+        copyFileSync(item.src, item.dest)
+      }
     }
   }
 

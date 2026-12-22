@@ -287,7 +287,10 @@ function formatAgentStatusBadge(agent: DetectedAgentOption, palette: TuiPalette)
     return palette.boldTeal('[installed, MCP configured]')
   }
   if (agent.installed) {
-    return palette.teal('[installed, auto-bridge ready]')
+    if (agent.id === 'pi') {
+      return palette.teal('[installed, CLI+Skills]')
+    }
+    return palette.amber('[installed — run "supersonic agent setup"]')
   }
   if (agent.mcpConfigured) {
     return palette.amber('[not on PATH, MCP configured]')

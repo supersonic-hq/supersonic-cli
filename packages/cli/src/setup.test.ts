@@ -14,6 +14,7 @@ import {
   REX_INIT_END_MARKER,
   REX_INIT_START_MARKER,
   isSetupTarget,
+  registerEmbeddedPluginAssets,
   resolveAssetsDir,
   runSetup,
   type SetupCommandRunner,
@@ -1040,5 +1041,97 @@ describe('supersonic setup', () => {
     expect(res.ok).toBe(false)
     expect(res.notFound).toBe(true)
     expect(res.exitCode).toBe(127)
+  })
+
+  it('falls back to embedded plugin assets for standalone compiled binaries when disk assets are absent', async () => {
+    const homeDir = makeTempDir('supersonic-embedded-home-')
+    const embeddedAssets: Record<string, string> = {
+      'herdr/mods/supersonic/mod.json': '{"name":"supersonic","version":"0.33.0"}\n',
+      'orca/orca-plugin.json': '{"id":"supersonic-orca","manifestVersion":2}\n',
+      'orca/worker/main.mjs': 'export default {}\n',
+      'orca/dist/worker.mjs': 'export const bundled = true\n',
+      'orca/README.md': '# Orca\n',
+      'rex/lua/supersonic.lua': 'return { setup = function() end }\n',
+    }
+
+    // Dry-run works for all three targets without assetsDir on disk
+    for (const target of ['herdr', 'orca', 'rex'] as const) {
+      const dryRes = await runSetup({
+        target,
+        dryRun: true,
+        homeDir,
+        env: {},
+        embeddedAssets,
+        runCommand: missingBinRunner,
+      })
+      expect(dryRes.exitCode).toBe(0)
+      expect(dryRes.stdout).toContain(`Dry run: supersonic setup ${target}`)
+      expect(dryRes.stdout).toContain('[dry-run] create:')
+    }
+
+    // Actual write, idempotent unchanged, conflict detection, and --force overwrite from embedded assets
+    const writeRes = await runSetup({
+      target: 'herdr',
+      homeDir,
+      env: {},
+      embeddedAssets,
+      runCommand: missingBinRunner,
+    })
+    expect(writeRes.exitCode).toBe(0)
+    const modJsonPath = join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic', 'mod.json')
+    expect(readFileSync(modJsonPath, 'utf8')).toBe('{"name":"supersonic","version":"0.33.0"}\n')
+
+    const unchangedRes = await runSetup({
+      target: 'herdr',
+      homeDir,
+      env: {},
+      embeddedAssets,
+      runCommand: missingBinRunner,
+    })
+    expect(unchangedRes.exitCode).toBe(0)
+    expect(unchangedRes.stdout).toContain('unchanged:')
+
+    writeFileSync(modJsonPath, '{"modified":true}\n', 'utf8')
+    const conflictRes = await runSetup({
+      target: 'herdr',
+      homeDir,
+      env: {},
+      embeddedAssets,
+      runCommand: missingBinRunner,
+    })
+    expect(conflictRes.exitCode).toBe(1)
+    expect(conflictRes.stderr).toContain('Refusing to overwrite modified file(s)')
+
+    const forceRes = await runSetup({
+      target: 'herdr',
+      force: true,
+      homeDir,
+      env: {},
+      embeddedAssets,
+      runCommand: missingBinRunner,
+    })
+    expect(forceRes.exitCode).toBe(0)
+    expect(forceRes.stdout).toContain('overwritten:')
+    expect(readFileSync(modJsonPath, 'utf8')).toBe('{"name":"supersonic","version":"0.33.0"}\n')
+  })
+
+  it('uses module-registered embedded plugin assets when embeddedAssets option is omitted', async () => {
+    const homeDir = makeTempDir('supersonic-registered-embedded-home-')
+    registerEmbeddedPluginAssets({
+      'herdr/mods/supersonic/mod.json': '{"name":"supersonic","version":"0.33.0"}\n',
+    })
+    try {
+      const res = await runSetup({
+        target: 'herdr',
+        dryRun: true,
+        homeDir,
+        env: {},
+        runCommand: missingBinRunner,
+      })
+      expect(res.exitCode).toBe(0)
+      expect(res.stdout).toContain('[dry-run] create:')
+    } finally {
+      registerEmbeddedPluginAssets(undefined)
+    }
   })
 })

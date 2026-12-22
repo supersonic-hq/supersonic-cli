@@ -142,7 +142,7 @@ ensure_compiled_cli() {
   log "Compiling standalone Linux supersonic CLI binary..."
   (
     cd "${WORK_ROOT}/repo"
-    bun build packages/cli/src/index.ts --compile --outfile "${WORK_ROOT}/bin/supersonic"
+    bun run tools/build-cli-binary.ts --outfile "${WORK_ROOT}/bin/supersonic"
   )
   chmod 0755 "${WORK_ROOT}/bin/supersonic"
   CLI_BUILT="true"

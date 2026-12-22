@@ -699,4 +699,27 @@ describe('runRunnerSetupWizard', () => {
     expect(loadWorkspaceConfig(workspaceDir).config.runner.permissions).toBe('prompt')
     expect(streams.readOutput()).toContain('Invalid permissions mode "bogus"')
   })
+
+  it('renders accurate status badges for Pi and unconfigured MCP clients without stale auto-bridge copy', async () => {
+    const workspaceDir = makeTempDir('supersonic-ws-')
+    const homeDir = makeTempDir('supersonic-home-')
+    const streams = makeTtyStreams()
+    streams.input.end('0\n0\n\nn\n')
+
+    const result = await runRunnerSetupWizard({
+      board: sampleBoard,
+      workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      input: streams.input,
+      output: streams.output,
+      isBinaryInstalled: (bin) => bin === 'agy' || bin === 'pi',
+    })
+
+    expect(result.status).toBe('skipped_all')
+    const rendered = streams.readOutput()
+    expect(rendered).not.toContain('auto-bridge')
+    expect(rendered).toContain('[installed, CLI+Skills]')
+    expect(rendered).toContain('[installed — run "supersonic agent setup"]')
+  })
 })
