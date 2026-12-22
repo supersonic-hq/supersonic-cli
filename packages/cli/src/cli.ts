@@ -87,11 +87,7 @@ import {
   runTasksCommand,
 } from './crud-commands'
 import { resolveProjectAndBoard, type ProjectResolutionClient } from './project-resolution'
-import {
-  isInteractiveTty,
-  runRunnerSetupWizard,
-  type BinaryInstalledChecker,
-} from './runner-wizard'
+import { isInteractiveTty, type BinaryInstalledChecker } from './runner-wizard'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
 import {
   readViewportSize,
@@ -1807,40 +1803,9 @@ async function runTuiCommand(
       : ctx.signal,
   )
 
-  let autoStartRunner = runRequested
-  if (configureRequested || (runRequested && !hasRoles && interactive && !runOnce)) {
-    const wizardResult = await runRunnerSetupWizard({
-      board: snapshot.board,
-      workspaceDir: ctx.cwd,
-      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      env: ctx.env,
-      platform: ctx.platform,
-      theme: resolvedTheme,
-      input,
-      output,
-      ...(ctx.signal ? { signal: ctx.signal } : {}),
-      ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
-    })
-
-    if (wizardResult.status !== 'saved') {
-      if (configureRequested && !runRequested) {
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
-      autoStartRunner = false
-    } else {
-      workspaceConfig = wizardResult.config
-      resolvedRoles = resolveBoardRunnerRoles(workspaceConfig, boardId)
-      hasRoles = Object.keys(resolvedRoles).length > 0
-      if (configureRequested && !runRequested) {
-        if (!wizardResult.startRunner) {
-          return { exitCode: 0, stdout: '', stderr: '' }
-        }
-        autoStartRunner = true
-      } else {
-        autoStartRunner = wizardResult.startRunner
-      }
-    }
-  }
+  const openRunnerSetupOnStart =
+    configureRequested || (runRequested && !hasRoles && interactive && !runOnce)
+  const autoStartRunner = runRequested && !openRunnerSetupOnStart
 
   const runnerConfigured = hasRoles
   let initialPages: PageRecord[] | undefined
@@ -2029,6 +1994,7 @@ async function runTuiCommand(
     input,
     output,
     autoStartRunner,
+    ...(openRunnerSetupOnStart ? { openRunnerSetup: true } : {}),
     ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),

@@ -1463,6 +1463,7 @@ describe('runCli', () => {
     })
 
     let pollCount = 0
+    let abortOnPoll = false
     const runnerAbort = new AbortController()
 
     server.use(
@@ -1502,21 +1503,30 @@ describe('runCli', () => {
         }
         if (body.method === 'events/poll') {
           pollCount += 1
-          setTimeout(() => runnerAbort.abort(), 5)
+          if (abortOnPoll) {
+            setTimeout(() => runnerAbort.abort(), 15)
+          }
           return { events: [], cursor: 'c-1', hasMore: false }
         }
         return {}
       }, TEST_MCP),
     )
 
-    // 1. First run: configure developer (default codex, 2, y), skip reviewer (0), confirm save (y), answer No to start now
-    const ttyIn1 = Object.assign(new PassThrough(), { isTTY: true })
-    const ttyOut1 = Object.assign(new PassThrough(), { isTTY: true })
+    // 1. First run: --configure-runner opens native in-TUI Runner Setup directly inside the TUI frame
+    // developer: codex, bump concurrency to 2 (+); reviewer: move down (j), cycle to skip (→); press 's' (Save only), then 'q'
+    const ttyIn1 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => {},
+    })
+    const ttyOut1 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 90,
+      rows: 28,
+    })
     const out1: string[] = []
     ttyOut1.on('data', (c: Buffer) => out1.push(c.toString('utf8')))
-    ttyIn1.end('\n2\ny\n0\n\ny\nn\n')
 
-    const res1 = await runCli(['tui', '--configure-runner'], {
+    const res1Promise = runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1524,10 +1534,23 @@ describe('runCli', () => {
       stdout: ttyOut1,
       isBinaryInstalled: (bin) => bin === 'codex',
     })
+    await new Promise((r) => setTimeout(r, 35))
+    ttyIn1.write('+') // developer concurrency: 1 -> 2
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn1.write('j') // move to reviewer
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn1.write('\u001b[C') // reviewer agent: codex -> skip
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn1.write('s') // Save only (does not start runner)
+    await new Promise((r) => setTimeout(r, 25))
+    ttyIn1.write('q') // Quit TUI cleanly
 
+    const res1 = await res1Promise
     expect(res1.exitCode).toBe(0)
     expect(res1.stdout).toBe('')
-    expect(pollCount).toBe(0)
+    expect(out1.join('')).toContain('Runner:OFF')
+    expect(out1.join('')).not.toContain('Runner:ON')
+    expect(out1.join('')).not.toContain('Autonomous queue runner started')
 
     const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
     expect(existsSync(localConfigPath)).toBe(true)
@@ -1545,9 +1568,10 @@ describe('runCli', () => {
     expect(resolveBoardRunnerRoles(loaded1.config, boardId)).toEqual({
       developer: { agent: 'codex', max_concurrency: 2, worktree: true },
     })
-    expect(out1.join('')).toContain('Saved runner configuration to')
+    expect(out1.join('')).toContain('Runner Setup')
+    expect(out1.join('')).toContain('Saved runner roles (developer).')
 
-    // 2. --configure-runner re-runs wizard even when roles exist, and answering Yes enters TUI with runner ON
+    // 2. --configure-runner re-opens native Runner Setup with existing roles pre-populated, and Enter saves & starts runner
     const ttyIn2 = Object.assign(new PassThrough(), {
       isTTY: true,
       setRawMode: () => {},
@@ -1559,10 +1583,8 @@ describe('runCli', () => {
     })
     const out2: string[] = []
     ttyOut2.on('data', (c: Buffer) => out2.push(c.toString('utf8')))
-    // developer: keep defaults (codex, 2, y); reviewer: pick 1 (claude-code), 1, n; permissions: default (auto); confirm save: Y; start now: Y
-    ttyIn2.end('\n\n\n1\n1\nn\n\ny\ny\n')
 
-    const res2 = await runCli(['tui', '--configure-runner'], {
+    const res2Promise = runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1571,10 +1593,29 @@ describe('runCli', () => {
       signal: runnerAbort.signal,
       isBinaryInstalled: (bin) => bin === 'codex' || bin === 'claude',
     })
+    await new Promise((r) => setTimeout(r, 35))
+    // Move to reviewer (currently skip), cycle left twice to claude-code (ordered: claude-code, codex, null, ...),
+    // tab to worktree, toggle off with Space, then press Enter to Save & Start!
+    ttyIn2.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\u001b[D') // skip -> codex
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\u001b[D') // codex -> claude-code
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\t') // concurrency
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\t') // worktree
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write(' ') // worktree -> false
+    await new Promise((r) => setTimeout(r, 15))
+    abortOnPoll = true
+    ttyIn2.write('\r') // Save & Start -> switches to Workers tab with Runner:ON
 
+    const res2 = await res2Promise
     expect(res2.exitCode).toBe(0)
     expect(pollCount).toBeGreaterThanOrEqual(1)
     expect(out2.join('')).toContain('Runner:ON')
+    expect(out2.join('')).toContain('Autonomous queue runner started')
     expect(resolveBoardRunnerRoles(loadWorkspaceConfig(workspaceDir).config, boardId)).toEqual({
       developer: { agent: 'codex', max_concurrency: 2, worktree: true },
       reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
@@ -1582,8 +1623,15 @@ describe('runCli', () => {
 
     // 3. Ctrl+C during --configure-runner exits 0 without modifying config.local.json
     const beforeCancel = readFileSync(localConfigPath, 'utf8')
-    const ttyIn3 = Object.assign(new PassThrough(), { isTTY: true })
-    const ttyOut3 = Object.assign(new PassThrough(), { isTTY: true })
+    const ttyIn3 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => {},
+    })
+    const ttyOut3 = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 90,
+      rows: 28,
+    })
     const initPromise = runCli(['tui', '--configure-runner'], {
       configDir,
       cwd: workspaceDir,
@@ -1592,7 +1640,7 @@ describe('runCli', () => {
       stdout: ttyOut3,
       isBinaryInstalled: () => true,
     })
-    await new Promise((r) => setTimeout(r, 20))
+    await new Promise((r) => setTimeout(r, 35))
     ttyIn3.write('\u0003')
     const res3 = await initPromise
 

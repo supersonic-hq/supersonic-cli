@@ -13,7 +13,9 @@ import {
   TUI_THEME_TOKENS,
   createInitialCockpitState,
   encodeOsc52Clipboard,
+  loadWorkspaceConfig,
   renderCockpitFrame,
+  resolveBoardRunnerRoles,
   saveCredential,
   saveLocalConfig,
   saveProjectConfig,
@@ -999,7 +1001,7 @@ describe('runInteractiveTuiSession', () => {
     await session2
   })
 
-  it('suspends raw mode/alt-screen for in-place role wizard on R when unconfigured, saves config, and resumes TUI with runner ON', async () => {
+  it('opens native in-TUI Runner Setup on R (unconfigured) and C without tui.stop(), supports live resize, saves config, and starts runner on Enter', async () => {
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
 
@@ -1045,23 +1047,56 @@ describe('runInteractiveTuiSession', () => {
       signalTarget,
     })
 
-    await new Promise((r) => setTimeout(r, 20))
-    // Press 'R' while unconfigured -> suspends alt-screen & raw mode, runs wizard
+    await new Promise((r) => setTimeout(r, 25))
+    // 1. Press 'R' while unconfigured -> opens native in-TUI Runner Setup with ZERO tui.stop()
     input.write('R')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(output.allText()).toContain('Runner Setup')
+    expect(output.allText()).toContain('Detected: codex')
+    expect(input.rawModeCalls).toEqual([true])
+    expect(output.allText()).not.toContain(LEAVE_ALT_SCREEN)
+
+    // 2. Live resize to 42x24 phone SSH switches to stacked cards cleanly without tearing down TUI
+    output.columns = 42
+    output.rows = 24
+    output.emit('resize')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(output.allText()).toContain('Agent:')
+    expect(output.allText()).toContain('Slots:')
+    expect(input.rawModeCalls).toEqual([true])
+
+    // Resize back to desktop 90x28, skip reviewer (j, →), press Enter (Save & Start)
+    output.columns = 90
+    output.rows = 28
+    output.emit('resize')
     await new Promise((r) => setTimeout(r, 20))
-    // Answer wizard prompts: developer (codex, 1, y), skip reviewer (0), permissions (auto), confirm save (y), start now (y)
-    input.write('\n\n\n0\n\ny\ny\n')
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('\u001b[C')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('\r')
     await new Promise((r) => setTimeout(r, 50))
 
-    expect(output.allText()).toContain('Supersonic Runner Setup')
     expect(output.allText()).toContain('Runner:ON')
-    expect(input.rawModeCalls[0]).toBe(true)
-    expect(input.rawModeCalls[1]).toBe(false)
-    expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(true)
+    expect(output.allText()).toContain('Active Workers')
+    expect(input.rawModeCalls).toEqual([true])
+
+    const savedRoles = resolveBoardRunnerRoles(loadWorkspaceConfig(repoDir).config, 'b-1')
+    expect(savedRoles).toEqual({
+      developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+    })
+
+    // 3. Press 'C' to re-open Runner Setup in-place, then 'Esc' to cancel without modifying config
+    input.write('C')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(input.rawModeCalls).toEqual([true])
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(output.allText()).toContain('Runner setup cancelled.')
 
     input.write('q')
     await sessionPromise
-    expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(false)
+    expect(input.rawModeCalls).toEqual([true, false])
   })
 
   it('tracks live workers in Workers tab, leaves in-flight workers alive on quit, and prints exit summary', async () => {
@@ -3954,4 +3989,264 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('q')
     await sessionPromise
   })
+
+  it('runs native in-TUI Runner Setup in a real PTY for --configure-runner, R (unconfigured), and C with live resize and zero scrollback teardown', async () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const binaryPath = join(repoRoot, 'dist/supersonic')
+    execFileSync(
+      'bun',
+      ['build', 'packages/cli/src/index.ts', '--compile', '--outfile', binaryPath],
+      { cwd: repoRoot, stdio: 'pipe' },
+    )
+
+    const homeDir = makeTempDir()
+    const configDir = join(homeDir, '.config', 'supersonic')
+    const cacheDir = join(homeDir, '.cache', 'supersonic')
+    const binDir = join(homeDir, 'bin')
+    const workspaceDir = makeTempDir()
+    mkdirSync(configDir, { recursive: true })
+    mkdirSync(cacheDir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+
+    // Create deterministic fake executable 'agy' on isolated PATH
+    const agyStub = join(binDir, 'agy')
+    writeFileSync(agyStub, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+    const ptyBoard: BoardSnapshot['board'] = {
+      id: boardId,
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'developer' },
+        'In progress': { kind: 'working', role: null },
+        'In review': { kind: 'claimable', role: 'reviewer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    const mockHttpServer = createServer((req, res) => {
+      if (req.method === 'GET' && req.url?.startsWith('/api/v1/')) {
+        const url = new URL(req.url, 'http://127.0.0.1')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        if (url.pathname === '/api/v1/projects') {
+          res.end(JSON.stringify({ projects: [{ id: projectId, name: 'PTY Demo' }] }))
+          return
+        }
+        if (url.pathname === `/api/v1/projects/${projectId}/boards`) {
+          res.end(JSON.stringify({ boards: [ptyBoard] }))
+          return
+        }
+        if (url.pathname === `/api/v1/projects/${projectId}/tasks`) {
+          res.end(JSON.stringify({ board: ptyBoard, items: [], next: null, total: 0 }))
+          return
+        }
+        res.end(JSON.stringify({ items: [], next: null }))
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        let body: { id?: unknown; method?: string } = {}
+        try {
+          const parsed = McpJsonRpcBodySchema.safeParse(JSON.parse(raw))
+          if (parsed.success) {
+            body = parsed.data
+          }
+        } catch {
+          // ignore
+        }
+        if (body.method === 'events/stream') {
+          res.writeHead(501, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'fallback' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-pty-1', hasMore: false },
+          }),
+        )
+      })
+    })
+
+    await new Promise<void>((resolveListen) => {
+      mockHttpServer.listen(0, '127.0.0.1', () => resolveListen())
+    })
+
+    try {
+      const addr = mockHttpServer.address()
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Failed to bind local mock HTTP server')
+      }
+      const serverUrl = `http://127.0.0.1:${String(addr.port)}`
+      saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
+      saveCredential(
+        {
+          kind: 'api_key',
+          server_url: serverUrl,
+          access_token: 'ss_test_pty_runner_setup',
+          token_type: 'Bearer',
+          created_at: new Date().toISOString(),
+        },
+        configDir,
+      )
+
+      const runPtyDriver = async (args: string[], stepsJson: string): Promise<string> => {
+        const py = `
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+master, slave = pty.openpty()
+def set_size(rows, cols):
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+
+set_size(36, 120)
+proc = subprocess.Popen(
+    sys.argv[1:],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    cwd=os.environ['PTY_CWD'],
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+
+chunks = []
+def drain(duration):
+    deadline = time.time() + duration
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], max(0.01, deadline - time.time()))
+        if not r:
+            continue
+        try:
+            data = os.read(master, 8192)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+
+steps = json.loads(os.environ['PTY_STEPS'])
+for step in steps:
+    if 'wait' in step:
+        drain(step['wait'])
+    elif 'resize' in step:
+        rows, cols = step['resize']
+        set_size(rows, cols)
+        try:
+            os.killpg(proc.pid, signal.SIGWINCH)
+        except OSError:
+            pass
+    elif 'send' in step:
+        os.write(master, step['send'].encode('utf-8'))
+
+drain(0.35)
+try:
+    proc.wait(timeout=3)
+except subprocess.TimeoutExpired:
+    proc.terminate()
+    proc.wait(timeout=2)
+os.close(master)
+sys.stdout.buffer.write(b''.join(chunks))
+`
+        return await new Promise<string>((resolveOut, rejectOut) => {
+          const child = spawn('python3', ['-c', py, binaryPath, ...args], {
+            env: {
+              ...process.env,
+              HOME: homeDir,
+              XDG_CONFIG_HOME: join(homeDir, '.config'),
+              XDG_CACHE_HOME: join(homeDir, '.cache'),
+              SUPERSONIC_CACHE_DIR: cacheDir,
+              PATH: `${binDir}:/usr/bin:/bin`,
+              TERM: 'xterm-256color',
+              COLORTERM: 'truecolor',
+              PTY_CWD: workspaceDir,
+              PTY_STEPS: stepsJson,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+          const out: Buffer[] = []
+          const err: Buffer[] = []
+          child.stdout.on('data', (d: Buffer) => out.push(d))
+          child.stderr.on('data', (d: Buffer) => err.push(d))
+          child.on('error', rejectOut)
+          child.on('close', (code) => {
+            if (code !== 0) {
+              rejectOut(
+                new Error(
+                  `PTY driver failed (${String(code)}): ${Buffer.concat(err).toString('utf8')}`,
+                ),
+              )
+              return
+            }
+            resolveOut(Buffer.concat(out).toString('utf8'))
+          })
+        })
+      }
+
+      // Scenario A: `supersonic tui --configure-runner` with live resize 120x36 -> 52x24 -> 42x24 and `s` save
+      const outConfigure = await runPtyDriver(
+        ['tui', '--configure-runner', '--theme', 'dark'],
+        JSON.stringify([
+          { wait: 0.45 },
+          { resize: [24, 52] },
+          { wait: 0.2 },
+          { resize: [24, 42] },
+          { wait: 0.2 },
+          { send: 's' },
+          { wait: 0.25 },
+          { send: 'q' },
+        ]),
+      )
+
+      const plainConfigure = stripAnsi(outConfigure)
+      expect(plainConfigure).toContain('Runner Setup')
+      expect(plainConfigure).toContain('Detected:')
+      expect(plainConfigure).toContain('antigravity')
+      expect(plainConfigure).toContain('Agent:')
+      expect(plainConfigure).toContain('Slots:')
+      expect(plainConfigure).not.toContain('Supersonic Runner Setup')
+      // Alt-screen entered once and left once on final quit (never torn down mid-session)
+      expect(outConfigure.split(ENTER_ALT_SCREEN).length - 1).toBe(1)
+      expect(outConfigure.split(LEAVE_ALT_SCREEN).length - 1).toBe(1)
+      expect(resolveBoardRunnerRoles(loadWorkspaceConfig(workspaceDir).config, boardId)).toEqual({
+        developer: { agent: 'antigravity', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'antigravity', max_concurrency: 1, worktree: true },
+      })
+
+      // Scenario B: remove config.local.json, launch `supersonic tui`, press `R` (unconfigured) -> Esc -> `C` -> Enter (Save & Start)
+      rmSync(join(workspaceDir, '.supersonic', 'config.local.json'), { force: true })
+      const outKeys = await runPtyDriver(
+        ['tui', '--theme', 'light'],
+        JSON.stringify([
+          { wait: 0.45 },
+          { send: 'R' },
+          { wait: 0.25 },
+          { send: '\u001b' },
+          { wait: 0.2 },
+          { send: 'C' },
+          { wait: 0.25 },
+          { send: '\r' },
+          { wait: 0.3 },
+          { send: 'q' },
+        ]),
+      )
+      const plainKeys = stripAnsi(outKeys)
+      expect(plainKeys).toContain('Runner Setup')
+      expect(plainKeys).toContain('Runner setup cancelled.')
+      expect(plainKeys).toContain('Runner:ON')
+      expect(plainKeys).not.toContain('Supersonic Runner Setup')
+      expect(outKeys.split(ENTER_ALT_SCREEN).length - 1).toBe(1)
+      expect(outKeys.split(LEAVE_ALT_SCREEN).length - 1).toBe(1)
+    } finally {
+      await new Promise<void>((resolveClose) => mockHttpServer.close(() => resolveClose()))
+    }
+  }, 20_000)
 })

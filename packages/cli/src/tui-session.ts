@@ -13,9 +13,12 @@ import {
   appendRunnerActivity,
   buildAgentResumeSpec,
   buildDocsTreeNodes,
+  buildRunnerSetupLocalConfig,
   createHeadlessSpawner,
+  createRunnerSetupState,
   dedupeById,
   deriveCockpitOsc7501State,
+  detectAvailableAgents,
   detectColorDepth,
   emitOsc7501,
   encodeOsc7501,
@@ -41,11 +44,13 @@ import {
   resolvePassiveUpdateNotice,
   resolveTuiTheme,
   resolveTuiThemeAsync,
+  saveLocalConfig,
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
   type AgentLaunchSpec,
   type AgentSpawner,
+  type BinaryInstalledChecker,
   type CockpitAction,
   type CockpitLayoutHitMap,
   type CockpitRoleConcurrency,
@@ -67,11 +72,7 @@ import {
   type WebOpenerCommandRunner,
   type WorktreeProvider,
 } from '@supersonic/core'
-import {
-  isInteractiveTty,
-  runRunnerSetupWizard,
-  type BinaryInstalledChecker,
-} from './runner-wizard'
+import { isInteractiveTty } from './runner-wizard'
 
 export const ENTER_ALT_SCREEN = '\u001b[?1049h'
 export const LEAVE_ALT_SCREEN = '\u001b[?1049l'
@@ -152,6 +153,7 @@ export interface InteractiveTuiSessionOptions {
   input: TtyReadable
   output: TtyWritable
   autoStartRunner?: boolean
+  openRunnerSetup?: boolean
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
@@ -366,7 +368,6 @@ export async function runInteractiveTuiSession(
   let refreshInFlight = false
   let refreshDirty = false
   let refreshReportStatus = false
-  let wizardInProgress = false
   let takeoverInProgress = false
   let workerOutputTimer: ReturnType<typeof setInterval> | null = null
   let workerOutputRefreshInFlight = false
@@ -519,7 +520,7 @@ export async function runInteractiveTuiSession(
   }
 
   const redraw = (force = false) => {
-    if (cleanedUp || wizardInProgress || takeoverInProgress || !tuiRunning) {
+    if (cleanedUp || takeoverInProgress || !tuiRunning) {
       return
     }
     tui.renderNow(force)
@@ -540,8 +541,7 @@ export async function runInteractiveTuiSession(
       workerOutputRefreshInFlight ||
       cleanedUp ||
       controller.signal.aborted ||
-      takeoverInProgress ||
-      wizardInProgress
+      takeoverInProgress
     ) {
       return
     }
@@ -608,7 +608,7 @@ export async function runInteractiveTuiSession(
         stopWorkerOutputPolling()
         return
       }
-      if (takeoverInProgress || wizardInProgress) {
+      if (takeoverInProgress) {
         return
       }
       void refreshActiveWorkerOutput()
@@ -1413,7 +1413,7 @@ export async function runInteractiveTuiSession(
       ...(emitOscStatus
         ? {
             onStatusChange: (status, meta) => {
-              if (!cleanedUp && !wizardInProgress) {
+              if (!cleanedUp) {
                 lastOscSequence = emitOsc7501(output, status, meta)
               }
             },
@@ -1478,8 +1478,8 @@ export async function runInteractiveTuiSession(
     activeRunnerTask = task
   }
 
-  const runWizardInPlace = async () => {
-    if (wizardInProgress || controller.signal.aborted) {
+  const openNativeRunnerSetup = () => {
+    if (controller.signal.aborted || cleanedUp) {
       return
     }
     if (!isInteractiveTty(input, output)) {
@@ -1487,82 +1487,88 @@ export async function runInteractiveTuiSession(
       state = {
         ...state,
         runnerEnabled: false,
-        statusMessage: `Interactive TTY required for wizard. Run "supersonic tui --configure-runner" or edit ${localConfigPath}.`,
+        statusMessage: `Interactive TTY required for runner setup. Run "supersonic tui --configure-runner" or edit ${localConfigPath}.`,
       }
       redraw()
       return
     }
 
-    wizardInProgress = true
-    if (tuiRunning) {
-      tuiRunning = false
-      tui.stop({ preserveScreen: true })
+    const loaded = loadWorkspaceConfig(cwd)
+    const agents = detectAvailableAgents({
+      workspaceDir: loaded.rootDir,
+      ...(homeDir ? { homeDir } : {}),
+      env,
+      platform,
+      customTemplates: loaded.config.custom_templates,
+      ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
+    })
+    const setupState = createRunnerSetupState({
+      board: state.snapshot.board,
+      workspaceConfig: loaded.config,
+      agents,
+      returnView: state.activeView,
+    })
+
+    state = {
+      ...state,
+      showHelp: false,
+      confirmStopWorker: null,
+      confirmTakeoverWorker: null,
+      runnerSetup: setupState,
+      statusMessage: 'Configure runner roles · [Enter] Save & Start · [s] Save · [Esc] Cancel',
     }
+    redraw()
+  }
 
-    let wizardResult: Awaited<ReturnType<typeof runRunnerSetupWizard>> | null = null
-    let wizardError: string | null = null
-
-    try {
-      wizardResult = await runRunnerSetupWizard({
-        board: state.snapshot.board,
-        workspaceDir: cwd,
-        ...(homeDir ? { homeDir } : {}),
-        env,
-        platform,
-        theme: resolvedTheme,
-        input,
-        output,
-        signal: controller.signal,
-        ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
-      })
-    } catch (err) {
-      wizardError = err instanceof Error ? err.message : String(err)
-    } finally {
-      wizardInProgress = false
-      if (!cleanedUp && !controller.signal.aborted) {
-        viewComponent.invalidate()
-        tui.start()
-        tui.setFocus(viewComponent)
-        tuiRunning = true
-      }
-    }
-
-    if (cleanedUp || controller.signal.aborted) {
+  const saveNativeRunnerSetup = (startRunner: boolean) => {
+    const setupState = state.runnerSetup
+    if (!setupState) {
       return
     }
+    try {
+      const loaded = loadWorkspaceConfig(cwd)
+      const { localConfig, resolvedConfig } = buildRunnerSetupLocalConfig(setupState, loaded)
+      saveLocalConfig(loaded.rootDir, localConfig)
+      const savedRoles = Object.keys(getBoardRoles(resolvedConfig))
+      const savedMsg = `Saved runner roles (${savedRoles.join(', ')}).`
 
-    if (wizardError) {
       state = appendRunnerActivity(
         {
           ...state,
-          statusMessage: `Runner setup failed: ${wizardError}`,
+          runnerSetup: null,
+          activeView: startRunner ? 'workers' : setupState.returnView,
+          statusMessage: savedMsg,
         },
-        `Runner setup failed: ${wizardError}`,
-        'error',
+        savedMsg,
+        'success',
       )
-      redraw(true)
-      return
-    }
+      syncWorkersState(resolvedConfig)
 
-    if (wizardResult?.status === 'saved') {
-      syncWorkersState(wizardResult.config)
-      const savedRoles = Object.keys(getBoardRoles(wizardResult.config))
-      const savedMsg = `Saved runner roles (${savedRoles.join(', ')}).`
-      state = appendRunnerActivity({ ...state, statusMessage: savedMsg }, savedMsg, 'success')
-      if (wizardResult.startRunner) {
+      if (startRunner) {
         if (activeRunnerAbort) {
           stopActiveRunner()
         }
-        startRunnerWithConfig(wizardResult.config)
+        startRunnerWithConfig(resolvedConfig)
         return
       }
-    } else if (wizardResult?.status === 'cancelled') {
-      state = { ...state, statusMessage: 'Runner setup cancelled.' }
-    } else if (wizardResult?.status === 'skipped_all') {
-      state = { ...state, statusMessage: 'No runner roles enabled.' }
+      redraw()
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerSetup: {
+            ...setupState,
+            validationNotice: `Save failed: ${msg}`,
+            confirmMissingBinaries: null,
+          },
+          statusMessage: `Runner setup save failed: ${msg}`,
+        },
+        `Runner setup save failed: ${msg}`,
+        'error',
+      )
+      redraw()
     }
-
-    redraw(true)
   }
 
   const triggerRunnerToggle = (requestedEnable: boolean) => {
@@ -1585,7 +1591,7 @@ export async function runInteractiveTuiSession(
     const latestConfig = loadCurrentWorkspaceConfig()
     const roleNames = Object.keys(getBoardRoles(latestConfig))
     if (roleNames.length === 0) {
-      void runWizardInPlace()
+      openNativeRunnerSetup()
       return
     }
 
@@ -1593,7 +1599,7 @@ export async function runInteractiveTuiSession(
   }
 
   const takeoverWorker = async (worker: CockpitWorkerItem, stopRunning: boolean) => {
-    if (takeoverInProgress || wizardInProgress || cleanedUp || controller.signal.aborted) {
+    if (takeoverInProgress || cleanedUp || controller.signal.aborted) {
       return
     }
 
@@ -1859,7 +1865,17 @@ export async function runInteractiveTuiSession(
     }
 
     if (action.type === 'configure_runner') {
-      void runWizardInPlace()
+      openNativeRunnerSetup()
+      return
+    }
+
+    if (action.type === 'runner_setup_save') {
+      saveNativeRunnerSetup(action.startRunner)
+      return
+    }
+
+    if (action.type === 'runner_setup_cancel') {
+      redraw()
       return
     }
 
@@ -2124,7 +2140,7 @@ export async function runInteractiveTuiSession(
   }
 
   const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
-    if (wizardInProgress || takeoverInProgress || cleanedUp) {
+    if (takeoverInProgress || cleanedUp) {
       return
     }
     const pageSize = Math.max(1, terminal.rows - 8)
@@ -2140,7 +2156,7 @@ export async function runInteractiveTuiSession(
     event: TuiMouseEvent,
     hitMap: CockpitLayoutHitMap | null,
   ): TuiMouseEventResult | undefined => {
-    if (wizardInProgress || takeoverInProgress || cleanedUp || !hitMap) {
+    if (takeoverInProgress || cleanedUp || !hitMap) {
       return undefined
     }
     const next = handleCockpitMouse(state, event, hitMap)
@@ -2240,7 +2256,9 @@ export async function runInteractiveTuiSession(
       await options.onBeforeLoop()
     }
 
-    if (options.autoStartRunner) {
+    if (options.openRunnerSetup) {
+      openNativeRunnerSetup()
+    } else if (options.autoStartRunner) {
       triggerRunnerToggle(true)
     }
 

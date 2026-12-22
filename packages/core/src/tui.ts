@@ -73,6 +73,13 @@ import {
   type CockpitWorkspaceView,
   type DocsViewState,
 } from './tui-workspace'
+import {
+  handleRunnerSetupKey,
+  renderRunnerSetupKeyHints,
+  renderRunnerSetupStatusLine,
+  renderRunnerSetupView,
+  type RunnerSetupState,
+} from './tui-runner-setup'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
 export interface HumanGatedItem {
@@ -216,6 +223,7 @@ export interface CockpitState {
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
   confirmTakeoverWorker?: CockpitWorkerItem | null
+  runnerSetup?: RunnerSetupState | null
 }
 
 export function stripAnsi(input: string): string {
@@ -698,6 +706,7 @@ export function createInitialCockpitState(params: {
   runnerConfigured?: boolean
   roleSlots?: CockpitRoleConcurrency[]
   updateNotice?: CockpitUpdateNotice | null
+  runnerSetup?: RunnerSetupState | null
 }): CockpitState {
   return {
     serverUrl: normalizeServerUrl(params.serverUrl ?? DEFAULT_SERVER_URL),
@@ -732,6 +741,7 @@ export function createInitialCockpitState(params: {
     activeWorkerLog: null,
     confirmStopWorker: null,
     confirmTakeoverWorker: null,
+    runnerSetup: params.runnerSetup ?? null,
   }
 }
 
@@ -752,6 +762,8 @@ export type CockpitAction =
   | { type: 'open_url'; url: string; label: string }
   | { type: 'toggle_runner'; enabled: boolean }
   | { type: 'configure_runner' }
+  | { type: 'runner_setup_save'; startRunner: boolean }
+  | { type: 'runner_setup_cancel' }
   | { type: 'focus_worker'; worker: CockpitWorkerItem }
   | { type: 'takeover_worker'; worker: CockpitWorkerItem; stopRunning: boolean }
   | { type: 'stop_worker'; worker: CockpitWorkerItem }
@@ -1753,6 +1765,43 @@ export function handleCockpitKey(
     return {
       state: { ...state, confirmStopWorker: null, confirmTakeoverWorker: null },
       action: { type: 'quit' },
+    }
+  }
+
+  // Native in-TUI Runner Setup screen captures all input when open (unless Help is open)
+  if (state.runnerSetup && !state.showHelp) {
+    if (
+      key === 'T' &&
+      !state.runnerSetup.agentPicker &&
+      !state.runnerSetup.confirmMissingBinaries
+    ) {
+      return { state, action: { type: 'toggle_theme' } }
+    }
+    const res = handleRunnerSetupKey(
+      state.runnerSetup,
+      key,
+      options.width !== undefined ? { width: options.width } : undefined,
+    )
+    if (res.action.type === 'save') {
+      return {
+        state: { ...state, runnerSetup: res.state },
+        action: { type: 'runner_setup_save', startRunner: res.action.startRunner },
+      }
+    }
+    if (res.action.type === 'cancel') {
+      return {
+        state: {
+          ...state,
+          runnerSetup: null,
+          activeView: res.state.returnView,
+          statusMessage: 'Runner setup cancelled.',
+        },
+        action: { type: 'runner_setup_cancel' },
+      }
+    }
+    return {
+      state: { ...state, runnerSetup: res.state },
+      action: { type: 'none' },
     }
   }
 
@@ -5642,7 +5691,9 @@ function renderInteractiveCockpitFrame(
   lines.push(switcher.line)
   const viewTabs: CockpitViewTabHitTarget[] = [...switcher.tabs]
 
-  if (state.activeView === 'board') {
+  const inRunnerSetup = Boolean(state.runnerSetup) && !state.showHelp
+
+  if (state.activeView === 'board' && !inRunnerSetup) {
     const stageY = lines.length
     const strip = renderTabStripWithLayout(state, safeWidth, palette, stageY)
     lines.push(strip.line)
@@ -5652,7 +5703,7 @@ function renderInteractiveCockpitFrame(
   // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
   let humanGateBanner: CockpitRect | undefined
   const gateBanner =
-    state.activeView === 'board' && safeHeight >= 16 && !state.showHelp
+    state.activeView === 'board' && safeHeight >= 16 && !state.showHelp && !inRunnerSetup
       ? renderHumanGateBanner(state, safeWidth, palette)
       : null
   if (gateBanner) {
@@ -5679,6 +5730,13 @@ function renderInteractiveCockpitFrame(
       rect: helpBox,
       maxScrollOffset: help.maxScrollOffset,
     })
+  } else if (state.runnerSetup) {
+    const setupLines = renderRunnerSetupView(state.runnerSetup, {
+      width: safeWidth,
+      height: bodyHeight,
+      palette,
+    })
+    lines.push(...setupLines)
   } else if (state.activeView === 'docs') {
     const docsRendered = renderDocsViewWithLayout({
       docs: state.docs,
@@ -5915,7 +5973,9 @@ function renderInteractiveCockpitFrame(
   const footerUpdateNotice =
     !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  if (state.confirmTakeoverWorker) {
+  if (state.runnerSetup && !state.showHelp) {
+    lines.push(renderRunnerSetupStatusLine(state.runnerSetup, safeWidth, palette))
+  } else if (state.confirmTakeoverWorker) {
     const bannerY = lines.length
     const banner = renderConfirmTakeoverBanner(
       state.confirmTakeoverWorker,
@@ -5934,19 +5994,23 @@ function renderInteractiveCockpitFrame(
     lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
   }
   if (showSeparateHints) {
-    lines.push(
-      renderKeyHintsBar(
-        safeWidth,
-        palette,
-        state.activeView,
-        state.showDetail,
-        Boolean(state.activeWorkerLog),
-        {
-          isAllTab: state.activeView === 'board' && state.selectedColumnIndex === 0,
-          includeDoneInAll: state.includeDoneInAll,
-        },
-      ),
-    )
+    if (state.runnerSetup && !state.showHelp) {
+      lines.push(renderRunnerSetupKeyHints(state.runnerSetup, safeWidth, palette))
+    } else {
+      lines.push(
+        renderKeyHintsBar(
+          safeWidth,
+          palette,
+          state.activeView,
+          state.showDetail,
+          Boolean(state.activeWorkerLog),
+          {
+            isAllTab: state.activeView === 'board' && state.selectedColumnIndex === 0,
+            includeDoneInAll: state.includeDoneInAll,
+          },
+        ),
+      )
+    }
   }
 
   return {
@@ -6419,6 +6483,11 @@ export function handleCockpitMouse(
       }
     }
     return { state, action: { type: 'none' }, handled: false }
+  }
+
+  // Native Runner Setup screen: absorb clicks so background tabs/rows cannot be clicked through
+  if (state.runnerSetup) {
+    return { state, action: { type: 'none' }, handled: true }
   }
 
   // Interactive takeover confirmation: clicking confirm stops running headless worker and takes over;

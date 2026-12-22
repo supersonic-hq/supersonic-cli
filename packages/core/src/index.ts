@@ -419,6 +419,36 @@ export {
 } from './tui-theme'
 
 export {
+  RUNNER_SETUP_DESKTOP_MIN_WIDTH,
+  RUNNER_SETUP_MAX_CONCURRENCY,
+  RUNNER_SETUP_MIN_CONCURRENCY,
+  buildRunnerSetupLocalConfig,
+  createRunnerSetupState,
+  detectAvailableAgents,
+  discoverBoardRoles,
+  handleRunnerSetupKey,
+  isBinaryOnPath,
+  orderAgentsForSelector,
+  pickDefaultAgentForRole,
+  renderRunnerSetupKeyHints,
+  renderRunnerSetupStatusLine,
+  renderRunnerSetupView,
+  type BinaryInstalledChecker,
+  type BuildRunnerSetupConfigResult,
+  type CreateRunnerSetupStateOptions,
+  type DetectedAgentOption,
+  type HandleRunnerSetupKeyOptions,
+  type RenderRunnerSetupOptions,
+  type RunnerSetupAction,
+  type RunnerSetupAgentPickerState,
+  type RunnerSetupColumn,
+  type RunnerSetupMissingBinaryConfirm,
+  type RunnerSetupMissingBinaryEntry,
+  type RunnerSetupRoleDraft,
+  type RunnerSetupState,
+} from './tui-runner-setup'
+
+export {
   CockpitViewComponent,
   ProcessTerminal,
   StreamTerminal,

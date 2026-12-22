@@ -1,28 +1,29 @@
-import { accessSync, constants, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import {
   DEFAULT_CONFIG_PERMISSIONS,
   LOCAL_CONFIG_FILENAME,
-  OFFICIAL_MCP_CLIENT_SPECS,
   SupersonicLocalConfigSchema,
   createTuiPalette,
-  detectAllMcpClients,
+  detectAvailableAgents,
   detectColorDepth,
+  discoverBoardRoles,
+  isBinaryOnPath,
   loadWorkspaceConfig,
   mergeWorkspaceConfigs,
+  pickDefaultAgentForRole,
   resolveBoardRunnerRoles,
   resolveColorDepth,
   resolveTuiTheme,
   saveLocalConfig,
   type AgentPermissionMode,
+  type BinaryInstalledChecker,
   type BoardSnapshot,
   type ColorDepth,
-  type CustomAgentTemplate,
+  type DetectedAgentOption,
   type LocalBoardRunnerConfig,
   type LocalRunnerConfig,
-  type OfficialMcpClientId,
   type ResolvedRoleRunnerConfig,
   type ResolvedWorkspaceConfig,
   type RoleRunnerConfig,
@@ -32,16 +33,13 @@ import {
   type TuiThemePreference,
 } from '@supersonic/core'
 
-export type BinaryInstalledChecker = (binary: string) => boolean
-
-export interface DetectedAgentOption {
-  id: string
-  displayName: string
-  binary: string
-  installed: boolean
-  mcpConfigured: boolean
-  isCustom: boolean
-  configPath?: string
+export {
+  detectAvailableAgents,
+  discoverBoardRoles,
+  isBinaryOnPath,
+  pickDefaultAgentForRole,
+  type BinaryInstalledChecker,
+  type DetectedAgentOption,
 }
 
 export interface RunnerWizardOptions {
@@ -76,8 +74,6 @@ export type RunnerWizardResult =
       startRunner: false
     }
 
-const DEFAULT_FALLBACK_ROLES = ['developer', 'reviewer'] as const
-
 class WizardCancelledError extends Error {
   constructor(message = 'Runner setup cancelled.') {
     super(message)
@@ -91,190 +87,6 @@ export function isTtyStream(stream: Readable | Writable): boolean {
 
 export function isInteractiveTty(input: Readable, output: Writable): boolean {
   return isTtyStream(input) && isTtyStream(output)
-}
-
-export function isBinaryOnPath(
-  binary: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  const pathEnv = platform === 'win32' ? (env['PATH'] ?? env['Path'] ?? '') : (env['PATH'] ?? '')
-  if (!pathEnv) {
-    return false
-  }
-
-  const sep = platform === 'win32' ? ';' : ':'
-  const dirs = pathEnv
-    .split(sep)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-
-  const extensions =
-    platform === 'win32'
-      ? (env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM')
-          .split(';')
-          .map((ext) => ext.trim())
-          .filter((ext) => ext.length > 0)
-      : ['']
-
-  for (const dir of dirs) {
-    const candidates =
-      platform === 'win32'
-        ? [
-            binary,
-            ...extensions.map((ext) => `${binary}${ext.toLowerCase()}`),
-            ...extensions.map((ext) => `${binary}${ext.toUpperCase()}`),
-          ]
-        : [binary]
-
-    for (const name of candidates) {
-      const candidatePath = join(dir, name)
-      try {
-        const stats = statSync(candidatePath)
-        if (!stats.isFile()) {
-          continue
-        }
-        if (platform !== 'win32') {
-          accessSync(candidatePath, constants.X_OK)
-        }
-        return true
-      } catch {
-        // Not present or not executable; keep searching PATH.
-      }
-    }
-  }
-
-  return false
-}
-
-export function detectAvailableAgents(options: {
-  workspaceDir: string
-  homeDir?: string
-  env?: NodeJS.ProcessEnv
-  platform?: NodeJS.Platform
-  customTemplates?: Record<string, CustomAgentTemplate>
-  isBinaryInstalled?: BinaryInstalledChecker
-}): DetectedAgentOption[] {
-  const env = options.env ?? process.env
-  const platform = options.platform ?? process.platform
-  const checkInstalled =
-    options.isBinaryInstalled ?? ((bin: string) => isBinaryOnPath(bin, env, platform))
-
-  const mcpDetections = detectAllMcpClients({
-    workspaceDir: options.workspaceDir,
-    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
-  })
-  const mcpById = new Map<OfficialMcpClientId, (typeof mcpDetections)[number]>(
-    mcpDetections.map((entry) => [entry.clientId, entry]),
-  )
-
-  const detected: DetectedAgentOption[] = OFFICIAL_MCP_CLIENT_SPECS.map((spec) => {
-    const mcp = mcpById.get(spec.id)
-    return {
-      id: spec.id,
-      displayName: spec.displayName,
-      binary: spec.binary,
-      installed: checkInstalled(spec.binary),
-      mcpConfigured: mcp?.configured ?? false,
-      isCustom: false,
-      ...(mcp?.configPath ? { configPath: mcp.configPath } : {}),
-    }
-  })
-
-  const customNames = Object.keys(options.customTemplates ?? {}).toSorted((a, b) =>
-    a.localeCompare(b),
-  )
-  for (const name of customNames) {
-    const tpl = options.customTemplates?.[name]
-    if (!tpl) {
-      continue
-    }
-    detected.push({
-      id: name,
-      displayName: `${name} (custom)`,
-      binary: tpl.command,
-      installed: checkInstalled(tpl.command),
-      mcpConfigured: false,
-      isCustom: true,
-    })
-  }
-
-  return detected
-}
-
-export function discoverBoardRoles(board: BoardSnapshot['board']): {
-  roles: string[]
-  usedFallback: boolean
-} {
-  const seen = new Set<string>()
-  const roles: string[] = []
-
-  for (const role of board.roles) {
-    const trimmed = role.trim()
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed)
-      roles.push(trimmed)
-    }
-  }
-
-  for (const stage of Object.values(board.statuses)) {
-    const stageRole = stage.role?.trim()
-    if (stageRole && !seen.has(stageRole)) {
-      seen.add(stageRole)
-      roles.push(stageRole)
-    }
-  }
-
-  if (roles.length === 0) {
-    return { roles: [...DEFAULT_FALLBACK_ROLES], usedFallback: true }
-  }
-
-  return { roles, usedFallback: false }
-}
-
-export function pickDefaultAgentForRole(options: {
-  existingRole?: ResolvedRoleRunnerConfig | RoleRunnerConfig
-  defaultAgent?: string
-  agents: readonly DetectedAgentOption[]
-}): string | null {
-  if (options.existingRole?.agent) {
-    return options.existingRole.agent
-  }
-
-  if (options.defaultAgent) {
-    const configuredDefault = options.agents.find((agent) => agent.id === options.defaultAgent)
-    if (
-      configuredDefault &&
-      (configuredDefault.installed || configuredDefault.mcpConfigured || configuredDefault.isCustom)
-    ) {
-      return configuredDefault.id
-    }
-  }
-
-  const installedAndConfigured = options.agents.find(
-    (agent) => !agent.isCustom && agent.installed && agent.mcpConfigured,
-  )
-  if (installedAndConfigured) {
-    return installedAndConfigured.id
-  }
-
-  const installedOfficial = options.agents.find((agent) => !agent.isCustom && agent.installed)
-  if (installedOfficial) {
-    return installedOfficial.id
-  }
-
-  const mcpConfiguredOfficial = options.agents.find(
-    (agent) => !agent.isCustom && agent.mcpConfigured,
-  )
-  if (mcpConfiguredOfficial) {
-    return mcpConfiguredOfficial.id
-  }
-
-  if (options.defaultAgent) {
-    return options.defaultAgent
-  }
-
-  return null
 }
 
 function formatAgentStatusBadge(agent: DetectedAgentOption, palette: TuiPalette): string {
@@ -537,6 +349,10 @@ function createPromptSession(options: {
   }
 }
 
+/**
+ * @deprecated Replaced by the native in-TUI Runner Setup screen (`@supersonic/core` `renderRunnerSetupView` / `handleRunnerSetupKey`).
+ * All interactive entry points (`C`, `R`, `supersonic tui --configure-runner`) now render inside the live TUI frame.
+ */
 export async function runRunnerSetupWizard(
   options: RunnerWizardOptions,
 ): Promise<RunnerWizardResult> {
