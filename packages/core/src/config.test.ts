@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,16 +6,29 @@ import {
   DEFAULT_MCP_ENDPOINT,
   DEFAULT_SERVER_URL,
   SUPERSONIC_VERSION,
+  ensureSupersonicGitignore,
+  findLocalConfigPath,
   findProjectConfigPath,
-  loadUserConfig,
+  findWorkspaceRoot,
+  loadWorkspaceConfig,
   mcpEndpointForServer,
+  mergeWorkspaceConfigs,
   normalizeServerUrl,
+  parseSupersonicLocalConfig,
   parseSupersonicProjectConfig,
+  resolveBoardRunnerRoles,
+  resolveCacheDir,
   resolveConfigDir,
   resolveProjectContext,
-  saveUserConfig,
+  resolveWebOpenerFromEnv,
+  saveLocalConfig,
+  saveProjectConfig,
 } from './config'
 import corePackage from '../package.json' with { type: 'json' }
+
+const PROJECT_ID = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+const BOARD_ENG_ID = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+const BOARD_OPS_ID = 'b7e34a10-2211-4455-8899-abcdef012345'
 
 const tempDirs: string[] = []
 
@@ -34,24 +47,90 @@ afterEach(() => {
   }
 })
 
-describe('parseSupersonicProjectConfig', () => {
+describe('strict workspace config schemas', () => {
   it('derives SUPERSONIC_VERSION from package.json as valid semver', () => {
     expect(SUPERSONIC_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
     expect(SUPERSONIC_VERSION).toBe(corePackage.version)
   })
 
-  it('parses valid .supersonic.json payloads', () => {
+  it('parses valid .supersonic/config.json payloads including optional $schema and team runner defaults', () => {
     const parsed = parseSupersonicProjectConfig(
       JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        $schema: 'https://gosupersonic.sh/schemas/config.v1.json',
+        project_id: PROJECT_ID,
+        board_id: BOARD_ENG_ID,
         worktree_bootstrap: 'bun install --frozen-lockfile',
+        default_agent: 'claude-code',
+        custom_templates: {
+          mybot: { command: 'mybot', args: ['--prompt', '{{prompt}}'] },
+        },
+        runner: {
+          cooldown_ms: 15_000,
+          permissions: 'prompt',
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Supersonic / ENG',
+              roles: {
+                developer: {},
+                reviewer: { agent: 'codex', max_concurrency: 2, worktree: false },
+              },
+            },
+          },
+        },
       }),
     )
 
-    expect(parsed.project_id).toBe('1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7')
-    expect(parsed.board_id).toBe('c4a60829-f2ef-41bc-a26e-80e4ba66c873')
+    expect(parsed.$schema).toBe('https://gosupersonic.sh/schemas/config.v1.json')
+    expect(parsed.project_id).toBe(PROJECT_ID)
+    expect(parsed.board_id).toBe(BOARD_ENG_ID)
     expect(parsed.worktree_bootstrap).toBe('bun install --frozen-lockfile')
+    expect(parsed.default_agent).toBe('claude-code')
+    expect(parsed.runner?.boards?.[BOARD_ENG_ID]?.roles?.['developer']).toEqual({})
+  })
+
+  it('rejects unknown keys and typos with .strict() on both config.json and config.local.json', () => {
+    // Unknown top-level keys (e.g. theme, web_opener, auto_update, typos)
+    expect(() =>
+      parseSupersonicProjectConfig(JSON.stringify({ project_id: PROJECT_ID, theme: 'dark' })),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicProjectConfig(
+        JSON.stringify({ project_id: PROJECT_ID, web_opener: 'open {url}' }),
+      ),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicProjectConfig(JSON.stringify({ project_id: PROJECT_ID, auto_update: false })),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicLocalConfig(JSON.stringify({ default_agnt: 'claude-code' })),
+    ).toThrow()
+    expect(() => parseSupersonicLocalConfig(JSON.stringify({ theme: 'light' }))).toThrow()
+
+    // Dropped redundant per-role permissions & legacy top-level runner.roles
+    expect(() =>
+      parseSupersonicLocalConfig(
+        JSON.stringify({
+          runner: {
+            roles: { developer: { agent: 'claude-code' } },
+          },
+        }),
+      ),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicLocalConfig(
+        JSON.stringify({
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: {
+                roles: {
+                  developer: { agent: 'claude-code', permissions: 'prompt' },
+                },
+              },
+            },
+          },
+        }),
+      ),
+    ).toThrow()
   })
 
   it('rejects non-UUID project_id values', () => {
@@ -61,7 +140,120 @@ describe('parseSupersonicProjectConfig', () => {
   })
 })
 
-describe('server URL and config dir helpers', () => {
+describe('workspace config merge precedence & board_id runner resolution', () => {
+  it('merges config.local.json on top of config.json with deterministic precedence and null opt-out', () => {
+    const shared = parseSupersonicProjectConfig(
+      JSON.stringify({
+        project_id: PROJECT_ID,
+        board_id: BOARD_ENG_ID,
+        server_url: 'https://team.supersonic.test',
+        default_agent: 'claude-code',
+        custom_templates: {
+          sharedBot: { command: 'shared-bot', args: ['--a'] },
+          overrideBot: { command: 'old-bot', args: ['--old'] },
+        },
+        runner: {
+          cooldown_ms: 20_000,
+          permissions: 'auto',
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Supersonic / ENG',
+              roles: {
+                developer: { max_concurrency: 2 },
+                reviewer: { agent: 'codex', max_concurrency: 1 },
+              },
+            },
+            [BOARD_OPS_ID]: {
+              name: 'Supersonic / OPS',
+              roles: {
+                operator: { agent: 'pi' },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const local = parseSupersonicLocalConfig(
+      JSON.stringify({
+        $schema: 'https://gosupersonic.sh/schemas/config.local.v1.json',
+        default_agent: 'opencode',
+        custom_templates: {
+          overrideBot: { command: 'new-bot', args: ['--new'] },
+          localBot: { command: 'local-bot', args: [] },
+        },
+        runner: {
+          permissions: 'prompt',
+          boards: {
+            [BOARD_ENG_ID]: {
+              roles: {
+                developer: { max_concurrency: 4, worktree: false },
+                reviewer: null,
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const merged = mergeWorkspaceConfigs(shared, local)
+    expect(merged.project_id).toBe(PROJECT_ID)
+    expect(merged.server_url).toBe('https://team.supersonic.test')
+    expect(merged.default_agent).toBe('opencode')
+    expect(merged.runner.cooldown_ms).toBe(20_000)
+    expect(merged.runner.permissions).toBe('prompt')
+    expect(Object.keys(merged.custom_templates).toSorted()).toEqual([
+      'localBot',
+      'overrideBot',
+      'sharedBot',
+    ])
+    expect(merged.custom_templates['overrideBot']?.command).toBe('new-bot')
+
+    const engRoles = resolveBoardRunnerRoles(merged, BOARD_ENG_ID)
+    expect(engRoles).toEqual({
+      developer: {
+        agent: 'opencode',
+        max_concurrency: 4,
+        worktree: false,
+      },
+    })
+    expect(engRoles['reviewer']).toBeUndefined()
+
+    const opsRoles = resolveBoardRunnerRoles(merged, BOARD_OPS_ID)
+    expect(opsRoles).toEqual({
+      operator: {
+        agent: 'pi',
+        max_concurrency: 1,
+        worktree: true,
+      },
+    })
+  })
+
+  it('throws a clear error when a role omits agent and default_agent is unset', () => {
+    const merged = mergeWorkspaceConfigs(
+      parseSupersonicProjectConfig(
+        JSON.stringify({
+          project_id: PROJECT_ID,
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: {
+                roles: {
+                  developer: {},
+                },
+              },
+            },
+          },
+        }),
+      ),
+    )
+
+    expect(() => resolveBoardRunnerRoles(merged, BOARD_ENG_ID)).toThrow(
+      /no "agent" configured and no "default_agent" is set/i,
+    )
+  })
+})
+
+describe('server URL, env dirs, gitignore, and directory walking', () => {
   it('normalizes server URLs and computes MCP endpoints', () => {
     expect(normalizeServerUrl()).toBe(DEFAULT_SERVER_URL)
     expect(normalizeServerUrl('https://example.test/')).toBe('https://example.test')
@@ -70,78 +262,94 @@ describe('server URL and config dir helpers', () => {
     expect(mcpEndpointForServer('https://example.test/mcp')).toBe('https://example.test/mcp')
   })
 
-  it('resolves config dir from SUPERSONIC_CONFIG_DIR or XDG_CONFIG_HOME', () => {
+  it('resolves config dir, XDG cache dir, and SUPERSONIC_WEB_OPENER from env', () => {
     expect(resolveConfigDir({ SUPERSONIC_CONFIG_DIR: '/tmp/custom-supersonic' })).toBe(
       '/tmp/custom-supersonic',
     )
     expect(resolveConfigDir({ XDG_CONFIG_HOME: '/tmp/xdg' })).toBe('/tmp/xdg/supersonic')
     expect(resolveConfigDir({})).toMatch(/\.config\/supersonic$/)
+
+    expect(resolveCacheDir({ SUPERSONIC_CACHE_DIR: '/tmp/custom-cache' })).toBe('/tmp/custom-cache')
+    expect(resolveCacheDir({ XDG_CACHE_HOME: '/tmp/xdg-cache' })).toBe('/tmp/xdg-cache/supersonic')
+    expect(resolveCacheDir({})).toMatch(/\.cache\/supersonic$/)
+
+    expect(resolveWebOpenerFromEnv({ SUPERSONIC_WEB_OPENER: 'herdr-web {url}' })).toBe(
+      'herdr-web {url}',
+    )
+    expect(resolveWebOpenerFromEnv({ SUPERSONIC_WEB_OPENER: '   ' })).toBeUndefined()
   })
 
-  it('loads defaults and round-trips user config including auto_update', () => {
-    const dir = makeTempDir()
-    const defaults = loadUserConfig(dir)
-    expect(defaults.auto_update).toBe(true)
-    expect(defaults.runner.cooldown_ms).toBe(30_000)
-    expect(defaults.runner.roles).toEqual({})
+  it('automatically creates and updates .supersonic/.gitignore without duplicating entries', () => {
+    const root = makeTempDir()
+    saveProjectConfig(root, { project_id: PROJECT_ID, board_id: BOARD_ENG_ID })
 
-    saveUserConfig(
-      {
-        default_agent: 'claude-code',
-        auto_update: false,
-        web_opener: { command: 'herdr-web-browser', args: ['--url', '{url}'] },
-        custom_templates: {
-          mybot: { command: 'mybot', args: ['--prompt', '{{prompt}}'] },
-        },
-        runner: {
-          cooldown_ms: 15_000,
-          roles: {
-            developer: { agent: 'codex', max_concurrency: 2, worktree: true },
-          },
-        },
-      },
-      dir,
+    const gitignorePath = join(root, '.supersonic', '.gitignore')
+    expect(existsSync(gitignorePath)).toBe(true)
+    expect(readFileSync(gitignorePath, 'utf8')).toBe('config.local.json\nruns/\nworktrees/\n')
+
+    // Preserve custom user lines and avoid duplicates
+    writeFileSync(gitignorePath, 'custom.tmp\nruns/\n', 'utf8')
+    ensureSupersonicGitignore(root)
+    expect(readFileSync(gitignorePath, 'utf8')).toBe(
+      'custom.tmp\nruns/\nconfig.local.json\nworktrees/\n',
     )
 
-    const reloaded = loadUserConfig(dir)
-    expect(reloaded.auto_update).toBe(false)
-    expect(reloaded.default_agent).toBe('claude-code')
-    expect(reloaded.web_opener).toEqual({
-      command: 'herdr-web-browser',
-      args: ['--url', '{url}'],
-    })
-    expect(reloaded.runner.roles['developer']?.agent).toBe('codex')
-    expect(reloaded.runner.roles['developer']?.max_concurrency).toBe(2)
-
-    saveUserConfig({ ...reloaded, web_opener: 'rexweb {url}' }, dir)
-    expect(loadUserConfig(dir).web_opener).toBe('rexweb {url}')
-
-    if (process.platform !== 'win32') {
-      const configPath = join(dir, 'config.json')
-      chmodSync(configPath, 0o644)
-      saveUserConfig(reloaded, dir)
-      expect(statSync(configPath).mode & 0o777).toBe(0o600)
-    }
+    // Saving config.local.json also ensures .gitignore
+    const root2 = makeTempDir()
+    saveLocalConfig(root2, { default_agent: 'codex' })
+    expect(readFileSync(join(root2, '.supersonic', '.gitignore'), 'utf8')).toBe(
+      'config.local.json\nruns/\nworktrees/\n',
+    )
   })
-})
 
-describe('resolveProjectContext', () => {
-  it('walks parent directories to locate .supersonic.json', async () => {
+  it('walks parent directories including inside .supersonic/worktrees/<task> and merges parent config.local.json', async () => {
     const root = makeTempDir()
+    saveProjectConfig(root, {
+      project_id: PROJECT_ID,
+      board_id: BOARD_ENG_ID,
+      default_agent: 'claude-code',
+    })
+    saveLocalConfig(root, {
+      default_agent: 'codex',
+    })
+
+    // Nested directory inside repo
     const nested = join(root, 'packages', 'app')
     mkdirSync(nested, { recursive: true })
-    writeFileSync(
-      join(root, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    expect(findProjectConfigPath(nested)).toBe(join(root, '.supersonic', 'config.json'))
+    expect(findLocalConfigPath(nested)).toBe(join(root, '.supersonic', 'config.local.json'))
+    expect(findWorkspaceRoot(nested)).toBe(root)
 
-    expect(findProjectConfigPath(nested)).toBe(join(root, '.supersonic.json'))
+    // Worktree without checked-out config.json
+    const worktreeWithoutConfig = join(root, '.supersonic', 'worktrees', 'ENG-101', 'src')
+    mkdirSync(worktreeWithoutConfig, { recursive: true })
+    expect(findProjectConfigPath(worktreeWithoutConfig)).toBe(
+      join(root, '.supersonic', 'config.json'),
+    )
+    const loadedFromWorktree = loadWorkspaceConfig(worktreeWithoutConfig)
+    expect(loadedFromWorktree.config.project_id).toBe(PROJECT_ID)
+    expect(loadedFromWorktree.config.default_agent).toBe('codex')
+
+    // Worktree WITH its own checked-out committed .supersonic/config.json still picks up parent config.local.json
+    const worktreeWithConfig = join(root, '.supersonic', 'worktrees', 'ENG-102')
+    saveProjectConfig(worktreeWithConfig, {
+      project_id: PROJECT_ID,
+      board_id: BOARD_ENG_ID,
+      default_agent: 'claude-code',
+    })
+    const loadedFromCheckedOutWorktree = loadWorkspaceConfig(join(worktreeWithConfig, 'sub'))
+    expect(loadedFromCheckedOutWorktree.configPath).toBe(
+      join(worktreeWithConfig, '.supersonic', 'config.json'),
+    )
+    expect(loadedFromCheckedOutWorktree.localConfigPath).toBe(
+      join(root, '.supersonic', 'config.local.json'),
+    )
+    expect(loadedFromCheckedOutWorktree.config.default_agent).toBe('codex')
+
     const resolved = await resolveProjectContext({ cwd: nested })
     expect(resolved.source).toBe('file')
-    expect(resolved.config.project_id).toBe('1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7')
+    expect(resolved.config.project_id).toBe(PROJECT_ID)
+    expect(resolved.config.default_agent).toBe('codex')
   })
 
   it('supports explicit overrides and interactive picker fallback', async () => {
@@ -149,21 +357,23 @@ describe('resolveProjectContext', () => {
 
     const override = await resolveProjectContext({
       cwd: emptyDir,
-      projectId: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-      boardId: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+      projectId: PROJECT_ID,
+      boardId: BOARD_ENG_ID,
     })
     expect(override.source).toBe('override')
-    expect(override.config.board_id).toBe('c4a60829-f2ef-41bc-a26e-80e4ba66c873')
+    expect(override.config.board_id).toBe(BOARD_ENG_ID)
 
     const picked = await resolveProjectContext({
       cwd: emptyDir,
       pickProjectBoard: async () => ({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        project_id: PROJECT_ID,
       }),
     })
     expect(picked.source).toBe('picker')
-    expect(picked.config.project_id).toBe('1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7')
+    expect(picked.config.project_id).toBe(PROJECT_ID)
 
-    await expect(resolveProjectContext({ cwd: emptyDir })).rejects.toThrow(/No \.supersonic\.json/)
+    await expect(resolveProjectContext({ cwd: emptyDir })).rejects.toThrow(
+      /No \.supersonic\/config\.json/,
+    )
   })
 })

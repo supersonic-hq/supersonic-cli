@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { PROJECT_CONFIG_FILENAME } from '@supersonic/core'
+import { PROJECT_CONFIG_FILENAME, saveProjectConfig } from '@supersonic/core'
 import { OFFICIAL_SKILLS_REPO, runAgentSetupCommand } from './agent-setup'
 import { runCli } from './cli'
 
@@ -132,20 +132,19 @@ describe('supersonic agent setup', () => {
       },
     })
 
-    // Verify .supersonic.json
+    // Verify .supersonic/config.json and .supersonic/.gitignore
     expect(JSON.parse(readFileSync(join(cwd, PROJECT_CONFIG_FILENAME), 'utf8'))).toEqual({
       project_id: PROJECT_ID,
       board_id: BOARD_ID,
     })
+    expect(readFileSync(join(cwd, '.supersonic', '.gitignore'), 'utf8')).toBe(
+      'config.local.json\nruns/\nworktrees/\n',
+    )
   })
 
   it('supports --cli-only opt-in for opencode and claude-code without writing MCP config', async () => {
     const { cwd, homeDir } = makeWorkspace()
-    writeFileSync(
-      join(cwd, PROJECT_CONFIG_FILENAME),
-      JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
-      'utf8',
-    )
+    saveProjectConfig(cwd, { project_id: PROJECT_ID, board_id: BOARD_ID })
 
     const res = await runAgentSetupCommand({
       args: ['opencode', '--cli-only', '--skip-skills', '--json'],
@@ -192,14 +191,10 @@ describe('supersonic agent setup', () => {
     })
   })
 
-  it('updates board_id via --board without --project when .supersonic.json already exists', async () => {
+  it('updates board_id via --board without --project when .supersonic/config.json already exists', async () => {
     const { cwd, homeDir } = makeWorkspace()
     const NEXT_BOARD_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-    writeFileSync(
-      join(cwd, PROJECT_CONFIG_FILENAME),
-      JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
-      'utf8',
-    )
+    saveProjectConfig(cwd, { project_id: PROJECT_ID, board_id: BOARD_ID })
 
     const dryRes = await runAgentSetupCommand({
       args: ['pi', '--board', NEXT_BOARD_ID, '--skip-skills', '--dry-run', '--json'],

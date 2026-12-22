@@ -1,13 +1,11 @@
 import {
-  DEFAULT_SERVER_URL,
   buildWebAppUrl,
   defaultWebOpenerCommandRunner,
-  loadCredential,
-  loadUserConfig,
-  normalizeServerUrl,
   projectsWebUrl,
   resolveProjectContext,
+  resolveServerUrl,
   resolveWebOpenerCommand,
+  resolveWebOpenerFromEnv,
   validateSafeWebUrl,
   type WebOpenerCommandRunner,
   type WebOpenerConfig,
@@ -127,38 +125,38 @@ export class OrcaSupersonicWorker {
 
   async openWeb(): Promise<OpenWebResult> {
     const focused = await this.resolveFocusedWorkspace()
-    const userConfig = loadUserConfig(this.options.configDir)
-    const credential = loadCredential(this.options.configDir)
-    const baseServerUrl = normalizeServerUrl(
-      this.options.serverUrl ??
-        userConfig.server_url ??
-        credential?.server_url ??
-        DEFAULT_SERVER_URL,
-    )
+    const env = this.options.env ?? process.env
+    const baseServerUrl = resolveServerUrl({
+      ...(this.options.serverUrl ? { serverUrl: this.options.serverUrl } : {}),
+      ...(this.options.configDir ? { configDir: this.options.configDir } : {}),
+      env,
+    })
 
     let targetUrl = projectsWebUrl(baseServerUrl)
     if (focused.path && isLocalOrcaWorkspace(focused.hostId, focused.path)) {
       try {
         const projectContext = await resolveProjectContext({ cwd: focused.path })
-        const resolvedServer = normalizeServerUrl(
-          this.options.serverUrl ?? projectContext.config.server_url ?? baseServerUrl,
-        )
+        const resolvedServer = resolveServerUrl({
+          ...(this.options.serverUrl ? { serverUrl: this.options.serverUrl } : {}),
+          projectConfig: projectContext.config,
+          ...(this.options.configDir ? { configDir: this.options.configDir } : {}),
+          env,
+        })
         targetUrl = buildWebAppUrl({
           serverUrl: resolvedServer,
           projectId: projectContext.config.project_id,
           ...(projectContext.config.board_id ? { boardId: projectContext.config.board_id } : {}),
         })
       } catch {
-        // Fall back to the projects index when .supersonic.json is absent or unreadable.
+        // Fall back to the projects index when .supersonic/config.json is absent or unreadable.
       }
     }
 
     const safeUrl = validateSafeWebUrl(targetUrl)
     const runCommand = this.options.runCommand ?? defaultWebOpenerCommandRunner
-    const env = this.options.env ?? process.env
     const failures: string[] = []
 
-    const configuredOpener = this.options.webOpener ?? userConfig.web_opener
+    const configuredOpener = this.options.webOpener ?? resolveWebOpenerFromEnv(env)
     if (configuredOpener) {
       try {
         const spec = resolveWebOpenerCommand(configuredOpener, safeUrl)

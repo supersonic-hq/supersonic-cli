@@ -1,6 +1,15 @@
 import { spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { AgentSpawner, SpawnedAgentExit, SpawnedAgentHandle, WorkerTargetInfo } from './runner'
 import { sanitizeTaskKey } from './worktree'
@@ -8,6 +17,15 @@ import { sanitizeTaskKey } from './worktree'
 export type WorkerHostKind = 'headless'
 
 const MAX_STDERR_TAIL_BYTES = 16_384
+export const DEFAULT_MAX_RUN_LOGS = 50
+export const DEFAULT_MAX_RUN_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+export interface PruneWorkerLogsOptions {
+  maxFiles?: number
+  maxAgeMs?: number
+  nowMs?: number
+  activeLogPaths?: ReadonlySet<string> | readonly string[]
+}
 
 export interface ReadWorkerOutputOptions {
   maxLines?: number
@@ -88,6 +106,74 @@ export function buildWorkerLogPath(repoRoot: string, taskKey: string, runId: str
   const safeKey = sanitizeTaskKey(taskKey || 'task')
   const shortRun = runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'run'
   return join(repoRoot, '.supersonic', 'runs', `${safeKey}-${shortRun}.log`)
+}
+
+export function pruneWorkerLogs(repoRoot: string, options: PruneWorkerLogsOptions = {}): number {
+  const runsDir = join(repoRoot, '.supersonic', 'runs')
+  if (!existsSync(runsDir)) {
+    return 0
+  }
+
+  const maxFiles = Math.max(0, options.maxFiles ?? DEFAULT_MAX_RUN_LOGS)
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_MAX_RUN_LOG_AGE_MS)
+  const nowMs = options.nowMs ?? Date.now()
+  const activeSet = new Set<string>()
+  if (options.activeLogPaths) {
+    for (const p of options.activeLogPaths) {
+      activeSet.add(resolve(p))
+    }
+  }
+
+  let names: string[]
+  try {
+    names = readdirSync(runsDir)
+  } catch {
+    return 0
+  }
+
+  const entries: Array<{ path: string; name: string; mtimeMs: number }> = []
+  for (const name of names) {
+    if (!name.endsWith('.log')) {
+      continue
+    }
+    const fullPath = resolve(runsDir, name)
+    try {
+      const st = statSync(fullPath)
+      if (!st.isFile()) {
+        continue
+      }
+      entries.push({ path: fullPath, name, mtimeMs: st.mtimeMs })
+    } catch {
+      // Ignore vanished files
+    }
+  }
+
+  entries.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) {
+      return b.mtimeMs - a.mtimeMs
+    }
+    return b.name.localeCompare(a.name)
+  })
+
+  let removed = 0
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!
+    if (activeSet.has(entry.path)) {
+      continue
+    }
+    const isTooOld = nowMs - entry.mtimeMs > maxAgeMs
+    const isOverLimit = i >= maxFiles
+    if (isTooOld || isOverLimit) {
+      try {
+        rmSync(entry.path, { force: true })
+        removed += 1
+      } catch {
+        // Best-effort pruning
+      }
+    }
+  }
+
+  return removed
 }
 
 export function readWorkerLogTail(logPath: string, maxLines = 120): string[] {
@@ -292,6 +378,12 @@ export function createHeadlessSpawner(options: HeadlessSpawnerOptions): Headless
   const workersByTaskId = new Map<string, HeadlessWorkerProcess>()
   let workerSeq = 0
 
+  try {
+    pruneWorkerLogs(options.repoRoot)
+  } catch {
+    // Best-effort startup log pruning
+  }
+
   const spawnWorker: AgentSpawner = (spec: AgentLaunchSpec) => {
     workerSeq += 1
     const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'task'
@@ -306,6 +398,16 @@ export function createHeadlessSpawner(options: HeadlessSpawnerOptions): Headless
     workers.set(workerId, worker)
     if (worker.taskId) {
       workersByTaskId.set(worker.taskId, worker)
+    }
+
+    try {
+      const activePaths = [...new Set(workers.values())]
+        .filter((w) => !w.closed)
+        .map((w) => w.logPath)
+      activePaths.push(logPath)
+      pruneWorkerLogs(options.repoRoot, { activeLogPaths: activePaths })
+    } catch {
+      // Best-effort spawn log pruning
     }
 
     const target = handle.target ?? {

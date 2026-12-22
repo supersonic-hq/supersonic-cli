@@ -8,12 +8,15 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   McpClient,
+  OSC_11_QUERY,
   SupersonicRestClient,
+  TUI_THEME_TOKENS,
   createInitialCockpitState,
   encodeOsc52Clipboard,
   renderCockpitFrame,
   saveCredential,
-  saveUserConfig,
+  saveLocalConfig,
+  saveProjectConfig,
   stripAnsi,
   type AgentLaunchSpec,
   type BoardSnapshot,
@@ -510,17 +513,17 @@ describe('runInteractiveTuiSession', () => {
     expect(textAfterUnconfigured).not.toContain('Runner:ON')
     expect(runnerEventStreams).toBe(0)
 
-    // 3. Configure runner.roles on disk and press 'R' -> starts real AutonomousQueueRunner!
-    saveUserConfig(
-      {
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 30_000,
-          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+    // 3. Configure runner.boards['b-1'] on disk and press 'R' -> starts real AutonomousQueueRunner!
+    saveLocalConfig(repoDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'b-1': {
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+          },
         },
       },
-      configDir,
-    )
+    })
     input.write('R')
     await new Promise((r) => setTimeout(r, 40))
     expect(runnerEventStreams).toBeGreaterThanOrEqual(1)
@@ -713,16 +716,16 @@ describe('runInteractiveTuiSession', () => {
     // 2. End-to-end inside runInteractiveTuiSession with options.spawner omitted
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
-    saveUserConfig(
-      {
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 30_000,
-          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+    saveLocalConfig(repoDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'b-1': {
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+          },
         },
       },
-      configDir,
-    )
+    })
 
     let deliveredClaimable = false
     server.use(
@@ -2339,17 +2342,12 @@ describe('runInteractiveTuiSession', () => {
         throw new Error('Failed to bind local mock HTTP server')
       }
       const serverUrl = `http://127.0.0.1:${String(addr.port)}`
-      const mcpEndpoint = `${serverUrl}/mcp`
 
-      writeFileSync(
-        join(workspaceDir, '.supersonic.json'),
-        JSON.stringify({ project_id: projectId, board_id: boardId }),
-      )
+      saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
       saveCredential(
         {
           kind: 'api_key',
           server_url: serverUrl,
-          mcp_endpoint: mcpEndpoint,
           access_token: 'ss_test_pty_token',
           token_type: 'Bearer',
           created_at: new Date().toISOString(),
@@ -2527,19 +2525,20 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     )
 
     // Configure default_agent=claude-code, but reviewer role uses codex
-    saveUserConfig(
-      {
-        default_agent: 'claude-code',
-        runner: {
-          cooldown_ms: 1_000,
-          roles: {
-            developer: { agent: 'claude-code', max_concurrency: 1 },
-            reviewer: { agent: 'codex', max_concurrency: 1 },
+    saveLocalConfig(repoDir, {
+      default_agent: 'claude-code',
+      runner: {
+        cooldown_ms: 1_000,
+        boards: {
+          'b-1': {
+            roles: {
+              developer: { agent: 'claude-code', max_concurrency: 1 },
+              reviewer: { agent: 'codex', max_concurrency: 1 },
+            },
           },
         },
       },
-      configDir,
-    )
+    })
 
     const reviewerSnapshot: BoardSnapshot = {
       board: {
@@ -2826,24 +2825,25 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
   it('supports native stdio:inherit interactive takeover (a) on running and preserved failed workers, $SHELL fallback, and quitting without killing detached workers', async () => {
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
-    saveUserConfig(
-      {
-        custom_templates: {
-          'run-only-custom': {
-            command: 'custom-bin',
-            args: ['--prompt', '{{prompt}}'],
-          },
+    saveLocalConfig(repoDir, {
+      custom_templates: {
+        'run-only-custom': {
+          command: 'custom-bin',
+          args: ['--prompt', '{{prompt}}'],
         },
-        runner: {
-          cooldown_ms: 30_000,
-          permissions: 'auto',
-          roles: {
-            developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      runner: {
+        cooldown_ms: 30_000,
+        permissions: 'auto',
+        boards: {
+          'b-1': {
+            roles: {
+              developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+            },
           },
         },
       },
-      configDir,
-    )
+    })
 
     let listTasksCalls = 0
     server.use(
@@ -3667,6 +3667,82 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     const toggleOffPlain = stripAnsi(output.allText().slice(preToggleOff))
     expect(toggleOffPlain).toContain('All 2')
     expect(toggleOffPlain).toContain('d show done')
+
+    input.write('q')
+    await sessionPromise
+  })
+
+  it('auto-detects light theme via OSC 11 probe and toggles theme live with t', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(90, 24)
+    const origWrite = output.write.bind(output)
+    let respondedToOsc11 = false
+    output.write = ((chunk: string | Uint8Array) => {
+      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      if (!respondedToOsc11 && text.includes(OSC_11_QUERY)) {
+        respondedToOsc11 = true
+        setTimeout(() => {
+          input.emit('data', Buffer.from('\u001b]11;rgb:f6f6/f3f3/ecec\u0007'))
+        }, 1)
+      }
+      return origWrite(chunk)
+    }) as typeof output.write
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-1', hasMore: false },
+        })
+      }),
+    )
+
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      theme: 'auto',
+      osc11TimeoutMs: 50,
+      input,
+      output,
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+    expect(respondedToOsc11).toBe(true)
+    // Light theme tokens rendered after OSC 11 probe
+    expect(output.allText()).toContain(`38;2;${TUI_THEME_TOKENS.light.orange.rgb}m`)
+
+    // Press 't' to toggle to dark theme live
+    const preToggle = output.allText().length
+    input.write('t')
+    await new Promise((r) => setTimeout(r, 30))
+    const afterToggle = output.allText().slice(preToggle)
+    expect(afterToggle).toContain(`38;2;${TUI_THEME_TOKENS.dark.orange.rgb}m`)
+    expect(stripAnsi(afterToggle)).toContain('Switched theme to dark.')
 
     input.write('q')
     await sessionPromise

@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { WebOpenerCommandRunner } from '@supersonic/core'
+import { saveProjectConfig, type WebOpenerCommandRunner } from '@supersonic/core'
 import type { HostMethodFor, HostResult } from 'orca/host'
 import type { CommandContext, OrcaWorkerApi } from 'orca/worker'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -247,20 +247,16 @@ describe('OrcaSupersonicWorker (thin command-palette launcher)', () => {
     expect(noCreate.notifications).toHaveLength(1)
   })
 
-  it('supersonic.openWeb resolves local .supersonic.json and opens via orca open-url', async () => {
+  it('supersonic.openWeb resolves local .supersonic/config.json and opens via orca open-url', async () => {
     const repoDir = mkdtempSync(join(tmpdir(), 'orca-local-repo-'))
     const configDir = mkdtempSync(join(tmpdir(), 'orca-cfg-'))
     tempDirs.push(repoDir, configDir)
 
-    writeFileSync(
-      join(repoDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: PROJECT_ID,
-        board_id: BOARD_ID,
-        server_url: 'https://gosupersonic.sh',
-      }),
-      'utf8',
-    )
+    saveProjectConfig(repoDir, {
+      project_id: PROJECT_ID,
+      board_id: BOARD_ID,
+      server_url: 'https://gosupersonic.sh',
+    })
 
     const calls: Array<{ cmd: string; args: readonly string[] }> = []
     const runCommand: WebOpenerCommandRunner = async (cmd, args) => {

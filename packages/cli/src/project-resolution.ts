@@ -1,12 +1,11 @@
-import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import {
   PROJECT_CONFIG_FILENAME,
   SupersonicProjectConfigSchema,
-  findProjectConfigPath,
-  parseSupersonicProjectConfig,
+  loadWorkspaceConfig,
+  saveProjectConfig,
   type BoardListItem,
   type ProjectSummary,
   type SupersonicProjectConfig,
@@ -329,6 +328,7 @@ async function promptForBoard(
 }
 
 async function promptSaveProjectConfig(
+  repoRoot: string,
   targetPath: string,
   payload: SupersonicProjectConfig,
   prompt: PromptSession,
@@ -342,8 +342,8 @@ async function promptSaveProjectConfig(
       continue
     }
     if (parsed.value) {
-      writeFileSync(targetPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-      output.write(`Saved ${targetPath}\n`)
+      const savedPath = saveProjectConfig(repoRoot, payload)
+      output.write(`Saved ${savedPath}\n`)
     }
     return
   }
@@ -352,10 +352,9 @@ async function promptSaveProjectConfig(
 export async function resolveProjectOnly(
   options: ResolveProjectOnlyOptions,
 ): Promise<ResolvedProjectOnly> {
-  const configPath = findProjectConfigPath(options.cwd)
-  const fileConfig = configPath
-    ? parseSupersonicProjectConfig(readFileSync(configPath, 'utf8'))
-    : undefined
+  const loaded = loadWorkspaceConfig(options.cwd)
+  const configPath = loaded.configPath
+  const fileConfig = loaded.shared
 
   let requestedProjectId: string | undefined
   let projectOrigin: string | undefined
@@ -429,8 +428,8 @@ export async function resolveProjectOnly(
     return {
       projectId,
       projectSource,
-      ...(fileConfig?.worktree_bootstrap
-        ? { worktreeBootstrap: fileConfig.worktree_bootstrap }
+      ...(loaded.config.worktree_bootstrap
+        ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
         : {}),
     }
   } finally {
@@ -441,10 +440,9 @@ export async function resolveProjectOnly(
 export async function resolveProjectAndBoard(
   options: ResolveProjectAndBoardOptions,
 ): Promise<ResolvedProjectAndBoard> {
-  const configPath = findProjectConfigPath(options.cwd)
-  const fileConfig = configPath
-    ? parseSupersonicProjectConfig(readFileSync(configPath, 'utf8'))
-    : undefined
+  const loaded = loadWorkspaceConfig(options.cwd)
+  const configPath = loaded.configPath
+  const fileConfig = loaded.shared
 
   let requestedProjectId: string | undefined
   let projectOrigin: string | undefined
@@ -467,11 +465,11 @@ export async function resolveProjectAndBoard(
     requestedBoardId = options.boardIdArg
     boardOrigin = '--board'
   } else if (
-    fileConfig?.board_id &&
-    (!options.projectIdArg || options.projectIdArg === fileConfig.project_id)
+    loaded.config.board_id &&
+    (!options.projectIdArg || options.projectIdArg === fileConfig?.project_id)
   ) {
-    requestedBoardId = fileConfig.board_id
-    boardOrigin = configPath ?? PROJECT_CONFIG_FILENAME
+    requestedBoardId = loaded.config.board_id
+    boardOrigin = loaded.localConfigPath ?? configPath ?? PROJECT_CONFIG_FILENAME
   }
 
   if (!requestedProjectId && options.pickProjectBoard) {
@@ -590,8 +588,9 @@ export async function resolveProjectAndBoard(
         board_id: boardId,
       })
       if (candidate.success) {
-        const targetPath = configPath ?? join(options.cwd, PROJECT_CONFIG_FILENAME)
+        const targetPath = configPath ?? join(loaded.rootDir, PROJECT_CONFIG_FILENAME)
         await promptSaveProjectConfig(
+          loaded.rootDir,
           targetPath,
           candidate.data,
           getPromptSession(),
@@ -604,8 +603,8 @@ export async function resolveProjectAndBoard(
       projectId,
       boardId,
       projectSource,
-      ...(fileConfig?.worktree_bootstrap
-        ? { worktreeBootstrap: fileConfig.worktree_bootstrap }
+      ...(loaded.config.worktree_bootstrap
+        ? { worktreeBootstrap: loaded.config.worktree_bootstrap }
         : {}),
     }
   } finally {

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -6,6 +5,7 @@ import { z } from 'zod'
 import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
+  LOCAL_CONFIG_FILENAME,
   NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
   SUPERSONIC_VERSION,
@@ -24,7 +24,6 @@ import {
   discoverLatestVersion,
   documentWebUrl,
   emitOsc7501,
-  findProjectConfigPath,
   formatCliUpdateNotice,
   formatPluginRefreshReminder,
   formatRunnerUpdateNotice,
@@ -35,20 +34,22 @@ import {
   isNewerVersion,
   loadCredential,
   loadUpdateState,
-  loadUserConfig,
+  loadWorkspaceConfig,
   loginWithApiKey,
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
   maybeScheduleAutoUpdate,
   mcpEndpointForServer,
   openWebUrl,
-  parseSupersonicProjectConfig,
   parseTuiThemePreference,
   redactCredential,
   renderCockpit,
+  resolveBoardRunnerRoles,
+  resolveCacheDir,
   resolveConfigDir,
   resolveLoginMethod,
   resolveProjectContext,
+  resolveServerUrl,
   resolveTuiTheme,
   runBackgroundUpdateWorker,
   runMcpStdioBridge,
@@ -252,6 +253,7 @@ export interface CliUpdaterOverrides {
 export interface CliRuntimeContext {
   cwd?: string
   configDir?: string
+  cacheDir?: string
   homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
@@ -281,7 +283,7 @@ Commands:
   tasks     Scriptable task CRUD & lease lifecycle (list|read|create|update|claim|renew|checkpoint|handoff|archive [--json])
   docs      Scriptable document & page CRUD (list|read|create|patch|update [--json])
   search    Search tasks, events, and documents (<query> [--kind all|document|task] [--json])
-  agent     Configure coding agents, Remote HTTP MCP, skills, and .supersonic.json (setup [client] [--cli-only] [--dry-run] [--json])
+  agent     Configure coding agents, Remote HTTP MCP, skills, and .supersonic/config.json (setup [client] [--cli-only] [--dry-run] [--json])
   login     Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
   open      Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
   setup     Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
@@ -313,7 +315,7 @@ Options:
   --once               Render one snapshot (or run a single poll cycle with --run)
   --json               Output machine-readable JSON snapshot (supports --view board|docs|calendar)
   --open-human-gates   Open or list pending human-gated tasks
-  --external           Bypass web_opener and embedded browser when opening links
+  --external           Bypass SUPERSONIC_WEB_OPENER and embedded browser when opening links
   --osc-7501           Emit OSC 7501 terminal status sequences
   --project ID         Override project ID
   --board ID           Override board ID
@@ -343,12 +345,13 @@ const STATUS_HELP_TEXT = `Usage:
   supersonic status [options]
 
 Description:
-  Show redacted authentication status, resolved .supersonic.json project/board
+  Show redacted authentication status, resolved .supersonic/config.json project/board
   context, and detected MCP client configurations.
 
 Options:
   --project ID   Override project ID
   --board ID     Override board ID
+  --server URL   Override Supersonic server URL
   -h, --help     Show help for status
 `
 
@@ -388,7 +391,7 @@ const OPEN_HELP_TEXT = `Usage:
 
 Description:
   Open the Supersonic web app for the current workspace's pinned board, project,
-  task, documents, calendar, or activity view. Prefers a configured web_opener or
+  task, documents, calendar, or activity view. Prefers SUPERSONIC_WEB_OPENER or
   Orca's embedded browser, then falls back to Rex client open, SSH OSC 8 hyperlink,
   or the local system browser.
 
@@ -403,7 +406,7 @@ Options:
   --project ID    Override project ID
   --board ID      Override board ID
   --server URL    Override Supersonic server URL
-  --external      Bypass web_opener and embedded browser; use client/system browser
+  --external      Bypass SUPERSONIC_WEB_OPENER and embedded browser; use client/system browser
   --print-url     Print the resolved URL without opening a browser (plain text when non-TTY)
   -h, --help      Show help for open
 `
@@ -480,11 +483,13 @@ export async function runCli(
   const env = ctx.env ?? process.env
   const platform = ctx.platform ?? process.platform
   const configDir = ctx.configDir ?? resolveConfigDir(env)
+  const cacheDir = ctx.cacheDir ?? resolveCacheDir(env)
   const loginOpenBrowser = ctx.openBrowser ?? defaultOpenBrowser
 
   try {
     if (command === 'mcp') {
       return await runMcpCommand(rest, {
+        cwd,
         configDir,
         env,
         input: ctx.stdin ?? process.stdin,
@@ -495,7 +500,7 @@ export async function runCli(
 
     if (command === 'update') {
       return await runUpdateCommand(rest, {
-        configDir,
+        cacheDir,
         env,
         platform,
         ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
@@ -504,21 +509,13 @@ export async function runCli(
     }
 
     const isStdoutTty = Boolean((ctx.stdout as TtyWritable | undefined)?.isTTY)
-    const userConfigForAutoUpdate = (() => {
-      try {
-        return loadUserConfig(configDir)
-      } catch {
-        return undefined
-      }
-    })()
 
     const autoUpdate = maybeScheduleAutoUpdate({
       command,
       args: rest,
-      configDir,
+      cacheDir,
       env,
       isStdoutTty,
-      ...(userConfigForAutoUpdate ? { userConfig: userConfigForAutoUpdate } : {}),
       ...(ctx.updater?.currentVersion !== undefined
         ? { currentVersion: ctx.updater.currentVersion }
         : {}),
@@ -574,6 +571,7 @@ export async function runCli(
         await runStatusCommand(rest, {
           cwd,
           configDir,
+          env,
           ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
         }),
       )
@@ -584,6 +582,7 @@ export async function runCli(
         ...ctx,
         cwd,
         configDir,
+        cacheDir,
         env,
         platform,
         updateNotice: autoUpdate.notice,
@@ -1022,22 +1021,17 @@ async function runOpenCommand(
     return { exitCode: 0, stdout: OPEN_HELP_TEXT, stderr: '' }
   }
 
-  const userConfig = loadUserConfig(ctx.configDir)
-  const cred = loadCredential(ctx.configDir)
-  const configPath = findProjectConfigPath(ctx.cwd)
-  const fileConfig = configPath
-    ? parseSupersonicProjectConfig(readFileSync(configPath, 'utf8'))
-    : undefined
+  const loaded = loadWorkspaceConfig(ctx.cwd)
+  const serverUrl = resolveServerUrl({
+    ...(parsed.serverUrl ? { serverUrl: parsed.serverUrl } : {}),
+    projectConfig: loaded.config,
+    configDir: ctx.configDir,
+    env: ctx.env,
+  })
+  const cred = loadCredential(ctx.configDir, serverUrl)
 
-  const serverUrl =
-    parsed.serverUrl ??
-    fileConfig?.server_url ??
-    cred?.server_url ??
-    userConfig.server_url ??
-    DEFAULT_SERVER_URL
-
-  const projectId = parsed.projectId ?? fileConfig?.project_id
-  const boardId = parsed.boardId ?? (parsed.projectId ? undefined : fileConfig?.board_id)
+  const projectId = parsed.projectId ?? loaded.config.project_id
+  const boardId = parsed.boardId ?? (parsed.projectId ? undefined : loaded.config.board_id)
 
   if (parsed.projectId && !UUID_SCHEMA.safeParse(parsed.projectId).success) {
     throw new Error(`Invalid --project value "${parsed.projectId}": expected a UUID.`)
@@ -1110,7 +1104,6 @@ async function runOpenCommand(
     platform: ctx.platform,
     isTty: isStdoutTty,
     ...(linkLabel ? { label: linkLabel } : {}),
-    ...(userConfig.web_opener ? { webOpener: userConfig.web_opener } : {}),
     external: parsed.external,
     printUrlOnly: parsed.printUrl,
     ...(ctx.runOpenerCommand ? { runCommand: ctx.runOpenerCommand } : {}),
@@ -1126,20 +1119,27 @@ async function runOpenCommand(
 
 async function runStatusCommand(
   args: readonly string[],
-  opts: { cwd: string; configDir: string; homeDir?: string },
+  opts: { cwd: string; configDir: string; env: NodeJS.ProcessEnv; homeDir?: string },
 ): Promise<CliResult> {
   if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
     return { exitCode: 0, stdout: STATUS_HELP_TEXT, stderr: '' }
   }
 
-  const cred = loadCredential(opts.configDir)
+  const serverOverride = parseFlagValue(args, '--server')
+  const serverUrl = resolveServerUrl({
+    ...(serverOverride ? { serverUrl: serverOverride } : {}),
+    cwd: opts.cwd,
+    configDir: opts.configDir,
+    env: opts.env,
+  })
+  const cred = loadCredential(opts.configDir, serverUrl)
   const lines: string[] = []
 
   if (cred) {
     const safe = redactCredential(cred)
     lines.push(`Auth: signed in (${safe.kind}, ${safe.server_url}, ${safe.token_preview})`)
   } else {
-    lines.push('Auth: not signed in (run "supersonic login")')
+    lines.push(`Auth: not signed in for ${serverUrl} (run "supersonic login")`)
   }
 
   try {
@@ -1154,7 +1154,7 @@ async function runStatusCommand(
       `Project: ${resolved.config.project_id}${resolved.config.board_id ? ` (board ${resolved.config.board_id})` : ''} [${resolved.source}]`,
     )
   } catch {
-    lines.push('Project: no .supersonic.json found')
+    lines.push(`Project: no ${PROJECT_CONFIG_FILENAME} found`)
   }
 
   const clients = detectAllMcpClients({
@@ -1174,6 +1174,7 @@ async function runStatusCommand(
 async function runMcpCommand(
   args: readonly string[],
   opts: {
+    cwd: string
     configDir: string
     env: NodeJS.ProcessEnv
     input: Readable
@@ -1185,7 +1186,14 @@ async function runMcpCommand(
     return { exitCode: 0, stdout: MCP_HELP_TEXT, stderr: '' }
   }
 
-  const cred = loadCredential(opts.configDir)
+  const serverOverride = parseFlagValue(args, '--server')
+  const serverUrl = resolveServerUrl({
+    ...(serverOverride ? { serverUrl: serverOverride } : {}),
+    cwd: opts.cwd,
+    configDir: opts.configDir,
+    env: opts.env,
+  })
+  const cred = loadCredential(opts.configDir, serverUrl)
   if (!cred) {
     return {
       exitCode: 1,
@@ -1194,8 +1202,7 @@ async function runMcpCommand(
     }
   }
 
-  const serverOverride = parseFlagValue(args, '--server')
-  const endpoint = serverOverride ? mcpEndpointForServer(serverOverride) : cred.mcp_endpoint
+  const endpoint = mcpEndpointForServer(serverUrl)
   const runId = parseFlagValue(args, '--run-id') ?? opts.env['SUPERSONIC_RUN_ID']
 
   await runMcpStdioBridge({
@@ -1404,6 +1411,7 @@ async function runTuiCommand(
   ctx: CliRuntimeContext & {
     cwd: string
     configDir: string
+    cacheDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
     updateNotice?: PassiveUpdateNotice | null
@@ -1425,12 +1433,21 @@ async function runTuiCommand(
   const themePreference = parseTuiThemeFlag(args)
   const resolvedTheme = resolveTuiTheme({ theme: themePreference, env: ctx.env })
 
-  const cred = loadCredential(ctx.configDir)
+  const loadedWorkspace = loadWorkspaceConfig(ctx.cwd)
+  let workspaceConfig = loadedWorkspace.config
+  const serverOverride = parseFlagValue(args, '--server')
+  const serverUrl = resolveServerUrl({
+    ...(serverOverride ? { serverUrl: serverOverride } : {}),
+    projectConfig: workspaceConfig,
+    configDir: ctx.configDir,
+    env: ctx.env,
+  })
+  const cred = loadCredential(ctx.configDir, serverUrl)
   if (!cred) {
     return {
       exitCode: 1,
       stdout: '',
-      stderr: 'Not signed in. Run "supersonic login" first.\n',
+      stderr: `Not signed in to ${serverUrl}. Run "supersonic login" first.\n`,
     }
   }
 
@@ -1438,36 +1455,28 @@ async function runTuiCommand(
   const output = (ctx.stdout ?? process.stdout) as TtyWritable
   const interactive = isInteractiveTty(input, output)
   const runWithoutTui = runRequested && (!interactive || runOnce)
-  const configPath = join(ctx.configDir, 'config.json')
-  let userConfig = loadUserConfig(ctx.configDir)
-  const hasRoles = Object.keys(userConfig.runner.roles).length > 0
+  const localConfigPath = join(loadedWorkspace.rootDir, LOCAL_CONFIG_FILENAME)
 
   if (configureRequested && !interactive) {
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `Interactive TTY is required for "supersonic tui --configure-runner". Run in an interactive terminal, or edit ${configPath} directly.\n`,
+      stderr: `Interactive TTY is required for "supersonic tui --configure-runner". Run in an interactive terminal, or edit ${localConfigPath} directly.\n`,
     }
   }
 
-  if (runWithoutTui && !hasRoles) {
+  const hasAnyBoardRoles = Object.values(workspaceConfig.runner.boards).some(
+    (b) => Object.keys(b.roles).length > 0,
+  )
+  if ((runWithoutTui || (runRequested && !interactive && !runOnce)) && !hasAnyBoardRoles) {
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.roles to ${configPath}.\n`,
-    }
-  }
-
-  if (runRequested && !hasRoles && !interactive && !runOnce) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `No runner roles configured in ${configPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal, or add runner.roles to ${configPath}.\n`,
+      stderr: `No runner roles configured in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards to ${localConfigPath}.\n`,
     }
   }
 
   const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
-  const serverUrl = parseFlagValue(args, '--server') ?? cred.server_url
   const endpoint = mcpEndpointForServer(serverUrl)
   const client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
   const projectIdArg = parseFlagValue(args, '--project')
@@ -1484,6 +1493,25 @@ async function runTuiCommand(
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.pickProjectBoard ? { pickProjectBoard: ctx.pickProjectBoard } : {}),
   })
+
+  let resolvedRoles = resolveBoardRunnerRoles(workspaceConfig, boardId)
+  let hasRoles = Object.keys(resolvedRoles).length > 0
+
+  if (runWithoutTui && !hasRoles) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `No runner roles configured for board ${boardId} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards["${boardId}"] to ${localConfigPath}.\n`,
+    }
+  }
+
+  if (runRequested && !hasRoles && !interactive && !runOnce) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `No runner roles configured for board ${boardId} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards["${boardId}"] to ${localConfigPath}.\n`,
+    }
+  }
 
   const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
 
@@ -1507,11 +1535,11 @@ async function runTuiCommand(
       boardId,
       repoRoot: ctx.cwd,
       ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      roles: userConfig.runner.roles,
-      cooldownMs: userConfig.runner.cooldown_ms,
-      permissions: userConfig.runner.permissions,
+      roles: resolvedRoles,
+      cooldownMs: workspaceConfig.runner.cooldown_ms,
+      permissions: workspaceConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
-      customTemplates: userConfig.custom_templates,
+      customTemplates: workspaceConfig.custom_templates,
       ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
       spawner: effectiveSpawner,
       ...(runnerUpdateNotice ? { updateNotice: runnerUpdateNotice } : {}),
@@ -1559,8 +1587,6 @@ async function runTuiCommand(
   if (configureRequested || (runRequested && !hasRoles && interactive && !runOnce)) {
     const wizardResult = await runRunnerSetupWizard({
       board: snapshot.board,
-      userConfig,
-      configDir: ctx.configDir,
       workspaceDir: ctx.cwd,
       ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       env: ctx.env,
@@ -1578,7 +1604,9 @@ async function runTuiCommand(
       }
       autoStartRunner = false
     } else {
-      userConfig = wizardResult.config
+      workspaceConfig = wizardResult.config
+      resolvedRoles = resolveBoardRunnerRoles(workspaceConfig, boardId)
+      hasRoles = Object.keys(resolvedRoles).length > 0
       if (configureRequested && !runRequested) {
         if (!wizardResult.startRunner) {
           return { exitCode: 0, stdout: '', stderr: '' }
@@ -1590,7 +1618,7 @@ async function runTuiCommand(
     }
   }
 
-  const runnerConfigured = Object.keys(userConfig.runner.roles).length > 0
+  const runnerConfigured = hasRoles
   let initialPages: PageRecord[] | undefined
   let initialDocument: DocumentSnapshot | undefined
   let initialEvents: CalendarEvent[] | undefined
@@ -1718,7 +1746,6 @@ async function runTuiCommand(
         environment,
         isTty: isStdoutTty,
         label: item.task.title,
-        ...(userConfig.web_opener ? { webOpener: userConfig.web_opener } : {}),
         external,
         ...(ctx.runOpenerCommand ? { runCommand: ctx.runOpenerCommand } : {}),
         ...(ctx.openBrowser ? { openSystemBrowser: ctx.openBrowser } : {}),
@@ -1767,13 +1794,14 @@ async function runTuiCommand(
     boardId,
     cwd: ctx.cwd,
     configDir: ctx.configDir,
+    cacheDir: ctx.cacheDir,
     ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
     ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
     env: ctx.env,
     platform: ctx.platform,
     environment,
     emitOscStatus,
-    theme: resolvedTheme,
+    ...(themePreference !== undefined ? { theme: themePreference } : {}),
     input,
     output,
     autoStartRunner,
@@ -1867,7 +1895,7 @@ function formatUpdateJsonResult(payload: UpdateCommandJson, exitCode: number): C
 async function runUpdateCommand(
   args: readonly string[],
   opts: {
-    configDir: string
+    cacheDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
     homeDir?: string
@@ -1894,19 +1922,12 @@ async function runUpdateCommand(
   const isBackground = hasFlag(args, '--background')
 
   if (isBackground) {
-    let userConfig: { auto_update: boolean } | undefined
-    try {
-      userConfig = loadUserConfig(opts.configDir)
-    } catch {
-      userConfig = undefined
-    }
     try {
       await runBackgroundUpdateWorker({
-        configDir: opts.configDir,
+        cacheDir: opts.cacheDir,
         env: opts.env,
         platform: opts.platform,
         ...(updater.arch !== undefined ? { arch: updater.arch } : {}),
-        ...(userConfig ? { userConfig } : {}),
         currentVersion,
         ...(updater.execPath !== undefined ? { execPath: updater.execPath } : {}),
         ...('argv1' in updater ? { argv1: updater.argv1 } : {}),
@@ -1957,7 +1978,7 @@ async function runUpdateCommand(
     latestVersion = discovered.version
     latestTag = discovered.tag
 
-    const existingState = loadUpdateState(opts.configDir)
+    const existingState = loadUpdateState(opts.cacheDir)
     const nextState = {
       ...existingState,
       last_checked_at: new Date(nowMs).toISOString(),
@@ -1966,7 +1987,7 @@ async function runUpdateCommand(
     }
     delete nextState.last_error
     try {
-      saveUpdateState(nextState, opts.configDir, updater.pid)
+      saveUpdateState(nextState, opts.cacheDir, updater.pid)
     } catch {
       // Best-effort state cache write
     }
@@ -2113,7 +2134,7 @@ async function runUpdateCommand(
       return { exitCode: 1, stdout: '', stderr: `Error: ${msg}\n` }
     }
 
-    const lock = acquireUpdateLock(opts.configDir, {
+    const lock = acquireUpdateLock(opts.cacheDir, {
       nowMs,
       ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
       ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
@@ -2164,7 +2185,7 @@ async function runUpdateCommand(
               staged_version: latestVersion,
               channel: 'standalone',
             },
-            opts.configDir,
+            opts.cacheDir,
             updater.pid,
           )
         } catch {

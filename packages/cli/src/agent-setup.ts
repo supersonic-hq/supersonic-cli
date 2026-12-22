@@ -13,6 +13,7 @@ import {
   mcpEndpointForServer,
   normalizeServerUrl,
   parseSupersonicProjectConfig,
+  saveProjectConfig,
   stripJsoncComments,
   type OfficialMcpClientId,
   type SupersonicProjectConfig,
@@ -94,7 +95,7 @@ Description:
   Detect installed official coding agents, configure native Remote Streamable HTTP
   MCP (https://gosupersonic.sh/mcp) or CLI + Skills mode (default for Pi; opt-in
   via --cli-only for Claude Code and OpenCode), install official agent skills
-  (supersonic-hq/supersonic-agent-skills), and write or validate .supersonic.json.
+  (supersonic-hq/supersonic-agent-skills), and write or validate .supersonic/config.json.
 
 Clients (canonical order):
   claude-code    Claude Code (.mcp.json or ~/.claude.json; supports --cli-only)
@@ -106,8 +107,8 @@ Clients (canonical order):
 Options:
   --cli-only         Use CLI + Skills mode instead of Remote MCP (default for pi; opt-in for claude-code, opencode)
   --scope SCOPE      Where to write client MCP config: project (default) or user
-  --project ID       Write/update project_id in .supersonic.json
-  --board ID         Write/update board_id in .supersonic.json
+  --project ID       Write/update project_id in .supersonic/config.json
+  --board ID         Write/update board_id in .supersonic/config.json
   --server URL       Override Supersonic server URL (default: https://gosupersonic.sh)
   --skip-skills      Skip installing supersonic-hq/supersonic-agent-skills
   --dry-run          Preview all planned changes without writing files or running external commands
@@ -314,7 +315,7 @@ function formatTextReport(report: AgentSetupReport): string {
     lines.push(`      error: ${report.skills.error}`)
   }
 
-  lines.push('', 'Project Config (.supersonic.json):')
+  lines.push('', `Project Config (${PROJECT_CONFIG_FILENAME}):`)
   lines.push(`  - ${report.project_config.path}: [${report.project_config.status}]`)
   if (report.project_config.config) {
     lines.push(
@@ -521,6 +522,7 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
     }
 
     const existingConfigPath = findProjectConfigPath(options.cwd)
+    const targetRepoRoot = existingConfigPath ? dirname(dirname(existingConfigPath)) : options.cwd
     const targetConfigPath = existingConfigPath ?? join(options.cwd, PROJECT_CONFIG_FILENAME)
     let projectConfigReport: ProjectConfigSetupReport
 
@@ -546,9 +548,9 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
           config: nextConfig,
         }
       } else {
-        writeFileSync(targetConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8')
+        const savedPath = saveProjectConfig(targetRepoRoot, nextConfig)
         projectConfigReport = {
-          path: targetConfigPath,
+          path: savedPath,
           status: existingConfigPath ? 'updated' : 'created',
           config: nextConfig,
         }
@@ -569,9 +571,9 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
               config: nextConfig,
             }
           } else {
-            writeFileSync(existingConfigPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8')
+            const savedPath = saveProjectConfig(targetRepoRoot, nextConfig)
             projectConfigReport = {
-              path: existingConfigPath,
+              path: savedPath,
               status: 'updated',
               config: nextConfig,
             }
@@ -594,8 +596,7 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
       projectConfigReport = {
         path: targetConfigPath,
         status: 'missing',
-        error:
-          'No .supersonic.json found. Pass --project <uuid> [--board <uuid>] to write one, or run "supersonic projects list" after "supersonic login".',
+        error: `No ${PROJECT_CONFIG_FILENAME} found. Pass --project <uuid> [--board <uuid>] to write one, or run "supersonic projects list" after "supersonic login".`,
       }
     }
 

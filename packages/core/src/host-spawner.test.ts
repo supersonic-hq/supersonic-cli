@@ -1,12 +1,24 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import {
+  DEFAULT_MAX_RUN_LOGS,
+  DEFAULT_MAX_RUN_LOG_AGE_MS,
   buildWorkerLogPath,
   createHeadlessSpawner,
+  pruneWorkerLogs,
   readWorkerLogTail,
   readWorkerOutput,
   stopWorkerTarget,
@@ -215,5 +227,51 @@ describe('host-spawner', () => {
     const tail = spawner.readOutput(handle.target!, 20).lines
     expect(tail).toContain('hello-stdout')
     expect(tail).toContain('hello-stderr')
+  })
+
+  it('prunes .supersonic/runs/*.log beyond 50 most recent and 7 days old while preserving active worker logs', () => {
+    const repoRoot = makeTempDir()
+    const runsDir = join(repoRoot, '.supersonic', 'runs')
+    mkdirSync(runsDir, { recursive: true })
+
+    const nowMs = Date.parse('2026-12-22T12:00:00.000Z')
+    const eightDaysAgoSec = (nowMs - DEFAULT_MAX_RUN_LOG_AGE_MS - 24 * 60 * 60 * 1000) / 1000
+
+    // Create 55 recent logs + 1 old inactive log + 1 old ACTIVE log + 1 non-log file
+    for (let i = 0; i < 55; i += 1) {
+      const p = join(runsDir, `ENG-${String(i).padStart(3, '0')}.log`)
+      writeFileSync(p, `log ${String(i)}\n`)
+      const tsSec = (nowMs - i * 1_000) / 1000
+      utimesSync(p, tsSec, tsSec)
+    }
+
+    const oldInactivePath = join(runsDir, 'ENG-old-inactive.log')
+    writeFileSync(oldInactivePath, 'stale\n')
+    utimesSync(oldInactivePath, eightDaysAgoSec, eightDaysAgoSec)
+
+    const oldActivePath = join(runsDir, 'ENG-old-active.log')
+    writeFileSync(oldActivePath, 'still running\n')
+    utimesSync(oldActivePath, eightDaysAgoSec, eightDaysAgoSec)
+
+    const readmePath = join(runsDir, 'notes.txt')
+    writeFileSync(readmePath, 'keep me\n')
+
+    const removed = pruneWorkerLogs(repoRoot, {
+      nowMs,
+      activeLogPaths: [oldActivePath],
+    })
+
+    // 55 recent -> 5 over limit (50) + 1 old inactive = 6 removed; oldActivePath & notes.txt preserved
+    expect(removed).toBe(6)
+    expect(existsSync(oldInactivePath)).toBe(false)
+    expect(existsSync(oldActivePath)).toBe(true)
+    expect(existsSync(readmePath)).toBe(true)
+
+    const remainingLogs = readdirSync(runsDir).filter((f) => f.endsWith('.log'))
+    expect(remainingLogs).toHaveLength(DEFAULT_MAX_RUN_LOGS + 1)
+    expect(remainingLogs).toContain('ENG-000.log')
+    expect(remainingLogs).toContain('ENG-049.log')
+    expect(remainingLogs).not.toContain('ENG-050.log')
+    expect(remainingLogs).toContain('ENG-old-active.log')
   })
 })

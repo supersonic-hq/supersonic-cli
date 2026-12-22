@@ -5,6 +5,7 @@ import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
   CockpitViewComponent,
+  LOCAL_CONFIG_FILENAME,
   ProcessTerminal,
   SUPERSONIC_VERSION,
   StreamTerminal,
@@ -29,14 +30,17 @@ import {
   isCompletedStage,
   launchTaskFromCockpit,
   loadUpdateState,
-  loadUserConfig,
+  loadWorkspaceConfig,
   mergeBoardSnapshotPreservingCompleted,
   mergeDedupeById,
   openWebUrl,
   readWorkerOutput,
   renderCockpitFrame,
+  resolveBoardRunnerRoles,
+  resolveCacheDir,
   resolvePassiveUpdateNotice,
   resolveTuiTheme,
+  resolveTuiThemeAsync,
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
@@ -52,9 +56,9 @@ import {
   type SupersonicRestClient,
   type OpenWebUrlResult,
   type ProcessKillFn,
+  type ResolvedWorkspaceConfig,
   type SpawnedAgentHandle,
   type SubscribeEventsOptions,
-  type SupersonicUserConfig,
   type Terminal,
   type TerminalEnvironment,
   type TuiMouseEvent,
@@ -136,6 +140,7 @@ export interface InteractiveTuiSessionOptions {
   boardId: string
   cwd: string
   configDir: string
+  cacheDir?: string
   homeDir?: string
   worktreeBootstrap?: string
   env: NodeJS.ProcessEnv
@@ -143,6 +148,7 @@ export interface InteractiveTuiSessionOptions {
   environment: TerminalEnvironment
   emitOscStatus: boolean
   theme?: TuiThemePreference
+  osc11TimeoutMs?: number
   input: TtyReadable
   output: TtyWritable
   autoStartRunner?: boolean
@@ -218,10 +224,17 @@ export function readViewportSize(output: TtyWritable): { width: number; height: 
 }
 
 function buildRoleSlots(
-  config: SupersonicUserConfig,
+  config: ResolvedWorkspaceConfig,
+  boardId: string,
   workers: readonly CockpitWorkerItem[],
 ): CockpitRoleConcurrency[] {
-  return Object.entries(config.runner.roles).map(([role, cfg]) => ({
+  let resolvedRoles: ReturnType<typeof resolveBoardRunnerRoles>
+  try {
+    resolvedRoles = resolveBoardRunnerRoles(config, boardId)
+  } catch {
+    resolvedRoles = {}
+  }
+  return Object.entries(resolvedRoles).map(([role, cfg]) => ({
     role,
     agent: cfg.agent,
     active: workers.filter((w) => w.role === role && w.state === 'working').length,
@@ -263,7 +276,6 @@ export async function runInteractiveTuiSession(
     projectId,
     boardId,
     cwd,
-    configDir,
     homeDir,
     worktreeBootstrap,
     env,
@@ -278,6 +290,7 @@ export async function runInteractiveTuiSession(
     spawner,
     signal,
   } = options
+  const cacheDir = options.cacheDir ?? resolveCacheDir(env)
 
   const signalTarget = options.signalTarget ?? process
   const controller = new AbortController()
@@ -299,14 +312,33 @@ export async function runInteractiveTuiSession(
       : headlessSpawner!.spawn)
 
   const colorDepth = detectColorDepth({ env, isTTY: useAltScreen })
-  const resolvedTheme = resolveTuiTheme({ theme: options.theme, env })
+  const shouldProbeOsc11 =
+    (input === process.stdin && output === process.stdout) || options.osc11TimeoutMs !== undefined
+  let resolvedTheme = shouldProbeOsc11
+    ? await resolveTuiThemeAsync({
+        theme: options.theme,
+        env,
+        input,
+        output,
+        ...(options.osc11TimeoutMs !== undefined ? { timeoutMs: options.osc11TimeoutMs } : {}),
+      })
+    : resolveTuiTheme({ theme: options.theme, env })
   const useHyperlink = environment.isHeadless || isOutputTty
 
-  const initialUserConfig = loadUserConfig(configDir)
+  const loadCurrentWorkspaceConfig = (): ResolvedWorkspaceConfig => loadWorkspaceConfig(cwd).config
+  const getBoardRoles = (cfg: ResolvedWorkspaceConfig) => {
+    try {
+      return resolveBoardRunnerRoles(cfg, boardId)
+    } catch {
+      return {}
+    }
+  }
+
+  const initialWorkspaceConfig = loadCurrentWorkspaceConfig()
   let state: CockpitState = {
     ...options.initialState,
-    runnerConfigured: Object.keys(initialUserConfig.runner.roles).length > 0,
-    roleSlots: buildRoleSlots(initialUserConfig, options.initialState.workers),
+    runnerConfigured: Object.keys(getBoardRoles(initialWorkspaceConfig)).length > 0,
+    roleSlots: buildRoleSlots(initialWorkspaceConfig, boardId, options.initialState.workers),
   }
 
   let lastOscSequence = ''
@@ -372,7 +404,6 @@ export async function runInteractiveTuiSession(
   }
 
   const openTaskUrl = (url: string, taskKey: string) => {
-    const latestConfig = loadUserConfig(configDir)
     void openWebUrl(url, {
       env,
       platform,
@@ -380,7 +411,6 @@ export async function runInteractiveTuiSession(
       isTty: useHyperlink,
       label: taskKey,
       oscOutput: terminal,
-      ...(latestConfig.web_opener ? { webOpener: latestConfig.web_opener } : {}),
       ...(runOpenerCommand ? { runCommand: runOpenerCommand } : {}),
       ...(openBrowser ? { openSystemBrowser: openBrowser } : {}),
     })
@@ -412,8 +442,8 @@ export async function runInteractiveTuiSession(
     },
   })
 
-  const syncWorkersState = (configOverride?: SupersonicUserConfig) => {
-    const cfg = configOverride ?? loadUserConfig(configDir)
+  const syncWorkersState = (configOverride?: ResolvedWorkspaceConfig) => {
+    const cfg = configOverride ?? loadCurrentWorkspaceConfig()
     const runnerWorkers: CockpitWorkerItem[] = (activeRunner?.getActiveSlots() ?? []).map(
       (slot) => ({
         taskId: slot.taskId,
@@ -440,7 +470,7 @@ export async function runInteractiveTuiSession(
       }
     }
 
-    const roleSlots = buildRoleSlots(cfg, mergedWorkers)
+    const roleSlots = buildRoleSlots(cfg, boardId, mergedWorkers)
 
     let activeWorkerLog = state.activeWorkerLog ?? null
     if (activeWorkerLog) {
@@ -458,7 +488,7 @@ export async function runInteractiveTuiSession(
 
     state = {
       ...state,
-      runnerConfigured: Object.keys(cfg.runner.roles).length > 0,
+      runnerConfigured: Object.keys(getBoardRoles(cfg)).length > 0,
       workers: mergedWorkers,
       pausedRoles,
       roleSlots,
@@ -470,7 +500,7 @@ export async function runInteractiveTuiSession(
     if (!options.autoUpdateAllowed || !options.updateChannel) {
       return current
     }
-    const cached = loadUpdateState(configDir)
+    const cached = loadUpdateState(cacheDir)
     const nextNotice = resolvePassiveUpdateNotice({
       state: cached,
       currentVersion: options.currentVersion ?? SUPERSONIC_VERSION,
@@ -1332,8 +1362,9 @@ export async function runInteractiveTuiSession(
     }
   }
 
-  const startRunnerWithConfig = (latestConfig: SupersonicUserConfig) => {
-    const roleNames = Object.keys(latestConfig.runner.roles)
+  const startRunnerWithConfig = (latestConfig: ResolvedWorkspaceConfig) => {
+    const resolvedRoles = resolveBoardRunnerRoles(latestConfig, boardId)
+    const roleNames = Object.keys(resolvedRoles)
     const runnerAbort = new AbortController()
     activeRunnerAbort = runnerAbort
     const runner = new AutonomousQueueRunner({
@@ -1343,7 +1374,7 @@ export async function runInteractiveTuiSession(
       boardId,
       repoRoot: cwd,
       ...(homeDir ? { homeDir } : {}),
-      roles: latestConfig.runner.roles,
+      roles: resolvedRoles,
       cooldownMs: latestConfig.runner.cooldown_ms,
       permissions: latestConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
@@ -1439,11 +1470,11 @@ export async function runInteractiveTuiSession(
       return
     }
     if (!isInteractiveTty(input, output)) {
-      const configPath = join(configDir, 'config.json')
+      const localConfigPath = join(cwd, LOCAL_CONFIG_FILENAME)
       state = {
         ...state,
         runnerEnabled: false,
-        statusMessage: `Interactive TTY required for wizard. Run "supersonic tui --configure-runner" or edit ${configPath}.`,
+        statusMessage: `Interactive TTY required for wizard. Run "supersonic tui --configure-runner" or edit ${localConfigPath}.`,
       }
       redraw()
       return
@@ -1459,11 +1490,8 @@ export async function runInteractiveTuiSession(
     let wizardError: string | null = null
 
     try {
-      const latestConfig = loadUserConfig(configDir)
       wizardResult = await runRunnerSetupWizard({
         board: state.snapshot.board,
-        userConfig: latestConfig,
-        configDir,
         workspaceDir: cwd,
         ...(homeDir ? { homeDir } : {}),
         env,
@@ -1505,7 +1533,8 @@ export async function runInteractiveTuiSession(
 
     if (wizardResult?.status === 'saved') {
       syncWorkersState(wizardResult.config)
-      const savedMsg = `Saved runner roles (${Object.keys(wizardResult.config.runner.roles).join(', ')}).`
+      const savedRoles = Object.keys(getBoardRoles(wizardResult.config))
+      const savedMsg = `Saved runner roles (${savedRoles.join(', ')}).`
       state = appendRunnerActivity({ ...state, statusMessage: savedMsg }, savedMsg, 'success')
       if (wizardResult.startRunner) {
         if (activeRunnerAbort) {
@@ -1540,8 +1569,8 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    const latestConfig = loadUserConfig(configDir)
-    const roleNames = Object.keys(latestConfig.runner.roles)
+    const latestConfig = loadCurrentWorkspaceConfig()
+    const roleNames = Object.keys(getBoardRoles(latestConfig))
     if (roleNames.length === 0) {
       void runWizardInPlace()
       return
@@ -1617,12 +1646,11 @@ export async function runInteractiveTuiSession(
       }
     }
 
-    const latestConfig = loadUserConfig(configDir)
-    const roleConfig = latestConfig.runner.roles[worker.role]
+    const latestConfig = loadCurrentWorkspaceConfig()
     const resumeSpec = buildAgentResumeSpec({
       agent: worker.agent,
       worktreePath: worker.worktreePath,
-      permissions: roleConfig?.permissions ?? latestConfig.runner.permissions,
+      permissions: latestConfig.runner.permissions,
       env,
       platform,
       customTemplates: latestConfig.custom_templates,
@@ -1728,6 +1756,14 @@ export async function runInteractiveTuiSession(
     if (action.type === 'refresh') {
       redraw()
       triggerRefresh()
+      return
+    }
+
+    if (action.type === 'toggle_theme') {
+      resolvedTheme = resolvedTheme === 'dark' ? 'light' : 'dark'
+      state = { ...state, statusMessage: `Switched theme to ${resolvedTheme}.` }
+      viewComponent.invalidate()
+      redraw(true)
       return
     }
 
@@ -1968,13 +2004,12 @@ export async function runInteractiveTuiSession(
           ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
         })
       }
-      const latestConfig = loadUserConfig(configDir)
-      const roleConfig = taskToLaunch.role
-        ? latestConfig.runner.roles[taskToLaunch.role]
-        : undefined
+      const latestConfig = loadCurrentWorkspaceConfig()
+      const boardRoles = getBoardRoles(latestConfig)
+      const roleConfig = taskToLaunch.role ? boardRoles[taskToLaunch.role] : undefined
       const roleAgent = roleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
-      const resolvedPermissions = roleConfig?.permissions ?? latestConfig.runner.permissions
+      const resolvedPermissions = latestConfig.runner.permissions
       void launchTaskFromCockpit({
         client,
         projectId,

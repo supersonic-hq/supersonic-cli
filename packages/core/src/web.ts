@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { basename } from 'node:path'
-import { DEFAULT_SERVER_URL, type WebOpenerConfig } from './config'
+import { DEFAULT_SERVER_URL, resolveWebOpenerFromEnv, type WebOpenerConfig } from './config'
 import {
   detectTerminalEnvironment,
   emitOsc52Clipboard,
@@ -575,7 +575,7 @@ function describeFailure(label: string, result: WebOpenerCommandResult): string 
 /**
  * Shared Supersonic web opener with strict priority order:
  * 1. `--print-url` mode (no process spawned; OSC 8 on TTY, clean plain URL when non-TTY)
- * 2. User-configured `web_opener` in config.json (unless `external: true`)
+ * 2. User-configured `SUPERSONIC_WEB_OPENER` env var (unless `external: true`)
  * 3. Orca embedded browser (`orca open-url --url <url>`, verified against stablyai/orca v1.4.316) unless `external: true`
  * 4. Client-aware / system fallback:
  *    - Rex client (`rex open <url>`, verified against rex 1.1.0-preview.1)
@@ -604,9 +604,10 @@ export async function openWebUrl(
   }
 
   const failures: string[] = []
+  const effectiveWebOpener = options.webOpener ?? resolveWebOpenerFromEnv(env)
 
-  if (options.webOpener && !external) {
-    const spec = resolveWebOpenerCommand(options.webOpener, safeUrl)
+  if (effectiveWebOpener && !external) {
+    const spec = resolveWebOpenerCommand(effectiveWebOpener, safeUrl)
     const res = await runCommand(spec.command, spec.args, { env })
     if (res.exitCode === 0) {
       return {

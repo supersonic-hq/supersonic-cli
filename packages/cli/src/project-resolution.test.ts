@@ -8,6 +8,7 @@ import {
   DEFAULT_MCP_ENDPOINT,
   McpClient,
   PROJECT_CONFIG_FILENAME,
+  saveProjectConfig,
   type BoardListItem,
   type ProjectSummary,
 } from '@supersonic/core'
@@ -173,7 +174,7 @@ describe('resolveProjectAndBoard', () => {
       }),
     ).rejects.toThrow(
       new RegExp(
-        `Multiple active Supersonic projects[\\s\\S]*Supersonic \\(${PROJECT_A}\\)[\\s\\S]*Marketing \\(${PROJECT_B}\\)[\\s\\S]*--project[\\s\\S]*\\.supersonic\\.json`,
+        `Multiple active Supersonic projects[\\s\\S]*Supersonic \\(${PROJECT_A}\\)[\\s\\S]*Marketing \\(${PROJECT_B}\\)[\\s\\S]*--project[\\s\\S]*\\.supersonic\\/config\\.json`,
       ),
     )
 
@@ -217,7 +218,7 @@ describe('resolveProjectAndBoard', () => {
       }),
     ).rejects.toThrow(
       new RegExp(
-        `Multiple active boards[\\s\\S]*Engineering \\[ENG\\] \\(${BOARD_ENG}\\)[\\s\\S]*Product \\[PRD\\] \\(${BOARD_PRD}\\)[\\s\\S]*--board[\\s\\S]*\\.supersonic\\.json`,
+        `Multiple active boards[\\s\\S]*Engineering \\[ENG\\] \\(${BOARD_ENG}\\)[\\s\\S]*Product \\[PRD\\] \\(${BOARD_PRD}\\)[\\s\\S]*--board[\\s\\S]*\\.supersonic\\/config\\.json`,
       ),
     )
 
@@ -338,15 +339,12 @@ describe('resolveProjectAndBoard', () => {
 
     const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
 
-    // 1. Valid .supersonic.json passes and preserves worktree_bootstrap
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        project_id: PROJECT_A,
-        board_id: BOARD_ENG,
-        worktree_bootstrap: 'bun install',
-      }),
-    )
+    // 1. Valid .supersonic/config.json passes and preserves worktree_bootstrap
+    saveProjectConfig(cwd, {
+      project_id: PROJECT_A,
+      board_id: BOARD_ENG,
+      worktree_bootstrap: 'bun install',
+    })
     await expect(
       resolveProjectAndBoard({ client, cwd, interactive: false, jsonMode: false }),
     ).resolves.toEqual({
@@ -356,7 +354,7 @@ describe('resolveProjectAndBoard', () => {
       worktreeBootstrap: 'bun install',
     })
 
-    // 2. Missing / foreign project_id in .supersonic.json
+    // 2. Missing / foreign project_id in .supersonic/config.json
     writeFileSync(configPath, JSON.stringify({ project_id: PROJECT_MISSING, board_id: BOARD_ENG }))
     await expect(
       resolveProjectAndBoard({ client, cwd, interactive: false, jsonMode: false }),
@@ -366,13 +364,13 @@ describe('resolveProjectAndBoard', () => {
       ),
     )
 
-    // 3. Archived project_id in .supersonic.json
+    // 3. Archived project_id in .supersonic/config.json
     writeFileSync(configPath, JSON.stringify({ project_id: PROJECT_ARCHIVED }))
     await expect(
       resolveProjectAndBoard({ client, cwd, interactive: false, jsonMode: false }),
     ).rejects.toThrow(new RegExp(`Project "${PROJECT_ARCHIVED}"[\\s\\S]*is archived`))
 
-    // 4. Archived board_id in .supersonic.json
+    // 4. Archived board_id in .supersonic/config.json
     writeFileSync(configPath, JSON.stringify({ project_id: PROJECT_A, board_id: BOARD_ARCHIVED }))
     await expect(
       resolveProjectAndBoard({ client, cwd, interactive: false, jsonMode: false }),
@@ -399,12 +397,9 @@ describe('resolveProjectAndBoard', () => {
     )
   })
 
-  it('does not carry over .supersonic.json board_id when --project overrides to a different project', async () => {
+  it('does not carry over .supersonic/config.json board_id when --project overrides to a different project', async () => {
     const cwd = makeTempDir()
-    writeFileSync(
-      join(cwd, PROJECT_CONFIG_FILENAME),
-      JSON.stringify({ project_id: PROJECT_A, board_id: BOARD_ENG }),
-    )
+    saveProjectConfig(cwd, { project_id: PROJECT_A, board_id: BOARD_ENG })
 
     mockWorkspaceMcp({
       projects: [

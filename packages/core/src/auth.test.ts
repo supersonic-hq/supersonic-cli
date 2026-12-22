@@ -1,5 +1,5 @@
 import { createServer } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { http, HttpResponse } from 'msw'
@@ -7,15 +7,20 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
   clearCredential,
   createPkcePair,
+  credentialsFilePath,
   isCredentialFileSecure,
   loadCredential,
+  loadCredentialStore,
   loginWithApiKey,
   loginWithOAuthDevice,
   loginWithOAuthLoopback,
   redactCredential,
   resolveLoginMethod,
+  resolveServerUrl,
+  saveCredential,
   validateCallbackPort,
 } from './auth'
+import { DEFAULT_SERVER_URL, saveProjectConfig } from './config'
 import { createMcpHandler, createTestServer } from './testing/msw'
 
 const TEST_SERVER = 'https://supersonic.test'
@@ -88,6 +93,91 @@ describe('auth credential storage & API key login', () => {
     await expect(loginWithApiKey({ apiKey: '   ', serverUrl: TEST_SERVER })).rejects.toThrow(
       /must not be empty/,
     )
+  })
+
+  it('isolates multi-server credentials by normalized server_url without storing mcp_endpoint', () => {
+    const configDir = makeConfigDir()
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: 'https://gosupersonic.sh/',
+        access_token: 'prod_token_123456',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveCredential(
+      {
+        kind: 'oauth',
+        server_url: 'http://localhost:4000/',
+        access_token: 'local_token_abcdef',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    const rawText = readFileSync(credentialsFilePath(configDir), 'utf8')
+    const raw: unknown = JSON.parse(rawText)
+    expect(raw).toMatchObject({ default_server_url: 'http://localhost:4000' })
+    expect(rawText).not.toContain('mcp_endpoint')
+
+    const store = loadCredentialStore(configDir)
+    expect(Object.keys(store?.servers ?? {}).toSorted()).toEqual([
+      'http://localhost:4000',
+      'https://gosupersonic.sh',
+    ])
+
+    // Default loads most recently saved server; explicit lookup loads matching server
+    expect(loadCredential(configDir)?.access_token).toBe('local_token_abcdef')
+    expect(loadCredential(configDir, 'https://gosupersonic.sh/')?.access_token).toBe(
+      'prod_token_123456',
+    )
+    expect(loadCredential(configDir, 'https://staging.supersonic.test')).toBeUndefined()
+
+    // Clearing a single server preserves the other server and updates default_server_url
+    expect(clearCredential(configDir, 'http://localhost:4000')).toBe(true)
+    expect(loadCredential(configDir, 'http://localhost:4000')).toBeUndefined()
+    expect(loadCredential(configDir)?.server_url).toBe('https://gosupersonic.sh')
+    expect(loadCredential(configDir)?.access_token).toBe('prod_token_123456')
+  })
+
+  it('resolves server URL with strict precedence: --server -> .supersonic/config.json -> active credential -> default', () => {
+    const configDir = makeConfigDir()
+    const repoDir = makeConfigDir()
+
+    // 4. Default when nothing is configured
+    expect(resolveServerUrl({ cwd: repoDir, configDir })).toBe(DEFAULT_SERVER_URL)
+
+    // 3. Active credential
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: 'https://cred.supersonic.test/',
+        access_token: 'tok_1234567890',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    expect(resolveServerUrl({ cwd: repoDir, configDir })).toBe('https://cred.supersonic.test')
+
+    // 2. .supersonic/config.json overrides active credential
+    saveProjectConfig(repoDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      server_url: 'https://repo.supersonic.test/',
+    })
+    expect(resolveServerUrl({ cwd: repoDir, configDir })).toBe('https://repo.supersonic.test')
+
+    // 1. Explicit --server overrides everything
+    expect(
+      resolveServerUrl({
+        serverUrl: 'http://localhost:4000/',
+        cwd: repoDir,
+        configDir,
+      }),
+    ).toBe('http://localhost:4000')
   })
 })
 

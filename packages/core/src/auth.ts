@@ -1,11 +1,20 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
   DEFAULT_SERVER_URL,
   SUPERSONIC_VERSION,
+  loadWorkspaceConfig,
   mcpEndpointForServer,
   normalizeServerUrl,
   resolveConfigDir,
@@ -20,24 +29,33 @@ import {
 export const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 export const DEFAULT_DEVICE_CLIENT_ID = 'supersonic-cloud'
 
-export const StoredCredentialSchema = z.object({
-  kind: z.enum(['oauth', 'api_key']),
-  server_url: z.url(),
-  mcp_endpoint: z.url(),
-  access_token: z.string().min(1),
-  token_type: z.string().default('Bearer'),
-  scope: z.string().optional(),
-  expires_at: z.string().optional(),
-  client_id: z.string().optional(),
-  created_at: z.string(),
-})
+export const StoredCredentialSchema = z
+  .object({
+    kind: z.enum(['oauth', 'api_key']),
+    server_url: z.url(),
+    access_token: z.string().min(1),
+    token_type: z.string().default('Bearer'),
+    scope: z.string().optional(),
+    expires_at: z.string().optional(),
+    client_id: z.string().optional(),
+    created_at: z.string(),
+  })
+  .strict()
 
 export type StoredCredential = z.infer<typeof StoredCredentialSchema>
+
+export const CredentialStoreSchema = z
+  .object({
+    default_server_url: z.url(),
+    servers: z.record(z.string(), StoredCredentialSchema),
+  })
+  .strict()
+
+export type CredentialStore = z.infer<typeof CredentialStoreSchema>
 
 export interface RedactedCredential {
   kind: StoredCredential['kind']
   server_url: string
-  mcp_endpoint: string
   token_preview: string
   scope?: string
   expires_at?: string
@@ -82,39 +100,169 @@ export function credentialsFilePath(configDir: string = resolveConfigDir()): str
   return join(configDir, 'credentials.json')
 }
 
-export function saveCredential(
-  credential: StoredCredential,
-  configDir: string = resolveConfigDir(),
-): string {
-  const validated = StoredCredentialSchema.parse(credential)
+function writeCredentialStore(store: CredentialStore, configDir: string): string {
+  const validated = CredentialStoreSchema.parse(store)
   mkdirSync(configDir, { recursive: true, mode: 0o700 })
   const filePath = credentialsFilePath(configDir)
   writeFileSync(filePath, `${JSON.stringify(validated, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   })
+  if (process.platform !== 'win32') {
+    chmodSync(filePath, 0o600)
+  }
   return filePath
 }
 
-export function loadCredential(
+export function loadCredentialStore(
   configDir: string = resolveConfigDir(),
-): StoredCredential | undefined {
+): CredentialStore | undefined {
   const filePath = credentialsFilePath(configDir)
   if (!existsSync(filePath)) {
     return undefined
   }
   const raw = readFileSync(filePath, 'utf8')
   const parsed: unknown = JSON.parse(raw)
-  return StoredCredentialSchema.parse(parsed)
+  return CredentialStoreSchema.parse(parsed)
 }
 
-export function clearCredential(configDir: string = resolveConfigDir()): boolean {
+export function saveCredential(
+  credential: StoredCredential,
+  configDir: string = resolveConfigDir(),
+): string {
+  const serverUrl = normalizeServerUrl(credential.server_url)
+  const validated = StoredCredentialSchema.parse({
+    ...credential,
+    server_url: serverUrl,
+  })
+
+  let existingServers: Record<string, StoredCredential> = {}
+  const filePath = credentialsFilePath(configDir)
+  if (existsSync(filePath)) {
+    try {
+      const existing = loadCredentialStore(configDir)
+      if (existing) {
+        existingServers = { ...existing.servers }
+      }
+    } catch {
+      existingServers = {}
+    }
+  }
+
+  existingServers[serverUrl] = validated
+  return writeCredentialStore(
+    {
+      default_server_url: serverUrl,
+      servers: existingServers,
+    },
+    configDir,
+  )
+}
+
+export function loadCredential(
+  configDir: string = resolveConfigDir(),
+  serverUrl?: string,
+): StoredCredential | undefined {
+  const store = loadCredentialStore(configDir)
+  if (!store) {
+    return undefined
+  }
+  if (serverUrl !== undefined) {
+    const normalized = normalizeServerUrl(serverUrl)
+    return store.servers[normalized]
+  }
+  const defaultKey = normalizeServerUrl(store.default_server_url)
+  return store.servers[defaultKey] ?? Object.values(store.servers)[0]
+}
+
+export function clearCredential(
+  configDir: string = resolveConfigDir(),
+  serverUrl?: string,
+): boolean {
   const filePath = credentialsFilePath(configDir)
   if (!existsSync(filePath)) {
     return false
   }
-  rmSync(filePath, { force: true })
+  if (serverUrl === undefined) {
+    rmSync(filePath, { force: true })
+    return true
+  }
+  const store = loadCredentialStore(configDir)
+  if (!store) {
+    return false
+  }
+  const normalized = normalizeServerUrl(serverUrl)
+  if (!(normalized in store.servers)) {
+    return false
+  }
+  const nextServers = { ...store.servers }
+  delete nextServers[normalized]
+  const remainingKeys = Object.keys(nextServers)
+  if (remainingKeys.length === 0) {
+    rmSync(filePath, { force: true })
+    return true
+  }
+  const nextDefault =
+    normalizeServerUrl(store.default_server_url) === normalized
+      ? remainingKeys[0]!
+      : store.default_server_url
+  writeCredentialStore(
+    {
+      default_server_url: nextDefault,
+      servers: nextServers,
+    },
+    configDir,
+  )
   return true
+}
+
+export interface ResolveServerUrlOptions {
+  serverUrl?: string
+  cwd?: string
+  configDir?: string
+  env?: NodeJS.ProcessEnv
+  projectConfig?: { server_url?: string | undefined }
+  credential?: { server_url?: string | undefined }
+}
+
+/**
+ * Unified Supersonic server URL resolution with strict precedence:
+ * 1. Explicit `--server` override (`options.serverUrl`)
+ * 2. Workspace `.supersonic/config.json` (+ `config.local.json`) `server_url`
+ * 3. Active credential's `server_url` in `~/.config/supersonic/credentials.json`
+ * 4. Default (`https://gosupersonic.sh`)
+ */
+export function resolveServerUrl(options: ResolveServerUrlOptions = {}): string {
+  if (options.serverUrl?.trim()) {
+    return normalizeServerUrl(options.serverUrl)
+  }
+
+  let workspaceServerUrl = options.projectConfig?.server_url
+  if (!workspaceServerUrl && options.cwd) {
+    try {
+      workspaceServerUrl = loadWorkspaceConfig(options.cwd).config.server_url
+    } catch {
+      workspaceServerUrl = undefined
+    }
+  }
+  if (workspaceServerUrl?.trim()) {
+    return normalizeServerUrl(workspaceServerUrl)
+  }
+
+  let credServerUrl = options.credential?.server_url
+  if (!credServerUrl) {
+    try {
+      const configDir = options.configDir ?? resolveConfigDir(options.env)
+      credServerUrl = loadCredential(configDir)?.server_url
+    } catch {
+      credServerUrl = undefined
+    }
+  }
+  if (credServerUrl?.trim()) {
+    return normalizeServerUrl(credServerUrl)
+  }
+
+  return DEFAULT_SERVER_URL
 }
 
 export function isCredentialFileSecure(configDir: string = resolveConfigDir()): boolean {
@@ -133,7 +281,6 @@ export function redactCredential(credential: StoredCredential): RedactedCredenti
   return {
     kind: credential.kind,
     server_url: credential.server_url,
-    mcp_endpoint: credential.mcp_endpoint,
     token_preview: preview,
     ...(credential.scope ? { scope: credential.scope } : {}),
     ...(credential.expires_at ? { expires_at: credential.expires_at } : {}),
@@ -219,7 +366,6 @@ export async function loginWithApiKey(options: ApiKeyLoginOptions): Promise<Reda
   const credential: StoredCredential = {
     kind: 'api_key',
     server_url: serverUrl,
-    mcp_endpoint: mcpEndpoint,
     access_token: apiKey,
     token_type: 'Bearer',
     created_at: new Date().toISOString(),
@@ -321,7 +467,6 @@ export async function loginWithOAuthDevice(
       const credential: StoredCredential = {
         kind: 'oauth',
         server_url: serverUrl,
-        mcp_endpoint: mcpEndpoint,
         access_token: token.access_token,
         token_type: token.token_type,
         client_id: clientId,
@@ -503,7 +648,6 @@ export async function loginWithOAuthLoopback(
     const credential: StoredCredential = {
       kind: 'oauth',
       server_url: serverUrl,
-      mcp_endpoint: mcpEndpoint,
       access_token: token.access_token,
       token_type: token.token_type,
       client_id: clientId,

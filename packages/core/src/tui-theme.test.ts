@@ -1,5 +1,7 @@
+import { EventEmitter } from 'node:events'
 import { describe, expect, it } from 'vitest'
 import {
+  OSC_11_QUERY,
   TUI_TEXT_TOKEN_NAMES,
   TUI_THEME_TOKENS,
   contrastRatio,
@@ -7,10 +9,13 @@ import {
   detectColorDepth,
   detectThemeFromColorFgBg,
   getPixelColorSpec,
+  parseOsc11Response,
   parseTuiThemePreference,
+  probeTerminalBackgroundTheme,
   relativeLuminance,
   resolveColorDepth,
   resolveTuiTheme,
+  resolveTuiThemeAsync,
   shouldUseColor,
   type PixelColorToken,
 } from './tui-theme'
@@ -197,5 +202,115 @@ describe('tui-theme palette & color depth helpers', () => {
     }
     expect(getPixelColorSpec('O', 'light').hex).toBe('#e84a1b')
     expect(getPixelColorSpec('S', 'light').hex).toBe('#11223a')
+  })
+})
+
+describe('OSC 11 auto theme detection', () => {
+  it('parses dark and light OSC 11 responses with BEL and ST terminators and 1-4 hex digits', () => {
+    expect(parseOsc11Response('\u001b]11;rgb:0e0e/1717/2222\u0007')).toBe('dark')
+    expect(parseOsc11Response('\u001b]11;rgb:f6f6/f3f3/ecec\u001b\\')).toBe('light')
+    expect(parseOsc11Response('\u001b]11;rgb:ff/ff/ff\u0007')).toBe('light')
+    expect(parseOsc11Response('\u001b]11;rgb:0/0/0\u0007')).toBe('dark')
+    expect(parseOsc11Response('noise \u001b]11;rgb:ffff/ffff/ffff\u0007 tail')).toBe('light')
+    expect(parseOsc11Response('unrelated')).toBeNull()
+  })
+
+  it('probes TTY streams with OSC 11 and falls back cleanly on timeout or non-TTY', async () => {
+    // Non-TTY immediately resolves null without writing
+    const nonTtyWrites: string[] = []
+    const nonTtyInput = Object.assign(new EventEmitter(), { isTTY: false })
+    const nonTtyOutput = {
+      isTTY: false,
+      write: (chunk: string) => {
+        nonTtyWrites.push(chunk)
+      },
+    }
+    expect(
+      await probeTerminalBackgroundTheme({ input: nonTtyInput, output: nonTtyOutput }),
+    ).toBeNull()
+    expect(nonTtyWrites).toHaveLength(0)
+
+    // TTY with light response
+    const ttyWrites: string[] = []
+    let rawModeCalls: boolean[] = []
+    const lightInput = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode: (mode: boolean) => {
+        rawModeCalls.push(mode)
+      },
+    })
+    const lightOutput = {
+      isTTY: true,
+      write: (chunk: string) => {
+        ttyWrites.push(chunk)
+        setTimeout(() => {
+          lightInput.emit('data', Buffer.from('\u001b]11;rgb:f6f6/f3f3/ecec\u0007'))
+        }, 1)
+      },
+    }
+
+    const detected = await resolveTuiThemeAsync({
+      theme: 'auto',
+      env: {},
+      input: lightInput,
+      output: lightOutput,
+      timeoutMs: 50,
+    })
+    expect(detected).toBe('light')
+    expect(ttyWrites).toEqual([OSC_11_QUERY])
+    expect(rawModeCalls).toEqual([true, false])
+
+    // TTY timeout falls back to COLORFGBG then dark
+    const silentInput = Object.assign(new EventEmitter(), { isTTY: true, isRaw: true })
+    const silentOutput = {
+      isTTY: true,
+      write: () => {},
+    }
+    expect(
+      await resolveTuiThemeAsync({
+        theme: 'auto',
+        env: { COLORFGBG: '0;15' },
+        input: silentInput,
+        output: silentOutput,
+        timeoutMs: 10,
+      }),
+    ).toBe('light')
+
+    expect(
+      await resolveTuiThemeAsync({
+        theme: 'auto',
+        env: {},
+        input: silentInput,
+        output: silentOutput,
+        timeoutMs: 10,
+      }),
+    ).toBe('dark')
+
+    // Explicit --theme / SUPERSONIC_THEME bypasses probe completely
+    let probedWhenExplicit = false
+    const guardOutput = {
+      isTTY: true,
+      write: () => {
+        probedWhenExplicit = true
+      },
+    }
+    expect(
+      await resolveTuiThemeAsync({
+        theme: 'light',
+        env: {},
+        input: silentInput,
+        output: guardOutput,
+      }),
+    ).toBe('light')
+    expect(
+      await resolveTuiThemeAsync({
+        theme: 'auto',
+        env: { SUPERSONIC_THEME: 'light' },
+        input: silentInput,
+        output: guardOutput,
+      }),
+    ).toBe('light')
+    expect(probedWhenExplicit).toBe(false)
   })
 })

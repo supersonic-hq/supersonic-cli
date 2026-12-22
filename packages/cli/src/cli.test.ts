@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
@@ -16,12 +15,15 @@ import {
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   UpdateCommandJsonSchema,
+  LOCAL_CONFIG_FILENAME,
   computeBufferSha256,
   loadUpdateState,
-  loadUserConfig,
+  loadWorkspaceConfig,
+  resolveBoardRunnerRoles,
   saveCredential,
+  saveLocalConfig,
+  saveProjectConfig,
   saveUpdateState,
-  saveUserConfig,
   stripAnsi,
   SUPERSONIC_VERSION,
   type AgentLaunchSpec,
@@ -178,13 +180,10 @@ describe('runCli', () => {
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+    })
 
     server.use(
       ...createSupersonicHandlers((body) => {
@@ -287,16 +286,16 @@ describe('runCli', () => {
     expect(tuiRes.stdout).toContain('ENG-1')
 
     // 5. runner --once (fallback poll)
-    saveUserConfig(
-      {
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 30_000,
-          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873': {
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+          },
         },
       },
-      configDir,
-    )
+    })
     server.use(
       ...createSupersonicHandlers((body) => {
         const meta = resolveDefaultProjectBoardTool(
@@ -610,18 +609,14 @@ describe('runCli', () => {
   it('handles --open-human-gates with OSC 8 hyperlinks over SSH and browser launch locally', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+    })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_gate_tok_1234',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
@@ -714,34 +709,30 @@ describe('runCli', () => {
   it('emits OSC 7501 status updates from interactive tui and runner inside SSH terminals', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+    })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_osc_tok_1234',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
       },
       configDir,
     )
-    saveUserConfig(
-      {
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 30_000,
-          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873': {
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+          },
         },
       },
-      configDir,
-    )
+    })
 
     server.use(
       ...createSupersonicHandlers((body) => {
@@ -856,19 +847,15 @@ describe('runCli', () => {
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: projectId,
-        board_id: boardId,
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: boardId,
+    })
 
     saveCredential(
       {
         kind: 'oauth',
         server_url: `${TEST_SERVER}/`,
-        mcp_endpoint: TEST_MCP,
         access_token: secretToken,
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
@@ -1069,18 +1056,14 @@ describe('runCli', () => {
     expect(unauthRes.stdout).toBe('')
     expect(unauthRes.stderr).toContain('Not signed in')
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+    })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_fail_secret_1234',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
@@ -1130,7 +1113,6 @@ describe('runCli', () => {
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_non_tty_tok_1234',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
@@ -1150,7 +1132,7 @@ describe('runCli', () => {
     expect(nonTtyRes.exitCode).toBe(1)
     expect(nonTtyRes.stderr).toContain('No runner roles configured')
     expect(nonTtyRes.stderr).toContain('supersonic tui --configure-runner')
-    expect(nonTtyRes.stderr).toContain('config.json')
+    expect(nonTtyRes.stderr).toContain('config.local.json')
 
     // Even in a TTY, --run --once must stay non-interactive and exit 1 when unconfigured
     const ttyIn = Object.assign(new PassThrough(), { isTTY: true })
@@ -1184,34 +1166,30 @@ describe('runCli', () => {
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
     const taskId = '22222222-2222-4222-8222-222222222222'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId }),
-    )
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_tty_headless_tok',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
       },
       configDir,
     )
-    saveUserConfig(
-      {
-        server_url: TEST_SERVER,
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 1000,
-          roles: {
-            developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      runner: {
+        cooldown_ms: 1000,
+        boards: {
+          [boardId]: {
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+            },
           },
         },
       },
-      configDir,
-    )
+    })
 
     server.use(
       ...createSupersonicHandlers((body) => {
@@ -1324,34 +1302,30 @@ describe('runCli', () => {
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
     const taskId = '11111111-1111-4111-8111-111111111111'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId }),
-    )
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_headless_flag_test',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
       },
       configDir,
     )
-    saveUserConfig(
-      {
-        server_url: TEST_SERVER,
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 1000,
-          roles: {
-            developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      runner: {
+        cooldown_ms: 1000,
+        boards: {
+          [boardId]: {
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+            },
           },
         },
       },
-      configDir,
-    )
+    })
 
     server.use(
       ...createSupersonicHandlers((body) => {
@@ -1465,31 +1439,24 @@ describe('runCli', () => {
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId }),
-    )
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_wizard_secret_9999',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
       },
       configDir,
     )
-    saveUserConfig(
-      {
-        server_url: TEST_SERVER,
-        custom_templates: {
-          'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
-        },
-        runner: { cooldown_ms: 42_000, roles: {} },
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      custom_templates: {
+        'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
       },
-      configDir,
-    )
+      runner: { cooldown_ms: 42_000 },
+    })
 
     let pollCount = 0
     const runnerAbort = new AbortController()
@@ -1558,28 +1525,21 @@ describe('runCli', () => {
     expect(res1.stdout).toBe('')
     expect(pollCount).toBe(0)
 
-    const configPath = join(configDir, 'config.json')
-    expect(existsSync(configPath)).toBe(true)
-    if (process.platform !== 'win32') {
-      expect(statSync(configPath).mode & 0o777).toBe(0o600)
-    }
-    const rawConfig = readFileSync(configPath, 'utf8')
+    const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
+    expect(existsSync(localConfigPath)).toBe(true)
+    const rawConfig = readFileSync(localConfigPath, 'utf8')
     expect(rawConfig).not.toContain('sup_wizard_secret_9999')
 
-    expect(loadUserConfig(configDir)).toEqual({
-      server_url: TEST_SERVER,
-      default_agent: 'codex',
-      auto_update: true,
-      custom_templates: {
-        'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
-      },
-      runner: {
-        cooldown_ms: 42_000,
-        permissions: 'auto',
-        roles: {
-          developer: { agent: 'codex', max_concurrency: 2, worktree: true },
-        },
-      },
+    const loaded1 = loadWorkspaceConfig(workspaceDir)
+    expect(loaded1.config.server_url).toBe(TEST_SERVER)
+    expect(loaded1.config.default_agent).toBe('codex')
+    expect(loaded1.config.custom_templates).toEqual({
+      'local-bot': { command: 'local-bot', args: ['{{prompt}}'] },
+    })
+    expect(loaded1.config.runner.cooldown_ms).toBe(42_000)
+    expect(loaded1.config.runner.permissions).toBe('auto')
+    expect(resolveBoardRunnerRoles(loaded1.config, boardId)).toEqual({
+      developer: { agent: 'codex', max_concurrency: 2, worktree: true },
     })
     expect(out1.join('')).toContain('Saved runner configuration to')
 
@@ -1611,13 +1571,13 @@ describe('runCli', () => {
     expect(res2.exitCode).toBe(0)
     expect(pollCount).toBeGreaterThanOrEqual(1)
     expect(out2.join('')).toContain('Runner:ON')
-    expect(loadUserConfig(configDir).runner.roles).toEqual({
+    expect(resolveBoardRunnerRoles(loadWorkspaceConfig(workspaceDir).config, boardId)).toEqual({
       developer: { agent: 'codex', max_concurrency: 2, worktree: true },
       reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
     })
 
-    // 3. Ctrl+C during --configure-runner exits 0 without modifying config.json
-    const beforeCancel = readFileSync(configPath, 'utf8')
+    // 3. Ctrl+C during --configure-runner exits 0 without modifying config.local.json
+    const beforeCancel = readFileSync(localConfigPath, 'utf8')
     const ttyIn3 = Object.assign(new PassThrough(), { isTTY: true })
     const ttyOut3 = Object.assign(new PassThrough(), { isTTY: true })
     const initPromise = runCli(['tui', '--configure-runner'], {
@@ -1634,7 +1594,7 @@ describe('runCli', () => {
 
     expect(res3.exitCode).toBe(0)
     expect(res3.stderr).toBe('')
-    expect(readFileSync(configPath, 'utf8')).toBe(beforeCancel)
+    expect(readFileSync(localConfigPath, 'utf8')).toBe(beforeCancel)
   })
 
   it('manages TTY raw mode, alternate screen, cursor restore, resize redraw, refresh, and real runner toggle via runCli tui', async () => {
@@ -1643,15 +1603,11 @@ describe('runCli', () => {
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId }),
-    )
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_tty_tok_1234',
         token_type: 'Bearer',
         created_at: new Date().toISOString(),
@@ -1842,16 +1798,16 @@ describe('runCli', () => {
     expect(runnerStreamCalls).toBe(0)
 
     // Configure runner and press 'R' -> starts real runner
-    saveUserConfig(
-      {
-        custom_templates: {},
-        runner: {
-          cooldown_ms: 30_000,
-          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873': {
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+          },
         },
       },
-      configDir,
-    )
+    })
     s1.ttyIn.write('R')
     await new Promise((r) => setTimeout(r, 35))
     expect(runnerStreamCalls).toBeGreaterThanOrEqual(1)
@@ -1944,14 +1900,12 @@ describe('runCli', () => {
     const taskUuid = '2182c266-29f5-4cb9-b38b-372ddba96c0c'
     const opsTaskUuid = '7597ec86-0251-40f3-9e70-6d48c950d5ee'
 
-    writeFileSync(
-      join(pinnedDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
-    )
-    writeFileSync(
-      join(projectOnlyDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, server_url: TEST_SERVER }),
-    )
+    saveProjectConfig(pinnedDir, {
+      project_id: projectId,
+      board_id: boardId,
+      server_url: TEST_SERVER,
+    })
+    saveProjectConfig(projectOnlyDir, { project_id: projectId, server_url: TEST_SERVER })
 
     // Help text includes open & web alias
     const rootHelp = await runCli(['--help'])
@@ -2043,7 +1997,6 @@ describe('runCli', () => {
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_open_tok_1234',
         token_type: 'Bearer',
         created_at: '2026-12-21T07:00:00Z',
@@ -2183,26 +2136,18 @@ describe('runCli', () => {
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
     const expectedBoardUrl = `${TEST_SERVER}/projects/${projectId}/boards/${boardId}`
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
-    )
-    saveUserConfig(
-      {
-        web_opener: 'herdr-web-browser --pane {url}',
-        custom_templates: {},
-        runner: { cooldown_ms: 30_000, roles: {} },
-      },
-      configDir,
-    )
-
-    // 1. web_opener beats Orca & local browser
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: boardId,
+      server_url: TEST_SERVER,
+    })
+    // 1. SUPERSONIC_WEB_OPENER beats Orca & local browser
     const cmds: Array<{ command: string; args: readonly string[] }> = []
     const browserUrls: string[] = []
     const webOpenerRes = await runCli(['open'], {
       configDir,
       cwd: workspaceDir,
-      env: { TERM_PROGRAM: 'Orca' },
+      env: { TERM_PROGRAM: 'Orca', SUPERSONIC_WEB_OPENER: 'herdr-web-browser --pane {url}' },
       platform: 'darwin',
       runOpenerCommand: async (command, args) => {
         cmds.push({ command, args })
@@ -2217,12 +2162,12 @@ describe('runCli', () => {
     expect(cmds).toEqual([{ command: 'herdr-web-browser', args: ['--pane', expectedBoardUrl] }])
     expect(browserUrls).toEqual([])
 
-    // 2. --external bypasses web_opener and Orca -> local system browser AND prints URL
+    // 2. --external bypasses SUPERSONIC_WEB_OPENER and Orca -> local system browser AND prints URL
     cmds.length = 0
     const externalRes = await runCli(['open', '--external'], {
       configDir,
       cwd: workspaceDir,
-      env: { TERM_PROGRAM: 'Orca' },
+      env: { TERM_PROGRAM: 'Orca', SUPERSONIC_WEB_OPENER: 'herdr-web-browser --pane {url}' },
       platform: 'darwin',
       runOpenerCommand: async (command, args) => {
         cmds.push({ command, args })
@@ -2237,8 +2182,7 @@ describe('runCli', () => {
     expect(cmds).toEqual([])
     expect(browserUrls).toEqual([expectedBoardUrl])
 
-    // 3. Remove web_opener: inside Orca invokes `orca open-url --url <url>`
-    saveUserConfig({ custom_templates: {}, runner: { cooldown_ms: 30_000, roles: {} } }, configDir)
+    // 3. Without SUPERSONIC_WEB_OPENER: inside Orca invokes `orca open-url --url <url>`
     const orcaRes = await runCli(['web'], {
       configDir,
       cwd: workspaceDir,
@@ -2289,7 +2233,6 @@ describe('runCli', () => {
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_gate_orca_1234',
         token_type: 'Bearer',
         created_at: '2026-12-21T07:00:00Z',
@@ -2413,8 +2356,7 @@ describe('supersonic update & hybrid auto-update', () => {
       ),
     )
 
-    // Manual update works even when SUPERSONIC_NO_AUTO_UPDATE=1 and auto_update=false
-    saveUserConfig({ auto_update: false }, configDir)
+    // Manual update works even when SUPERSONIC_NO_AUTO_UPDATE=1
     const env: NodeJS.ProcessEnv = {
       SUPERSONIC_NO_AUTO_UPDATE: '1',
       XDG_CONFIG_HOME: join(homeDir, '.config'),
@@ -2423,6 +2365,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const checkRes = await runCli(['update', '--check', '--json'], {
       configDir,
+      cacheDir: configDir,
       homeDir,
       env,
       platform: 'darwin',
@@ -2449,6 +2392,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const updateRes = await runCli(['update'], {
       configDir,
+      cacheDir: configDir,
       homeDir,
       env,
       platform: 'darwin',
@@ -2496,6 +2440,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const badRes = await runCli(['update', '--json'], {
       configDir,
+      cacheDir: configDir,
       env: {},
       platform: 'linux',
       updater: {
@@ -2516,6 +2461,7 @@ describe('supersonic update & hybrid auto-update', () => {
       try {
         const unwritableRes = await runCli(['update'], {
           configDir,
+          cacheDir: configDir,
           env: {},
           platform: 'linux',
           updater: {
@@ -2546,6 +2492,7 @@ describe('supersonic update & hybrid auto-update', () => {
     const ran: Array<{ bin: string; args: readonly string[] }> = []
     const bunRes = await runCli(['update'], {
       configDir,
+      cacheDir: configDir,
       homeDir,
       env: {},
       updater: {
@@ -2564,6 +2511,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const failRes = await runCli(['update'], {
       configDir,
+      cacheDir: configDir,
       homeDir,
       env: {},
       updater: {
@@ -2584,6 +2532,7 @@ describe('supersonic update & hybrid auto-update', () => {
     // Dev / ephemeral skips mutation cleanly
     const devRes = await runCli(['update', '--json'], {
       configDir,
+      cacheDir: configDir,
       homeDir,
       env: {},
       updater: {
@@ -2603,18 +2552,14 @@ describe('supersonic update & hybrid auto-update', () => {
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({
-        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-        board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-      }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+    })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_mcp_pure_token',
         token_type: 'Bearer',
         created_at: '2026-12-21T07:00:00Z',
@@ -2622,7 +2567,8 @@ describe('supersonic update & hybrid auto-update', () => {
       configDir,
     )
 
-    // Pre-populate a cached newer version so any accidental notice emission would show up immediately
+    // Pre-populate a cached newer version in cacheDir so any accidental notice emission would show up immediately
+    const cacheDir = makeTempDir()
     saveUpdateState(
       {
         last_checked_at: '2020-01-01T00:00:00.000Z',
@@ -2630,7 +2576,7 @@ describe('supersonic update & hybrid auto-update', () => {
         staged_version: '9.9.9',
         channel: 'standalone',
       },
-      configDir,
+      cacheDir,
     )
 
     server.use(
@@ -2721,11 +2667,12 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(spawned).toHaveLength(0)
     expect(() => TuiBoardSnapshotJsonSchema.parse(JSON.parse(jsonRes.stdout))).not.toThrow()
 
-    // 3. CI=1, SUPERSONIC_NO_AUTO_UPDATE=1, non-TTY, config auto_update: false -> all suppressed
+    // 3. CI=1, SUPERSONIC_NO_AUTO_UPDATE=1, non-TTY -> all suppressed
     const ttyOut = makeMockTty(90, 24).ttyOut
     for (const testEnv of [{ CI: '1' }, { CI: 'true' }, { SUPERSONIC_NO_AUTO_UPDATE: '1' }]) {
       const res = await runCli(['status'], {
         configDir,
+        cacheDir,
         cwd: workspaceDir,
         homeDir,
         env: testEnv,
@@ -2739,6 +2686,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const nonTtyRes = await runCli(['status'], {
       configDir,
+      cacheDir,
       cwd: workspaceDir,
       homeDir,
       env: {},
@@ -2749,23 +2697,10 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(nonTtyRes.stderr).toBe('')
     expect(spawned).toHaveLength(0)
 
-    saveUserConfig({ auto_update: false }, configDir)
-    const configDisabledRes = await runCli(['status'], {
-      configDir,
-      cwd: workspaceDir,
-      homeDir,
-      env: {},
-      stdout: ttyOut,
-      updater: standaloneUpdater,
-    })
-    expect(configDisabledRes.exitCode).toBe(0)
-    expect(configDisabledRes.stderr).toBe('')
-    expect(spawned).toHaveLength(0)
-
     // 4. Interactive TTY with auto_update enabled: spawns detached worker + emits passive notice
-    saveUserConfig({ auto_update: true }, configDir)
     const activeRes = await runCli(['status'], {
       configDir,
+      cacheDir,
       cwd: workspaceDir,
       homeDir,
       env: {},
@@ -2775,11 +2710,16 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(activeRes.exitCode).toBe(0)
     expect(spawned).toHaveLength(1)
     expect(spawned[0]?.args).toEqual(['update', '--background'])
+    expect(spawned[0]?.env['SUPERSONIC_CACHE_DIR']).toBe(cacheDir)
     expect(activeRes.stderr).toContain('Update ready: v9.9.9 staged')
+    // Config dir contains ONLY credentials.json (no update-state.json or update.lock)
+    expect(existsSync(join(configDir, 'update-state.json'))).toBe(false)
+    expect(existsSync(join(cacheDir, 'update-state.json'))).toBe(true)
 
     // 5. Interactive TUI --once shows passive badge without interrupting
     const tuiOnceRes = await runCli(['tui', '--once'], {
       configDir,
+      cacheDir,
       cwd: workspaceDir,
       homeDir,
       env: {},
@@ -2789,15 +2729,15 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(tuiOnceRes.exitCode).toBe(0)
     expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · restart')
 
-    // 6. Background worker flag executes silently and updates cache for npm without mutating
-    const bgConfigDir = makeTempDir()
+    // 6. Background worker flag executes silently and updates XDG cache for npm without mutating
+    const bgCacheDir = makeTempDir()
     server.use(
       http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
         HttpResponse.json({ version: '0.15.0' }),
       ),
     )
     const bgRes = await runCli(['update', '--background'], {
-      configDir: bgConfigDir,
+      cacheDir: bgCacheDir,
       env: {},
       updater: {
         currentVersion: '0.12.0',
@@ -2806,7 +2746,7 @@ describe('supersonic update & hybrid auto-update', () => {
       },
     })
     expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
-    expect(loadUpdateState(bgConfigDir).latest_version).toBe('0.15.0')
+    expect(loadUpdateState(bgCacheDir).latest_version).toBe('0.15.0')
   })
 
   it('supports supersonic tui --view <docs|calendar|workers>, --doc <id>, and --once --json for docs and calendar', async () => {
@@ -2815,15 +2755,15 @@ describe('supersonic update & hybrid auto-update', () => {
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
 
-    writeFileSync(
-      join(workspaceDir, '.supersonic.json'),
-      JSON.stringify({ project_id: projectId, board_id: boardId, server_url: TEST_SERVER }),
-    )
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: boardId,
+      server_url: TEST_SERVER,
+    })
     saveCredential(
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_views_tok_1234',
         token_type: 'Bearer',
         created_at: '2026-12-21T07:00:00Z',
@@ -2988,7 +2928,6 @@ describe('supersonic update & hybrid auto-update', () => {
       {
         kind: 'api_key',
         server_url: TEST_SERVER,
-        mcp_endpoint: TEST_MCP,
         access_token: 'sup_resolve_tok_1234',
         token_type: 'Bearer',
         created_at: '2026-12-21T07:00:00Z',

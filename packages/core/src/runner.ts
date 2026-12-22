@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
-import type { AgentPermissionMode, CustomAgentTemplate, RoleRunnerConfig } from './config'
+import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
 import { SupersonicRestClient } from './rest-client'
 import {
@@ -144,7 +144,7 @@ export interface QueueRunnerOptions {
   boardId: string
   repoRoot: string
   homeDir?: string
-  roles: Record<string, RoleRunnerConfig>
+  roles: Record<string, ResolvedRoleRunnerConfig>
   cooldownMs?: number
   permissions?: AgentPermissionMode
   circuitBreakerMaxNoProgress?: number
@@ -481,7 +481,7 @@ export class AutonomousQueueRunner {
 
       const launchSpec = buildAgentLaunchSpec({
         agent: roleConfig.agent,
-        permissions: roleConfig.permissions ?? this.permissions,
+        permissions: this.permissions,
         task: {
           projectId: this.options.projectId,
           boardId: this.options.boardId,

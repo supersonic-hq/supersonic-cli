@@ -175,18 +175,18 @@ ensure_mock_mcp_and_fixture_repo() {
   MOCK_URL="http://127.0.0.1:${port}"
   echo "  Mock /mcp server listening at ${MOCK_URL}"
 
-  mkdir -p "${FIXTURE_REPO}"
+  mkdir -p "${FIXTURE_REPO}/.supersonic"
   git -C "${FIXTURE_REPO}" init -q
   git -C "${FIXTURE_REPO}" config user.email "verify@gosupersonic.sh"
   git -C "${FIXTURE_REPO}" config user.name "Supersonic Verifier"
-  cat > "${FIXTURE_REPO}/.supersonic.json" <<EOF
+  cat > "${FIXTURE_REPO}/.supersonic/config.json" <<EOF
 {
   "project_id": "${PROJECT_ID}",
   "board_id": "${BOARD_ID}",
   "server_url": "${MOCK_URL}"
 }
 EOF
-  git -C "${FIXTURE_REPO}" add .supersonic.json
+  git -C "${FIXTURE_REPO}" add .supersonic/config.json
   git -C "${FIXTURE_REPO}" commit -q -m "fixture"
 }
 
@@ -252,15 +252,18 @@ verify_cli() {
   assert_fails "removed supersonic runner command" supersonic runner
 
   # Verify autonomous queue runner one-shot headless poll against SEP-3415 mock /mcp
-  mkdir -p "${XDG_CONFIG_HOME}/supersonic"
-  cat > "${XDG_CONFIG_HOME}/supersonic/config.json" <<EOF
+  cat > "${FIXTURE_REPO}/.supersonic/config.local.json" <<EOF
 {
   "runner": {
-    "roles": {
-      "developer": {
-        "agent": "claude-code",
-        "max_concurrency": 1,
-        "worktree": true
+    "boards": {
+      "${BOARD_ID}": {
+        "roles": {
+          "developer": {
+            "agent": "claude-code",
+            "max_concurrency": 1,
+            "worktree": true
+          }
+        }
       }
     }
   }

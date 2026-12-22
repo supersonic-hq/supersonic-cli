@@ -2,15 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { Readable, Writable } from 'node:stream'
 import {
-  DEFAULT_SERVER_URL,
   RestApiError,
   SupersonicRestClient,
-  findProjectConfigPath,
   loadCredential,
-  loadUserConfig,
-  normalizeServerUrl,
-  parseSupersonicProjectConfig,
   resolveConfigDir,
+  resolveServerUrl,
   type LinkSearchKind,
   type PageRecord,
 } from '@supersonic/core'
@@ -296,22 +292,19 @@ function createAuthenticatedRestClient(
   serverOverride?: string,
 ): { client: SupersonicRestClient; serverUrl: string } {
   const configDir = ctx.configDir ?? resolveConfigDir(ctx.env)
-  const cred = loadCredential(configDir)
+  const serverUrl = resolveServerUrl({
+    ...(serverOverride ? { serverUrl: serverOverride } : {}),
+    cwd: ctx.cwd,
+    configDir,
+    env: ctx.env,
+  })
+  const cred = loadCredential(configDir, serverUrl)
   if (!cred) {
-    throw new CliInputError('not_authenticated', 'Not signed in. Run "supersonic login" first.')
+    throw new CliInputError(
+      'not_authenticated',
+      `Not signed in to ${serverUrl}. Run "supersonic login" first.`,
+    )
   }
-  const userConfig = loadUserConfig(configDir)
-  const projectConfigPath = findProjectConfigPath(ctx.cwd)
-  const projectConfig = projectConfigPath
-    ? parseSupersonicProjectConfig(readFileSync(projectConfigPath, 'utf8'))
-    : undefined
-  const serverUrl = normalizeServerUrl(
-    serverOverride ??
-      projectConfig?.server_url ??
-      cred.server_url ??
-      userConfig.server_url ??
-      DEFAULT_SERVER_URL,
-  )
   return {
     client: new SupersonicRestClient({ serverUrl, token: cred.access_token }),
     serverUrl,
