@@ -392,7 +392,7 @@ describe('createUniversalPtySpawner', () => {
     const codexInteractiveSpec = buildAgentLaunchSpec({
       agent: 'codex',
       mode: 'interactive',
-      permissions: 'auto',
+      permissions: 'prompt',
       task: {
         projectId: 'p-1',
         boardId: 'b-1',

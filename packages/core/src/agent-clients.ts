@@ -374,17 +374,16 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
               `mcp_servers.supersonic.args=${JSON.stringify(['mcp', '--run-id', options.task.runId])}`,
             ]
           : []
+        const permissionFlags =
+          permissions === 'auto'
+            ? ['--dangerously-bypass-approvals-and-sandbox']
+            : mode === 'headless'
+              ? ['--sandbox', 'workspace-write']
+              : ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request']
         const args =
           mode === 'headless'
-            ? ['exec', '--sandbox', 'workspace-write', ...bridgeFlags, prompt]
-            : [
-                '--sandbox',
-                'workspace-write',
-                '--ask-for-approval',
-                permissions === 'auto' ? 'never' : 'on-request',
-                ...bridgeFlags,
-                prompt,
-              ]
+            ? ['exec', ...permissionFlags, ...bridgeFlags, prompt]
+            : [...permissionFlags, ...bridgeFlags, prompt]
         return {
           agent: options.agent,
           mode,
@@ -432,35 +431,43 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
       }
-      case 'opencode':
+      case 'opencode': {
+        const autoFlags = permissions === 'auto' ? ['--auto'] : []
+        const args =
+          mode === 'headless' ? ['run', ...autoFlags, prompt] : [...autoFlags, '--prompt', prompt]
+        const opencodeConfig: Record<string, unknown> = {}
+        if (autoWiredBridge) {
+          opencodeConfig['mcp'] = {
+            servers: {
+              supersonic: {
+                type: 'local',
+                command: [supersonicBin, 'mcp', '--run-id', options.task.runId],
+              },
+            },
+          }
+        }
+        if (permissions === 'auto') {
+          opencodeConfig['permissions'] = [{ action: '*', resource: '*', effect: 'allow' }]
+        }
+        const hasOpencodeConfig = Object.keys(opencodeConfig).length > 0
         return {
           agent: options.agent,
           mode,
           permissions,
           command: 'opencode',
-          args: mode === 'headless' ? ['run', prompt] : ['--prompt', prompt],
+          args,
           cwd: options.task.worktreePath,
           env: {
             ...env,
-            ...(autoWiredBridge
-              ? {
-                  OPENCODE_CONFIG_CONTENT: JSON.stringify({
-                    mcp: {
-                      servers: {
-                        supersonic: {
-                          type: 'local',
-                          command: [supersonicBin, 'mcp', '--run-id', options.task.runId],
-                        },
-                      },
-                    },
-                  }),
-                }
+            ...(hasOpencodeConfig
+              ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig) }
               : {}),
           },
           prompt,
           autoWiredBridge,
           ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
         }
+      }
     }
   }
 
@@ -574,14 +581,15 @@ export function toHeadlessLaunchSpec(spec: AgentLaunchSpec): AgentLaunchSpec {
         : insertBeforePrompt(spec.args, spec.prompt, '-p', '--')
       break
     case 'opencode': {
-      const idx = spec.args.indexOf('--prompt')
-      if (idx !== -1) {
-        nextArgs = [...spec.args]
-        nextArgs[idx] = 'run'
-      } else if (spec.args[0] === 'run') {
+      if (spec.args[0] === 'run') {
         nextArgs = [...spec.args]
       } else {
-        nextArgs = ['run', ...spec.args]
+        const idx = spec.args.indexOf('--prompt')
+        if (idx !== -1) {
+          nextArgs = ['run', ...spec.args.slice(0, idx), ...spec.args.slice(idx + 1)]
+        } else {
+          nextArgs = ['run', ...spec.args]
+        }
       }
       break
     }
