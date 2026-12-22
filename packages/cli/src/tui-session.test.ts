@@ -3747,4 +3747,211 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('q')
     await sessionPromise
   })
+
+  it('passes include_completed=true when toggling d in All so Done rows render (not only tab counts), and eliminates Docs initial empty-state flash (ENG-276)', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 36)
+
+    const boardWithDone = {
+      id: 'b-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Backlog', 'Ready', 'In progress', 'In review', 'Done'],
+      statuses: {
+        Backlog: { kind: 'waiting' as const, role: null },
+        Ready: { kind: 'claimable' as const, role: null },
+        'In progress': { kind: 'working' as const, role: null },
+        'In review': { kind: 'claimable' as const, role: null },
+        Done: { kind: 'completed' as const, role: null },
+      },
+    }
+
+    const activeTasks = [
+      {
+        id: 't-act-1',
+        key: 'ENG-101',
+        title: 'Verify plugin integration',
+        status: 'Ready',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        blockers: [],
+        prerequisites: [],
+      },
+      {
+        id: 't-act-2',
+        key: 'ENG-102',
+        title: 'Approve release checklist',
+        status: 'In review',
+        role: null,
+        assignee_kind: 'human' as const,
+        assignee_handle: 'victor',
+        blockers: [],
+        prerequisites: [],
+      },
+    ]
+    const doneTasks = [
+      {
+        id: 't-done-1',
+        key: 'ENG-99',
+        title: 'Ship v0.33.0 release',
+        status: 'Done',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        blockers: [],
+        prerequisites: [],
+      },
+      {
+        id: 't-done-2',
+        key: 'ENG-98',
+        title: 'Harden OAuth callback',
+        status: 'Done',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        blockers: [],
+        prerequisites: [],
+      },
+    ]
+    const stageCounts = {
+      Backlog: 0,
+      Ready: 1,
+      'In progress': 0,
+      'In review': 1,
+      Done: 2,
+    }
+
+    const receivedTaskQueries: Array<{ stage: string | null; includeCompleted: string | null }> = []
+    let resolvePagesLoad!: () => void
+    const pagesGate = new Promise<void>((done) => {
+      resolvePagesLoad = done
+    })
+
+    server.use(
+      http.get(`${TEST_SERVER}/api/v1/projects/p-1/tasks`, ({ request }) => {
+        const url = new URL(request.url)
+        const stage = url.searchParams.get('stage')
+        const includeCompleted = url.searchParams.get('include_completed')
+        receivedTaskQueries.push({ stage, includeCompleted })
+
+        // Enforce include_completed=true strictly (matching FakeBoard / backend semantics)
+        const includeDone = includeCompleted === 'true'
+        const pool = includeDone ? [...activeTasks, ...doneTasks] : activeTasks
+        const items = stage ? pool.filter((t) => t.status === stage) : pool
+        return HttpResponse.json({
+          board: boardWithDone,
+          items,
+          next: null,
+          total: items.length,
+          stage_counts: stageCounts,
+        })
+      }),
+      http.get(`${TEST_SERVER}/api/v1/projects/p-1/pages`, async () => {
+        await pagesGate
+        return HttpResponse.json({
+          items: [
+            {
+              id: 'doc-1',
+              title: 'Architecture Overview',
+              parent_id: null,
+              position: 0,
+              archive_root_id: null,
+              location: 'root:0',
+            },
+          ],
+          next: null,
+        })
+      }),
+      http.get(`${TEST_SERVER}/api/v1/projects/p-1/documents/doc-1`, () =>
+        HttpResponse.json({
+          id: 'doc-1',
+          title: 'Architecture Overview',
+          parent_id: null,
+          archive_root_id: null,
+          position: 0,
+          revision: 1,
+          markdown: '# Architecture Overview\n\nReal-time coordination.',
+        }),
+      ),
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-276', hasMore: false },
+        })
+      }),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        board: boardWithDone,
+        tasks: activeTasks,
+        stage_counts: stageCounts,
+      },
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      docLoadDebounceMs: 0,
+      input,
+      output,
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+
+    // 1. Press 'd' on All -> must send stage=Done&include_completed=true and render Done rows + 1/4 header
+    const preDoneIdx = output.allText().length
+    input.write('d')
+    await new Promise((r) => setTimeout(r, 60))
+
+    expect(receivedTaskQueries).toContainEqual({ stage: 'Done', includeCompleted: 'true' })
+    const afterDonePlain = stripAnsi(output.allText().slice(preDoneIdx))
+    expect(afterDonePlain).toContain('All · 1/4')
+    expect(afterDonePlain).toContain('d hide done')
+    expect(afterDonePlain).toContain('Done · 2')
+    expect(afterDonePlain).toContain('ENG-99')
+    expect(afterDonePlain).toContain('ENG-98')
+
+    // 2. Press '2' to open Docs while listPages is still pending -> must NEVER flash "No documents yet"
+    const preDocsIdx = output.allText().length
+    input.write('2')
+    await new Promise((r) => setTimeout(r, 30))
+
+    const whileLoadingPlain = stripAnsi(output.allText().slice(preDocsIdx))
+    expect(whileLoadingPlain).toContain('Loading pages…')
+    expect(whileLoadingPlain).not.toContain('No documents yet')
+    expect(whileLoadingPlain).not.toContain('No documents in this project yet')
+
+    // 3. Resolve listPages -> Architecture Overview renders cleanly
+    const preLoadedIdx = output.allText().length
+    resolvePagesLoad()
+    await new Promise((r) => setTimeout(r, 60))
+
+    const afterLoadedPlain = stripAnsi(output.allText().slice(preLoadedIdx))
+    expect(afterLoadedPlain).toContain('Architecture Overview')
+    expect(afterLoadedPlain).not.toContain('No documents yet')
+
+    input.write('q')
+    await sessionPromise
+  })
 })

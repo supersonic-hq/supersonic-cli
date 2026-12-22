@@ -181,10 +181,21 @@ function handleToolCall(name, args) {
       })
     case 'list_tasks': {
       const includeCompleted = args?.include_completed === true
+      const stageFilter = typeof args?.stage === 'string' ? args.stage : undefined
       const format = args?.format === 'full' ? 'full' : 'compact'
-      const filtered = includeCompleted
-        ? tasksFixture
-        : tasksFixture.filter((task) => boardFixture.statuses[task.status]?.kind !== 'completed')
+      const stageCounts = Object.fromEntries(boardFixture.stage_order.map((s) => [s, 0]))
+      for (const task of tasksFixture) {
+        stageCounts[task.status] = (stageCounts[task.status] ?? 0) + 1
+      }
+      const filtered = tasksFixture.filter((task) => {
+        if (!includeCompleted && boardFixture.statuses[task.status]?.kind === 'completed') {
+          return false
+        }
+        if (stageFilter && task.status !== stageFilter) {
+          return false
+        }
+        return true
+      })
       const items = format === 'full' ? filtered : filtered.map(formatCompactTask)
       return wrapToolResult({
         board: boardFixture,
@@ -198,6 +209,7 @@ function handleToolCall(name, args) {
         items,
         next: null,
         total: filtered.length,
+        stage_counts: stageCounts,
       })
     }
     case 'read_task': {
@@ -446,12 +458,16 @@ const server = createServer((req, res) => {
 
     if (req.method === 'GET' && path === `/api/v1/projects/${PROJECT_ID}/tasks`) {
       const includeCompleted = url.searchParams.get('include_completed') !== 'false'
+      const stage = url.searchParams.get('stage') ?? undefined
       const format = url.searchParams.get('format') ?? 'full'
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
         JSON.stringify(
-          handleToolCall('list_tasks', { include_completed: includeCompleted, format })
-            .structuredContent,
+          handleToolCall('list_tasks', {
+            include_completed: includeCompleted,
+            format,
+            ...(stage ? { stage } : {}),
+          }).structuredContent,
         ),
       )
       return

@@ -710,11 +710,16 @@ export async function runInteractiveTuiSession(
       const page = client.listTasksPage
         ? await client.listTasksPage(projectId, boardId, {
             stage,
+            includeCompleted: true,
             ...(cursor ? { cursor } : {}),
             signal: controller.signal,
           })
         : await client
-            .listTasks(projectId, boardId, { stage, signal: controller.signal })
+            .listTasks(projectId, boardId, {
+              stage,
+              includeCompleted: true,
+              signal: controller.signal,
+            })
             .then((snap) => ({
               board: snap.board,
               items: snap.tasks,
@@ -727,11 +732,19 @@ export async function runInteractiveTuiSession(
         return
       }
 
+      const stageItems = page.items.filter((task) => task.status === stage)
+      const serverFilteredStage = stageItems.length === page.items.length
+      const effectiveTotal = serverFilteredStage
+        ? page.total
+        : !cursor && !page.next
+          ? stageItems.length
+          : undefined
+
       const nextTasks = cursor
-        ? mergeDedupeById(state.snapshot.tasks, page.items)
+        ? mergeDedupeById(state.snapshot.tasks, stageItems)
         : mergeDedupeById(
             state.snapshot.tasks.filter((task) => task.status !== stage),
-            page.items,
+            stageItems,
           )
       const nextStageCounts = page.stage_counts ?? state.snapshot.stage_counts
 
@@ -751,7 +764,7 @@ export async function runInteractiveTuiSession(
             loadingMore: false,
             nextCursor: page.next ?? null,
             error: null,
-            ...(page.total !== undefined ? { total: page.total } : {}),
+            ...(effectiveTotal !== undefined ? { total: effectiveTotal } : {}),
           },
         },
       }
@@ -762,7 +775,7 @@ export async function runInteractiveTuiSession(
       // automatically chain-load the next unloaded completed stage (for multi-completed-stage boards).
       if (
         !cursor &&
-        page.items.length === 0 &&
+        stageItems.length === 0 &&
         state.selectedColumnIndex === 0 &&
         state.includeDoneInAll
       ) {
@@ -1771,10 +1784,12 @@ export async function runInteractiveTuiSession(
       if (action.view !== 'docs') {
         clearPendingDocLoadTimer()
       }
-      redraw()
       if (action.view === 'docs' && !state.docs.loaded && !state.docs.loading) {
         void refreshDocsPages()
-      } else if (action.view === 'calendar') {
+        return
+      }
+      redraw()
+      if (action.view === 'calendar') {
         if (!state.calendar.loaded && !state.calendar.loading) {
           void refreshCalendarEvents()
         }

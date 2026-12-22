@@ -2065,10 +2065,17 @@ export function handleCockpitKey(
           1,
           Math.min(state.snapshot.board.stage_order.length, state.lastStageColumnIndex),
         )
-        const nextState = switchTab(state, targetStage)
+        const stageName = state.snapshot.board.stage_order[targetStage - 1] ?? 'stage'
+        const nextState = {
+          ...switchTab(state, targetStage),
+          statusMessage: `Switched to ${stageName} stage (press a for All, w for Workers).`,
+        }
         return { state: nextState, action: resolveSwitchTabAction(nextState) }
       }
-      const nextState = switchTab(state, allIdx)
+      const nextState = {
+        ...switchTab(state, allIdx),
+        statusMessage: 'Showing All stages (press d for done, w for Workers).',
+      }
       return { state: nextState, action: resolveSwitchTabAction(nextState) }
     }
 
@@ -4276,33 +4283,121 @@ function renderDetailLines(params: {
   return { lines, scrollLabel, maxScrollOffset }
 }
 
-const HELP_NAV_ENTRIES: ReadonlyArray<readonly [string, string]> = [
-  ['1 / 2 / 3 / 4', 'Board / Docs / Calendar / Workers'],
-  ['←/→, h/l, Tab', 'Stages / fold Docs / Cal links'],
-  ['↑↓/jk, g/G', 'Move / scroll narrow log'],
-  ['J/K, ^D/^U', 'Scroll detail / log pane'],
-  ['/ , t', 'Docs search / toggle sidebar'],
-  ['a / w', 'All stages or past / Workers'],
-  ['d', 'Show/hide done tasks (All)'],
-  ['⏎ / Space', 'Toggle detail / jump linked'],
-  ['Click / Wheel', 'Select, open gate, or scroll'],
+interface HelpEntry {
+  readonly key: string
+  readonly compactKey: string
+  readonly desc: string
+  readonly compactDesc?: string
+}
+
+const HELP_NAV_ENTRIES: readonly HelpEntry[] = [
+  {
+    key: '1 / 2 / 3 / 4',
+    compactKey: '1-4',
+    desc: 'Board / Docs / Calendar / Workers',
+    compactDesc: 'Board/Docs/Cal/Workers',
+  },
+  {
+    key: '←/→, h/l, Tab',
+    compactKey: '←→/hl/Tab',
+    desc: 'Stages / fold Docs / Cal links',
+    compactDesc: 'Stages / fold / Cal links',
+  },
+  {
+    key: '↑↓/jk, g/G',
+    compactKey: '↑↓/jk g/G',
+    desc: 'Move / scroll narrow log',
+  },
+  {
+    key: 'J/K, ^D/^U',
+    compactKey: 'J/K ^D/^U',
+    desc: 'Scroll detail / log pane',
+  },
+  {
+    key: '/ , t',
+    compactKey: '/, t',
+    desc: 'Docs search / toggle sidebar',
+    compactDesc: 'Docs search / sidebar',
+  },
+  {
+    key: 'a (Board/Cal)',
+    compactKey: 'a (B/Cal)',
+    desc: 'All stages / past items',
+  },
+  {
+    key: 'w',
+    compactKey: 'w',
+    desc: 'Toggle Workers view',
+  },
+  {
+    key: 'd',
+    compactKey: 'd',
+    desc: 'Show/hide done tasks (All)',
+    compactDesc: 'Show/hide done (All)',
+  },
+  {
+    key: '⏎ / Space',
+    compactKey: '⏎ / Space',
+    desc: 'Toggle detail / jump linked',
+    compactDesc: 'Detail / jump linked',
+  },
+  {
+    key: 'Click / Wheel',
+    compactKey: 'Click/Whl',
+    desc: 'Select, open gate, or scroll',
+    compactDesc: 'Select, gate, or scroll',
+  },
 ]
 
-const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
-  ['x', 'Launch task in worktree'],
-  ['o / O', 'Open selected / open gate'],
-  ['r', 'Refresh active view'],
-  ['R / C', 'Toggle runner / setup roles'],
-  ['a', 'Take over worker interactively'],
-  ['f / s (or X)', 'Worker log / stop worker'],
-  ['u / G / [/]', 'Resume role / tail / page log'],
-  ['? / Esc / q', 'Help / back or close / quit'],
+const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
+  {
+    key: 'x',
+    compactKey: 'x',
+    desc: 'Launch task in worktree',
+  },
+  {
+    key: 'o / O',
+    compactKey: 'o / O',
+    desc: 'Open selected / open gate',
+    compactDesc: 'Open selected / gate',
+  },
+  {
+    key: 'r',
+    compactKey: 'r',
+    desc: 'Refresh active view',
+  },
+  {
+    key: 'R / C',
+    compactKey: 'R / C',
+    desc: 'Toggle runner / setup roles',
+    compactDesc: 'Runner / setup roles',
+  },
+  {
+    key: 'a (Workers)',
+    compactKey: 'a (Work)',
+    desc: 'Take over worker interactively',
+    compactDesc: 'Take over worker',
+  },
+  {
+    key: 'f / s (or X)',
+    compactKey: 'f / s / X',
+    desc: 'Worker log / stop worker',
+  },
+  {
+    key: 'u / G / [/]',
+    compactKey: 'u/G/[/]',
+    desc: 'Resume role / tail / page log',
+    compactDesc: 'Resume / tail / page log',
+  },
+  {
+    key: '? / Esc / q',
+    compactKey: '?/Esc/q',
+    desc: 'Help / back or close / quit',
+    compactDesc: 'Help / back / quit',
+  },
 ]
 
-const HELP_ENTRIES: ReadonlyArray<readonly [string, string]> = [
-  ...HELP_NAV_ENTRIES,
-  ...HELP_ACTION_ENTRIES,
-]
+const HELP_ENTRIES: readonly HelpEntry[] = [...HELP_NAV_ENTRIES, ...HELP_ACTION_ENTRIES]
 
 function renderHelpOverlay(
   width: number,
@@ -4336,24 +4431,29 @@ function renderHelpOverlay(
     for (let i = 0; i < rowsCount; i++) {
       const leftEntry = HELP_NAV_ENTRIES[i]
       const rightEntry = HELP_ACTION_ENTRIES[i]
-      const formatEntry = (entry: readonly [string, string] | undefined): string => {
+      const formatEntry = (entry: HelpEntry | undefined): string => {
         if (!entry) {
           return ' '.repeat(colWidth)
         }
-        const keyCol = padRightVisible(palette.boldPaper(truncateText(entry[0], 15)), 16)
-        const descCol = palette.slate(truncateText(entry[1], Math.max(1, colWidth - 16)))
+        const keyCol = padRightVisible(palette.boldPaper(truncateText(entry.key, 15)), 16)
+        const descCol = palette.slate(truncateText(entry.desc, Math.max(1, colWidth - 16)))
         return padRightVisible(`${keyCol}${descCol}`, colWidth)
       }
       contentLines.push(` ${formatEntry(leftEntry)}  ${formatEntry(rightEntry)}`)
     }
   } else {
-    const keyColWidth = innerWidth >= 42 ? 16 : 12
-    for (const [k, desc] of HELP_ENTRIES) {
+    const useCompactKeys = innerWidth < 46
+    const keyColWidth = useCompactKeys ? 10 : 15
+    for (const entry of HELP_ENTRIES) {
+      const keyLabel = useCompactKeys ? entry.compactKey : entry.key
+      const descLabel = useCompactKeys ? (entry.compactDesc ?? entry.desc) : entry.desc
       const keyPart = padRightVisible(
-        palette.boldPaper(truncateText(k, keyColWidth - 1)),
+        palette.boldPaper(truncateText(keyLabel, keyColWidth - 1)),
         keyColWidth,
       )
-      const descPart = palette.slate(truncateText(desc, Math.max(1, innerWidth - keyColWidth - 2)))
+      const descPart = palette.slate(
+        truncateText(descLabel, Math.max(1, innerWidth - keyColWidth - 2)),
+      )
       contentLines.push(` ${keyPart}${descPart}`)
     }
   }
