@@ -3809,4 +3809,198 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('y')
     await sessionPromise
   })
+
+  it('displays server stage_counts on frame 1, isolates Done from All after visiting Done, and toggles Done via d with shared cache & infinite scroll (ENG-260)', async () => {
+    const tmpDir = makeTempDir()
+    const repoDir = join(tmpDir, 'repo')
+    const configDir = join(tmpDir, 'config')
+    mkdirSync(repoDir, { recursive: true })
+    mkdirSync(configDir, { recursive: true })
+
+    const board = {
+      id: 'b-260',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Backlog', 'Ready', 'In progress', 'Done'],
+      statuses: {
+        Backlog: { kind: 'waiting', role: null },
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    const activeTasks = [
+      {
+        id: 't-act-1',
+        key: 'ENG-261',
+        title: 'First active task',
+        status: 'Ready',
+        role: 'developer',
+        assignee_kind: 'role',
+        blockers: [],
+        prerequisites: [],
+      },
+      {
+        id: 't-act-2',
+        key: 'ENG-262',
+        title: 'Second active task',
+        status: 'In progress',
+        role: 'developer',
+        assignee_kind: 'role',
+        blockers: [],
+        prerequisites: [],
+      },
+    ]
+
+    const donePage1 = Array.from({ length: 6 }, (_, i) => ({
+      id: `t-done-${String(i + 1)}`,
+      key: `ENG-${String(250 - i)}`,
+      title: `Completed item ${String(i + 1)}`,
+      status: 'Done',
+      role: 'reviewer',
+      assignee_kind: 'role',
+      blockers: [],
+      prerequisites: [],
+    }))
+
+    const donePage2 = [
+      {
+        id: 't-done-7',
+        key: 'ENG-244',
+        title: 'Completed item 7 from page 2',
+        status: 'Done',
+        role: 'reviewer',
+        assignee_kind: 'role',
+        blockers: [],
+        prerequisites: [],
+      },
+    ]
+
+    const stageCounts = { Backlog: 0, Ready: 1, 'In progress': 1, Done: 250 }
+    const requestedDoneCursors: Array<string | null> = []
+
+    server.use(
+      http.get(`${TEST_SERVER}/api/v1/projects/p-1/tasks`, ({ request }) => {
+        const url = new URL(request.url)
+        const stage = url.searchParams.get('stage')
+        const cursor = url.searchParams.get('cursor')
+        if (stage === 'Done') {
+          requestedDoneCursors.push(cursor)
+          if (!cursor) {
+            return HttpResponse.json({
+              board,
+              items: donePage1,
+              next: 'done-p2',
+              total: 250,
+              stage_counts: stageCounts,
+            })
+          }
+          if (cursor === 'done-p2') {
+            return HttpResponse.json({
+              board,
+              items: donePage2,
+              next: null,
+              total: 250,
+              stage_counts: stageCounts,
+            })
+          }
+        }
+        return HttpResponse.json({
+          board,
+          items: activeTasks,
+          next: null,
+          total: activeTasks.length,
+          stage_counts: stageCounts,
+        })
+      }),
+      http.post(`${TEST_SERVER}/mcp`, () => {
+        return new HttpResponse(null, { status: 405 })
+      }),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-260', { includeCompleted: false })
+    expect(initialSnapshot.stage_counts).toEqual(stageCounts)
+
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-260',
+      snapshot: initialSnapshot,
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 36)
+    const signalTarget = new EventEmitter()
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-260',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 1. Frame 1 shows All 2 and Done 250 with d show done hint
+    const frame1Plain = stripAnsi(output.allText())
+    expect(frame1Plain).toContain('All 2')
+    expect(frame1Plain).toContain('Done 250')
+    expect(frame1Plain).toContain('d show done')
+
+    // 2. Visit Done tab (Shift+Tab wraps from All -> Done) -> fetches Done page 1
+    input.write('\u001b[Z')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(requestedDoneCursors).toEqual([null])
+
+    // 3. Return to All tab (Tab wraps Done -> All) -> Done tasks must NOT leak into All
+    const preBackToAll = output.allText().length
+    input.write('\t')
+    await new Promise((r) => setTimeout(r, 40))
+    const backToAllPlain = stripAnsi(output.allText().slice(preBackToAll))
+    expect(backToAllPlain).toContain('All 2')
+    expect(backToAllPlain).not.toContain('ENG-250')
+
+    // 4. Press 'd' on All -> reuses shared Done cache (no duplicate page-1 fetch!), shows All 252 + Done · 250
+    const preToggleOn = output.allText().length
+    input.write('d')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(requestedDoneCursors).toEqual([null])
+    const toggleOnPlain = stripAnsi(output.allText().slice(preToggleOn))
+    expect(toggleOnPlain).toContain('All 252')
+    expect(toggleOnPlain).toContain('d hide done')
+    expect(toggleOnPlain).toContain('Done · 250')
+    expect(toggleOnPlain).toContain('ENG-250')
+
+    // 5. Press 'G' to jump near bottom -> infinite-scrolls Done page 2 seamlessly in All
+    const preScroll = output.allText().length
+    input.write('G')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(requestedDoneCursors).toEqual([null, 'done-p2'])
+    const scrollPlain = stripAnsi(output.allText().slice(preScroll))
+    expect(scrollPlain).toContain('ENG-244')
+
+    // 6. Press 'd' again -> hides Done tasks and returns to All 2
+    const preToggleOff = output.allText().length
+    input.write('d')
+    await new Promise((r) => setTimeout(r, 40))
+    const toggleOffPlain = stripAnsi(output.allText().slice(preToggleOff))
+    expect(toggleOffPlain).toContain('All 2')
+    expect(toggleOffPlain).toContain('d show done')
+
+    input.write('q')
+    await sessionPromise
+  })
 })

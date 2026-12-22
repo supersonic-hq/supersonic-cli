@@ -25,6 +25,7 @@ import {
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   getActiveBoardStage,
+  getCompletedStages,
   getSelectedTask,
   handleCockpitKey,
   handleCockpitMouse,
@@ -956,6 +957,7 @@ export async function runInteractiveTuiSession(
               items: snap.tasks,
               next: null as string | null,
               total: snap.tasks.length,
+              stage_counts: snap.stage_counts,
             }))
 
       if (controller.signal.aborted) {
@@ -968,10 +970,12 @@ export async function runInteractiveTuiSession(
             state.snapshot.tasks.filter((task) => task.status !== stage),
             page.items,
           )
+      const nextStageCounts = page.stage_counts ?? state.snapshot.stage_counts
 
       const updatedState = updateCockpitSnapshot(state, {
         board: page.board,
         tasks: nextTasks,
+        ...(nextStageCounts !== undefined ? { stage_counts: nextStageCounts } : {}),
       })
 
       state = {
@@ -990,6 +994,23 @@ export async function runInteractiveTuiSession(
       }
       syncWorkersState()
       redraw()
+
+      // When All + includeDoneInAll is active and this completed stage returned 0 items,
+      // automatically chain-load the next unloaded completed stage (for multi-completed-stage boards).
+      if (
+        !cursor &&
+        page.items.length === 0 &&
+        state.selectedColumnIndex === 0 &&
+        state.includeDoneInAll
+      ) {
+        const nextUnloaded = getCompletedStages(state.snapshot).find((s) => {
+          const ps = state.stagePagination?.[s]
+          return !ps || (!ps.loaded && !ps.loading)
+        })
+        if (nextUnloaded) {
+          void loadCompletedStagePage(nextUnloaded, null)
+        }
+      }
     } catch (err: unknown) {
       if (controller.signal.aborted) {
         return
@@ -1145,6 +1166,15 @@ export async function runInteractiveTuiSession(
         void loadCompletedStagePage(activeStage, pageState.nextCursor)
       } else {
         void loadCompletedStagePage(activeStage, null)
+      }
+    } else if (state.selectedColumnIndex === 0 && state.includeDoneInAll) {
+      for (const completedStage of getCompletedStages(state.snapshot)) {
+        const pageState = state.stagePagination?.[completedStage]
+        if (pageState?.error && pageState.nextCursor) {
+          void loadCompletedStagePage(completedStage, pageState.nextCursor)
+        } else if (pageState?.loaded || pageState?.error) {
+          void loadCompletedStagePage(completedStage, null)
+        }
       }
     }
     if (state.showDetail) {

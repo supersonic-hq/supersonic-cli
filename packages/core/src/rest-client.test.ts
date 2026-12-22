@@ -563,4 +563,50 @@ describe('SupersonicRestClient (MSW)', () => {
       { id: 'p-2', title: 'Child' },
     ])
   })
+
+  it('preserves server stage_counts on listTasks() and omits it cleanly on older servers', async () => {
+    const testBoard = {
+      id: 'board-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: (_projectId, url) => {
+            const legacy = url.searchParams.get('stage') === 'legacy'
+            return {
+              board: testBoard,
+              items: [
+                {
+                  id: 't-1',
+                  key: 'ENG-1',
+                  title: 'Active task',
+                  status: 'Ready',
+                  role: 'developer',
+                },
+              ],
+              next: null,
+              total: 1,
+              ...(legacy ? {} : { stage_counts: { Ready: 1, Done: 250 } }),
+            }
+          },
+        },
+        SERVER_URL,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: SERVER_URL, token: 'tok-123' })
+    const withCounts = await client.listTasks('proj-1', 'board-1', { includeCompleted: false })
+    expect(withCounts.stage_counts).toEqual({ Ready: 1, Done: 250 })
+
+    const legacySnap = await client.listTasks('proj-1', 'board-1', { stage: 'legacy' })
+    expect(legacySnap.stage_counts).toBeUndefined()
+  })
 })

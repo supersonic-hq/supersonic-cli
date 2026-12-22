@@ -84,6 +84,10 @@ export const BoardMetadataSchema = z.object({
 
 export type BoardMetadata = z.infer<typeof BoardMetadataSchema>
 
+export const StageCountsSchema = z.record(z.string(), z.number().int().nonnegative())
+
+export type StageCounts = z.infer<typeof StageCountsSchema>
+
 export const BoardSnapshotSchema = z.object({
   board: z.object({
     id: z.string(),
@@ -102,6 +106,7 @@ export const BoardSnapshotSchema = z.object({
       .default({}),
   }),
   tasks: z.array(BoardTaskSummarySchema).default([]),
+  stage_counts: StageCountsSchema.optional(),
 })
 
 export type BoardSnapshot = z.infer<typeof BoardSnapshotSchema>
@@ -117,6 +122,7 @@ export const ListTasksResponseSchema = z.object({
   items: z.array(BoardTaskSummarySchema).default([]),
   next: z.string().nullable().optional(),
   total: z.number().int().nonnegative().optional(),
+  stage_counts: StageCountsSchema.optional(),
 })
 
 export type ListTasksResponse = z.infer<typeof ListTasksResponseSchema>
@@ -466,6 +472,7 @@ export class McpClient {
     const firstRaw = await this.callTool('list_tasks', baseArgs, options.signal)
     let page = ListTasksResponseSchema.parse(firstRaw)
     const board = page.board
+    let stageCounts = page.stage_counts
     const tasks: BoardTaskSummary[] = [...page.items]
     const seenCursors = new Set<string>()
 
@@ -483,10 +490,17 @@ export class McpClient {
         options.signal,
       )
       page = ListTasksResponseSchema.parse(nextRaw)
+      if (page.stage_counts !== undefined) {
+        stageCounts = page.stage_counts
+      }
       tasks.push(...page.items)
     }
 
-    return BoardSnapshotSchema.parse({ board, tasks })
+    return BoardSnapshotSchema.parse({
+      board,
+      tasks,
+      ...(stageCounts !== undefined ? { stage_counts: stageCounts } : {}),
+    })
   }
 
   async readTask(

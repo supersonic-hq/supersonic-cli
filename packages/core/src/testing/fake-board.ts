@@ -244,6 +244,7 @@ export class FakeBoard {
     items: BoardTaskSummary[]
     next: null
     total: number
+    stage_counts: Record<string, number>
   } {
     const includeCompleted = args['include_completed'] === true
     const claimableOnly = args['claimable_only'] === true
@@ -253,8 +254,13 @@ export class FakeBoard {
     const assigneeKindFilter =
       typeof args['assignee_kind'] === 'string' ? args['assignee_kind'] : undefined
 
+    const stageCounts: Record<string, number> = {}
+    for (const stage of this.stageOrder) {
+      stageCounts[stage] = 0
+    }
     const items: BoardTaskSummary[] = []
     for (const task of this.tasks.values()) {
+      stageCounts[task.status] = (stageCounts[task.status] ?? 0) + 1
       const statusMeta = this.statuses[task.status]
       if (!includeCompleted && statusMeta?.kind === 'completed') {
         continue
@@ -282,6 +288,7 @@ export class FakeBoard {
       items,
       next: null,
       total: items.length,
+      stage_counts: stageCounts,
     }
   }
 
