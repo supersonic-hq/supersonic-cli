@@ -202,10 +202,7 @@ describe('buildAgentLaunchSpec', () => {
     const codex = specFor('codex')
     expect(codex.command).toBe('codex')
     expect(codex.args).toEqual([
-      '--sandbox',
-      'workspace-write',
-      '--ask-for-approval',
-      'never',
+      '--dangerously-bypass-approvals-and-sandbox',
       '-c',
       'mcp_servers.supersonic.command="supersonic"',
       '-c',
@@ -214,14 +211,22 @@ describe('buildAgentLaunchSpec', () => {
     ])
     expect(codex.args).not.toContain('exec')
     expect(codex.args).not.toContain('--full-auto')
+    expect(codex.args).not.toContain('--sandbox')
+    expect(codex.args).not.toContain('--ask-for-approval')
 
     const codexPrompt = specFor('codex', 'prompt')
-    expect(codexPrompt.args.slice(0, 4)).toEqual([
+    expect(codexPrompt.args).toEqual([
       '--sandbox',
       'workspace-write',
       '--ask-for-approval',
       'on-request',
+      '-c',
+      'mcp_servers.supersonic.command="supersonic"',
+      '-c',
+      `mcp_servers.supersonic.args=["mcp","--run-id","${sampleTask.runId}"]`,
+      codexPrompt.prompt,
     ])
+    expect(codexPrompt.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
 
     // 3. Antigravity interactive (--prompt-interactive, never --print)
     const agy = specFor('antigravity')
@@ -247,11 +252,26 @@ describe('buildAgentLaunchSpec', () => {
     const piPrompt = specFor('pi', 'prompt')
     expect(piPrompt.args).toEqual(['--', piPrompt.prompt])
 
-    // 5. OpenCode interactive (--prompt, no run)
+    // 5. OpenCode interactive (--auto --prompt when auto; --prompt when prompt; no run)
     const opencode = specFor('opencode')
     expect(opencode.command).toBe('opencode')
-    expect(opencode.args).toEqual(['--prompt', opencode.prompt])
+    expect(opencode.args).toEqual(['--auto', '--prompt', opencode.prompt])
     expect(JSON.parse(opencode.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
+      mcp: {
+        servers: {
+          supersonic: {
+            type: 'local',
+            command: ['supersonic', 'mcp', '--run-id', sampleTask.runId],
+          },
+        },
+      },
+      permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+    })
+
+    const opencodePrompt = specFor('opencode', 'prompt')
+    expect(opencodePrompt.command).toBe('opencode')
+    expect(opencodePrompt.args).toEqual(['--prompt', opencodePrompt.prompt])
+    expect(JSON.parse(opencodePrompt.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
       mcp: {
         servers: {
           supersonic: {
@@ -287,13 +307,16 @@ describe('buildAgentLaunchSpec', () => {
     expect(claude.args[1]).toBe('--mcp-config')
     expect(claude.args.slice(3)).toEqual(['--print', claude.prompt])
 
+    const claudePrompt = specFor('claude-code', 'prompt')
+    expect(claudePrompt.args).not.toContain('--dangerously-skip-permissions')
+    expect(claudePrompt.args.slice(2)).toEqual(['--print', claudePrompt.prompt])
+
     // 2. Codex headless
     const codex = specFor('codex')
     expect(codex.command).toBe('codex')
     expect(codex.args).toEqual([
       'exec',
-      '--sandbox',
-      'workspace-write',
+      '--dangerously-bypass-approvals-and-sandbox',
       '-c',
       'mcp_servers.supersonic.command="supersonic"',
       '-c',
@@ -301,6 +324,22 @@ describe('buildAgentLaunchSpec', () => {
       codex.prompt,
     ])
     expect(codex.args).not.toContain('--full-auto')
+    expect(codex.args).not.toContain('--sandbox')
+    expect(codex.args).not.toContain('--ask-for-approval')
+
+    const codexPrompt = specFor('codex', 'prompt')
+    expect(codexPrompt.args).toEqual([
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      '-c',
+      'mcp_servers.supersonic.command="supersonic"',
+      '-c',
+      `mcp_servers.supersonic.args=["mcp","--run-id","${sampleTask.runId}"]`,
+      codexPrompt.prompt,
+    ])
+    expect(codexPrompt.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
+    expect(codexPrompt.args).not.toContain('--ask-for-approval')
 
     // 3. Antigravity headless
     const agy = specFor('antigravity')
@@ -315,16 +354,47 @@ describe('buildAgentLaunchSpec', () => {
     expect(agy.args).not.toContain('run')
     expect(agy.args).not.toContain('--mcp-config')
 
+    const agyPrompt = specFor('antigravity', 'prompt')
+    expect(agyPrompt.args).toEqual(['--print', agyPrompt.prompt])
+
     // 4. Pi headless
     const pi = specFor('pi')
     expect(pi.command).toBe('pi')
     expect(pi.args).toEqual(['--approve', '-p', '--', pi.prompt])
     expect(pi.args).not.toContain('--mcp-config')
 
+    const piPrompt = specFor('pi', 'prompt')
+    expect(piPrompt.args).toEqual(['-p', '--', piPrompt.prompt])
+
     // 5. OpenCode headless
     const opencode = specFor('opencode')
     expect(opencode.command).toBe('opencode')
-    expect(opencode.args).toEqual(['run', opencode.prompt])
+    expect(opencode.args).toEqual(['run', '--auto', opencode.prompt])
+    expect(JSON.parse(opencode.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
+      mcp: {
+        servers: {
+          supersonic: {
+            type: 'local',
+            command: ['supersonic', 'mcp', '--run-id', sampleTask.runId],
+          },
+        },
+      },
+      permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+    })
+
+    const opencodePrompt = specFor('opencode', 'prompt')
+    expect(opencodePrompt.command).toBe('opencode')
+    expect(opencodePrompt.args).toEqual(['run', opencodePrompt.prompt])
+    expect(JSON.parse(opencodePrompt.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
+      mcp: {
+        servers: {
+          supersonic: {
+            type: 'local',
+            command: ['supersonic', 'mcp', '--run-id', sampleTask.runId],
+          },
+        },
+      },
+    })
   })
 
   it('skips stdio bridge auto-wiring across all 5 clients when native Supersonic MCP config is detected', () => {
@@ -365,17 +435,37 @@ describe('buildAgentLaunchSpec', () => {
 
     for (const client of OFFICIAL_MCP_CLIENTS) {
       expect(detectMcpClientConfig(client, { homeDir, workspaceDir }).configured).toBe(true)
-      const spec = buildAgentLaunchSpec({
+      const autoSpec = buildAgentLaunchSpec({
         agent: client,
+        permissions: 'auto',
         task: sampleTask,
         homeDir,
         workspaceDir,
       })
-      expect(spec.autoWiredBridge).toBe(false)
-      expect(spec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
-      expect(spec.args).not.toContain('--mcp-config')
-      expect(spec.args).not.toContain('-c')
-      expect(spec.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
+      expect(autoSpec.autoWiredBridge).toBe(false)
+      expect(autoSpec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
+      expect(autoSpec.args).not.toContain('--mcp-config')
+      expect(autoSpec.args).not.toContain('-c')
+      if (client === 'opencode') {
+        expect(JSON.parse(autoSpec.env['OPENCODE_CONFIG_CONTENT'] ?? '{}')).toEqual({
+          permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+        })
+      } else {
+        expect(autoSpec.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
+      }
+
+      const promptSpec = buildAgentLaunchSpec({
+        agent: client,
+        permissions: 'prompt',
+        task: sampleTask,
+        homeDir,
+        workspaceDir,
+      })
+      expect(promptSpec.autoWiredBridge).toBe(false)
+      expect(promptSpec.env['SUPERSONIC_MCP_BRIDGE_COMMAND']).toBeUndefined()
+      expect(promptSpec.args).not.toContain('--mcp-config')
+      expect(promptSpec.args).not.toContain('-c')
+      expect(promptSpec.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
     }
   })
 
