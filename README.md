@@ -47,6 +47,9 @@ supersonic status
 # Open the live task cockpit
 supersonic tui
 
+# Zero-prompt headless runner (recommended for Claude Code worktrees, which have no CLI folder-trust flag; runs `claude --print` / `-p`)
+supersonic tui --run --headless
+
 # Check for or install CLI updates
 supersonic update --check
 supersonic update

@@ -2397,6 +2397,21 @@ export function deriveCockpitOsc7501State(state: CockpitState): CockpitOsc7501St
     }
   }
 
+  const attentionWorker = state.workers.find(
+    (worker) => worker.state === 'blocked' || worker.state === 'error',
+  )
+  if (attentionWorker) {
+    return {
+      state: attentionWorker.state,
+      meta: {
+        taskKey: attentionWorker.taskKey,
+        ...(attentionWorker.role ? { role: attentionWorker.role } : {}),
+        ...(attentionWorker.runId ? { runId: attentionWorker.runId } : {}),
+        reason: attentionWorker.attentionReason ?? 'needs_attention',
+      },
+    }
+  }
+
   const activeWorker = state.workers.find((worker) => worker.state === 'working')
   if (activeWorker) {
     return {
@@ -4070,8 +4085,19 @@ function renderActiveWorkerRow(params: {
           ? palette.boldAmber(badgeText)
           : palette.slate(badgeText)
 
+  const promptReason =
+    (worker.state === 'blocked' || worker.state === 'error') &&
+    worker.attentionReason &&
+    worker.attentionReason !== 'blocked'
+      ? worker.attentionReason
+      : undefined
   const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
-  const leftBase = `${markerStyled}${dotStyled} ${keyStyled} ${badgeStyled} ${palette.slate(roleAgent)}`
+  const leftCore = `${markerStyled}${dotStyled} ${keyStyled} ${badgeStyled}`
+  const leftBase = promptReason
+    ? width >= 84
+      ? `${leftCore} ${palette.slate(roleAgent)} ${palette.amber(`· ${promptReason}`)}`
+      : `${leftCore} ${palette.amber(promptReason)}`
+    : `${leftCore} ${palette.slate(roleAgent)}`
 
   const location = formatWorkerLocation(worker)
   const rightPad = palette.enabled ? 1 : 0
@@ -4324,7 +4350,15 @@ function renderWorkersLeftColumn(params: {
   // Active workers header + rows
   const workerMeta =
     workers.length > 0
-      ? `${String(workers.length)}${width >= 60 ? ' · a Attach · Ctrl+Q Detach · s Stop' : width >= 44 ? ' · a Attach · s Stop' : ''}`
+      ? `${String(workers.length)}${
+          width >= 60
+            ? ' · a Attach · Ctrl+Q Detach · s Stop'
+            : width >= 48
+              ? ' · a Attach · ^Q Detach'
+              : width >= 36
+                ? ' · ^Q detach'
+                : ''
+        }`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
@@ -4671,13 +4705,23 @@ function renderKeyHintsBar(
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
-                : [
-                    ['Esc', 'back'],
-                    ['jk/^D/^U', 'scroll'],
-                    ['s', 'stop'],
-                    ['a', 'attach'],
-                    ['G', 'bottom'],
-                  ]
+                : width >= 48
+                  ? [
+                      ['Esc', 'back'],
+                      ['jk/^D/^U', 'scroll'],
+                      ['s', 'stop'],
+                      ['^Q', 'detach'],
+                      ['a', 'attach'],
+                      ['G', 'bottom'],
+                    ]
+                  : [
+                      ['Esc', 'back'],
+                      ['^Q', 'detach'],
+                      ['a', 'attach'],
+                      ['s', 'stop'],
+                      ['jk', 'scroll'],
+                      ['G', 'bottom'],
+                    ]
             : width >= 110
               ? [
                   ['1-4', 'view'],
@@ -4706,6 +4750,7 @@ function renderKeyHintsBar(
                   ]
                 : [
                     ['a/⏎', 'attach'],
+                    ['^Q', 'detach'],
                     ['f', 'output'],
                     ['s', 'stop'],
                     ['u', 'resume'],

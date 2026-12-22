@@ -3,10 +3,48 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } f
 import { dirname, join } from 'node:path'
 import { toHeadlessLaunchSpec, type AgentLaunchMode, type AgentLaunchSpec } from './agent-clients'
 import type { AgentSpawner, SpawnedAgentExit, SpawnedAgentHandle, WorkerTargetInfo } from './runner'
+import { createOsc7501StreamParser, type ParsedOsc7501Event } from './terminal'
 import { sanitizeTaskKey } from './worktree'
 
 export type WorkerHostKind = 'pty' | 'headless'
 export type PtyBackendKind = 'bun-pty' | 'node-pty' | 'headless'
+
+export interface PtyAttentionState {
+  readonly state: 'blocked' | 'error'
+  readonly kind?: string
+  readonly message?: string
+  readonly updatedAt: number
+}
+
+export function derivePtyAttentionFromOsc7501(
+  event: ParsedOsc7501Event,
+  now: number = Date.now(),
+): PtyAttentionState | null | undefined {
+  if (!event.state) {
+    return undefined
+  }
+  if (event.state === 'blocked' || event.state === 'error') {
+    const message =
+      event.msg ?? event.reason ?? (event.kind ? `${event.kind} prompt` : 'Waiting for input')
+    return {
+      state: event.state,
+      ...(event.kind ? { kind: event.kind } : {}),
+      ...(message ? { message } : {}),
+      updatedAt: now,
+    }
+  }
+  return null
+}
+
+function isSamePtyAttention(a: PtyAttentionState | null, b: PtyAttentionState | null): boolean {
+  if (a === b) {
+    return true
+  }
+  if (!a || !b) {
+    return false
+  }
+  return a.state === b.state && a.kind === b.kind && a.message === b.message
+}
 
 export const DEFAULT_PTY_COLS = 120
 export const DEFAULT_PTY_ROWS = 36
@@ -73,6 +111,8 @@ export interface PtySession {
   resize(cols: number, rows: number): void
   kill(signal?: NodeJS.Signals | number): void
   onData(listener: (chunk: string) => void): () => void
+  getAttentionState?(): PtyAttentionState | null
+  onAttentionChange?(listener: (attention: PtyAttentionState | null) => void): () => void
   getRawBuffer(): string
   getOutputTail(maxLines?: number): string[]
   waitForExit(): Promise<SpawnedAgentExit>
@@ -178,6 +218,7 @@ export interface UniversalPtySpawnerOptions {
   spawnHeadless?: HeadlessSpawnFn
   killProcess?: ProcessKillFn
   onSpawned?: (info: { spec: AgentLaunchSpec; target: WorkerTargetInfo; pid?: number }) => void
+  onAttentionChange?: (info: { session: PtySession; attention: PtyAttentionState | null }) => void
 }
 
 export interface UniversalPtySpawner {
@@ -694,6 +735,33 @@ function spawnBunPtySession(
   const logStream = openLogAppendStream(logPath)
   const decoder = new TextDecoder()
   const listeners = new Set<(chunk: string) => void>()
+  const attentionListeners = new Set<(attention: PtyAttentionState | null) => void>()
+  let attentionState: PtyAttentionState | null = null
+  let sessionRef: PtySession | null = null
+
+  const updateAttention = (next: PtyAttentionState | null) => {
+    if (isSamePtyAttention(attentionState, next)) {
+      return
+    }
+    attentionState = next
+    for (const listener of attentionListeners) {
+      try {
+        listener(next)
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+    if (sessionRef) {
+      options.onAttentionChange?.({ session: sessionRef, attention: next })
+    }
+  }
+
+  const oscParser = createOsc7501StreamParser((event) => {
+    const derived = derivePtyAttentionFromOsc7501(event)
+    if (derived !== undefined) {
+      updateAttention(derived)
+    }
+  })
 
   let closed = false
   let resolveExit!: (exit: SpawnedAgentExit) => void
@@ -707,6 +775,7 @@ function spawnBunPtySession(
       return
     }
     ringBuffer.append(chunk)
+    oscParser.feed(chunk)
     try {
       logStream.write(chunk)
     } catch {
@@ -731,6 +800,8 @@ function spawnBunPtySession(
     if (tail) {
       emitChunk(tail)
     }
+    oscParser.flush()
+    updateAttention(null)
     try {
       logStream.end()
     } catch {
@@ -839,10 +910,18 @@ function spawnBunPtySession(
         listeners.delete(listener)
       }
     },
+    getAttentionState: () => attentionState,
+    onAttentionChange(listener) {
+      attentionListeners.add(listener)
+      return () => {
+        attentionListeners.delete(listener)
+      }
+    },
     getRawBuffer: () => ringBuffer.getRaw(),
     getOutputTail: (maxLines = 200) => ringBuffer.getLines(maxLines),
     waitForExit: () => exitPromise,
   }
+  sessionRef = session
 
   const handle: SpawnedAgentHandle = {
     ...(proc.pid !== undefined ? { pid: proc.pid } : {}),
@@ -872,6 +951,33 @@ function spawnNodePosixPtySession(
   )
   const logStream = openLogAppendStream(logPath)
   const listeners = new Set<(chunk: string) => void>()
+  const attentionListeners = new Set<(attention: PtyAttentionState | null) => void>()
+  let attentionState: PtyAttentionState | null = null
+  let sessionRef: PtySession | null = null
+
+  const updateAttention = (next: PtyAttentionState | null) => {
+    if (isSamePtyAttention(attentionState, next)) {
+      return
+    }
+    attentionState = next
+    for (const listener of attentionListeners) {
+      try {
+        listener(next)
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+    if (sessionRef) {
+      options.onAttentionChange?.({ session: sessionRef, attention: next })
+    }
+  }
+
+  const oscParser = createOsc7501StreamParser((event) => {
+    const derived = derivePtyAttentionFromOsc7501(event)
+    if (derived !== undefined) {
+      updateAttention(derived)
+    }
+  })
 
   const env: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),
@@ -895,6 +1001,7 @@ function spawnNodePosixPtySession(
       return
     }
     ringBuffer.append(chunk)
+    oscParser.feed(chunk)
     try {
       logStream.write(chunk)
     } catch {
@@ -931,6 +1038,8 @@ function spawnNodePosixPtySession(
       }
       settled = true
       closed = true
+      oscParser.flush()
+      updateAttention(null)
       try {
         logStream.end()
       } catch {
@@ -1016,10 +1125,18 @@ function spawnNodePosixPtySession(
         listeners.delete(listener)
       }
     },
+    getAttentionState: () => attentionState,
+    onAttentionChange(listener) {
+      attentionListeners.add(listener)
+      return () => {
+        attentionListeners.delete(listener)
+      }
+    },
     getRawBuffer: () => ringBuffer.getRaw(),
     getOutputTail: (maxLines = 200) => ringBuffer.getLines(maxLines),
     waitForExit: () => exitPromise,
   }
+  sessionRef = session
 
   const handle: SpawnedAgentHandle = {
     ...(child.pid !== undefined ? { pid: child.pid } : {}),

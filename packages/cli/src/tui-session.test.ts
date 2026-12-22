@@ -11,6 +11,8 @@ import {
   SupersonicRestClient,
   createInitialCockpitState,
   encodeOsc52Clipboard,
+  encodeOsc7501,
+  encodeOsc7501Title,
   renderCockpitFrame,
   saveCredential,
   saveUserConfig,
@@ -3628,6 +3630,183 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
 
     // Quit cleanly
     input.write('q')
+    await sessionPromise
+  })
+
+  it('pins <TASK-KEY> · ^Q detach against child OSC 0/2/7501 title overwrites while attached and surfaces OSC 7501 state=blocked attention in Workers tab', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-osc-261', hasMore: false },
+        })
+      }),
+    )
+
+    const dataListeners = new Set<(chunk: string) => void>()
+    let rawBuffer = '\u001b]0;Cached Agy Title\u0007\u001b]7501;title=Cached7501\u0007booted\r\n'
+    let closed = false
+    let resolveExit!: (exit: { exitCode: number | null; signal?: string | null }) => void
+    const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>((r) => {
+      resolveExit = r
+    })
+
+    const emitPtyData = (chunk: string) => {
+      rawBuffer += chunk
+      for (const listener of dataListeners) {
+        listener(chunk)
+      }
+    }
+
+    const fakeSession: PtySession = {
+      id: 'pty-eng-261',
+      taskId: 't-pty-261',
+      taskKey: 'ENG-261',
+      runId: 'run-261',
+      backend: 'bun-pty',
+      interactive: true,
+      logPath: join(repoDir, '.supersonic', 'runs', 'ENG-261.log'),
+      pid: 61616,
+      get closed() {
+        return closed
+      },
+      write() {},
+      resize() {},
+      kill() {
+        if (!closed) {
+          closed = true
+          resolveExit({ exitCode: null, signal: 'SIGTERM' })
+        }
+      },
+      onData(listener) {
+        dataListeners.add(listener)
+        return () => {
+          dataListeners.delete(listener)
+        }
+      },
+      getRawBuffer() {
+        return rawBuffer
+      },
+      getOutputTail(maxLines = 200) {
+        return rawBuffer.replace(/\r\n?/g, '\n').split('\n').filter(Boolean).slice(-maxLines)
+      },
+      waitForExit() {
+        return exitPromise
+      },
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 36)
+    const signalTarget = new EventEmitter()
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const baseState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+    const initialState = {
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-pty-261',
+          taskKey: 'ENG-261',
+          role: 'developer',
+          agent: 'antigravity',
+          runId: 'run-261',
+          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-261'),
+          state: 'working' as const,
+          host: 'pty' as const,
+          target: 'pty-eng-261',
+          claimedSeen: true,
+          startedAt: Date.now(),
+        },
+      ],
+    }
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: true,
+      input,
+      output,
+      getPtySession: (w) => (w.target === 'pty-eng-261' ? fakeSession : undefined),
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+
+    // 1. Child PTY emits OSC 7501 state=blocked -> Workers tab immediately badges Needs attention + prompt reason
+    const preBlockedLen = output.allText().length
+    emitPtyData(
+      'Do you trust the contents of this project?\r\n\u001b]7501;state=blocked:kind=permission:msg="Trust this folder?"\u0007',
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    const blockedChunk = output.allText().slice(preBlockedLen)
+    expect(stripAnsi(blockedChunk)).toContain('[Needs attention]')
+    expect(stripAnsi(blockedChunk)).toContain('Trust this folder?')
+    expect(blockedChunk).toContain(
+      encodeOsc7501('blocked', {
+        taskKey: 'ENG-261',
+        role: 'developer',
+        runId: 'run-261',
+        reason: 'Trust this folder?',
+      }),
+    )
+
+    // 2. Press 'a' to attach -> cached & live child OSC 0/2/7501 title overwrites are intercepted and pinned
+    const preAttachLen = output.allText().length
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 20))
+
+    emitPtyData('\u001b]0;Live Child WinTitle\u0007')
+    emitPtyData('\u001b]2;Live Child OSC2\u001b\\')
+    emitPtyData('\u001b]7501;title=Antigravity')
+    emitPtyData('\u0007\u001b]7501;state=working:title=AgyRunning\u0007LIVE_OK\r\n')
+    await new Promise((r) => setTimeout(r, 20))
+
+    const attachChunk = output.allText().slice(preAttachLen)
+    expect(attachChunk).toContain(encodeOscWindowTitle('ENG-261 · ^Q detach'))
+    expect(attachChunk).toContain(encodeOsc7501Title('ENG-261 · ^Q detach'))
+    expect(attachChunk).toContain('LIVE_OK')
+    expect(attachChunk).not.toContain('Cached Agy Title')
+    expect(attachChunk).not.toContain('Cached7501')
+    expect(attachChunk).not.toContain('Live Child WinTitle')
+    expect(attachChunk).not.toContain('Live Child OSC2')
+    expect(attachChunk).not.toContain('title=Antigravity')
+    expect(attachChunk).not.toContain('AgyRunning')
+
+    // 3. Press Ctrl+Q to detach -> restores Supersonic title on both OSC 0/2 and OSC 7501, and worker is now [Running]
+    const preDetachLen = output.allText().length
+    input.write(CTRL_Q)
+    await new Promise((r) => setTimeout(r, 40))
+
+    const detachChunk = output.allText().slice(preDetachLen)
+    expect(detachChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
+    expect(detachChunk).toContain(encodeOsc7501Title('Supersonic · Engineering'))
+    expect(stripAnsi(detachChunk)).toContain('[Running]')
+    expect(stripAnsi(detachChunk)).not.toContain('[Needs attention]')
+
+    // Quit cleanly
+    input.write('q')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('y')
     await sessionPromise
   })
 })
