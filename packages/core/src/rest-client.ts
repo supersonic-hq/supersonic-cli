@@ -1,15 +1,17 @@
 import { z } from 'zod'
-import { normalizeServerUrl } from './config'
+import { mcpEndpointForServer, normalizeServerUrl } from './config'
 import {
   BoardListItemSchema,
   BoardMetadataSchema,
   BoardSnapshotSchema,
   BoardTaskSummarySchema,
   ClaimTaskResponseSchema,
+  DEFAULT_PROJECT_WORKFLOW,
   DocumentSnapshotSchema,
   ListEventsResponseSchema,
   ListPagesResponseSchema,
   ListTasksResponseSchema,
+  McpClient,
   PageRecordSchema,
   ProjectSummarySchema,
   SearchLinksResponseSchema,
@@ -21,6 +23,7 @@ import {
   type BoardTaskSummary,
   type CalendarEvent,
   type ClaimTaskResponse,
+  type CreateProjectResult,
   type DocumentSnapshot,
   type LinkSearchItem,
   type LinkSearchKind,
@@ -30,6 +33,7 @@ import {
   type ListTasksResponse,
   type PageRecord,
   type ProjectSummary,
+  type ProjectWorkflowInput,
   type SearchLinksResponse,
   type TaskDetailResponse,
 } from './mcp-client'
@@ -359,6 +363,18 @@ export class SupersonicRestClient {
     ])
     const parsed = schema.parse(raw)
     return Array.isArray(parsed) ? parsed : parsed.projects
+  }
+
+  async createProject(
+    name: string,
+    workflow: ProjectWorkflowInput = DEFAULT_PROJECT_WORKFLOW,
+    signal?: AbortSignal,
+  ): Promise<CreateProjectResult> {
+    const mcp = new McpClient({
+      endpoint: mcpEndpointForServer(this.serverUrl),
+      ...(this.token ? { token: this.token } : {}),
+    })
+    return await mcp.createProject(name, workflow, signal)
   }
 
   async listBoardOptions(projectId: string, signal?: AbortSignal): Promise<BoardListResult> {

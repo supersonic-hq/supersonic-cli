@@ -135,6 +135,36 @@ export const ProjectSummarySchema = z.object({
 
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>
 
+export interface ProjectWorkflowStatusInput {
+  kind: 'waiting' | 'claimable' | 'working' | 'completed' | 'human'
+  role?: string | null
+}
+
+export interface ProjectWorkflowInput {
+  roles: readonly string[]
+  stage_order: readonly string[]
+  statuses: Readonly<Record<string, ProjectWorkflowStatusInput>>
+}
+
+export const DEFAULT_PROJECT_WORKFLOW: ProjectWorkflowInput = {
+  roles: ['developer', 'reviewer'],
+  stage_order: ['Backlog', 'Ready', 'In progress', 'In review', 'Done'],
+  statuses: {
+    Backlog: { kind: 'waiting', role: null },
+    Ready: { kind: 'claimable', role: 'developer' },
+    'In progress': { kind: 'working', role: 'developer' },
+    'In review': { kind: 'claimable', role: 'reviewer' },
+    Done: { kind: 'completed', role: null },
+  },
+}
+
+export const CreateProjectResultSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+})
+
+export type CreateProjectResult = z.infer<typeof CreateProjectResultSchema>
+
 export const BoardListItemSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -408,6 +438,30 @@ export class McpClient {
     ])
     const parsed = schema.parse(raw)
     return Array.isArray(parsed) ? parsed : parsed.projects
+  }
+
+  async createProject(
+    name: string,
+    workflow: ProjectWorkflowInput = DEFAULT_PROJECT_WORKFLOW,
+    signal?: AbortSignal,
+  ): Promise<CreateProjectResult> {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      throw new Error('Project name must not be empty.')
+    }
+    const raw = await this.callTool(
+      'create_project',
+      {
+        name: trimmed,
+        workflow: {
+          roles: [...workflow.roles],
+          stage_order: [...workflow.stage_order],
+          statuses: { ...workflow.statuses },
+        },
+      },
+      signal,
+    )
+    return CreateProjectResultSchema.parse(raw)
   }
 
   async listBoardOptions(projectId: string, signal?: AbortSignal): Promise<BoardListResult> {

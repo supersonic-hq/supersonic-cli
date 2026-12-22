@@ -851,4 +851,33 @@ describe('McpClient', () => {
     expect(snapshot.stage_counts).toEqual({ Ready: 1, Done: 250 })
     expect(snapshot.tasks).toHaveLength(1)
   })
+
+  it('creates a project with default workflow via create_project MCP tool', async () => {
+    let seenArgs: Record<string, unknown> | undefined
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method === 'tools/call' && body.params?.['name'] === 'create_project') {
+          const rawArgs = body.params['arguments']
+          seenArgs =
+            rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+              ? { ...rawArgs }
+              : undefined
+          return {
+            structuredContent: {
+              id: 'proj-created-1',
+              name: typeof seenArgs?.['name'] === 'string' ? seenArgs['name'] : '',
+            },
+          }
+        }
+        return {}
+      }),
+    )
+
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const created = await client.createProject('Supersonic CLI')
+    expect(created).toEqual({ id: 'proj-created-1', name: 'Supersonic CLI' })
+    expect(seenArgs?.['name']).toBe('Supersonic CLI')
+    expect(seenArgs?.['workflow']).toBeDefined()
+    await expect(client.createProject('   ')).rejects.toThrow(/must not be empty/)
+  })
 })

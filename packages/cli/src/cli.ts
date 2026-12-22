@@ -34,6 +34,7 @@ import {
   isHumanGatedTask,
   isNewerVersion,
   loadCredential,
+  loadCredentialSafe,
   loadUpdateState,
   loadWorkspaceConfig,
   loginWithApiKey,
@@ -86,7 +87,13 @@ import {
   runSearchCommand,
   runTasksCommand,
 } from './crud-commands'
+import { runInteractiveSignInStep, runReadyHandoffStep } from './onboarding'
 import { resolveProjectAndBoard, type ProjectResolutionClient } from './project-resolution'
+import {
+  PromptCancelledError,
+  resolvePromptThemeContext,
+  type PromptThemeContext,
+} from './prompt-ui'
 import { isInteractiveTty, type BinaryInstalledChecker } from './runner-wizard'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
 import {
@@ -488,6 +495,16 @@ function formatCliJsonErrorPayload(
 }
 
 function formatCliError(err: unknown, jsonMode: boolean): CliResult {
+  if (err instanceof PromptCancelledError) {
+    if (jsonMode) {
+      return formatCliJsonErrorPayload('cancelled', err.message)
+    }
+    return {
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+    }
+  }
   if (err instanceof RestApiError) {
     if (jsonMode) {
       return formatCliJsonErrorPayload(err.code, err.message, {
@@ -1345,12 +1362,16 @@ async function runStatusCommand(
     configDir: opts.configDir,
     env: opts.env,
   })
-  const cred = loadCredential(opts.configDir, serverUrl)
+  const credState = loadCredentialSafe(opts.configDir, serverUrl)
   const lines: string[] = []
 
-  if (cred) {
-    const safe = redactCredential(cred)
+  if (credState.status === 'ok') {
+    const safe = redactCredential(credState.credential)
     lines.push(`Auth: signed in (${safe.kind}, ${safe.server_url}, ${safe.token_preview})`)
+  } else if (credState.status === 'corrupt') {
+    lines.push(
+      `Auth: credentials file ${credState.filePath} is corrupted (${credState.reason}). Run "supersonic login" to re-authenticate.`,
+    )
   } else {
     lines.push(`Auth: not signed in for ${serverUrl} (run "supersonic login")`)
   }
@@ -1409,14 +1430,22 @@ async function runMcpCommand(
     configDir: opts.configDir,
     env: opts.env,
   })
-  const cred = loadCredential(opts.configDir, serverUrl)
-  if (!cred) {
+  const credState = loadCredentialSafe(opts.configDir, serverUrl)
+  if (credState.status === 'corrupt') {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Credentials file ${credState.filePath} is corrupted (${credState.reason}). Run "supersonic login" to re-authenticate.\n`,
+    }
+  }
+  if (credState.status === 'missing') {
     return {
       exitCode: 1,
       stdout: '',
       stderr: 'Not signed in. Run "supersonic login" before starting the MCP bridge.\n',
     }
   }
+  const cred = credState.credential
 
   const endpoint = mcpEndpointForServer(serverUrl)
   const runId = parseFlagValue(args, '--run-id') ?? opts.env['SUPERSONIC_RUN_ID']
@@ -1658,8 +1687,70 @@ async function runTuiCommand(
     configDir: ctx.configDir,
     env: ctx.env,
   })
-  const cred = loadCredential(ctx.configDir, serverUrl)
-  if (!cred) {
+
+  const input = (ctx.stdin ?? process.stdin) as TtyReadable
+  const output = (ctx.stdout ?? process.stdout) as TtyWritable
+  const interactive = isInteractiveTty(input, output)
+  const runWithoutTui = runRequested && (!interactive || runOnce)
+  const openHumanGatesRequested = hasFlag(args, '--open-human-gates')
+  const isInteractiveOnboardingEligible =
+    interactive && !jsonRequested && !runOnce && !runWithoutTui && !openHumanGatesRequested
+
+  let promptTheme: PromptThemeContext | undefined
+  const ensurePromptTheme = async (): Promise<PromptThemeContext> => {
+    if (!promptTheme) {
+      promptTheme = await resolvePromptThemeContext({
+        env: ctx.env,
+        ...(themePreference !== undefined ? { theme: themePreference } : {}),
+        input,
+        output,
+        probeOsc11: true,
+      })
+    }
+    return promptTheme
+  }
+
+  let didSignInInSession = false
+  let cred: StoredCredential
+  const credState = loadCredentialSafe(ctx.configDir, serverUrl)
+
+  if (credState.status === 'ok') {
+    cred = credState.credential
+  } else if (isInteractiveOnboardingEligible) {
+    const themeCtx = await ensurePromptTheme()
+    const signInResult = await runInteractiveSignInStep({
+      serverUrl,
+      configDir: ctx.configDir,
+      env: ctx.env,
+      platform: ctx.platform,
+      palette: themeCtx.palette,
+      width: themeCtx.width,
+      input,
+      output,
+      openBrowser: ctx.openBrowser ?? defaultOpenBrowser,
+      ...(credState.status === 'corrupt'
+        ? { corruptInfo: { filePath: credState.filePath, reason: credState.reason } }
+        : {}),
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    })
+    if (signInResult.status !== 'signed_in') {
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+    cred = signInResult.credential
+    didSignInInSession = true
+  } else if (credState.status === 'corrupt') {
+    const message = `Credentials file ${credState.filePath} is corrupted (${credState.reason}). Run "supersonic login" to re-authenticate.`
+    if (jsonRequested) {
+      return formatCliJsonErrorPayload('corrupt_credentials', message, {
+        path: credState.filePath,
+      })
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${message}\n`,
+    }
+  } else {
     const message = `Not signed in to ${serverUrl}. Run "supersonic login" first.`
     if (jsonRequested) {
       return formatCliJsonErrorPayload('not_authenticated', message)
@@ -1671,10 +1762,6 @@ async function runTuiCommand(
     }
   }
 
-  const input = (ctx.stdin ?? process.stdin) as TtyReadable
-  const output = (ctx.stdout ?? process.stdout) as TtyWritable
-  const interactive = isInteractiveTty(input, output)
-  const runWithoutTui = runRequested && (!interactive || runOnce)
   const localConfigPath = join(loadedWorkspace.rootDir, LOCAL_CONFIG_FILENAME)
 
   if (configureRequested && !interactive) {
@@ -1698,10 +1785,17 @@ async function runTuiCommand(
 
   const environment = detectTerminalEnvironment({ env: ctx.env, platform: ctx.platform })
   const endpoint = mcpEndpointForServer(serverUrl)
-  const client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
+  let client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
   const projectIdArg = parseFlagValue(args, '--project')
   const boardIdArg = parseFlagValue(args, '--board')
-  const { projectId, boardId, projectSource, worktreeBootstrap } = await resolveProjectAndBoard({
+  const needsWorkspaceLink =
+    isInteractiveOnboardingEligible && !loadedWorkspace.shared && !projectIdArg
+
+  if (needsWorkspaceLink) {
+    await ensurePromptTheme()
+  }
+
+  const resolvedTarget = await resolveProjectAndBoard({
     client,
     cwd: ctx.cwd,
     ...(projectIdArg ? { projectIdArg } : {}),
@@ -1710,9 +1804,95 @@ async function runTuiCommand(
     jsonMode: jsonRequested,
     input,
     output,
+    env: ctx.env,
+    platform: ctx.platform,
+    ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+    ...(themePreference !== undefined ? { theme: themePreference } : {}),
+    ...(promptTheme ? { palette: promptTheme.palette, width: promptTheme.width } : {}),
+    serverUrl,
+    ...(didSignInInSession ? { onboardingStep: '2/2' } : {}),
+    ...(needsWorkspaceLink ? { autoSaveConfig: true } : {}),
+    openBrowser: ctx.openBrowser ?? defaultOpenBrowser,
+    ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
+    ...(isInteractiveOnboardingEligible
+      ? {
+          onReauthenticateWithOAuth: async (): Promise<ProjectResolutionClient | null> => {
+            const themeCtx = await ensurePromptTheme()
+            const res = await runInteractiveSignInStep({
+              serverUrl,
+              configDir: ctx.configDir,
+              env: ctx.env,
+              platform: ctx.platform,
+              palette: themeCtx.palette,
+              width: themeCtx.width,
+              input,
+              output,
+              openBrowser: ctx.openBrowser ?? defaultOpenBrowser,
+              ...(ctx.signal ? { signal: ctx.signal } : {}),
+            })
+            if (res.status !== 'signed_in') {
+              return null
+            }
+            cred = res.credential
+            client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
+            return client
+          },
+        }
+      : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.pickProjectBoard ? { pickProjectBoard: ctx.pickProjectBoard } : {}),
   })
+  const {
+    projectId,
+    boardId,
+    projectSource,
+    projectName,
+    boardName,
+    boardKey,
+    linkedInSession,
+    worktreeBootstrap,
+  } = resolvedTarget
+
+  let onboardingConfigureRunner = false
+  if (isInteractiveOnboardingEligible && (didSignInInSession || linkedInSession)) {
+    const themeCtx = await ensurePromptTheme()
+    const readyAction = await runReadyHandoffStep({
+      projectName: projectName ?? projectId,
+      boardName: boardName ?? boardId,
+      ...(boardKey ? { boardKey } : {}),
+      workspaceDir: loadedWorkspace.rootDir,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      env: ctx.env,
+      platform: ctx.platform,
+      palette: themeCtx.palette,
+      width: themeCtx.width,
+      input,
+      output,
+      ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    })
+    if (readyAction === 'cancelled') {
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+    if (readyAction === 'configure_agent') {
+      const setupResult = await runAgentSetupCommand({
+        args: ['--project', projectId, '--board', boardId, '--server', serverUrl],
+        cwd: loadedWorkspace.rootDir,
+        env: ctx.env,
+        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
+        ...(ctx.setupRunCommand ? { runCommand: ctx.setupRunCommand } : {}),
+      })
+      if (setupResult.stdout) {
+        output.write(setupResult.stdout)
+      }
+      if (setupResult.stderr) {
+        output.write(setupResult.stderr)
+      }
+    } else if (readyAction === 'configure_runner') {
+      onboardingConfigureRunner = true
+    }
+  }
 
   let resolvedRoles = resolveBoardRunnerRoles(workspaceConfig, boardId)
   let hasRoles = Object.keys(resolvedRoles).length > 0
@@ -1792,7 +1972,6 @@ async function runTuiCommand(
     }
   }
 
-  const openHumanGatesRequested = hasFlag(args, '--open-human-gates')
   const isInteractiveLiveTui = !runOnce && !jsonRequested && !openHumanGatesRequested
 
   const snapshot = await client.listTasks(
@@ -1804,7 +1983,9 @@ async function runTuiCommand(
   )
 
   const openRunnerSetupOnStart =
-    configureRequested || (runRequested && !hasRoles && interactive && !runOnce)
+    configureRequested ||
+    onboardingConfigureRunner ||
+    (runRequested && !hasRoles && interactive && !runOnce)
   const autoStartRunner = runRequested && !openRunnerSetupOnStart
 
   const runnerConfigured = hasRoles

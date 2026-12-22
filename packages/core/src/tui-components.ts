@@ -30,8 +30,14 @@ import {
 } from '@earendil-works/pi-tui'
 
 export {
+  Key,
   ProcessTerminal,
+  StdinBuffer,
   TuiAltScreen,
+  decodePrintableKey,
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
   type Terminal,
   type TuiAltScreenOptions,
   type TuiMouseButton,
