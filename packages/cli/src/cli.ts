@@ -8,6 +8,7 @@ import {
   LOCAL_CONFIG_FILENAME,
   NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
+  RestApiError,
   SUPERSONIC_VERSION,
   SupersonicRestClient,
   UpdateCommandJsonSchema,
@@ -449,6 +450,215 @@ function readStreamText(stream: Readable): Promise<string> {
   })
 }
 
+const TOP_LEVEL_COMMANDS = new Set([
+  'tui',
+  'projects',
+  'boards',
+  'tasks',
+  'docs',
+  'search',
+  'agent',
+  'login',
+  'open',
+  'web',
+  'setup',
+  'mcp',
+  'status',
+  'update',
+])
+
+const GLOBAL_VALUE_FLAGS = new Set(['--server', '--project', '--board'])
+const GLOBAL_BOOL_FLAGS = new Set(['--json'])
+const TUI_SHORTHAND_VALUE_FLAGS = new Set(['--view', '--doc', '--theme'])
+const TUI_SHORTHAND_BOOL_FLAGS = new Set([
+  '--run',
+  '--configure-runner',
+  '--once',
+  '--open-human-gates',
+  '--external',
+  '--osc-7501',
+])
+
+function formatCliJsonErrorPayload(
+  code: string,
+  message: string,
+  extra?: Record<string, unknown>,
+): CliResult {
+  return {
+    exitCode: 1,
+    stdout: '',
+    stderr: `${JSON.stringify({ error: { code, message, ...extra } }, null, 2)}\n`,
+  }
+}
+
+function formatCliError(err: unknown, jsonMode: boolean): CliResult {
+  if (err instanceof RestApiError) {
+    if (jsonMode) {
+      return formatCliJsonErrorPayload(err.code, err.message, {
+        status: err.status,
+        ...(err.details ? { details: err.details } : {}),
+      })
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Error: ${err.message}\n`,
+    }
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  if (jsonMode) {
+    return formatCliJsonErrorPayload('cli_error', message)
+  }
+  return {
+    exitCode: 1,
+    stdout: '',
+    stderr: `Error: ${message}\n`,
+  }
+}
+
+function splitLeadingOptions(argv: readonly string[]):
+  | {
+      ok: true
+      command: string
+      rest: string[]
+      leadingArgs: string[]
+      subArgs: string[]
+    }
+  | { ok: false; result: CliResult } {
+  const jsonMode = hasFlag(argv, '--json')
+  const leadingArgs: string[] = []
+  let sawTuiOnlyFlag = false
+  let i = 0
+
+  while (i < argv.length) {
+    const token = argv[i]!
+    if (!token.startsWith('-') || token === '--') {
+      break
+    }
+
+    if (token === '-h' || token === '--help') {
+      leadingArgs.push(token)
+      i += 1
+      continue
+    }
+
+    const eqIdx = token.indexOf('=')
+    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token
+
+    if (GLOBAL_VALUE_FLAGS.has(flagName)) {
+      if (eqIdx >= 0) {
+        leadingArgs.push(token)
+        i += 1
+      } else {
+        const value = argv[i + 1]
+        if (value === undefined) {
+          const message = `Missing value for ${flagName}`
+          return {
+            ok: false,
+            result: jsonMode
+              ? formatCliJsonErrorPayload('missing_flag_value', message)
+              : {
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: `${message}\nRun "supersonic --help" for usage.\n`,
+                },
+          }
+        }
+        leadingArgs.push(token, value)
+        i += 2
+      }
+      continue
+    }
+
+    if (GLOBAL_BOOL_FLAGS.has(token)) {
+      leadingArgs.push(token)
+      i += 1
+      continue
+    }
+
+    if (TUI_SHORTHAND_VALUE_FLAGS.has(flagName)) {
+      sawTuiOnlyFlag = true
+      if (eqIdx >= 0) {
+        leadingArgs.push(token)
+        i += 1
+      } else {
+        const value = argv[i + 1]
+        if (value === undefined) {
+          const message = `Missing value for ${flagName}`
+          return {
+            ok: false,
+            result: jsonMode
+              ? formatCliJsonErrorPayload('missing_flag_value', message)
+              : {
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: `${message}\nRun "supersonic --help" for usage.\n`,
+                },
+          }
+        }
+        leadingArgs.push(token, value)
+        i += 2
+      }
+      continue
+    }
+
+    if (TUI_SHORTHAND_BOOL_FLAGS.has(token)) {
+      sawTuiOnlyFlag = true
+      leadingArgs.push(token)
+      i += 1
+      continue
+    }
+
+    const message = `Unknown option: ${token}`
+    return {
+      ok: false,
+      result: jsonMode
+        ? formatCliJsonErrorPayload('unknown_option', message)
+        : { exitCode: 1, stdout: '', stderr: `${message}\nRun "supersonic --help" for usage.\n` },
+    }
+  }
+
+  const nextToken = argv[i]
+  if (nextToken === undefined) {
+    return {
+      ok: true,
+      command: 'tui',
+      rest: leadingArgs,
+      leadingArgs,
+      subArgs: [],
+    }
+  }
+
+  if (!TOP_LEVEL_COMMANDS.has(nextToken)) {
+    const message = `Unknown command: ${nextToken}`
+    return {
+      ok: false,
+      result: jsonMode
+        ? formatCliJsonErrorPayload('unknown_command', message)
+        : { exitCode: 1, stdout: '', stderr: `${message}\nRun "supersonic --help" for usage.\n` },
+    }
+  }
+
+  if (sawTuiOnlyFlag && nextToken !== 'tui') {
+    const message = `TUI-only options cannot be used before "${nextToken}".`
+    return {
+      ok: false,
+      result: jsonMode
+        ? formatCliJsonErrorPayload('invalid_option', message)
+        : { exitCode: 1, stdout: '', stderr: `${message}\nRun "supersonic --help" for usage.\n` },
+    }
+  }
+
+  const subArgs = argv.slice(i + 1)
+  return {
+    ok: true,
+    command: nextToken,
+    rest: [...leadingArgs, ...subArgs],
+    leadingArgs,
+    subArgs,
+  }
+}
+
 export async function runCli(
   argv: readonly string[],
   ctx: CliRuntimeContext = {},
@@ -465,6 +675,8 @@ export async function runCli(
 
   let command = rawCommand
   let rest = rawRest
+  let leadingGlobalArgs: string[] = []
+  let subCommandArgs: string[] = rawRest
 
   if (!command) {
     const input = ctx.stdin ?? process.stdin
@@ -474,9 +686,16 @@ export async function runCli(
     }
     command = 'tui'
     rest = []
+    subCommandArgs = []
   } else if (command.startsWith('-')) {
-    command = 'tui'
-    rest = [...argv]
+    const parsed = splitLeadingOptions(argv)
+    if (!parsed.ok) {
+      return parsed.result
+    }
+    command = parsed.command
+    rest = parsed.rest
+    leadingGlobalArgs = parsed.leadingArgs
+    subCommandArgs = parsed.subArgs
   }
 
   const cwd = ctx.cwd ?? process.cwd()
@@ -648,13 +867,13 @@ export async function runCli(
     }
 
     if (command === 'agent') {
-      const [subcommand, ...subRest] = rest
+      const [subcommand, ...subRest] = subCommandArgs
       if (!subcommand || subcommand === '-h' || subcommand === '--help') {
         return { exitCode: 0, stdout: AGENT_SETUP_HELP_TEXT, stderr: '' }
       }
       if (subcommand === 'setup') {
         return await runAgentSetupCommand({
-          args: subRest,
+          args: [...leadingGlobalArgs, ...subRest],
           cwd,
           env,
           ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
@@ -681,18 +900,16 @@ export async function runCli(
       )
     }
 
+    if (hasFlag(argv, '--json')) {
+      return formatCliJsonErrorPayload('unknown_command', `Unknown command: ${command}`)
+    }
     return {
       exitCode: 1,
       stdout: '',
       stderr: `Unknown command: ${command}\nRun "supersonic --help" for usage.\n`,
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `Error: ${message}\n`,
-    }
+    return formatCliError(err, hasFlag(argv, '--json'))
   }
 }
 
@@ -1163,9 +1380,12 @@ async function runStatusCommand(
   })
   lines.push('MCP Clients:')
   for (const client of clients) {
-    lines.push(
-      `  - ${client.displayName}: ${client.configured ? `configured (${client.configPath ?? 'detected'})` : 'not configured (auto-bridge ready)'}`,
-    )
+    const statusText = client.configured
+      ? `configured (${client.configPath ?? 'detected'})`
+      : client.clientId === 'pi'
+        ? 'CLI + Skills (run "supersonic agent setup pi")'
+        : `not configured (run "supersonic agent setup ${client.clientId}")`
+    lines.push(`  - ${client.displayName}: ${statusText}`)
   }
 
   return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
@@ -1444,10 +1664,14 @@ async function runTuiCommand(
   })
   const cred = loadCredential(ctx.configDir, serverUrl)
   if (!cred) {
+    const message = `Not signed in to ${serverUrl}. Run "supersonic login" first.`
+    if (jsonRequested) {
+      return formatCliJsonErrorPayload('not_authenticated', message)
+    }
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `Not signed in to ${serverUrl}. Run "supersonic login" first.\n`,
+      stderr: `${message}\n`,
     }
   }
 

@@ -174,8 +174,7 @@ jobs:
       - name: Compile binary
         run: |
           mkdir -p dist
-          bun build packages/cli/src/index.ts \
-            --compile \
+          bun run tools/build-cli-binary.ts \
             --target=${{ matrix.target }} \
             --outfile "dist/${{ matrix.artifact }}"
       - name: Smoke test native Linux x64 binary

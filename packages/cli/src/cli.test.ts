@@ -29,7 +29,11 @@ import {
   type AgentLaunchSpec,
   type BackgroundUpdateSpawnSpec,
 } from '@supersonic/core'
-import { createSupersonicHandlers, createTestServer } from '@supersonic/core/testing/msw'
+import {
+  createRestHandlers,
+  createSupersonicHandlers,
+  createTestServer,
+} from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
@@ -2998,5 +3002,205 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(multiBoardNonTty.stderr).toContain(`Engineering [ENG] (${boardEng})`)
     expect(multiBoardNonTty.stderr).toContain(`Product [PRD] (${boardPrd})`)
     expect(multiBoardNonTty.stderr).toContain('--board')
+  })
+
+  it('dispatches leading global flags before subcommands instead of silently routing to tui, and formats --json auth/usage errors as JSON', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+    const taskId = '33333333-3333-4333-8333-333333333333'
+    const overrideServer = 'http://127.0.0.1:61290'
+
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: boardId })
+
+    // 1. Leading --server before `open --print-url` prints the URL instead of launching TUI
+    const openRes = await runCli(['--server', overrideServer, 'open', '--print-url'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+    })
+    expect(openRes.exitCode).toBe(0)
+    expect(openRes.stdout.trim()).toBe(`${overrideServer}/projects/${projectId}/boards/${boardId}`)
+
+    const jsonErrorSchema = z.object({
+      error: z.object({
+        code: z.string(),
+        message: z.string(),
+      }),
+    })
+
+    // 2. Leading --server before `tasks list --json` when unauthenticated returns structured JSON error
+    const unauthTasksRes = await runCli(
+      ['--server', 'http://127.0.0.1:1', 'tasks', 'list', '--json'],
+      {
+        configDir,
+        cwd: workspaceDir,
+        homeDir,
+        env: {},
+      },
+    )
+    expect(unauthTasksRes.exitCode).toBe(1)
+    expect(unauthTasksRes.stdout).toBe('')
+    const unauthTasksJson = jsonErrorSchema.parse(JSON.parse(unauthTasksRes.stderr))
+    expect(unauthTasksJson.error.code).toBe('not_authenticated')
+    expect(unauthTasksJson.error.message).toContain('http://127.0.0.1:1')
+
+    // 3. Leading --server with --json (TUI shorthand) when unauthenticated also returns structured JSON error
+    const unauthTuiJsonRes = await runCli(['--server', 'http://127.0.0.1:1', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+    })
+    expect(unauthTuiJsonRes.exitCode).toBe(1)
+    expect(unauthTuiJsonRes.stdout).toBe('')
+    const unauthTuiJson = jsonErrorSchema.parse(JSON.parse(unauthTuiJsonRes.stderr))
+    expect(unauthTuiJson.error.code).toBe('not_authenticated')
+    expect(unauthTuiJson.error.message).toContain('http://127.0.0.1:1')
+
+    // 4. Authenticated `supersonic --server <url> tasks list --json` executes tasks list, not tui snapshot
+    saveCredential(
+      {
+        kind: 'api_key',
+        access_token: 'sup_test_leading_flag',
+        token_type: 'Bearer',
+        server_url: overrideServer,
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listProjects: () => ({ projects: [{ id: projectId, name: 'Supersonic' }] }),
+          listBoards: () => ({ boards: [{ id: boardId, name: 'Engineering', key: 'ENG' }] }),
+          listTasks: () => ({
+            board: {
+              id: boardId,
+              name: 'Engineering',
+              key: 'ENG',
+              roles: ['developer'],
+              stage_order: ['Ready'],
+              statuses: { Ready: { kind: 'claimable', role: 'developer' } },
+            },
+            items: [
+              {
+                id: taskId,
+                key: 'ENG-1',
+                title: 'Leading flag task',
+                status: 'Ready',
+                role: 'developer',
+                leased: false,
+                claimable: true,
+                assignee_kind: 'role',
+                assignee_handle: null,
+              },
+            ],
+            next: null,
+          }),
+        },
+        overrideServer,
+      ),
+    )
+
+    const tasksRes = await runCli(
+      [
+        `--server=${overrideServer}`,
+        '--project',
+        projectId,
+        '--board',
+        boardId,
+        'tasks',
+        'list',
+        '--json',
+      ],
+      {
+        configDir,
+        cwd: workspaceDir,
+        homeDir,
+        env: {},
+      },
+    )
+    expect(tasksRes.exitCode).toBe(0)
+    const tasksJson = z
+      .object({
+        schema_version: z.number().optional(),
+        items: z.array(z.object({ key: z.string(), title: z.string() })),
+      })
+      .parse(JSON.parse(tasksRes.stdout))
+    expect(tasksJson.schema_version).toBeUndefined()
+    expect(tasksJson.items).toHaveLength(1)
+    expect(tasksJson.items[0]?.key).toBe('ENG-1')
+
+    // 5. Leading --server before `agent setup --help` preserves agent subcommand dispatch
+    const agentHelpRes = await runCli(['--server', overrideServer, 'agent', 'setup', '--help'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+    })
+    expect(agentHelpRes.exitCode).toBe(0)
+    expect(agentHelpRes.stdout).toContain('supersonic agent setup')
+
+    // 6. Unknown leading flags, missing values, unknown subcommands, and TUI-only flags before subcommands fail cleanly
+    const unknownFlagRes = await runCli(['--bogus-flag'], { configDir, cwd: workspaceDir, env: {} })
+    expect(unknownFlagRes.exitCode).toBe(1)
+    expect(unknownFlagRes.stderr).toContain('Unknown option: --bogus-flag')
+
+    const unknownFlagJsonRes = await runCli(['--bogus-flag', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(unknownFlagJsonRes.exitCode).toBe(1)
+    expect(jsonErrorSchema.parse(JSON.parse(unknownFlagJsonRes.stderr)).error.code).toBe(
+      'unknown_option',
+    )
+
+    const missingValRes = await runCli(['--server'], { configDir, cwd: workspaceDir, env: {} })
+    expect(missingValRes.exitCode).toBe(1)
+    expect(missingValRes.stderr).toContain('Missing value for --server')
+
+    const unknownCmdAfterFlag = await runCli(['--server', overrideServer, 'nonexistent'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(unknownCmdAfterFlag.exitCode).toBe(1)
+    expect(unknownCmdAfterFlag.stderr).toContain('Unknown command: nonexistent')
+
+    const tuiFlagBeforeCmd = await runCli(['--once', 'tasks', 'list'], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+    })
+    expect(tuiFlagBeforeCmd.exitCode).toBe(1)
+    expect(tuiFlagBeforeCmd.stderr).toContain('TUI-only options cannot be used before "tasks"')
+  })
+
+  it('reports accurate MCP client status without stale auto-bridge copy in supersonic status', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+
+    const statusRes = await runCli(['status'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+    })
+    expect(statusRes.exitCode).toBe(0)
+    expect(statusRes.stdout).not.toContain('auto-bridge')
+    expect(statusRes.stdout).toContain('Pi: CLI + Skills (run "supersonic agent setup pi")')
+    expect(statusRes.stdout).toContain(
+      'Claude Code: not configured (run "supersonic agent setup claude-code")',
+    )
+    expect(statusRes.stdout).toContain(
+      'Antigravity: not configured (run "supersonic agent setup antigravity")',
+    )
   })
 })

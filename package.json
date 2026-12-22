@@ -18,7 +18,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "validate:manifests": "bun run tools/validate-manifests.ts",
-    "build:cli": "bun build packages/cli/src/index.ts --compile --outfile dist/supersonic",
+    "build:cli": "bun run tools/build-cli-binary.ts",
     "build:npm": "bun run tools/build-cli-package.ts",
     "smoke:cli": "bun run build:cli && ./dist/supersonic --version && ./dist/supersonic --help",
     "smoke:npm": "bun run tools/smoke-npm-package.ts",
