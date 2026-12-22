@@ -1982,7 +1982,7 @@ export function handleCockpitKey(
           return {
             state: {
               ...state,
-              statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach…`,
+              statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+Q to detach…`,
             },
             action: { type: 'attach_worker', worker },
           }
@@ -2066,7 +2066,7 @@ export function handleCockpitKey(
       return {
         state: {
           ...state,
-          statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach…`,
+          statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+Q to detach…`,
         },
         action: { type: 'attach_worker', worker },
       }
@@ -3669,7 +3669,7 @@ const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['o / O', 'Open selected / open gate'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['a / ⏎, Ctrl+\\', 'Attach PTY / detach to TUI'],
+  ['a / ⏎, Ctrl+Q', 'Attach PTY / detach to TUI'],
   ['f / s (or X)', 'Worker output / stop worker'],
   ['u / G / [/]', 'Resume role / tail / page log'],
   ['? / Esc / q', 'Help / back or close / quit'],
@@ -4324,7 +4324,7 @@ function renderWorkersLeftColumn(params: {
   // Active workers header + rows
   const workerMeta =
     workers.length > 0
-      ? `${String(workers.length)}${width >= 60 ? ' · a Attach · Ctrl+\\ Detach · s Stop' : width >= 44 ? ' · a Attach · s Stop' : ''}`
+      ? `${String(workers.length)}${width >= 60 ? ' · a Attach · Ctrl+Q Detach · s Stop' : width >= 44 ? ' · a Attach · s Stop' : ''}`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
@@ -4656,7 +4656,7 @@ function renderKeyHintsBar(
                   ['J/K/^D/^U', 'scroll'],
                   ['G', 'bottom'],
                   ['a', 'attach'],
-                  ['Ctrl+\\', 'detach'],
+                  ['Ctrl+Q', 'detach'],
                   ['s', 'stop'],
                   ['?', 'help'],
                   ['q', 'quit'],
@@ -4666,7 +4666,7 @@ function renderKeyHintsBar(
                     ['Esc', 'back'],
                     ['J/K/^D/^U', 'scroll'],
                     ['a', 'attach'],
-                    ['Ctrl+\\', 'detach'],
+                    ['Ctrl+Q', 'detach'],
                     ['s', 'stop'],
                     ['?', 'help'],
                     ['q', 'quit'],
@@ -4683,7 +4683,7 @@ function renderKeyHintsBar(
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
                   ['a/⏎', 'attach'],
-                  ['Ctrl+\\', 'detach'],
+                  ['Ctrl+Q', 'detach'],
                   ['f', 'output'],
                   ['s', 'stop'],
                   ['u', 'resume'],
@@ -4697,7 +4697,7 @@ function renderKeyHintsBar(
                 ? [
                     ['↑↓', 'select'],
                     ['a/⏎', 'attach'],
-                    ['Ctrl+\\', 'detach'],
+                    ['Ctrl+Q', 'detach'],
                     ['f', 'output'],
                     ['s', 'stop'],
                     ['u', 'resume'],
