@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   McpClient,
+  SupersonicRestClient,
   createInitialCockpitState,
   encodeOsc52Clipboard,
   renderCockpitFrame,
@@ -19,7 +20,11 @@ import {
   type PtySession,
   type WorktreeProvider,
 } from '@supersonic/core'
-import { createTestServer, McpJsonRpcBodySchema } from '@supersonic/core/testing/msw'
+import {
+  createRestHandlers,
+  createTestServer,
+  McpJsonRpcBodySchema,
+} from '@supersonic/core/testing/msw'
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -3157,6 +3162,431 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('q')
     await new Promise((r) => setTimeout(r, 20))
     input.write('y')
+    await sessionPromise
+  })
+
+  it('uses include_completed=false on live board.updated refresh, lazy-loads Done with single-flight + id dedupe + retry, and infinite-scrolls Docs search, Calendar, and Task history', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(100, 26)
+    const signalTarget = new EventEmitter()
+
+    const board = {
+      id: 'b-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable' as const, role: null },
+        'In progress': { kind: 'working' as const, role: null },
+        Done: { kind: 'completed' as const, role: null },
+      },
+    }
+
+    const activeTasks = [
+      {
+        id: 't-active-1',
+        key: 'ENG-1',
+        title: 'Active task 1',
+        status: 'Ready',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        leased: false,
+        blockers: [] as string[],
+        prerequisites: [] as string[],
+      },
+    ]
+
+    const donePage1 = Array.from({ length: 8 }, (_, idx) => ({
+      id: `done-${String(idx + 1)}`,
+      key: `ENG-${String(200 + idx + 1)}`,
+      title: `Done item ${String(idx + 1)} v1`,
+      status: 'Done',
+      role: 'developer',
+      assignee_kind: 'role' as const,
+      leased: false,
+      blockers: [] as string[],
+      prerequisites: [] as string[],
+    }))
+
+    const donePage2 = [
+      // Overlapping boundary item with updated title to verify cross-page id dedupe
+      {
+        id: 'done-8',
+        key: 'ENG-208',
+        title: 'Done item 8 v2',
+        status: 'Done',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        leased: false,
+        blockers: [] as string[],
+        prerequisites: [] as string[],
+      },
+      {
+        id: 'done-9',
+        key: 'ENG-209',
+        title: 'Done item 9',
+        status: 'Done',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        leased: false,
+        blockers: [] as string[],
+        prerequisites: [] as string[],
+      },
+    ]
+
+    const taskRequests: Array<{
+      includeCompleted: string | null
+      stage: string | null
+      cursor: string | null
+    }> = []
+    let donePage2Attempts = 0
+    const releaseDonePage2Holder: { resolve: (() => void) | null } = { resolve: null }
+    let donePage2CallsWhilePending = 0
+
+    const docsSearchRequests: Array<{ q: string | null; cursor: string | null }> = []
+    const eventRequests: Array<{ cursor: string | null }> = []
+    const readTaskRequests: Array<{ taskId: string; cursor: string | null }> = []
+    let emittedBoardUpdated = false
+
+    server.use(
+      // SEP-3415 SSE stream emitting one board.updated event
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          const encoder = new TextEncoder()
+          const stream = new ReadableStream<Uint8Array>({
+            start(streamCtrl) {
+              streamCtrl.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-0"}\n\n'))
+              if (!emittedBoardUpdated) {
+                emittedBoardUpdated = true
+                streamCtrl.enqueue(
+                  encoder.encode(
+                    [
+                      'event: message',
+                      'id: cur-1',
+                      `data: ${JSON.stringify({
+                        jsonrpc: '2.0',
+                        method: 'notifications/events/event',
+                        params: {
+                          event: 'board.updated',
+                          eventId: 'ev-board-1',
+                          occurredAt: '2026-12-22T01:00:00Z',
+                          payload: { board_id: 'b-1' },
+                        },
+                      })}`,
+                      '',
+                      '',
+                    ].join('\n'),
+                  ),
+                )
+              }
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    streamCtrl.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+      ...createRestHandlers(
+        {
+          listTasks: async (_projectId, url) => {
+            const includeCompleted = url.searchParams.get('include_completed')
+            const stage = url.searchParams.get('stage')
+            const cursor = url.searchParams.get('cursor')
+            taskRequests.push({ includeCompleted, stage, cursor })
+
+            if (stage === 'Done') {
+              if (!cursor) {
+                return { board, items: donePage1, next: 'done-cursor-2', total: 9 }
+              }
+              if (cursor === 'done-cursor-2') {
+                donePage2Attempts += 1
+                if (donePage2Attempts === 1) {
+                  // First attempt fails to test non-destructive retry hint
+                  return HttpResponse.json(
+                    { error: 'temporary_error', message: 'upstream timeout' },
+                    { status: 503 },
+                  )
+                }
+                donePage2CallsWhilePending += 1
+                await new Promise<void>((resolvePending) => {
+                  releaseDonePage2Holder.resolve = resolvePending
+                })
+                return { board, items: donePage2, next: null, total: 9 }
+              }
+            }
+
+            return { board, items: activeTasks, next: null }
+          },
+          readTask: (_projectId, taskId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            readTaskRequests.push({ taskId, cursor })
+            if (!cursor) {
+              return {
+                task: activeTasks[0]!,
+                board,
+                history: {
+                  items: Array.from({ length: 14 }, (_, idx) => ({
+                    id: idx + 1,
+                    action: 'checkpoint',
+                    status: 'In progress',
+                    role: 'developer',
+                    checkpoint: `History line ${String(idx + 1)}`,
+                    inserted_at: '2026-12-22T01:00:00Z',
+                  })),
+                  next: 'hist-cursor-2',
+                },
+                cursor: 14,
+              }
+            }
+            return {
+              task: activeTasks[0]!,
+              board,
+              history: {
+                items: [
+                  {
+                    id: 14,
+                    action: 'checkpoint',
+                    status: 'In progress',
+                    role: 'developer',
+                    checkpoint: 'History line 14 updated',
+                    inserted_at: '2026-12-22T01:01:00Z',
+                  },
+                  {
+                    id: 15,
+                    action: 'handoff',
+                    status: 'In review',
+                    role: 'reviewer',
+                    checkpoint: 'History page 2 entry 15',
+                    inserted_at: '2026-12-22T01:02:00Z',
+                  },
+                ],
+                next: null,
+              },
+              cursor: 15,
+            }
+          },
+          listPages: () => ({
+            items: [{ id: 'doc-1', title: 'Architecture', parent_id: null, position: 0 }],
+            next: null,
+          }),
+          readDocument: (_projectId, documentId) => ({
+            id: documentId,
+            title: `Doc ${documentId}`,
+            revision: 1,
+            markdown: `# ${documentId}\n\nBody text.`,
+          }),
+          searchLinks: (_projectId, url) => {
+            const q = url.searchParams.get('q')
+            const cursor = url.searchParams.get('cursor')
+            docsSearchRequests.push({ q, cursor })
+            if (!cursor) {
+              return {
+                items: Array.from({ length: 7 }, (_, idx) => ({
+                  kind: 'document' as const,
+                  id: `doc-s-${String(idx + 1)}`,
+                  title: `Search Result ${String(idx + 1)}`,
+                  path: `/docs/s-${String(idx + 1)}`,
+                })),
+                next: 'search-cursor-2',
+              }
+            }
+            return {
+              items: [
+                {
+                  kind: 'document' as const,
+                  id: 'doc-s-7',
+                  title: 'Search Result 7 Updated',
+                  path: '/docs/s-7',
+                },
+                {
+                  kind: 'document' as const,
+                  id: 'doc-s-8',
+                  title: 'Search Result Page2 Item8',
+                  path: '/docs/s-8',
+                },
+              ],
+              next: null,
+            }
+          },
+          listEvents: (_projectId, url) => {
+            const cursor = url.searchParams.get('cursor')
+            eventRequests.push({ cursor })
+            if (!cursor) {
+              return {
+                items: Array.from({ length: 7 }, (_, idx) => ({
+                  id: `ev-${String(idx + 1)}`,
+                  title: `Calendar Event ${String(idx + 1)}`,
+                  starts_at: `2099-06-${String(10 + idx).padStart(2, '0')}T10:00:00Z`,
+                  ends_at: `2099-06-${String(10 + idx).padStart(2, '0')}T11:00:00Z`,
+                  document_id: null,
+                  task_ids: [],
+                })),
+                next: 'cal-cursor-2',
+              }
+            }
+            return {
+              items: [
+                {
+                  id: 'ev-7',
+                  title: 'Calendar Event 7 Updated',
+                  starts_at: '2099-06-16T10:00:00Z',
+                  ends_at: '2099-06-16T11:00:00Z',
+                  document_id: null,
+                  task_ids: [],
+                },
+                {
+                  id: 'ev-8',
+                  title: 'Calendar Page2 Event 8',
+                  starts_at: '2099-06-17T10:00:00Z',
+                  ends_at: '2099-06-17T11:00:00Z',
+                  document_id: null,
+                  task_ids: [],
+                },
+              ],
+              next: null,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: { board, tasks: activeTasks },
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      docLoadDebounceMs: 0,
+      input,
+      output,
+      signalTarget,
+      eventStreamOptions: {
+        fallbackPollMs: 15,
+        maxFallbackPolls: 3,
+      },
+    })
+
+    // 1. Wait for live board.updated refresh -> must send include_completed=false and never touch Done
+    await new Promise((r) => setTimeout(r, 80))
+    const liveRefreshes = taskRequests.filter((r) => r.stage === null)
+    expect(liveRefreshes.length).toBeGreaterThanOrEqual(1)
+    expect(liveRefreshes.every((r) => r.includeCompleted === 'false')).toBe(true)
+    expect(taskRequests.filter((r) => r.stage === 'Done')).toHaveLength(0)
+
+    // 2. Open Task detail on ENG-1 -> loads page 1 of history, scroll down -> loads page 2 via cursor
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(readTaskRequests).toEqual([{ taskId: 't-active-1', cursor: null }])
+    expect(stripAnsi(output.allText())).toContain('History')
+
+    // Page down inside task detail to view page 1 history & trigger history page 2
+    input.write('\u001b[6~')
+    await new Promise((r) => setTimeout(r, 40))
+    input.write('\u001b[6~')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(readTaskRequests).toEqual([
+      { taskId: 't-active-1', cursor: null },
+      { taskId: 't-active-1', cursor: 'hist-cursor-2' },
+    ])
+    input.write('\u001b[6~')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(output.allText())).toContain('History page 2 entry 15')
+
+    // Close detail pane
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 3. Switch to Done tab (All -> Ready -> In progress -> Done) -> fetches page 1 immediately
+    input.write('lll')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(taskRequests.filter((r) => r.stage === 'Done' && r.cursor === null)).toHaveLength(1)
+    expect(stripAnsi(output.allText())).toContain('Done item 1 v1')
+
+    // Scroll to bottom (G) -> triggers done-cursor-2 (attempt 1 fails -> non-destructive retry hint)
+    input.write('G')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(donePage2Attempts).toBe(1)
+    expect(stripAnsi(output.allText())).toContain('Failed to load more')
+
+    // Retry via rapid scroll burst (j, j, j) -> single-flight guard fires only 1 in-flight request!
+    input.write('jjj')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(donePage2CallsWhilePending).toBe(1)
+    expect(stripAnsi(output.allText())).toContain('Loading more…')
+
+    // Release page 2 -> appends Done item 9 and updates Done item 8 v2 without duplicate
+    releaseDonePage2Holder.resolve?.()
+    await new Promise((r) => setTimeout(r, 50))
+    const afterDonePage2 = stripAnsi(output.allText())
+    expect(afterDonePage2).toContain('Done item 9')
+    expect(afterDonePage2).toContain('Done item 8 v2')
+
+    // 4. Switch to Docs (2), run `/` search -> renders page 1 immediately, scroll near bottom -> appends page 2
+    input.write('2')
+    await new Promise((r) => setTimeout(r, 50))
+    input.write('/arch\r')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(docsSearchRequests).toEqual([{ q: 'arch', cursor: null }])
+    expect(stripAnsi(output.allText())).toContain('Search Result 1')
+
+    // Scroll to bottom of search results (G) -> fetches search-cursor-2
+    input.write('G')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(docsSearchRequests).toEqual([
+      { q: 'arch', cursor: null },
+      { q: 'arch', cursor: 'search-cursor-2' },
+    ])
+    expect(stripAnsi(output.allText())).toContain('Search Result Page2 Item8')
+
+    // 5. Switch to Calendar (3) -> fetches page 1 immediately via listEventsPage, scroll near bottom -> appends page 2
+    input.write('3')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(eventRequests).toEqual([{ cursor: null }])
+    expect(stripAnsi(output.allText())).toContain('Calendar Event 1')
+
+    input.write('G')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(eventRequests).toEqual([{ cursor: null }, { cursor: 'cal-cursor-2' }])
+    // Selection stays pinned on event 7 (deduped in-place to "Updated"), then j moves to event 8
+    expect(stripAnsi(output.allText())).toContain('Calendar Event 7 Updated')
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(output.allText())).toContain('Calendar Page2 Event 8')
+
+    // Quit cleanly
+    input.write('q')
     await sessionPromise
   })
 })

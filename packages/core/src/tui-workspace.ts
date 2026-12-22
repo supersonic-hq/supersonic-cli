@@ -59,6 +59,9 @@ export interface DocsViewState {
   searchResults: LinkSearchItem[] | null
   searchLoading: boolean
   searchError: string | null
+  searchNextCursor: string | null
+  searchLoadingMore: boolean
+  searchLoadMoreError: string | null
   selectedSearchIndex: number
 }
 
@@ -67,6 +70,9 @@ export interface CalendarViewState {
   loaded: boolean
   loading: boolean
   error: string | null
+  nextCursor: string | null
+  loadingMore: boolean
+  loadMoreError: string | null
   showPast: boolean
   selectedItemIndex: number
   agendaScrollOffset: number
@@ -160,6 +166,9 @@ export function createInitialDocsState(initial: Partial<DocsViewState> = {}): Do
     searchResults: initial.searchResults ?? null,
     searchLoading: initial.searchLoading ?? false,
     searchError: initial.searchError ?? null,
+    searchNextCursor: initial.searchNextCursor ?? null,
+    searchLoadingMore: initial.searchLoadingMore ?? false,
+    searchLoadMoreError: initial.searchLoadMoreError ?? null,
     selectedSearchIndex: initial.selectedSearchIndex ?? 0,
   }
 }
@@ -172,6 +181,9 @@ export function createInitialCalendarState(
     loaded: initial.loaded ?? false,
     loading: initial.loading ?? false,
     error: initial.error ?? null,
+    nextCursor: initial.nextCursor ?? null,
+    loadingMore: initial.loadingMore ?? false,
+    loadMoreError: initial.loadMoreError ?? null,
     showPast: initial.showPast ?? false,
     selectedItemIndex: initial.selectedItemIndex ?? 0,
     agendaScrollOffset: initial.agendaScrollOffset ?? 0,
@@ -515,15 +527,15 @@ function renderDocsTreePane(params: {
         ),
       )
     } else {
+      const hasFooterIndicator =
+        listBudget >= 2 && (docs.searchLoadingMore || Boolean(docs.searchLoadMoreError))
+      const rowBudget = hasFooterIndicator ? listBudget - 1 : listBudget
       const selectedIdx = Math.max(0, Math.min(results.length - 1, docs.selectedSearchIndex))
       const start = Math.max(
         0,
-        Math.min(
-          results.length - listBudget,
-          Math.max(0, selectedIdx - Math.floor(listBudget / 2)),
-        ),
+        Math.min(results.length - rowBudget, Math.max(0, selectedIdx - Math.floor(rowBudget / 2))),
       )
-      const slice = results.slice(start, start + listBudget)
+      const slice = results.slice(start, start + rowBudget)
       for (let i = 0; i < slice.length; i++) {
         const item = slice[i]!
         const isSelected = start + i === selectedIdx
@@ -537,14 +549,23 @@ function renderDocsTreePane(params: {
           isSelected && palette.enabled ? palette.paintRowSurface(row, width) : fitLine(row, width),
         )
       }
+      if (hasFooterIndicator) {
+        const footerText = docs.searchLoadingMore
+          ? palette.slate('Loading more…')
+          : palette.amber(
+              truncateToWidth('! Load more failed · r or ↓ to retry', Math.max(1, width - 2), '…'),
+            )
+        lines.push(fitLine(`  ${footerText}`, width))
+      }
     }
 
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
+    const moreSuffix = docs.searchNextCursor ? '+' : ''
     const label =
       results.length > 0
-        ? `${String(Math.min(results.length, docs.selectedSearchIndex + 1))}/${String(results.length)}`
+        ? `${String(Math.min(results.length, docs.selectedSearchIndex + 1))}/${String(results.length)}${moreSuffix}`
         : '0/0'
     return { lines: lines.slice(0, height), scrollLabel: label, headerTitle: 'Search', rows }
   }
@@ -1395,19 +1416,23 @@ function renderCalendarAgendaPane(params: {
     }
   }
 
+  const hasFooterIndicator =
+    height >= 2 && (calendar.loadingMore || Boolean(calendar.loadMoreError))
+  const listHeight = hasFooterIndicator ? height - 1 : height
+
   let scroll = Math.max(
     0,
     Math.min(calendar.agendaScrollOffset, Math.max(0, displayRows.length - 1)),
   )
   if (selectedDisplayRow < scroll) {
     scroll = Math.max(0, selectedDisplayRow - 1)
-  } else if (selectedDisplayRow >= scroll + height) {
-    scroll = selectedDisplayRow - height + 1
+  } else if (selectedDisplayRow >= scroll + listHeight) {
+    scroll = selectedDisplayRow - listHeight + 1
   }
-  const maxScroll = Math.max(0, displayRows.length - height)
+  const maxScroll = Math.max(0, displayRows.length - listHeight)
   scroll = Math.min(scroll, maxScroll)
 
-  const slice = displayRows.slice(scroll, scroll + height)
+  const slice = displayRows.slice(scroll, scroll + listHeight)
   for (let i = 0; i < slice.length; i++) {
     const row = slice[i]!
     if (row.itemIndex !== null) {
@@ -1415,19 +1440,31 @@ function renderCalendarAgendaPane(params: {
     }
     lines.push(row.line)
   }
+  while (lines.length < listHeight) {
+    lines.push(' '.repeat(width))
+  }
+  if (hasFooterIndicator) {
+    const footerText = calendar.loadingMore
+      ? palette.slate('Loading more…')
+      : palette.amber(
+          truncateToWidth('! Load more failed · r or ↓ to retry', Math.max(1, width - 2), '…'),
+        )
+    lines.push(fitLine(`  ${footerText}`, width))
+  }
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
 
   const hasAbove = scroll > 0
-  const hasBelow = scroll + height < displayRows.length
+  const hasBelow = scroll + listHeight < displayRows.length
   const arrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
+  const moreSuffix = calendar.nextCursor ? '+' : ''
   const pastTag = calendar.showPast
     ? 'all'
     : model.hiddenPastCount > 0
       ? `+${String(model.hiddenPastCount)} past`
       : 'upcoming'
-  const scrollLabel = `${String(selectedIdx + 1)}/${String(model.items.length)} · ${pastTag}${arrows ? ` ${arrows}` : ''}`
+  const scrollLabel = `${String(selectedIdx + 1)}/${String(model.items.length)}${moreSuffix} · ${pastTag}${arrows ? ` ${arrows}` : ''}`
   return { lines, scrollLabel, rows }
 }
 

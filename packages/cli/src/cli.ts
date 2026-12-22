@@ -1550,7 +1550,16 @@ async function runTuiCommand(
     }
   }
 
-  const snapshot = await client.listTasks(projectId, boardId, ctx.signal)
+  const openHumanGatesRequested = hasFlag(args, '--open-human-gates')
+  const isInteractiveLiveTui = !runOnce && !jsonRequested && !openHumanGatesRequested
+
+  const snapshot = await client.listTasks(
+    projectId,
+    boardId,
+    isInteractiveLiveTui
+      ? { includeCompleted: false, ...(ctx.signal ? { signal: ctx.signal } : {}) }
+      : ctx.signal,
+  )
 
   let autoStartRunner = runRequested
   if (configureRequested || (runRequested && !hasRoles && interactive && !runOnce)) {
@@ -1591,6 +1600,7 @@ async function runTuiCommand(
   let initialPages: PageRecord[] | undefined
   let initialDocument: DocumentSnapshot | undefined
   let initialEvents: CalendarEvent[] | undefined
+  let initialEventsNextCursor: string | null = null
 
   if (initialView === 'docs' || docIdFlag) {
     initialPages = await client.listPages(projectId, ctx.signal)
@@ -1599,7 +1609,16 @@ async function runTuiCommand(
       initialDocument = await client.readDocument(projectId, targetDocId, ctx.signal)
     }
   } else if (initialView === 'calendar') {
-    initialEvents = await client.listEvents(projectId, ctx.signal)
+    if (isInteractiveLiveTui) {
+      const firstEventsPage = await client.listEventsPage(
+        projectId,
+        ctx.signal ? { signal: ctx.signal } : {},
+      )
+      initialEvents = firstEventsPage.items
+      initialEventsNextCursor = firstEventsPage.next ?? null
+    } else {
+      initialEvents = await client.listEvents(projectId, ctx.signal)
+    }
     try {
       initialPages = await client.listPages(projectId, ctx.signal)
     } catch {
@@ -1632,6 +1651,7 @@ async function runTuiCommand(
           calendar: {
             events: initialEvents,
             loaded: true,
+            nextCursor: initialEventsNextCursor,
           },
         }
       : {}),

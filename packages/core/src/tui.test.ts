@@ -5,6 +5,7 @@ import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './test
 import { formatOsc8Hyperlink, formatTerminalLinkLine } from './terminal'
 import { getSharedMarkdownScrollPane, resetSharedMarkdownScrollPanes } from './tui-components'
 import {
+  INFINITE_SCROLL_THRESHOLD,
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
   appendRunnerActivity,
@@ -19,6 +20,7 @@ import {
   handleCockpitMouse,
   isWorkersTabActive,
   launchTaskFromCockpit,
+  mergeBoardSnapshotPreservingCompleted,
   parseCockpitKeys,
   renderCockpit,
   renderCockpitFrame,
@@ -3976,5 +3978,229 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(helpFrame).toContain('Attach PTY / detach to TUI')
     expect(helpFrame).not.toContain('hc ')
     expect(helpFrame).not.toContain('rex ')
+  })
+
+  it('triggers lazy Done load, infinite-scroll actions (keyboard + wheel), preserves completed tasks on refresh, and renders indicators cleanly across 60/90/140 cols & NO_COLOR', () => {
+    const baseSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b-1',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer', 'reviewer'],
+        stage_order: ['Ready', 'In progress', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-active',
+          key: 'ENG-1',
+          title: 'Active task',
+          status: 'Ready',
+          role: 'developer',
+          assignee_kind: 'role',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    const state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: baseSnapshot,
+    })
+
+    // Switching to Done (column index 3: All=0, Ready=1, In progress=2, Done=3) emits load_stage_page
+    let cur = state
+    cur = handleCockpitKey(cur, 'l').state // Ready
+    cur = handleCockpitKey(cur, 'l').state // In progress
+    const toDone = handleCockpitKey(cur, 'l') // Done
+    expect(toDone.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+
+    // Populate 10 Done tasks with nextCursor
+    const doneTasks = Array.from({ length: 10 }, (_, idx) => ({
+      id: `done-${String(idx + 1)}`,
+      key: `ENG-${String(100 + idx + 1)}`,
+      title: `Completed item ${String(idx + 1)}`,
+      status: 'Done',
+      role: 'developer',
+      assignee_kind: 'role' as const,
+      leased: false,
+      blockers: [] as string[],
+      prerequisites: [] as string[],
+    }))
+
+    const loadedDone: CockpitState = {
+      ...toDone.state,
+      snapshot: {
+        board: baseSnapshot.board,
+        tasks: [...baseSnapshot.tasks, ...doneTasks],
+      },
+      stagePagination: {
+        Done: {
+          loaded: true,
+          loading: false,
+          loadingMore: false,
+          nextCursor: 'done-p2',
+          error: null,
+        },
+      },
+      selectedTaskIndex: 0,
+    }
+
+    // Live refresh (includeCompleted: false) preserves loaded Done tasks without wiping them
+    const refreshed = mergeBoardSnapshotPreservingCompleted(loadedDone, {
+      board: baseSnapshot.board,
+      tasks: [
+        {
+          ...baseSnapshot.tasks[0]!,
+          title: 'Active task updated',
+        },
+      ],
+    })
+    expect(refreshed.snapshot.tasks.filter((t) => t.status === 'Done')).toHaveLength(10)
+    expect(refreshed.snapshot.tasks.find((t) => t.id === 't-active')?.title).toBe(
+      'Active task updated',
+    )
+
+    // Scrolling near bottom (within INFINITE_SCROLL_THRESHOLD=5) triggers load_stage_page with cursor
+    const nearBottomIdx = doneTasks.length - 1 - INFINITE_SCROLL_THRESHOLD
+    const atThreshold = handleCockpitKey(
+      { ...loadedDone, selectedTaskIndex: nearBottomIdx - 1 },
+      'j',
+    )
+    expect(atThreshold.action).toEqual({
+      type: 'load_stage_page',
+      stage: 'Done',
+      cursor: 'done-p2',
+    })
+
+    // Mouse wheel down near bottom also triggers load_stage_page
+    const frame = renderCockpitFrame(
+      { ...loadedDone, selectedTaskIndex: nearBottomIdx - 1 },
+      { width: 90, height: 24, color: 'truecolor', interactive: true },
+    )
+    const listPane = frame.hitMap.panes.find((p) => p.kind === 'board_list')
+    expect(listPane).toBeDefined()
+    const wheelHit = handleCockpitMouse(
+      { ...loadedDone, selectedTaskIndex: nearBottomIdx - 1 },
+      {
+        type: 'wheel',
+        button: 'none',
+        x: listPane!.rect.x + 1,
+        y: listPane!.rect.y + 1,
+        screenX: listPane!.rect.x + 1,
+        screenY: listPane!.rect.y + 1,
+        width: 90,
+        height: 24,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        wheelDelta: 1,
+      },
+      frame.hitMap,
+    )
+    expect(wheelHit.action).toEqual({
+      type: 'load_stage_page',
+      stage: 'Done',
+      cursor: 'done-p2',
+    })
+
+    // Loading more indicator & retry error hint render cleanly across 60, 90, 140 cols & NO_COLOR
+    const loadingMoreState: CockpitState = {
+      ...loadedDone,
+      stagePagination: {
+        Done: {
+          loaded: true,
+          loading: false,
+          loadingMore: true,
+          nextCursor: 'done-p2',
+          error: null,
+        },
+      },
+    }
+    const errorRetryState: CockpitState = {
+      ...loadedDone,
+      stagePagination: {
+        Done: {
+          loaded: true,
+          loading: false,
+          loadingMore: false,
+          nextCursor: 'done-p2',
+          error: 'network timeout',
+        },
+      },
+    }
+
+    for (const width of [60, 90, 140] as const) {
+      const loadingRendered = renderCockpit(loadingMoreState, {
+        width,
+        height: 22,
+        color: width === 60 ? 'none' : 'truecolor',
+        interactive: true,
+      })
+      assertFitsViewport(loadingRendered, width, 22)
+      expect(stripAnsi(loadingRendered)).toContain('Loading more…')
+      expect(stripAnsi(loadingRendered)).toContain('1/10+')
+
+      const errorRendered = renderCockpit(errorRetryState, {
+        width,
+        height: 22,
+        color: width === 60 ? 'none' : 'truecolor',
+        interactive: true,
+      })
+      assertFitsViewport(errorRendered, width, 22)
+      expect(stripAnsi(errorRendered)).toContain('Failed to load more')
+    }
+
+    // Opening task detail emits load_task_history; scrolling near bottom emits cursor fetch
+    const openedDetail = handleCockpitKey(loadedDone, '\r')
+    expect(openedDetail.state.showDetail).toBe(true)
+    expect(openedDetail.action).toEqual({ type: 'load_task_history', taskId: 'done-1' })
+
+    const withHistory: CockpitState = {
+      ...openedDetail.state,
+      taskHistory: {
+        'done-1': {
+          taskId: 'done-1',
+          items: Array.from({ length: 12 }, (_, idx) => ({
+            id: idx + 1,
+            action: 'checkpoint',
+            status: 'In progress',
+            role: 'developer',
+            checkpoint: `Entry ${String(idx + 1)}`,
+            inserted_at: '2026-12-22T01:00:00Z',
+          })),
+          nextCursor: 'hist-p2',
+          loaded: true,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        },
+      },
+    }
+    const detailFrame = renderCockpitFrame(withHistory, {
+      width: 100,
+      height: 28,
+      color: 'none',
+      interactive: true,
+    })
+    assertFitsViewport(detailFrame.lines.join('\n'), 100, 28)
+    expect(stripAnsi(detailFrame.lines.join('\n'))).toContain('History')
+
+    const scrolledDetail = handleCockpitKey(withHistory, '\u001b[6~', {
+      pageSize: 30,
+      hitMap: detailFrame.hitMap,
+    })
+    expect(scrolledDetail.action).toEqual({
+      type: 'load_task_history',
+      taskId: 'done-1',
+      cursor: 'hist-p2',
+    })
   })
 })
