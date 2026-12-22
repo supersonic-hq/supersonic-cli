@@ -300,7 +300,7 @@ const TUI_HELP_TEXT = `Usage:
 Description:
   Open the unified Supersonic TUI app with live board stages, Workers tab,
   in-place role setup wizard (press R or C), and universal interactive PTY
-  worker spawning with full-screen attach/detach (a / Ctrl+\\) and detached
+  worker spawning with full-screen attach/detach (a / Ctrl+Q) and detached
   headless fallback (.supersonic/runs/*.log).
   The autonomous queue runner starts OFF by default unless --run is passed.
 

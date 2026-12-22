@@ -73,7 +73,10 @@ export const HIDE_CURSOR = '\u001b[?25l'
 export const SHOW_CURSOR = '\u001b[?25h'
 export const BEGIN_SYNC_OUTPUT = '\u001b[?2026h'
 export const END_SYNC_OUTPUT = '\u001b[?2026l'
-export const CTRL_BACKSLASH = '\u001c'
+export const CTRL_Q = '\u0011'
+export const CTRL_CLOSE_BRACKET = '\u001d'
+export const ATTACH_ALT_SCREEN_SEQUENCE = `${ENTER_ALT_SCREEN}\u001b[2J\u001b[H`
+export const ATTACH_RESIZE_NUDGE_DELAY_MS = 40
 export const TERMINAL_MODE_RESET_SEQUENCE =
   '\u001b[0m\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1015l\u001b[?2004l\u001b[?1004l\u001b[<u\u001b[?1049l\u001b[?25h'
 export const DEFAULT_DOC_LOAD_DEBOUNCE_MS = 135
@@ -88,17 +91,27 @@ export function encodeOscWindowTitle(title: string): string {
   return `\u001b]0;${trimmed}\u0007\u001b]2;${trimmed}\u0007`
 }
 
+const KITTY_DETACH_CSI_U_BODY_RE = /^(?:113|81|17|93|29)(?::[0-9]+)?;5(?::[0-9]+)?u/
+
 export function isDetachKeySequence(chunk: string | Uint8Array): boolean {
   const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
-  if (text.includes(CTRL_BACKSLASH)) {
+  if (text.includes(CTRL_Q) || text.includes(CTRL_CLOSE_BRACKET)) {
     return true
   }
-  // Kitty keyboard protocol CSI-u encoding for Ctrl+\ (codepoint 92 or 28 with Ctrl modifier 5)
-  const escIdx = text.indexOf('\u001b[')
-  if (escIdx === -1) {
-    return false
+  // Kitty keyboard protocol CSI-u encoding for Ctrl+Q (113/'q', 81/'Q', 17/0x11)
+  // and Ctrl+] (93/']', 29/0x1d) with Ctrl modifier 5
+  let searchFrom = 0
+  while (searchFrom < text.length) {
+    const escIdx = text.indexOf('\u001b[', searchFrom)
+    if (escIdx === -1) {
+      return false
+    }
+    if (KITTY_DETACH_CSI_U_BODY_RE.test(text.slice(escIdx + 2))) {
+      return true
+    }
+    searchFrom = escIdx + 2
   }
-  return /^(?:92|28);5(?::[0-9]+)?u/.test(text.slice(escIdx + 2))
+  return false
 }
 
 export type TtyReadable = Readable & {
@@ -1679,13 +1692,13 @@ export async function runInteractiveTuiSession(
       tui.stop({ preserveScreen: true })
     }
 
-    const attachedTitle = `Supersonic · Attached ${worker.taskKey} (${worker.agent}) — Ctrl+\\ to detach`
-    output.write(encodeOscWindowTitle(attachedTitle))
+    const attachedTitle = `${worker.taskKey} · ^Q detach`
+    output.write(`${ATTACH_ALT_SCREEN_SEQUENCE}${encodeOscWindowTitle(attachedTitle)}`)
 
     const cachedRaw = session.getRawBuffer()
     if (cachedRaw.trim().length === 0) {
       output.write(
-        `\r\nSupersonic · Attached to ${worker.taskKey} (${worker.agent}) — press Ctrl+\\ to detach\r\n`,
+        `\r\nSupersonic · Attached to ${worker.taskKey} (${worker.agent}) — press Ctrl+Q to detach\r\n`,
       )
     } else {
       output.write(cachedRaw)
@@ -1710,12 +1723,21 @@ export async function runInteractiveTuiSession(
       let settled = false
       let lastCols = 0
       let lastRows = 0
+      let nudgeTimer: ReturnType<typeof setTimeout> | null = null
+
+      const clearNudgeTimer = () => {
+        if (nudgeTimer !== null) {
+          clearTimeout(nudgeTimer)
+          nudgeTimer = null
+        }
+      }
 
       const finish = (reason: AttachExitReason) => {
         if (settled) {
           return
         }
         settled = true
+        clearNudgeTimer()
         unsubscribeData()
         input.off('data', onAttachedInput)
         output.off('resize', onAttachedResize)
@@ -1752,6 +1774,7 @@ export async function runInteractiveTuiSession(
         if (settled) {
           return
         }
+        clearNudgeTimer()
         const { width: nextCols, height: nextRows } = readViewportSize(output)
         if (nextCols === lastCols && nextRows === lastRows) {
           return
@@ -1772,13 +1795,26 @@ export async function runInteractiveTuiSession(
       }
       controller.signal.addEventListener('abort', onSessionAbort, { once: true })
 
-      // SIGWINCH resize nudge (cols - 1 -> cols) so alt-screen agents redraw a crisp full frame
+      // Delayed SIGWINCH resize nudge (cols - 1 -> cols) so the kernel does not coalesce
+      // both signals before the attached agent redraws a crisp full frame
       const { width: initialCols, height: initialRows } = readViewportSize(output)
       const nudgeCols = initialCols > 1 ? initialCols - 1 : 1
-      session.resize(nudgeCols, initialRows)
-      lastCols = initialCols
+      lastCols = nudgeCols
       lastRows = initialRows
-      session.resize(initialCols, initialRows)
+      session.resize(nudgeCols, initialRows)
+      nudgeTimer = setTimeout(() => {
+        nudgeTimer = null
+        if (settled || session.closed) {
+          return
+        }
+        const { width: restoreCols, height: restoreRows } = readViewportSize(output)
+        lastCols = restoreCols
+        lastRows = restoreRows
+        session.resize(restoreCols, restoreRows)
+      }, ATTACH_RESIZE_NUDGE_DELAY_MS)
+      if (typeof nudgeTimer.unref === 'function') {
+        nudgeTimer.unref()
+      }
 
       void session
         .waitForExit()

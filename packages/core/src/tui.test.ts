@@ -1925,7 +1925,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(helpRendered).toContain('Scroll detail / log pane')
     expect(helpRendered).toContain('Move / scroll narrow log')
-    expect(helpRendered).toContain('a / ⏎, Ctrl+\\')
+    expect(helpRendered).toContain('a / ⏎, Ctrl+Q')
   })
 
   it('renders styled Markdown in scrollable task detail pane, supports J/K/^D/^U/PgUp/PgDn, and resets scroll on task or stage switch', () => {
@@ -3899,7 +3899,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(widePlain).toContain('[Waiting to claim]')
     expect(widePlain).toContain('[Needs attention]')
     expect(widePlain).toContain('[Exited]')
-    expect(widePlain).toContain('a Attach · Ctrl+\\ Detach · s Stop')
+    expect(widePlain).toContain('a Attach · Ctrl+Q Detach · s Stop')
 
     const narrow = renderCockpit(state, {
       width: 80,
@@ -3910,12 +3910,16 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(narrow, 80, 24)
     const narrowPlain = stripAnsi(narrow)
     expect(narrowPlain).toContain('ENG-254')
-    expect(narrowPlain).toContain('Ctrl+\\')
+    expect(narrowPlain).toContain('Ctrl+Q')
     expect(narrowPlain).toContain('s stop')
 
     // Enter on active PTY worker emits attach_worker; f opens inline output; s prompts stop
     const enterPty = handleCockpitKey(state, '\r')
     expect(enterPty.action.type).toBe('attach_worker')
+    expect(enterPty.state.statusMessage).toContain('Ctrl+Q to detach')
+    const attachKeyPty = handleCockpitKey(state, 'a')
+    expect(attachKeyPty.action.type).toBe('attach_worker')
+    expect(attachKeyPty.state.statusMessage).toContain('Ctrl+Q to detach')
     const fPty = handleCockpitKey(state, 'f')
     expect(fPty.action.type).toBe('focus_worker')
     const stopPrompt = handleCockpitKey(state, 's')
@@ -3974,7 +3978,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const helpFrame = stripAnsi(
       renderCockpit({ ...state, showHelp: true }, { width: 120, height: 36, color: 'none' }),
     )
-    expect(helpFrame).toContain('Ctrl+\\')
+    expect(helpFrame).toContain('Ctrl+Q')
     expect(helpFrame).toContain('Attach PTY / detach to TUI')
     expect(helpFrame).not.toContain('hc ')
     expect(helpFrame).not.toContain('rex ')

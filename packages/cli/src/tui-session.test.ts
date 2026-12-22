@@ -28,8 +28,11 @@ import {
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
+  ATTACH_ALT_SCREEN_SEQUENCE,
+  ATTACH_RESIZE_NUDGE_DELAY_MS,
   BEGIN_SYNC_OUTPUT,
-  CTRL_BACKSLASH,
+  CTRL_CLOSE_BRACKET,
+  CTRL_Q,
   END_SYNC_OUTPUT,
   ENTER_ALT_SCREEN,
   HIDE_CURSOR,
@@ -2838,12 +2841,27 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     expect(readDocumentCalls).toEqual(['d-5', 'd-4'])
   })
 
-  it('supports full-screen PTY attach/detach (a / Ctrl+\\), SIGWINCH redraw nudge & live resize, OSC 0/2 titles, terminal mode reset, live output streaming, and active-worker quit guard', async () => {
-    expect(isDetachKeySequence(CTRL_BACKSLASH)).toBe(true)
-    expect(isDetachKeySequence('\u001b[92;5u')).toBe(true)
+  it('supports full-screen PTY attach/detach (a / Ctrl+Q & Ctrl+] fallback), clean alt-screen entry, delayed SIGWINCH redraw nudge & live resize, compact mobile OSC 0/2 title, terminal mode reset, live output streaming, and active-worker quit guard', async () => {
+    // Ctrl+Q primary (raw byte + Uint8Array + Kitty CSI-u)
+    expect(isDetachKeySequence(CTRL_Q)).toBe(true)
+    expect(isDetachKeySequence(new Uint8Array([0x11]))).toBe(true)
+    expect(isDetachKeySequence('\u001b[113;5u')).toBe(true)
+    expect(isDetachKeySequence('\u001b[113;5:1u')).toBe(true)
+    expect(isDetachKeySequence('\u001b[81;5u')).toBe(true)
+    expect(isDetachKeySequence('\u001b[17;5u')).toBe(true)
+    // Ctrl+] secondary fallback (raw byte + Uint8Array + Kitty CSI-u)
+    expect(isDetachKeySequence(CTRL_CLOSE_BRACKET)).toBe(true)
+    expect(isDetachKeySequence(new Uint8Array([0x1d]))).toBe(true)
+    expect(isDetachKeySequence('\u001b[93;5u')).toBe(true)
+    expect(isDetachKeySequence('\u001b[93;5:1u')).toBe(true)
+    expect(isDetachKeySequence('\u001b[29;5u')).toBe(true)
+    // Ctrl+\ no longer detaches (avoids mobile keyboard failure & hc attach collision)
+    expect(isDetachKeySequence('\u001c')).toBe(false)
+    expect(isDetachKeySequence(new Uint8Array([0x1c]))).toBe(false)
+    expect(isDetachKeySequence('\u001b[92;5u')).toBe(false)
     expect(isDetachKeySequence('abc')).toBe(false)
-    expect(encodeOscWindowTitle('Supersonic · Attached ENG-254')).toBe(
-      '\u001b]0;Supersonic · Attached ENG-254\u0007\u001b]2;Supersonic · Attached ENG-254\u0007',
+    expect(encodeOscWindowTitle('ENG-254 · ^Q detach')).toBe(
+      '\u001b]0;ENG-254 · ^Q detach\u0007\u001b]2;ENG-254 · ^Q detach\u0007',
     )
 
     const configDir = makeTempDir()
@@ -2982,22 +3000,29 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     // 2. Press 'a' to full-screen attach to the active PTY worker
     const preAttachLen = output.allText().length
     input.write('a')
-    await new Promise((r) => setTimeout(r, 25))
+    await new Promise((r) => setTimeout(r, 15))
 
     const attachChunk = output.allText().slice(preAttachLen)
-    // OSC 0/2 title set for attached worker
-    expect(attachChunk).toContain(
-      encodeOscWindowTitle('Supersonic · Attached ENG-254 (claude-code) — Ctrl+\\ to detach'),
-    )
-    // SIGWINCH resize nudge: cols - 1 -> cols
+    // Clean alternate screen entered before cached buffer / orientation cue
+    const altIdx = attachChunk.indexOf(ATTACH_ALT_SCREEN_SEQUENCE)
+    const bufferIdx = attachChunk.indexOf('live-ring-buffer-line')
+    expect(altIdx).toBeGreaterThanOrEqual(0)
+    expect(bufferIdx).toBeGreaterThan(altIdx)
+    // Compact mobile-safe OSC 0/2 title set for attached worker
+    expect(attachChunk).toContain(encodeOscWindowTitle('ENG-254 · ^Q detach'))
+    // Delayed SIGWINCH resize nudge: only cols - 1 has fired immediately; cols fires after ~40ms
+    expect(resizeEvents).toEqual([{ cols: 119, rows: 36 }])
+    await new Promise((r) => setTimeout(r, ATTACH_RESIZE_NUDGE_DELAY_MS + 25))
     expect(resizeEvents[0]).toEqual({ cols: 119, rows: 36 })
     expect(resizeEvents[1]).toEqual({ cols: 120, rows: 36 })
 
-    // Live stdin passthrough to PTY & stdout passthrough from PTY
+    // Live stdin passthrough to PTY (including Ctrl+\ which is no longer intercepted) & stdout passthrough from PTY
     input.write('hello agent\r')
+    input.write('\u001c')
     emitPtyData('AGENT_LIVE_FRAME_OK\r\n')
     await new Promise((r) => setTimeout(r, 20))
     expect(writtenInputs).toContain('hello agent\r')
+    expect(writtenInputs).toContain('\u001c')
     expect(output.allText()).toContain('AGENT_LIVE_FRAME_OK')
 
     // Live SIGWINCH resize forwarding while attached
@@ -3007,16 +3032,27 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     await new Promise((r) => setTimeout(r, 15))
     expect(resizeEvents[resizeEvents.length - 1]).toEqual({ cols: 96, rows: 30 })
 
-    // 3. Press Ctrl+\ to detach -> terminal mode reset, Supersonic title restored, toast shown, NOT forwarded to PTY
+    // 3. Press Ctrl+Q to detach -> terminal mode reset, Supersonic title restored, toast shown, NOT forwarded to PTY
     const preDetachLen = output.allText().length
-    input.write(CTRL_BACKSLASH)
+    input.write(CTRL_Q)
     await new Promise((r) => setTimeout(r, 40))
 
     const detachChunk = output.allText().slice(preDetachLen)
-    expect(writtenInputs.join('')).not.toContain(CTRL_BACKSLASH)
+    expect(writtenInputs.join('')).not.toContain(CTRL_Q)
     expect(detachChunk).toContain(TERMINAL_MODE_RESET_SEQUENCE)
     expect(detachChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
     expect(stripAnsi(detachChunk)).toContain('Detached from ENG-254 — still running in background')
+
+    // 3b. Re-attach and immediately detach via Ctrl+] fallback before nudge delay expires ->
+    //     nudge timer is cleaned up so no stray second resize fires after detach, and Ctrl+] is not forwarded
+    resizeEvents.length = 0
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 5))
+    expect(resizeEvents).toEqual([{ cols: 95, rows: 30 }])
+    input.write(CTRL_CLOSE_BRACKET)
+    await new Promise((r) => setTimeout(r, ATTACH_RESIZE_NUDGE_DELAY_MS + 30))
+    expect(resizeEvents).toEqual([{ cols: 95, rows: 30 }])
+    expect(writtenInputs.join('')).not.toContain(CTRL_CLOSE_BRACKET)
 
     // 4. Active-worker quit guard: press 'q' -> prompts; press Esc -> cancels without killing PTY
     input.write('q')
@@ -3140,12 +3176,17 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     })
 
     await new Promise((r) => setTimeout(r, 25))
-    // Press Enter on active PTY worker -> attaches and prints orientation cue since buffer is empty
+    // Press Enter on active PTY worker -> enters clean alt-screen and prints orientation cue since buffer is empty
+    const preCueLen = output.allText().length
     input.write('\r')
     await new Promise((r) => setTimeout(r, 25))
-    expect(output.allText()).toContain(
-      'Supersonic · Attached to ENG-254 (codex) — press Ctrl+\\ to detach',
+    const cueChunk = output.allText().slice(preCueLen)
+    const cueAltIdx = cueChunk.indexOf(ATTACH_ALT_SCREEN_SEQUENCE)
+    const cueTextIdx = cueChunk.indexOf(
+      'Supersonic · Attached to ENG-254 (codex) — press Ctrl+Q to detach',
     )
+    expect(cueAltIdx).toBeGreaterThanOrEqual(0)
+    expect(cueTextIdx).toBeGreaterThan(cueAltIdx)
 
     // Worker exits unexpectedly with code 42 while attached -> restores TUI with mode reset & clear toast
     const preExitLen = output.allText().length
