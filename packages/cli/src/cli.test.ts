@@ -314,14 +314,14 @@ describe('runCli', () => {
       }, TEST_MCP),
     )
 
-    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
+    const runnerRes = await runCli(['tui', '--run', '--once'], {
       configDir,
       cwd: workspaceDir,
     })
     expect(runnerRes.exitCode).toBe(0)
   })
 
-  it('returns clear errors when unauthenticated for mcp and tui (including --run --headless)', async () => {
+  it('returns clear errors when unauthenticated for mcp and tui (including --run --once)', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
 
@@ -333,7 +333,7 @@ describe('runCli', () => {
     expect(tuiRes.exitCode).toBe(1)
     expect(tuiRes.stderr).toContain('Not signed in')
 
-    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
+    const runnerRes = await runCli(['tui', '--run', '--once'], {
       configDir,
       cwd: workspaceDir,
     })
@@ -837,7 +837,7 @@ describe('runCli', () => {
       runnerChunks.push(c.toString('utf8'))
     })
 
-    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
+    const runnerRes = await runCli(['tui', '--run', '--once'], {
       configDir,
       cwd: workspaceDir,
       env: { SSH_TTY: '/dev/pts/3' },
@@ -1105,23 +1105,24 @@ describe('runCli', () => {
     expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
   })
 
-  it('prints unified tui help documenting --run, --configure-runner, --headless, and --once', async () => {
+  it('prints unified tui help documenting --run, --configure-runner, and --once without obsolete --headless', async () => {
     const topHelp = await runCli(['--help'])
     expect(topHelp.exitCode).toBe(0)
     expect(topHelp.stdout).toContain('--run')
     expect(topHelp.stdout).toContain('--configure-runner')
-    expect(topHelp.stdout).toContain('--headless')
+    expect(topHelp.stdout).not.toContain('--headless')
 
     const tuiHelp = await runCli(['tui', '--help'])
     expect(tuiHelp.exitCode).toBe(0)
     expect(tuiHelp.stdout).toContain('--run')
     expect(tuiHelp.stdout).toContain('--configure-runner')
-    expect(tuiHelp.stdout).toContain('--headless')
+    expect(tuiHelp.stdout).not.toContain('--headless')
     expect(tuiHelp.stdout).toContain('--once')
     expect(tuiHelp.stdout).toContain('Workers tab')
+    expect(tuiHelp.stdout).toContain('takeover')
   })
 
-  it('exits 1 with actionable message for invalid headless combinations or unconfigured roles', async () => {
+  it('exits 1 with actionable message for non-TTY --configure-runner or unconfigured --run roles', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
 
@@ -1137,10 +1138,10 @@ describe('runCli', () => {
       configDir,
     )
 
-    // Non-TTY streams with --run --headless when unconfigured
+    // Non-TTY streams with --run when unconfigured
     const nonTtyIn = new PassThrough()
     const nonTtyOut = new PassThrough()
-    const nonTtyRes = await runCli(['tui', '--run', '--headless'], {
+    const nonTtyRes = await runCli(['tui', '--run'], {
       configDir,
       cwd: workspaceDir,
       stdin: nonTtyIn,
@@ -1151,10 +1152,10 @@ describe('runCli', () => {
     expect(nonTtyRes.stderr).toContain('supersonic tui --configure-runner')
     expect(nonTtyRes.stderr).toContain('config.json')
 
-    // Even in a TTY, --run --headless --once must stay non-interactive and exit 1 when unconfigured
+    // Even in a TTY, --run --once must stay non-interactive and exit 1 when unconfigured
     const ttyIn = Object.assign(new PassThrough(), { isTTY: true })
     const ttyOut = Object.assign(new PassThrough(), { isTTY: true })
-    const onceRes = await runCli(['tui', '--run', '--headless', '--once'], {
+    const onceRes = await runCli(['tui', '--run', '--once'], {
       configDir,
       cwd: workspaceDir,
       stdin: ttyIn,
@@ -1173,19 +1174,9 @@ describe('runCli', () => {
     })
     expect(cfgNonTty.exitCode).toBe(1)
     expect(cfgNonTty.stderr).toContain('Interactive TTY is required')
-
-    // Combining --headless with --configure-runner exits 1 cleanly
-    const cfgHeadless = await runCli(['tui', '--run', '--headless', '--configure-runner'], {
-      configDir,
-      cwd: workspaceDir,
-      stdin: Object.assign(new PassThrough(), { isTTY: true }),
-      stdout: Object.assign(new PassThrough(), { isTTY: true }),
-    })
-    expect(cfgHeadless.exitCode).toBe(1)
-    expect(cfgHeadless.stderr).toContain('Cannot combine --headless with --configure-runner')
   })
 
-  it('allows tui --headless inside an interactive TTY and forces detached headless one-shot workers', async () => {
+  it('launches detached headless one-shot workers by default from interactive TTY tui', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
@@ -1287,7 +1278,7 @@ describe('runCli', () => {
     const capturedSpecs: AgentLaunchSpec[] = []
     const sessionAbort = new AbortController()
 
-    const runPromise = runCli(['tui', '--headless'], {
+    const runPromise = runCli(['tui'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1308,25 +1299,24 @@ describe('runCli', () => {
         capturedSpecs.push(spec)
         return {
           pid: 5151,
-          interactive: false,
           waitForExit: async () => ({ exitCode: 0, signal: null }),
         }
       },
     })
 
     await new Promise((r) => setTimeout(r, 120))
-    // Press 'x' to launch the selected task inside TTY --headless mode, then 'q' to quit
+    // Press 'x' to launch the selected task, then 'q' to quit
     ttyIn.write('x')
     await new Promise((r) => setTimeout(r, 120))
     ttyIn.write('q')
     const res = await runPromise
     expect(res.exitCode).toBe(0)
     expect(capturedSpecs.length).toBe(1)
-    expect(capturedSpecs[0]?.mode).toBe('headless')
+    expect(capturedSpecs[0]?.command).toBe('codex')
     expect(capturedSpecs[0]?.args[0]).toBe('exec')
   })
 
-  it('passes headless=true to AutonomousQueueRunner for tui --run --headless so one-shot flags are used', async () => {
+  it('runs AutonomousQueueRunner headlessly for tui --run --once so one-shot flags are used', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
@@ -1438,7 +1428,7 @@ describe('runCli', () => {
     )
 
     const capturedSpecs: AgentLaunchSpec[] = []
-    const res = await runCli(['tui', '--run', '--headless', '--once'], {
+    const res = await runCli(['tui', '--run', '--once'], {
       configDir,
       cwd: workspaceDir,
       homeDir,
@@ -1456,7 +1446,6 @@ describe('runCli', () => {
         capturedSpecs.push(spec)
         return {
           pid: 4242,
-          interactive: false,
           waitForExit: async () => ({ exitCode: 0, signal: null }),
         }
       },
@@ -1464,7 +1453,6 @@ describe('runCli', () => {
 
     expect(res.exitCode).toBe(0)
     expect(capturedSpecs).toHaveLength(1)
-    expect(capturedSpecs[0]?.mode).toBe('headless')
     expect(capturedSpecs[0]?.command).toBe('codex')
     expect(capturedSpecs[0]?.args[0]).toBe('exec')
     expect(capturedSpecs[0]?.args).not.toContain('--ask-for-approval')

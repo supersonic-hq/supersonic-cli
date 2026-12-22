@@ -8,7 +8,7 @@ import {
   wrapTextWithAnsi,
   type TuiMouseEvent,
 } from '@earendil-works/pi-tui'
-import { buildAgentLaunchSpec, type AgentLaunchMode } from './agent-clients'
+import { buildAgentLaunchSpec } from './agent-clients'
 import {
   DEFAULT_SERVER_URL,
   normalizeServerUrl,
@@ -101,12 +101,10 @@ export interface CockpitWorkerItem {
   runId: string
   worktreePath: string
   state: 'working' | 'blocked' | 'error' | 'done'
-  host: 'pty' | 'headless'
+  host: 'headless'
   target: string
   logPath?: string
-  backend?: 'bun-pty' | 'node-pty' | 'headless'
   pid?: number
-  claimedSeen?: boolean
   exitCode?: number | null
   attentionReason?: string
   startedAt: number
@@ -120,7 +118,7 @@ export interface WorkerStateBadge {
 }
 
 export function formatWorkerStateBadge(
-  worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'claimedSeen' | 'attentionReason'>,
+  worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'attentionReason'>,
   compact = false,
 ): WorkerStateBadge {
   if (worker.state === 'done') {
@@ -130,16 +128,9 @@ export function formatWorkerStateBadge(
     if (worker.attentionReason === 'blocked') {
       return { label: 'Blocked', kind: 'attention' }
     }
-    return { label: compact ? 'Attention' : 'Needs attention', kind: 'attention' }
-  }
-  if (worker.host === 'pty' && worker.claimedSeen === false) {
-    return { label: compact ? 'Claiming' : 'Waiting to claim', kind: 'waiting' }
+    return { label: compact ? 'Failed' : 'Needs attention', kind: 'attention' }
   }
   return { label: 'Running', kind: 'running' }
-}
-
-export function countActiveInteractivePtyWorkers(state: Pick<CockpitState, 'workers'>): number {
-  return state.workers.filter((w) => w.host === 'pty' && w.state !== 'done').length
 }
 
 export type CockpitPausedRoleItem = RunnerPausedRole
@@ -160,7 +151,7 @@ export interface CockpitRunnerActivityEntry {
 export interface CockpitWorkerLogView {
   taskId?: string
   taskKey: string
-  host?: 'pty' | 'headless'
+  host?: 'headless'
   target?: string
   logPath: string
   lines: string[]
@@ -224,7 +215,7 @@ export interface CockpitState {
   activityLogScroll: number
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
-  confirmQuitActiveWorkers?: number | null
+  confirmTakeoverWorker?: CockpitWorkerItem | null
 }
 
 export function stripAnsi(input: string): string {
@@ -740,13 +731,13 @@ export function createInitialCockpitState(params: {
     activityLogScroll: 0,
     activeWorkerLog: null,
     confirmStopWorker: null,
-    confirmQuitActiveWorkers: null,
+    confirmTakeoverWorker: null,
   }
 }
 
 export type CockpitAction =
   | { type: 'none' }
-  | { type: 'quit'; stopActivePtys?: boolean }
+  | { type: 'quit' }
   | { type: 'refresh' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }
   | { type: 'load_document'; documentId: string; debounce?: boolean }
@@ -761,7 +752,7 @@ export type CockpitAction =
   | { type: 'toggle_runner'; enabled: boolean }
   | { type: 'configure_runner' }
   | { type: 'focus_worker'; worker: CockpitWorkerItem }
-  | { type: 'attach_worker'; worker: CockpitWorkerItem }
+  | { type: 'takeover_worker'; worker: CockpitWorkerItem; stopRunning: boolean }
   | { type: 'stop_worker'; worker: CockpitWorkerItem }
   | { type: 'resume_role'; role: string }
 
@@ -1758,30 +1749,30 @@ export function handleCockpitKey(
   const onWorkersTab = isWorkersTabActive(state)
 
   if (key === '\u0003' || matchesKey(key, Key.ctrl('c'))) {
-    const activePtyCount = countActiveInteractivePtyWorkers(state)
     return {
-      state: { ...state, confirmQuitActiveWorkers: null },
-      action: { type: 'quit', ...(activePtyCount > 0 ? { stopActivePtys: true } : {}) },
+      state: { ...state, confirmStopWorker: null, confirmTakeoverWorker: null },
+      action: { type: 'quit' },
     }
   }
 
-  // Active-worker quit confirmation guard (when in-process interactive PTY workers are running)
-  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0 && !state.showHelp) {
-    if (key === 'y' || key === 'Y' || key === 'q') {
+  // Inline y/N confirmation prompt for stopping a running headless worker and taking over interactively
+  if (state.confirmTakeoverWorker && !state.showHelp) {
+    const targetWorker = state.confirmTakeoverWorker
+    if (key === 'y' || key === 'Y') {
       return {
         state: {
           ...state,
-          confirmQuitActiveWorkers: null,
-          statusMessage: 'Stopping active PTY workers and quitting…',
+          confirmTakeoverWorker: null,
+          statusMessage: `Stopping headless run and taking over ${targetWorker.taskKey}…`,
         },
-        action: { type: 'quit', stopActivePtys: true },
+        action: { type: 'takeover_worker', worker: targetWorker, stopRunning: true },
       }
     }
     return {
       state: {
         ...state,
-        confirmQuitActiveWorkers: null,
-        statusMessage: 'Quit cancelled — interactive workers still running.',
+        confirmTakeoverWorker: null,
+        statusMessage: 'Cancelled takeover.',
       },
       action: { type: 'none' },
     }
@@ -1816,19 +1807,6 @@ export function handleCockpitKey(
   }
 
   if (key === 'q') {
-    const activePtyCount = countActiveInteractivePtyWorkers(state)
-    if (activePtyCount > 0) {
-      const noun = activePtyCount === 1 ? 'worker' : 'workers'
-      const pronoun = activePtyCount === 1 ? 'it' : 'them'
-      return {
-        state: {
-          ...state,
-          confirmQuitActiveWorkers: activePtyCount,
-          statusMessage: `${String(activePtyCount)} interactive ${noun} running — quitting will stop ${pronoun}; press y/q again to stop & quit, Esc to cancel`,
-        },
-        action: { type: 'none' },
-      }
-    }
     return { state, action: { type: 'quit' } }
   }
 
@@ -2210,17 +2188,38 @@ export function handleCockpitKey(
       }
     }
 
+    const pausedRoleToWorkerItem = (paused: CockpitPausedRoleItem): CockpitWorkerItem => {
+      const roleAgent =
+        state.roleSlots.find((slot) => slot.role === paused.role)?.agent ?? 'claude-code'
+      return {
+        taskId: paused.taskId,
+        taskKey: paused.taskKey,
+        role: paused.role,
+        agent: roleAgent,
+        runId: paused.runId,
+        worktreePath: paused.worktreePath,
+        state: paused.reason === 'blocked' ? 'blocked' : 'error',
+        host: 'headless',
+        target: paused.target?.target ?? paused.worktreePath,
+        ...(paused.target?.logPath ? { logPath: paused.target.logPath } : {}),
+        ...(paused.target?.pid !== undefined ? { pid: paused.target.pid } : {}),
+        ...(paused.exitCode !== undefined ? { exitCode: paused.exitCode } : {}),
+        attentionReason: paused.reason,
+        startedAt: Date.now(),
+      }
+    }
+
     if (key === '\r' || key === '\n') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       if (idx < state.workers.length) {
         const worker = state.workers[idx]!
-        if (worker.host === 'pty' && worker.state !== 'done') {
+        if (worker.state !== 'working') {
           return {
             state: {
               ...state,
-              statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+Q to detach…`,
+              statusMessage: `Taking over ${worker.taskKey} (${worker.agent}) in ${formatShortWorktreePath(worker.worktreePath)}…`,
             },
-            action: { type: 'attach_worker', worker },
+            action: { type: 'takeover_worker', worker, stopRunning: false },
           }
         }
         return {
@@ -2234,9 +2233,13 @@ export function handleCockpitKey(
       const pausedIdx = idx - state.workers.length
       const paused = state.pausedRoles[pausedIdx]
       if (paused) {
+        const worker = pausedRoleToWorkerItem(paused)
         return {
-          state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
-          action: { type: 'resume_role', role: paused.role },
+          state: {
+            ...state,
+            statusMessage: `Taking over ${worker.taskKey} (${worker.agent}) in ${formatShortWorktreePath(worker.worktreePath)}…`,
+          },
+          action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
       return {
@@ -2260,6 +2263,16 @@ export function handleCockpitKey(
       const pausedIdx = idx - state.workers.length
       const paused = state.pausedRoles[pausedIdx]
       if (paused) {
+        if (paused.target?.logPath) {
+          const worker = pausedRoleToWorkerItem(paused)
+          return {
+            state: {
+              ...state,
+              statusMessage: `Viewing output for ${worker.taskKey} (${worker.host}:${worker.target})…`,
+            },
+            action: { type: 'focus_worker', worker },
+          }
+        }
         return {
           state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
           action: { type: 'resume_role', role: paused.role },
@@ -2273,38 +2286,42 @@ export function handleCockpitKey(
 
     if (key === 'a') {
       const idx = Math.max(0, state.selectedWorkerIndex)
-      const worker = idx < state.workers.length ? state.workers[idx] : undefined
-      if (!worker) {
-        return {
-          state: { ...state, statusMessage: 'No active worker selected.' },
-          action: { type: 'none' },
+      if (idx < state.workers.length) {
+        const worker = state.workers[idx]!
+        if (worker.state === 'working') {
+          const shortWorktree = formatShortWorktreePath(worker.worktreePath)
+          return {
+            state: {
+              ...state,
+              confirmTakeoverWorker: worker,
+              statusMessage: `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`,
+            },
+            action: { type: 'none' },
+          }
         }
-      }
-      if (worker.state === 'done') {
         return {
           state: {
             ...state,
-            statusMessage: `${worker.taskKey} has exited — press f to view log output.`,
+            statusMessage: `Taking over ${worker.taskKey} (${worker.agent}) in ${formatShortWorktreePath(worker.worktreePath)}…`,
           },
-          action: { type: 'none' },
+          action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
-      if (worker.host === 'headless') {
+      const pausedIdx = idx - state.workers.length
+      const paused = state.pausedRoles[pausedIdx]
+      if (paused) {
+        const worker = pausedRoleToWorkerItem(paused)
         return {
           state: {
             ...state,
-            statusMessage:
-              'Headless worker — live output is shown inline (press Enter); press s to stop.',
+            statusMessage: `Taking over ${worker.taskKey} (${worker.agent}) in ${formatShortWorktreePath(worker.worktreePath)}…`,
           },
-          action: { type: 'none' },
+          action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
       return {
-        state: {
-          ...state,
-          statusMessage: `Attaching to ${worker.taskKey} (${worker.agent}) — Ctrl+Q to detach…`,
-        },
-        action: { type: 'attach_worker', worker },
+        state: { ...state, statusMessage: 'No worker selected.' },
+        action: { type: 'none' },
       }
     }
 
@@ -3382,7 +3399,7 @@ export interface CockpitLayoutHitMap {
   readonly helpBox?: CockpitRect
   readonly helpMaxScrollOffset?: number
   readonly confirmStopRect?: CockpitRect
-  readonly confirmQuitRect?: CockpitRect
+  readonly confirmTakeoverRect?: CockpitRect
 }
 
 export interface CockpitRenderedFrame {
@@ -4267,8 +4284,8 @@ const HELP_ACTION_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['o / O', 'Open selected / open gate'],
   ['r', 'Refresh active view'],
   ['R / C', 'Toggle runner / setup roles'],
-  ['a / ⏎, Ctrl+Q', 'Attach PTY / detach to TUI'],
-  ['f / s (or X)', 'Worker output / stop worker'],
+  ['a', 'Take over worker interactively'],
+  ['f / s (or X)', 'Worker log / stop worker'],
   ['u / G / [/]', 'Resume role / tail / page log'],
   ['? / Esc / q', 'Help / back or close / quit'],
 ]
@@ -4427,23 +4444,28 @@ function renderConfirmStopBanner(
   }
 }
 
-function renderConfirmQuitBanner(
-  activeCount: number,
+function formatShortWorktreePath(worktreePath: string): string {
+  const marker = '.supersonic/worktrees/'
+  const idx = worktreePath.indexOf(marker)
+  return idx >= 0 ? worktreePath.slice(idx) : worktreePath
+}
+
+function renderConfirmTakeoverBanner(
+  worker: CockpitWorkerItem,
   width: number,
   palette: AnsiPalette,
   y = 0,
 ): { line: string; confirmRect: CockpitRect } {
   const safeWidth = Math.max(1, Math.floor(width))
-  const noun = activeCount === 1 ? 'worker' : 'workers'
-  const pronoun = activeCount === 1 ? 'it' : 'them'
   const wideActions = safeWidth >= 68
-  const confirmPlain = wideActions ? '[y/q] Stop & quit' : '[y/q] Quit'
-  const cancelPlain = safeWidth >= 42 ? ' · [Esc] Cancel' : ' · Esc'
+  const mediumActions = !wideActions && safeWidth >= 46
+  const confirmPlain = wideActions ? '[y] Take over' : mediumActions ? '[y] Take over' : '[y/N]'
+  const cancelPlain = wideActions ? ' · [n/Esc] Cancel' : mediumActions ? ' · Esc' : ''
   const actionsPlain = `${confirmPlain}${cancelPlain}`
   const actionsWidth = visibleWidth(actionsPlain)
 
   const actionsStyled = palette.enabled
-    ? `${palette.boldCoral(confirmPlain)}${palette.slate(cancelPlain)}`
+    ? `${palette.boldOrange(confirmPlain)}${cancelPlain ? palette.slate(cancelPlain) : ''}`
     : actionsPlain
 
   if (actionsWidth >= safeWidth) {
@@ -4459,14 +4481,24 @@ function renderConfirmQuitBanner(
   const prefixStyled = palette.enabled ? `${palette.boldAmber('▲')} ` : '! '
   const bodyBudget = Math.max(0, leftBudget - visibleWidth(prefixPlain))
 
-  const fullPrompt = `${String(activeCount)} interactive ${noun} running — quitting will stop ${pronoun}`
-  const compactPrompt = `${String(activeCount)} interactive ${noun} running — stop & quit?`
-  const chosenPlain =
-    bodyBudget <= 0
-      ? ''
-      : visibleWidth(fullPrompt) <= bodyBudget
-        ? fullPrompt
-        : truncateText(compactPrompt, bodyBudget)
+  const shortWorktree = formatShortWorktreePath(worker.worktreePath)
+  const fullPrompt = `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`
+  const basePrompt = `Stop headless run and take over in ${shortWorktree}?`
+  const mediumPrompt = `Stop ${worker.taskKey} & take over in ${shortWorktree}?`
+  const compactPrompt = `Stop ${worker.taskKey} & take over?`
+
+  let chosenPlain = ''
+  if (bodyBudget > 0) {
+    if (wideActions && visibleWidth(fullPrompt) <= bodyBudget) {
+      chosenPlain = fullPrompt
+    } else if (visibleWidth(basePrompt) <= bodyBudget) {
+      chosenPlain = basePrompt
+    } else if (visibleWidth(mediumPrompt) <= bodyBudget) {
+      chosenPlain = mediumPrompt
+    } else {
+      chosenPlain = truncateText(compactPrompt, bodyBudget)
+    }
+  }
 
   const leftStyled =
     bodyBudget > 0
@@ -4487,8 +4519,8 @@ function renderStatusToast(
   palette: AnsiPalette,
   footerUpdateNotice: CockpitUpdateNotice | null = null,
 ): string {
-  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
-    return renderConfirmQuitBanner(state.confirmQuitActiveWorkers, width, palette).line
+  if (state.confirmTakeoverWorker) {
+    return renderConfirmTakeoverBanner(state.confirmTakeoverWorker, width, palette).line
   }
   if (state.confirmStopWorker) {
     return renderConfirmStopBanner(state.confirmStopWorker, width, palette).line
@@ -4526,6 +4558,7 @@ function renderStatusToast(
       lower.includes('refreshed') ||
       lower.includes('launched') ||
       lower.includes('started') ||
+      lower.includes('returned from') ||
       lower.includes('opening') ||
       lower.includes('open in browser') ||
       lower.includes('copied')
@@ -4555,9 +4588,6 @@ function renderStatusToast(
 }
 
 function formatWorkerLocation(worker: CockpitWorkerItem): string {
-  if (worker.host === 'pty') {
-    return `pty:${worker.target}`
-  }
   const log = worker.logPath ?? worker.target
   const marker = '.supersonic/runs/'
   const idx = log.indexOf(marker)
@@ -4689,8 +4719,7 @@ function renderActiveWorkerRow(params: {
   let line: string
   if (maxRightBudget >= 10) {
     const clippedLoc = truncateText(location, maxRightBudget)
-    const locStyled =
-      worker.host === 'headless' ? palette.slate(clippedLoc) : palette.tealHi(clippedLoc)
+    const locStyled = palette.slate(clippedLoc)
     const gap = Math.max(1, width - visibleLength(leftBase) - visibleLength(clippedLoc) - rightPad)
     line = `${leftBase}${' '.repeat(gap)}${locStyled}${' '.repeat(rightPad)}`
   } else {
@@ -4934,12 +4963,12 @@ function renderWorkersLeftColumn(params: {
   const workerMeta =
     workers.length > 0
       ? `${String(workers.length)}${
-          width >= 60
-            ? ' · a Attach · Ctrl+Q Detach · s Stop'
-            : width >= 48
-              ? ' · a Attach · ^Q Detach'
-              : width >= 36
-                ? ' · ^Q detach'
+          width >= 58
+            ? ' · f log · a take over · s stop'
+            : width >= 44
+              ? ' · f log · a take over'
+              : width >= 34
+                ? ' · a take over'
                 : ''
         }`
       : '0'
@@ -5278,8 +5307,7 @@ function renderKeyHintsBar(
                   ['Esc', 'back'],
                   ['J/K/^D/^U', 'scroll'],
                   ['G', 'bottom'],
-                  ['a', 'attach'],
-                  ['Ctrl+Q', 'detach'],
+                  ['a', 'take over'],
                   ['s', 'stop'],
                   ['?', 'help'],
                   ['q', 'quit'],
@@ -5288,8 +5316,7 @@ function renderKeyHintsBar(
                 ? [
                     ['Esc', 'back'],
                     ['J/K/^D/^U', 'scroll'],
-                    ['a', 'attach'],
-                    ['Ctrl+Q', 'detach'],
+                    ['a', 'take over'],
                     ['s', 'stop'],
                     ['?', 'help'],
                     ['q', 'quit'],
@@ -5299,14 +5326,12 @@ function renderKeyHintsBar(
                       ['Esc', 'back'],
                       ['jk/^D/^U', 'scroll'],
                       ['s', 'stop'],
-                      ['^Q', 'detach'],
-                      ['a', 'attach'],
+                      ['a', 'take over'],
                       ['G', 'bottom'],
                     ]
                   : [
                       ['Esc', 'back'],
-                      ['^Q', 'detach'],
-                      ['a', 'attach'],
+                      ['a', 'take over'],
                       ['s', 'stop'],
                       ['jk', 'scroll'],
                       ['G', 'bottom'],
@@ -5315,9 +5340,8 @@ function renderKeyHintsBar(
               ? [
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
-                  ['a/⏎', 'attach'],
-                  ['Ctrl+Q', 'detach'],
-                  ['f', 'output'],
+                  ['f', 'log'],
+                  ['a', 'take over'],
                   ['s', 'stop'],
                   ['u', 'resume'],
                   ['J/K/^D/^U', 'scroll'],
@@ -5329,18 +5353,16 @@ function renderKeyHintsBar(
               : width >= 80
                 ? [
                     ['↑↓', 'select'],
-                    ['a/⏎', 'attach'],
-                    ['Ctrl+Q', 'detach'],
-                    ['f', 'output'],
+                    ['f', 'log'],
+                    ['a', 'take over'],
                     ['s', 'stop'],
                     ['u', 'resume'],
                     ['?', 'help'],
                     ['q', 'quit'],
                   ]
                 : [
-                    ['a/⏎', 'attach'],
-                    ['^Q', 'detach'],
-                    ['f', 'output'],
+                    ['f', 'log'],
+                    ['a', 'take over'],
                     ['s', 'stop'],
                     ['u', 'resume'],
                     ['?', 'help'],
@@ -5486,7 +5508,7 @@ function renderInteractiveCockpitFrame(
   let helpBox: CockpitRect | undefined
   let helpMaxScrollOffset: number | undefined
   let confirmStopRect: CockpitRect | undefined
-  let confirmQuitRect: CockpitRect | undefined
+  let confirmTakeoverRect: CockpitRect | undefined
 
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
@@ -5784,16 +5806,16 @@ function renderInteractiveCockpitFrame(
   const footerUpdateNotice =
     !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
   lines.push(renderRule(safeWidth, palette))
-  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
+  if (state.confirmTakeoverWorker) {
     const bannerY = lines.length
-    const banner = renderConfirmQuitBanner(
-      state.confirmQuitActiveWorkers,
+    const banner = renderConfirmTakeoverBanner(
+      state.confirmTakeoverWorker,
       safeWidth,
       palette,
       bannerY,
     )
     lines.push(banner.line)
-    confirmQuitRect = banner.confirmRect
+    confirmTakeoverRect = banner.confirmRect
   } else if (state.confirmStopWorker) {
     const bannerY = lines.length
     const banner = renderConfirmStopBanner(state.confirmStopWorker, safeWidth, palette, bannerY)
@@ -5832,7 +5854,7 @@ function renderInteractiveCockpitFrame(
       ...(helpBox ? { helpBox } : {}),
       ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
       ...(confirmStopRect ? { confirmStopRect } : {}),
-      ...(confirmQuitRect ? { confirmQuitRect } : {}),
+      ...(confirmTakeoverRect ? { confirmTakeoverRect } : {}),
     },
   }
 }
@@ -6290,25 +6312,26 @@ export function handleCockpitMouse(
     return { state, action: { type: 'none' }, handled: false }
   }
 
-  // Active-worker quit confirmation guard: clicking confirm stops active PTYs and quits;
+  // Interactive takeover confirmation: clicking confirm stops running headless worker and takes over;
   // clicking outside cancels cleanly.
   let clearedConfirmStop = false
-  if (state.confirmQuitActiveWorkers && state.confirmQuitActiveWorkers > 0) {
-    if (layout.confirmQuitRect && rectContains(layout.confirmQuitRect, event.x, event.y)) {
+  if (state.confirmTakeoverWorker) {
+    const targetWorker = state.confirmTakeoverWorker
+    if (layout.confirmTakeoverRect && rectContains(layout.confirmTakeoverRect, event.x, event.y)) {
       return {
         state: {
           ...state,
-          confirmQuitActiveWorkers: null,
-          statusMessage: 'Stopping active PTY workers and quitting…',
+          confirmTakeoverWorker: null,
+          statusMessage: `Stopping headless run and taking over ${targetWorker.taskKey}…`,
         },
-        action: { type: 'quit', stopActivePtys: true },
+        action: { type: 'takeover_worker', worker: targetWorker, stopRunning: true },
         handled: true,
       }
     }
     state = {
       ...state,
-      confirmQuitActiveWorkers: null,
-      statusMessage: 'Quit cancelled — interactive workers still running.',
+      confirmTakeoverWorker: null,
+      statusMessage: 'Cancelled takeover.',
     }
     clearedConfirmStop = true
   }
@@ -6537,14 +6560,12 @@ export interface LaunchTaskFromCockpitOptions {
   boardId: string
   task: BoardTaskSummary
   agent: string
-  mode?: AgentLaunchMode
   permissions?: AgentPermissionMode
   repoRoot: string
   homeDir?: string
   inPlace?: boolean
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>
-  supersonicBin?: string
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
 }
@@ -6552,7 +6573,8 @@ export interface LaunchTaskFromCockpitOptions {
 export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOptions): Promise<{
   runId: string
   worktreePath: string
-  autoWiredBridge: boolean
+  mcpConfigured: boolean
+  mcpSetupHint?: string
   target?: WorkerTargetInfo
   handle?: SpawnedAgentHandle
 }> {
@@ -6568,7 +6590,6 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
 
   const spec = buildAgentLaunchSpec({
     agent: options.agent,
-    ...(options.mode ? { mode: options.mode } : {}),
     ...(options.permissions ? { permissions: options.permissions } : {}),
     task: {
       projectId: options.projectId,
@@ -6583,7 +6604,6 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
     },
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     workspaceDir: options.repoRoot,
-    ...(options.supersonicBin ? { supersonicBin: options.supersonicBin } : {}),
     ...(options.customTemplates ? { customTemplates: options.customTemplates } : {}),
   })
 
@@ -6593,7 +6613,8 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
   return {
     runId,
     worktreePath: wt.path,
-    autoWiredBridge: spec.autoWiredBridge,
+    mcpConfigured: spec.mcpConfigured,
+    ...(spec.mcpSetupHint ? { mcpSetupHint: spec.mcpSetupHint } : {}),
     ...(handle.target ? { target: handle.target } : {}),
     handle,
   }

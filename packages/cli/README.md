@@ -41,7 +41,7 @@ supersonic setup herdr --dry-run
 - `supersonic login` — Authenticate with Supersonic (OAuth browser loopback, RFC 8628 device flow, or `--api-key-stdin`).
 - `supersonic open [task-key-or-id]` (alias: `supersonic web`) — Open the Supersonic web app for the current workspace's board, project, task, documents (`--documents`), calendar (`--calendar`), activity (`--activity`), or projects directory (`--projects`). Supports `--external` and `--print-url`, and honors `web_opener` in `config.json`, Orca's embedded browser (`orca open-url`), Rex client open (`rex open`), SSH OSC 8 hyperlinks, and local system browsers.
 - `supersonic setup <herdr|orca|rex>` — Install bundled, pre-built plugin assets (`--dry-run`, `--force`).
-- `supersonic` / `supersonic tui` — Open the unified Supersonic TUI app with board stages, Workers tab, in-place role setup (`R` / `C`), and host-native worker spawning (`--run`, `--configure-runner`, `--headless`, `--once`, `--json`, `--open-human-gates`).
+- `supersonic` / `supersonic tui` — Open the unified Supersonic TUI app with board stages, Workers tab, in-place role setup (`R` / `C`), detached headless workers, and on-demand native interactive takeover (`a`) (`--run`, `--configure-runner`, `--once`, `--json`, `--open-human-gates`).
 - `supersonic mcp` — Run the local MCP stdio bridge backed by stored credentials.
 - `supersonic status` — Show authentication, `.supersonic.json` resolution, and detected MCP clients.
 - `supersonic update` — Check for (`--check`) or install CLI updates (`--json` supported). Disable automatic 24h checks with `SUPERSONIC_NO_AUTO_UPDATE=1` or `"auto_update": false` in `~/.config/supersonic/config.json`.

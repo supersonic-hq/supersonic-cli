@@ -1,18 +1,16 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { buildAgentLaunchSpec, type AgentLaunchMode, type AgentLaunchSpec } from './agent-clients'
+import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, RoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
 import { SupersonicRestClient } from './rest-client'
 import {
   DEFAULT_RUNNER_COOLDOWN_MS,
-  DEFAULT_UNCLAIMED_STARTUP_TIMEOUT_MS,
   abortDispatch,
   beginRoleDrain,
   consumePendingRoleRedrain,
   countRoleActiveSlots,
   createInitialRunnerState,
-  evaluateInteractiveSlotObservation,
   finishRoleDrain,
   getTrippedCircuitBreakers,
   hasRoleCapacity,
@@ -83,7 +81,6 @@ export interface SpawnedAgentExit {
 export interface SpawnedAgentHandle {
   pid?: number
   target?: WorkerTargetInfo
-  interactive?: boolean
   kill?: (signal?: NodeJS.Signals | number) => void
   waitForExit: () => Promise<SpawnedAgentExit>
 }
@@ -149,18 +146,13 @@ export interface QueueRunnerOptions {
   homeDir?: string
   roles: Record<string, RoleRunnerConfig>
   cooldownMs?: number
-  headless?: boolean
-  launchMode?: AgentLaunchMode
   permissions?: AgentPermissionMode
-  unclaimedStartupTimeoutMs?: number
-  interactivePollIntervalMs?: number
   circuitBreakerMaxNoProgress?: number
   circuitBreakerMaxDispatchesInWindow?: number
   circuitBreakerWindowMs?: number
   circuitBreakerBackoffMs?: number
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>
-  supersonicBin?: string
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   now?: () => number
@@ -171,13 +163,6 @@ export interface QueueRunnerOptions {
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
 }
 
-const DEFAULT_INTERACTIVE_POLL_INTERVAL_MS = 5_000
-
-interface InteractiveSlotMonitor {
-  triggerCheck: () => void
-  stop: () => void
-}
-
 export class AutonomousQueueRunner {
   private readonly options: QueueRunnerOptions
   private readonly client: SupersonicRestClient
@@ -185,14 +170,10 @@ export class AutonomousQueueRunner {
   private readonly spawner: AgentSpawner
   private readonly now: () => number
   private readonly fsmConfig: RunnerFsmConfig
-  private readonly launchMode: AgentLaunchMode
   private readonly permissions: AgentPermissionMode
-  private readonly unclaimedStartupTimeoutMs: number
-  private readonly interactivePollIntervalMs: number
 
   private state: RunnerState = createInitialRunnerState()
   private readonly pendingCompletions = new Set<Promise<void>>()
-  private readonly interactiveMonitors = new Map<string, InteractiveSlotMonitor>()
   private runSignal?: AbortSignal
 
   constructor(options: QueueRunnerOptions) {
@@ -201,14 +182,7 @@ export class AutonomousQueueRunner {
     this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager()
     this.spawner = options.spawner ?? defaultAgentSpawner
     this.now = options.now ?? (() => Date.now())
-    this.launchMode = options.launchMode ?? (options.headless ? 'headless' : 'interactive')
     this.permissions = options.permissions ?? 'auto'
-    this.unclaimedStartupTimeoutMs =
-      options.unclaimedStartupTimeoutMs ?? DEFAULT_UNCLAIMED_STARTUP_TIMEOUT_MS
-    this.interactivePollIntervalMs = Math.max(
-      10,
-      options.interactivePollIntervalMs ?? DEFAULT_INTERACTIVE_POLL_INTERVAL_MS,
-    )
     this.fsmConfig = {
       roles: options.roles,
       cooldownMs: options.cooldownMs ?? DEFAULT_RUNNER_COOLDOWN_MS,
@@ -393,35 +367,7 @@ export class AutonomousQueueRunner {
       return false
     }
 
-    if (
-      event.event === 'board.updated' ||
-      event.event === 'task.updated' ||
-      event.event === 'task.human_gated'
-    ) {
-      const taskId = typeof payload['task_id'] === 'string' ? payload['task_id'] : undefined
-      if (taskId) {
-        const monitor = this.interactiveMonitors.get(taskId)
-        if (monitor) {
-          monitor.triggerCheck()
-          return true
-        }
-      } else if (this.interactiveMonitors.size > 0) {
-        for (const monitor of this.interactiveMonitors.values()) {
-          monitor.triggerCheck()
-        }
-        return true
-      }
-      return false
-    }
-
     if (event.event === 'task.claimable') {
-      const taskId = typeof payload['task_id'] === 'string' ? payload['task_id'] : undefined
-      if (taskId) {
-        const monitor = this.interactiveMonitors.get(taskId)
-        if (monitor) {
-          monitor.triggerCheck()
-        }
-      }
       return await this.handleClaimableEvent(event)
     }
 
@@ -535,7 +481,6 @@ export class AutonomousQueueRunner {
 
       const launchSpec = buildAgentLaunchSpec({
         agent: roleConfig.agent,
-        mode: this.launchMode,
         permissions: roleConfig.permissions ?? this.permissions,
         task: {
           projectId: this.options.projectId,
@@ -550,9 +495,12 @@ export class AutonomousQueueRunner {
         },
         ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
         workspaceDir: this.options.repoRoot,
-        ...(this.options.supersonicBin ? { supersonicBin: this.options.supersonicBin } : {}),
         ...(this.options.customTemplates ? { customTemplates: this.options.customTemplates } : {}),
       })
+
+      if (launchSpec.mcpSetupHint) {
+        this.log(`Hint: ${launchSpec.mcpSetupHint}`)
+      }
 
       this.notifyStatus('working', { taskKey, role, runId })
       spawned = await this.spawner(launchSpec)
@@ -562,19 +510,16 @@ export class AutonomousQueueRunner {
       throw err
     }
 
-    const isInteractive = Boolean(spawned.interactive)
     const target = spawned.target
       ? spawned.pid !== undefined && spawned.target.pid === undefined
         ? { ...spawned.target, pid: spawned.pid }
         : spawned.target
       : undefined
-    this.state = updateSlotDetails(this.state, taskId, {
-      interactive: isInteractive,
-      ...(target ? { target } : {}),
-    })
+    if (target) {
+      this.state = updateSlotDetails(this.state, taskId, { target })
+    }
     slot = this.state.activeSlots.get(taskId) ?? {
       ...slot,
-      interactive: isInteractive,
       ...(target ? { target } : {}),
     }
 
@@ -582,9 +527,7 @@ export class AutonomousQueueRunner {
       `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
     this.notifyStateChange()
-    const completion = (
-      isInteractive ? this.monitorInteractiveSlot(slot, spawned) : this.monitorSlot(slot, spawned)
-    ).finally(() => {
+    const completion = this.monitorSlot(slot, spawned).finally(() => {
       this.pendingCompletions.delete(completion)
     })
     this.pendingCompletions.add(completion)
@@ -627,10 +570,6 @@ export class AutonomousQueueRunner {
         await this.waitForIdle()
       }
     } finally {
-      for (const monitor of this.interactiveMonitors.values()) {
-        monitor.stop()
-      }
-      this.interactiveMonitors.clear()
       delete this.runSignal
     }
   }
@@ -656,170 +595,6 @@ export class AutonomousQueueRunner {
     } catch {
       return null
     }
-  }
-
-  private async monitorInteractiveSlot(
-    slot: RunnerSlot,
-    handle: SpawnedAgentHandle,
-  ): Promise<void> {
-    await new Promise<void>((resolveMonitor) => {
-      let settled = false
-      let checkInFlight = false
-      let checkPending = false
-      let pollTimer: ReturnType<typeof setInterval> | null = null
-      let startupTimer: ReturnType<typeof setTimeout> | null = null
-
-      const cleanup = () => {
-        if (pollTimer !== null) {
-          clearInterval(pollTimer)
-          pollTimer = null
-        }
-        if (startupTimer !== null) {
-          clearTimeout(startupTimer)
-          startupTimer = null
-        }
-        this.interactiveMonitors.delete(slot.taskId)
-      }
-
-      const finish = () => {
-        if (settled) {
-          return
-        }
-        settled = true
-        cleanup()
-        resolveMonitor()
-      }
-
-      const runCheck = async () => {
-        if (settled) {
-          return
-        }
-        if (checkInFlight) {
-          checkPending = true
-          return
-        }
-        checkInFlight = true
-        try {
-          do {
-            checkPending = false
-            if (settled) {
-              break
-            }
-            const currentSlot = this.state.activeSlots.get(slot.taskId)
-            if (!currentSlot) {
-              finish()
-              break
-            }
-            if (this.state.operatorStoppedTaskIds.has(slot.taskId)) {
-              break
-            }
-
-            const observation = await this.fetchTaskObservation(slot.taskId)
-            if (settled || !observation) {
-              continue
-            }
-
-            const latestSlot = this.state.activeSlots.get(slot.taskId) ?? currentSlot
-            const resolution = evaluateInteractiveSlotObservation(
-              this.state,
-              {
-                slot: latestSlot,
-                observation,
-                unclaimedStartupTimeoutMs: this.unclaimedStartupTimeoutMs,
-              },
-              this.fsmConfig,
-              this.now(),
-            )
-            this.state = resolution.state
-
-            if (resolution.action === 'continue') {
-              continue
-            }
-
-            this.notifyStateChange()
-            if (resolution.statusChange) {
-              this.notifyStatus(resolution.statusChange.state, resolution.statusChange.meta)
-            }
-
-            if (resolution.action === 'handoff') {
-              if (resolution.closePty) {
-                try {
-                  handle.kill?.('SIGTERM')
-                } catch {
-                  // Ignore PTY close errors
-                }
-              }
-              this.log(
-                `Completed interactive handoff for ${latestSlot.taskKey}; closed idle PTY and preserved worktree at ${latestSlot.worktreePath}.`,
-              )
-              for (const role of resolution.rolesToDrain) {
-                this.scheduleDrainRole(role)
-              }
-              finish()
-              break
-            }
-
-            if (resolution.action === 'task_locked') {
-              if (resolution.closePty) {
-                try {
-                  handle.kill?.('SIGTERM')
-                } catch {
-                  // Ignore PTY close errors
-                }
-              }
-              const removal = await this.worktreeProvider.removeWorktree(latestSlot.worktreePath, {
-                repoRoot: this.options.repoRoot,
-                inPlace: latestSlot.inPlace,
-              })
-              this.log(
-                `Task ${latestSlot.taskKey} already claimed by another worker${resolution.otherLeaseRun ? ` (${resolution.otherLeaseRun})` : ''}; closed idle PTY without pausing "${latestSlot.role}"${removal.removed ? ' and removed clean worktree' : ''}.`,
-              )
-              for (const role of resolution.rolesToDrain) {
-                this.scheduleDrainRole(role)
-              }
-              finish()
-              break
-            }
-
-            if (resolution.action === 'paused') {
-              // NEVER auto-close the PTY on failure/stuck paths; preserve PTY + worktree.
-              const reason = resolution.pausedRole?.reason ?? 'blocked'
-              this.log(
-                `Paused role "${latestSlot.role}" (${reason}) for ${latestSlot.taskKey}; preserved PTY and worktree at ${latestSlot.worktreePath}.`,
-              )
-              finish()
-              break
-            }
-          } while (checkPending)
-        } finally {
-          checkInFlight = false
-        }
-      }
-
-      const triggerCheck = () => {
-        if (!settled) {
-          void runCheck()
-        }
-      }
-
-      this.interactiveMonitors.set(slot.taskId, {
-        triggerCheck,
-        stop: finish,
-      })
-
-      pollTimer = setInterval(triggerCheck, this.interactivePollIntervalMs)
-      startupTimer = setTimeout(triggerCheck, this.unclaimedStartupTimeoutMs)
-
-      void handle.waitForExit().then(async (exit) => {
-        if (settled) {
-          return
-        }
-        settled = true
-        cleanup()
-        await this.finalizeSlotExit(slot, exit)
-        resolveMonitor()
-      })
-    })
   }
 
   private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
@@ -873,7 +648,7 @@ export class AutonomousQueueRunner {
             : ''
         const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
         this.log(
-          `Paused role "${currentSlot.role}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved pane and worktree at ${currentSlot.worktreePath}.`,
+          `Paused role "${currentSlot.role}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       }
@@ -927,12 +702,6 @@ export class AutonomousQueueRunner {
         break
       }
       case 'handoff': {
-        if (!resolution.removeWorktree) {
-          this.log(
-            `Preserved worktree for ${currentSlot.taskKey} at ${currentSlot.worktreePath} after interactive handoff.`,
-          )
-          break
-        }
         const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,

@@ -23,6 +23,7 @@ export type SupersonicProjectConfig = z.infer<typeof SupersonicProjectConfigSche
 export const CustomAgentTemplateSchema = z.object({
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
+  resume: z.array(z.string().min(1)).min(1).optional(),
   env: z.record(z.string(), z.string()).optional(),
 })
 

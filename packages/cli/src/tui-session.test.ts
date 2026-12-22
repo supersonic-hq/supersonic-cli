@@ -11,15 +11,12 @@ import {
   SupersonicRestClient,
   createInitialCockpitState,
   encodeOsc52Clipboard,
-  encodeOsc7501,
-  encodeOsc7501Title,
   renderCockpitFrame,
   saveCredential,
   saveUserConfig,
   stripAnsi,
   type AgentLaunchSpec,
   type BoardSnapshot,
-  type PtySession,
   type WorktreeProvider,
 } from '@supersonic/core'
 import {
@@ -30,25 +27,21 @@ import {
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
-  ATTACH_ALT_SCREEN_SEQUENCE,
-  ATTACH_RESIZE_NUDGE_DELAY_MS,
   BEGIN_SYNC_OUTPUT,
-  CTRL_CLOSE_BRACKET,
-  CTRL_Q,
   END_SYNC_OUTPUT,
   ENTER_ALT_SCREEN,
   HIDE_CURSOR,
   LEAVE_ALT_SCREEN,
   SHOW_CURSOR,
+  TAKEOVER_CLEAR_SCREEN_SEQUENCE,
   TERMINAL_MODE_RESET_SEQUENCE,
   createTuiBackgroundSpawner,
   encodeOscWindowTitle,
-  isDetachKeySequence,
   readViewportSize,
   runInteractiveTuiSession,
   type BackgroundChildProcess,
   type BackgroundSpawnFn,
-  type InteractiveAttachFn,
+  type InteractiveTakeoverFn,
   type TtyWritable,
 } from './tui-session'
 
@@ -691,14 +684,13 @@ describe('runInteractiveTuiSession', () => {
     const bgSpawner = createTuiBackgroundSpawner(fakeSpawn)
     const handle = await bgSpawner({
       agent: 'codex',
-      mode: 'headless',
       permissions: 'auto',
       command: 'codex',
-      args: ['--prompt', 'hello'],
+      args: ['exec', '--dangerously-bypass-approvals-and-sandbox', 'hello'],
       cwd: '/tmp/worktree',
       env: { SUPERSONIC_RUN_ID: 'run-1' },
       prompt: 'hello',
-      autoWiredBridge: false,
+      mcpConfigured: true,
     })
     expect(handle.pid).toBe(4242)
     expect(await handle.waitForExit()).toEqual({ exitCode: 0, signal: null })
@@ -708,14 +700,13 @@ describe('runInteractiveTuiSession', () => {
     // Real process spawned via createTuiBackgroundSpawner() does not leak stdout/stderr
     const realHandle = await createTuiBackgroundSpawner()({
       agent: 'custom',
-      mode: 'headless',
       permissions: 'auto',
       command: process.execPath,
       args: ['-e', 'process.stdout.write("NOISE"); process.stderr.write("ERR");'],
       cwd: tmpdir(),
       env: {},
       prompt: '',
-      autoWiredBridge: false,
+      mcpConfigured: true,
     })
     expect(await realHandle.waitForExit()).toEqual({ exitCode: 0, signal: null })
 
@@ -1163,7 +1154,7 @@ describe('runInteractiveTuiSession', () => {
     input.write('q')
     await sessionPromise
     expect(output.allText()).toContain(
-      'Stopped claiming new tasks. 1 in-flight worker remains running:',
+      'Stopped claiming new tasks. 1 detached worker remains running:',
     )
     expect(output.allText()).toContain(
       'ENG-1 (developer · claude-code) → log .supersonic/runs/ENG-1-run1.log',
@@ -1980,16 +1971,6 @@ describe('runInteractiveTuiSession', () => {
     )
 
     const killedPids: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
-    const attachCalls: Array<{ command: string; args: readonly string[]; stdio: string }> = []
-
-    const attachFn: InteractiveAttachFn = (command, args, opts) => {
-      attachCalls.push({ command, args, stdio: opts.stdio })
-      const child = new EventEmitter() as EventEmitter & BackgroundChildProcess
-      setTimeout(() => {
-        child.emit('exit', 0, null)
-      }, 10)
-      return child
-    }
 
     const input = new MockTtyInput()
     const output = new MockTtyOutput(140, 40)
@@ -2002,40 +1983,40 @@ describe('runInteractiveTuiSession', () => {
       snapshot: sampleSnapshot,
       initialView: 'workers',
     })
-    const ptyLogPath = join(repoDir, '.supersonic', 'runs', 'ENG-228.log')
-    const headlessLogPath = join(repoDir, '.supersonic', 'runs', 'ENG-230.log')
+    const worker1LogPath = join(repoDir, '.supersonic', 'runs', 'ENG-228.log')
+    const worker2LogPath = join(repoDir, '.supersonic', 'runs', 'ENG-230.log')
     mkdirSync(join(repoDir, '.supersonic', 'runs'), { recursive: true })
-    writeFileSync(ptyLogPath, 'Initial worker line 1\nLive refreshed line 2\n', 'utf8')
-    writeFileSync(headlessLogPath, 'Headless line 1\n', 'utf8')
+    writeFileSync(worker1LogPath, 'Initial worker line 1\nLive refreshed line 2\n', 'utf8')
+    writeFileSync(worker2LogPath, 'Headless line 1\n', 'utf8')
 
     const initialState = {
       ...baseState,
       workers: [
         {
-          taskId: 't-pty',
+          taskId: 't-worker-1',
           taskKey: 'ENG-228',
           role: 'developer',
           agent: 'claude-code',
-          runId: 'run-pty-1',
+          runId: 'run-hl-1',
           worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-228'),
           state: 'working' as const,
-          host: 'pty' as const,
-          target: 'ENG-228-run1',
-          logPath: ptyLogPath,
+          host: 'headless' as const,
+          target: worker1LogPath,
+          logPath: worker1LogPath,
           pid: 44444,
           startedAt: Date.now(),
         },
         {
-          taskId: 't-headless',
+          taskId: 't-worker-2',
           taskKey: 'ENG-230',
           role: 'developer',
           agent: 'opencode',
-          runId: 'run-headless-1',
+          runId: 'run-hl-2',
           worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-230'),
           state: 'working' as const,
           host: 'headless' as const,
-          target: headlessLogPath,
-          logPath: headlessLogPath,
+          target: worker2LogPath,
+          logPath: worker2LogPath,
           pid: 55555,
           startedAt: Date.now(),
         },
@@ -2056,7 +2037,6 @@ describe('runInteractiveTuiSession', () => {
       emitOscStatus: false,
       input,
       output,
-      attachProcess: attachFn,
       workerOutputRefreshMs: 50,
       killProcess: (pid, sig) => {
         killedPids.push({ pid, signal: sig })
@@ -2066,7 +2046,7 @@ describe('runInteractiveTuiSession', () => {
 
     await new Promise((r) => setTimeout(r, 20))
 
-    // 1. Press 'f' on PTY worker -> opens live inline output and refreshes from log
+    // 1. Press 'f' on headless worker -> opens live inline log and refreshes from log file
     input.write('f')
     await new Promise((r) => setTimeout(r, 90))
     expect(stripAnsi(output.allText())).toContain('Worker Output · ENG-228')
@@ -2079,7 +2059,7 @@ describe('runInteractiveTuiSession', () => {
     // 2. Press 'X' then 'n' -> cancels stop without killing PID 44444
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
-    expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228 (pty:ENG-228-run1)? [y/N]')
+    expect(stripAnsi(output.allText())).toContain('Stop worker ENG-228')
     input.write('n')
     await new Promise((r) => setTimeout(r, 15))
     expect(killedPids).toEqual([])
@@ -2091,7 +2071,7 @@ describe('runInteractiveTuiSession', () => {
     await new Promise((r) => setTimeout(r, 25))
     expect(killedPids).toEqual([{ pid: 44444, signal: 'SIGTERM' }])
 
-    // 4. After PTY worker is removed, index 0 is now headless -> 'X' + 'y' sends SIGTERM to PID 55555
+    // 4. After first worker is removed, index 0 is now ENG-230 -> 'X' + 'y' sends SIGTERM to PID 55555
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
@@ -2843,103 +2823,68 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     expect(readDocumentCalls).toEqual(['d-5', 'd-4'])
   })
 
-  it('supports full-screen PTY attach/detach (a / Ctrl+Q & Ctrl+] fallback), clean alt-screen entry, delayed SIGWINCH redraw nudge & live resize, compact mobile OSC 0/2 title, terminal mode reset, live output streaming, and active-worker quit guard', async () => {
-    // Ctrl+Q primary (raw byte + Uint8Array + Kitty CSI-u)
-    expect(isDetachKeySequence(CTRL_Q)).toBe(true)
-    expect(isDetachKeySequence(new Uint8Array([0x11]))).toBe(true)
-    expect(isDetachKeySequence('\u001b[113;5u')).toBe(true)
-    expect(isDetachKeySequence('\u001b[113;5:1u')).toBe(true)
-    expect(isDetachKeySequence('\u001b[81;5u')).toBe(true)
-    expect(isDetachKeySequence('\u001b[17;5u')).toBe(true)
-    // Ctrl+] secondary fallback (raw byte + Uint8Array + Kitty CSI-u)
-    expect(isDetachKeySequence(CTRL_CLOSE_BRACKET)).toBe(true)
-    expect(isDetachKeySequence(new Uint8Array([0x1d]))).toBe(true)
-    expect(isDetachKeySequence('\u001b[93;5u')).toBe(true)
-    expect(isDetachKeySequence('\u001b[93;5:1u')).toBe(true)
-    expect(isDetachKeySequence('\u001b[29;5u')).toBe(true)
-    // Ctrl+\ no longer detaches (avoids mobile keyboard failure & hc attach collision)
-    expect(isDetachKeySequence('\u001c')).toBe(false)
-    expect(isDetachKeySequence(new Uint8Array([0x1c]))).toBe(false)
-    expect(isDetachKeySequence('\u001b[92;5u')).toBe(false)
-    expect(isDetachKeySequence('abc')).toBe(false)
-    expect(encodeOscWindowTitle('ENG-254 · ^Q detach')).toBe(
-      '\u001b]0;ENG-254 · ^Q detach\u0007\u001b]2;ENG-254 · ^Q detach\u0007',
-    )
-
+  it('supports native stdio:inherit interactive takeover (a) on running and preserved failed workers, $SHELL fallback, and quitting without killing detached workers', async () => {
     const configDir = makeTempDir()
     const repoDir = makeTempDir()
+    saveUserConfig(
+      {
+        custom_templates: {
+          'run-only-custom': {
+            command: 'custom-bin',
+            args: ['--prompt', '{{prompt}}'],
+          },
+        },
+        runner: {
+          cooldown_ms: 30_000,
+          permissions: 'auto',
+          roles: {
+            developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+          },
+        },
+      },
+      configDir,
+    )
+
+    let listTasksCalls = 0
     server.use(
       http.post(TEST_MCP, async ({ request }) => {
         const body = McpJsonRpcBodySchema.parse(await request.json())
         if (body.method === 'events/stream') {
           return HttpResponse.json({ error: 'fallback' }, { status: 501 })
         }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          listTasksCalls += 1
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(sampleSnapshot) }],
+            },
+          })
+        }
         return HttpResponse.json({
           jsonrpc: '2.0',
           id: body.id,
-          result: { events: [], cursor: 'c-pty-attach', hasMore: false },
+          result: { events: [], cursor: 'c-takeover', hasMore: false },
         })
       }),
     )
 
-    const dataListeners = new Set<(chunk: string) => void>()
-    const writtenInputs: string[] = []
-    const resizeEvents: Array<{ cols: number; rows: number }> = []
-    const killSignals: Array<NodeJS.Signals | number | undefined> = []
-    let rawBuffer = ''
-    let closed = false
-    let resolveExit!: (exit: { exitCode: number | null; signal?: string | null }) => void
-    const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>((r) => {
-      resolveExit = r
-    })
+    const killedPids: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
+    const takeoverCalls: Array<{
+      command: string
+      args: readonly string[]
+      cwd: string
+      stdio: string
+    }> = []
 
-    const emitPtyData = (chunk: string) => {
-      rawBuffer += chunk
-      for (const listener of dataListeners) {
-        listener(chunk)
-      }
-    }
-
-    const fakeSession: PtySession = {
-      id: 'pty-eng-254',
-      taskId: 't-pty-254',
-      taskKey: 'ENG-254',
-      runId: 'run-254',
-      backend: 'bun-pty',
-      interactive: true,
-      logPath: join(repoDir, '.supersonic', 'runs', 'ENG-254.log'),
-      pid: 77777,
-      get closed() {
-        return closed
-      },
-      write(data) {
-        writtenInputs.push(typeof data === 'string' ? data : Buffer.from(data).toString('utf8'))
-      },
-      resize(cols, rows) {
-        resizeEvents.push({ cols, rows })
-      },
-      kill(sig) {
-        killSignals.push(sig)
-        if (!closed) {
-          closed = true
-          resolveExit({ exitCode: null, signal: typeof sig === 'string' ? sig : 'SIGTERM' })
-        }
-      },
-      onData(listener) {
-        dataListeners.add(listener)
-        return () => {
-          dataListeners.delete(listener)
-        }
-      },
-      getRawBuffer() {
-        return rawBuffer
-      },
-      getOutputTail(maxLines = 200) {
-        return rawBuffer.replace(/\r\n?/g, '\n').split('\n').filter(Boolean).slice(-maxLines)
-      },
-      waitForExit() {
-        return exitPromise
-      },
+    const takeoverFn: InteractiveTakeoverFn = (command, args, opts) => {
+      takeoverCalls.push({ command, args, cwd: opts.cwd, stdio: opts.stdio })
+      const child = new EventEmitter() as EventEmitter & BackgroundChildProcess
+      setTimeout(() => {
+        child.emit('exit', 0, null)
+      }, 15)
+      return child
     }
 
     const input = new MockTtyInput()
@@ -2953,207 +2898,68 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
       snapshot: sampleSnapshot,
       initialView: 'workers',
     })
+    const wtRunning = join(repoDir, '.supersonic', 'worktrees', 'ENG-262')
+    const wtFailed = join(repoDir, '.supersonic', 'worktrees', 'ENG-263')
+    const wtCustom = join(repoDir, '.supersonic', 'worktrees', 'ENG-264')
+    const wtDetached = join(repoDir, '.supersonic', 'worktrees', 'ENG-265')
+
     const initialState = {
       ...baseState,
       workers: [
         {
-          taskId: 't-pty-254',
-          taskKey: 'ENG-254',
+          taskId: 't-running',
+          taskKey: 'ENG-262',
           role: 'developer',
           agent: 'claude-code',
-          runId: 'run-254',
-          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-254'),
+          runId: 'run-262',
+          worktreePath: wtRunning,
           state: 'working' as const,
-          host: 'pty' as const,
-          target: 'pty-eng-254',
-          claimedSeen: true,
+          host: 'headless' as const,
+          target: join(repoDir, '.supersonic', 'runs', 'ENG-262.log'),
+          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-262.log'),
+          pid: 70001,
           startedAt: Date.now(),
         },
-      ],
-    }
-
-    const sessionPromise = runInteractiveTuiSession({
-      initialState,
-      client,
-      endpoint: TEST_MCP,
-      token: 'tok',
-      projectId: 'p-1',
-      boardId: 'b-1',
-      cwd: repoDir,
-      configDir,
-      env: {},
-      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
-      emitOscStatus: false,
-      input,
-      output,
-      getPtySession: (w) => (w.target === 'pty-eng-254' ? fakeSession : undefined),
-      signalTarget,
-    })
-
-    await new Promise((r) => setTimeout(r, 25))
-
-    // 1. Open inline live output with 'f' and verify live PTY output streams into Workers tab
-    input.write('f')
-    await new Promise((r) => setTimeout(r, 20))
-    emitPtyData('live-ring-buffer-line\n')
-    await new Promise((r) => setTimeout(r, 80))
-    expect(stripAnsi(output.allText())).toContain('live-ring-buffer-line')
-
-    // 2. Press 'a' to full-screen attach to the active PTY worker
-    const preAttachLen = output.allText().length
-    input.write('a')
-    await new Promise((r) => setTimeout(r, 15))
-
-    const attachChunk = output.allText().slice(preAttachLen)
-    // Clean alternate screen entered before cached buffer / orientation cue
-    const altIdx = attachChunk.indexOf(ATTACH_ALT_SCREEN_SEQUENCE)
-    const bufferIdx = attachChunk.indexOf('live-ring-buffer-line')
-    expect(altIdx).toBeGreaterThanOrEqual(0)
-    expect(bufferIdx).toBeGreaterThan(altIdx)
-    // Compact mobile-safe OSC 0/2 title set for attached worker
-    expect(attachChunk).toContain(encodeOscWindowTitle('ENG-254 · ^Q detach'))
-    // Delayed SIGWINCH resize nudge: only cols - 1 has fired immediately; cols fires after ~40ms
-    expect(resizeEvents).toEqual([{ cols: 119, rows: 36 }])
-    await new Promise((r) => setTimeout(r, ATTACH_RESIZE_NUDGE_DELAY_MS + 25))
-    expect(resizeEvents[0]).toEqual({ cols: 119, rows: 36 })
-    expect(resizeEvents[1]).toEqual({ cols: 120, rows: 36 })
-
-    // Live stdin passthrough to PTY (including Ctrl+\ which is no longer intercepted) & stdout passthrough from PTY
-    input.write('hello agent\r')
-    input.write('\u001c')
-    emitPtyData('AGENT_LIVE_FRAME_OK\r\n')
-    await new Promise((r) => setTimeout(r, 20))
-    expect(writtenInputs).toContain('hello agent\r')
-    expect(writtenInputs).toContain('\u001c')
-    expect(output.allText()).toContain('AGENT_LIVE_FRAME_OK')
-
-    // Live SIGWINCH resize forwarding while attached
-    output.columns = 96
-    output.rows = 30
-    output.emit('resize')
-    await new Promise((r) => setTimeout(r, 15))
-    expect(resizeEvents[resizeEvents.length - 1]).toEqual({ cols: 96, rows: 30 })
-
-    // 3. Press Ctrl+Q to detach -> terminal mode reset, Supersonic title restored, toast shown, NOT forwarded to PTY
-    const preDetachLen = output.allText().length
-    input.write(CTRL_Q)
-    await new Promise((r) => setTimeout(r, 40))
-
-    const detachChunk = output.allText().slice(preDetachLen)
-    expect(writtenInputs.join('')).not.toContain(CTRL_Q)
-    expect(detachChunk).toContain(TERMINAL_MODE_RESET_SEQUENCE)
-    expect(detachChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
-    expect(stripAnsi(detachChunk)).toContain('Detached from ENG-254 — still running in background')
-
-    // 3b. Re-attach and immediately detach via Ctrl+] fallback before nudge delay expires ->
-    //     nudge timer is cleaned up so no stray second resize fires after detach, and Ctrl+] is not forwarded
-    resizeEvents.length = 0
-    input.write('a')
-    await new Promise((r) => setTimeout(r, 5))
-    expect(resizeEvents).toEqual([{ cols: 95, rows: 30 }])
-    input.write(CTRL_CLOSE_BRACKET)
-    await new Promise((r) => setTimeout(r, ATTACH_RESIZE_NUDGE_DELAY_MS + 30))
-    expect(resizeEvents).toEqual([{ cols: 95, rows: 30 }])
-    expect(writtenInputs.join('')).not.toContain(CTRL_CLOSE_BRACKET)
-
-    // 4. Active-worker quit guard: press 'q' -> prompts; press Esc -> cancels without killing PTY
-    input.write('q')
-    await new Promise((r) => setTimeout(r, 25))
-    expect(stripAnsi(output.allText())).toContain('1 interactive worker running')
-    expect(killSignals).toEqual([])
-
-    input.write('\u001b')
-    await new Promise((r) => setTimeout(r, 25))
-    expect(stripAnsi(output.allText())).toContain('Quit cancelled')
-    expect(killSignals).toEqual([])
-
-    // 5. Press 'q' then 'y' -> confirms, terminates active PTY, and prints worktree-preserved notice
-    input.write('q')
-    await new Promise((r) => setTimeout(r, 20))
-    input.write('y')
-    await sessionPromise
-    expect(killSignals).toEqual(['SIGTERM'])
-    expect(output.allText()).toContain('Stopped 1 interactive PTY worker; Git worktrees preserved.')
-  })
-
-  it('cleanly restores TUI with orientation cue and exit/handoff toast if attached PTY exits unexpectedly or hands off', async () => {
-    const configDir = makeTempDir()
-    const repoDir = makeTempDir()
-    server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
-        if (body.method === 'events/stream') {
-          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
-        }
-        return HttpResponse.json({
-          jsonrpc: '2.0',
-          id: body.id,
-          result: { events: [], cursor: 'c-pty-exit', hasMore: false },
-        })
-      }),
-    )
-
-    let closed = false
-    let resolveExit!: (exit: { exitCode: number | null; signal?: string | null }) => void
-    const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>((r) => {
-      resolveExit = r
-    })
-
-    const fakeSession: PtySession = {
-      id: 'pty-empty-254',
-      taskId: 't-pty-exit',
-      taskKey: 'ENG-254',
-      runId: 'run-exit',
-      backend: 'node-pty',
-      interactive: true,
-      logPath: join(repoDir, '.supersonic', 'runs', 'ENG-254.log'),
-      pid: 88888,
-      get closed() {
-        return closed
-      },
-      write() {},
-      resize() {},
-      kill() {
-        closed = true
-      },
-      onData() {
-        return () => {}
-      },
-      getRawBuffer() {
-        return ''
-      },
-      getOutputTail() {
-        return []
-      },
-      waitForExit() {
-        return exitPromise
-      },
-    }
-
-    const input = new MockTtyInput()
-    const output = new MockTtyOutput(80, 24)
-    const signalTarget = new EventEmitter()
-    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
-    const baseState = createInitialCockpitState({
-      serverUrl: TEST_SERVER,
-      projectId: 'p-1',
-      boardId: 'b-1',
-      snapshot: sampleSnapshot,
-      initialView: 'workers',
-    })
-    const initialState = {
-      ...baseState,
-      workers: [
         {
-          taskId: 't-pty-exit',
-          taskKey: 'ENG-254',
+          taskId: 't-failed',
+          taskKey: 'ENG-263',
           role: 'developer',
           agent: 'codex',
-          runId: 'run-exit',
-          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-254'),
+          runId: 'run-263',
+          worktreePath: wtFailed,
+          state: 'error' as const,
+          host: 'headless' as const,
+          target: join(repoDir, '.supersonic', 'runs', 'ENG-263.log'),
+          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-263.log'),
+          exitCode: 1,
+          attentionReason: 'crash_without_handoff',
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-custom',
+          taskKey: 'ENG-264',
+          role: 'developer',
+          agent: 'run-only-custom',
+          runId: 'run-264',
+          worktreePath: wtCustom,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: join(repoDir, '.supersonic', 'runs', 'ENG-264.log'),
+          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-264.log'),
+          startedAt: Date.now(),
+        },
+        {
+          taskId: 't-detached',
+          taskKey: 'ENG-265',
+          role: 'developer',
+          agent: 'pi',
+          runId: 'run-265',
+          worktreePath: wtDetached,
           state: 'working' as const,
-          host: 'pty' as const,
-          target: 'pty-empty-254',
+          host: 'headless' as const,
+          target: join(repoDir, '.supersonic', 'runs', 'ENG-265.log'),
+          logPath: join(repoDir, '.supersonic', 'runs', 'ENG-265.log'),
+          pid: 70002,
           startedAt: Date.now(),
         },
       ],
@@ -3168,44 +2974,83 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
       boardId: 'b-1',
       cwd: repoDir,
       configDir,
-      env: {},
+      env: { SHELL: '/bin/zsh' },
       environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
       emitOscStatus: false,
       input,
       output,
-      getPtySession: () => fakeSession,
+      takeoverProcess: takeoverFn,
+      takeoverStopTimeoutMs: 25,
+      killProcess: (pid, sig) => {
+        killedPids.push({ pid, signal: sig })
+      },
       signalTarget,
     })
 
-    await new Promise((r) => setTimeout(r, 25))
-    // Press Enter on active PTY worker -> enters clean alt-screen and prints orientation cue since buffer is empty
-    const preCueLen = output.allText().length
-    input.write('\r')
-    await new Promise((r) => setTimeout(r, 25))
-    const cueChunk = output.allText().slice(preCueLen)
-    const cueAltIdx = cueChunk.indexOf(ATTACH_ALT_SCREEN_SEQUENCE)
-    const cueTextIdx = cueChunk.indexOf(
-      'Supersonic · Attached to ENG-254 (codex) — press Ctrl+Q to detach',
-    )
-    expect(cueAltIdx).toBeGreaterThanOrEqual(0)
-    expect(cueTextIdx).toBeGreaterThan(cueAltIdx)
+    await new Promise((r) => setTimeout(r, 30))
 
-    // Worker exits unexpectedly with code 42 while attached -> restores TUI with mode reset & clear toast
-    const preExitLen = output.allText().length
-    closed = true
-    resolveExit({ exitCode: 42, signal: null })
-    await new Promise((r) => setTimeout(r, 40))
-
-    const exitChunk = output.allText().slice(preExitLen)
-    expect(exitChunk).toContain(TERMINAL_MODE_RESET_SEQUENCE)
-    expect(exitChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
-    expect(stripAnsi(exitChunk)).toContain('ENG-254 exited (code 42) — returned to Supersonic')
-
-    // Quit cleanly
-    input.write('q')
+    // 1. Running worker (index 0): 'a' prompts confirmation, 'n' cancels cleanly
+    input.write('a')
     await new Promise((r) => setTimeout(r, 20))
+    expect(stripAnsi(output.allText())).toContain('Stop headless run and take over')
+    input.write('n')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(killedPids).toEqual([])
+    expect(takeoverCalls).toEqual([])
+
+    // 2. Running worker (index 0): 'a' then 'y' sends SIGTERM, spawns claude --continue with stdio:'inherit', restores TUI & shows toast
+    const preTakeoverLen = output.allText().length
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 15))
     input.write('y')
+    await new Promise((r) => setTimeout(r, 90))
+
+    expect(killedPids).toEqual([{ pid: 70001, signal: 'SIGTERM' }])
+    expect(takeoverCalls[0]).toEqual({
+      command: 'claude',
+      args: ['--dangerously-skip-permissions', '--continue'],
+      cwd: wtRunning,
+      stdio: 'inherit',
+    })
+    const takeoverChunk = output.allText().slice(preTakeoverLen)
+    expect(takeoverChunk).toContain(TAKEOVER_CLEAR_SCREEN_SEQUENCE)
+    expect(takeoverChunk).toContain(TERMINAL_MODE_RESET_SEQUENCE)
+    expect(takeoverChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
+    expect(stripAnsi(takeoverChunk)).toContain('Returned from ENG-262 takeover')
+    expect(listTasksCalls).toBeGreaterThanOrEqual(1)
+
+    // 3. Preserved failed worker (now at index 0 after ENG-262 stopped): Enter immediately takes over with codex resume --last
+    const preFailedLen = output.allText().length
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(takeoverCalls[1]).toEqual({
+      command: 'codex',
+      args: ['resume', '--last'],
+      cwd: wtFailed,
+      stdio: 'inherit',
+    })
+    expect(stripAnsi(output.allText().slice(preFailedLen))).toContain(
+      'Returned from ENG-263 takeover',
+    )
+
+    // 4. Custom template without resume override (index 1): 'a' falls back to $SHELL (/bin/zsh) in worktreePath
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(takeoverCalls[2]).toEqual({
+      command: '/bin/zsh',
+      args: [],
+      cwd: wtCustom,
+      stdio: 'inherit',
+    })
+
+    // 5. Quitting TUI ('q') exits immediately WITHOUT killing detached headless worker ENG-265 (PID 70002)
+    input.write('q')
     await sessionPromise
+    expect(killedPids).toEqual([{ pid: 70001, signal: 'SIGTERM' }])
+    expect(output.allText()).toContain('1 detached worker remains running')
+    expect(output.allText()).toContain('ENG-265')
   })
 
   it('uses include_completed=false on live board.updated refresh, lazy-loads Done with single-flight + id dedupe + retry, and infinite-scrolls Docs search, Calendar, and Task history', async () => {
@@ -3630,183 +3475,6 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
 
     // Quit cleanly
     input.write('q')
-    await sessionPromise
-  })
-
-  it('pins <TASK-KEY> · ^Q detach against child OSC 0/2/7501 title overwrites while attached and surfaces OSC 7501 state=blocked attention in Workers tab', async () => {
-    const configDir = makeTempDir()
-    const repoDir = makeTempDir()
-    server.use(
-      http.post(TEST_MCP, async ({ request }) => {
-        const body = McpJsonRpcBodySchema.parse(await request.json())
-        if (body.method === 'events/stream') {
-          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
-        }
-        return HttpResponse.json({
-          jsonrpc: '2.0',
-          id: body.id,
-          result: { events: [], cursor: 'c-osc-261', hasMore: false },
-        })
-      }),
-    )
-
-    const dataListeners = new Set<(chunk: string) => void>()
-    let rawBuffer = '\u001b]0;Cached Agy Title\u0007\u001b]7501;title=Cached7501\u0007booted\r\n'
-    let closed = false
-    let resolveExit!: (exit: { exitCode: number | null; signal?: string | null }) => void
-    const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>((r) => {
-      resolveExit = r
-    })
-
-    const emitPtyData = (chunk: string) => {
-      rawBuffer += chunk
-      for (const listener of dataListeners) {
-        listener(chunk)
-      }
-    }
-
-    const fakeSession: PtySession = {
-      id: 'pty-eng-261',
-      taskId: 't-pty-261',
-      taskKey: 'ENG-261',
-      runId: 'run-261',
-      backend: 'bun-pty',
-      interactive: true,
-      logPath: join(repoDir, '.supersonic', 'runs', 'ENG-261.log'),
-      pid: 61616,
-      get closed() {
-        return closed
-      },
-      write() {},
-      resize() {},
-      kill() {
-        if (!closed) {
-          closed = true
-          resolveExit({ exitCode: null, signal: 'SIGTERM' })
-        }
-      },
-      onData(listener) {
-        dataListeners.add(listener)
-        return () => {
-          dataListeners.delete(listener)
-        }
-      },
-      getRawBuffer() {
-        return rawBuffer
-      },
-      getOutputTail(maxLines = 200) {
-        return rawBuffer.replace(/\r\n?/g, '\n').split('\n').filter(Boolean).slice(-maxLines)
-      },
-      waitForExit() {
-        return exitPromise
-      },
-    }
-
-    const input = new MockTtyInput()
-    const output = new MockTtyOutput(120, 36)
-    const signalTarget = new EventEmitter()
-    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
-    const baseState = createInitialCockpitState({
-      serverUrl: TEST_SERVER,
-      projectId: 'p-1',
-      boardId: 'b-1',
-      snapshot: sampleSnapshot,
-      initialView: 'workers',
-    })
-    const initialState = {
-      ...baseState,
-      workers: [
-        {
-          taskId: 't-pty-261',
-          taskKey: 'ENG-261',
-          role: 'developer',
-          agent: 'antigravity',
-          runId: 'run-261',
-          worktreePath: join(repoDir, '.supersonic', 'worktrees', 'ENG-261'),
-          state: 'working' as const,
-          host: 'pty' as const,
-          target: 'pty-eng-261',
-          claimedSeen: true,
-          startedAt: Date.now(),
-        },
-      ],
-    }
-
-    const sessionPromise = runInteractiveTuiSession({
-      initialState,
-      client,
-      endpoint: TEST_MCP,
-      token: 'tok',
-      projectId: 'p-1',
-      boardId: 'b-1',
-      cwd: repoDir,
-      configDir,
-      env: {},
-      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
-      emitOscStatus: true,
-      input,
-      output,
-      getPtySession: (w) => (w.target === 'pty-eng-261' ? fakeSession : undefined),
-      signalTarget,
-    })
-
-    await new Promise((r) => setTimeout(r, 30))
-
-    // 1. Child PTY emits OSC 7501 state=blocked -> Workers tab immediately badges Needs attention + prompt reason
-    const preBlockedLen = output.allText().length
-    emitPtyData(
-      'Do you trust the contents of this project?\r\n\u001b]7501;state=blocked:kind=permission:msg="Trust this folder?"\u0007',
-    )
-    await new Promise((r) => setTimeout(r, 30))
-    const blockedChunk = output.allText().slice(preBlockedLen)
-    expect(stripAnsi(blockedChunk)).toContain('[Needs attention]')
-    expect(stripAnsi(blockedChunk)).toContain('Trust this folder?')
-    expect(blockedChunk).toContain(
-      encodeOsc7501('blocked', {
-        taskKey: 'ENG-261',
-        role: 'developer',
-        runId: 'run-261',
-        reason: 'Trust this folder?',
-      }),
-    )
-
-    // 2. Press 'a' to attach -> cached & live child OSC 0/2/7501 title overwrites are intercepted and pinned
-    const preAttachLen = output.allText().length
-    input.write('a')
-    await new Promise((r) => setTimeout(r, 20))
-
-    emitPtyData('\u001b]0;Live Child WinTitle\u0007')
-    emitPtyData('\u001b]2;Live Child OSC2\u001b\\')
-    emitPtyData('\u001b]7501;title=Antigravity')
-    emitPtyData('\u0007\u001b]7501;state=working:title=AgyRunning\u0007LIVE_OK\r\n')
-    await new Promise((r) => setTimeout(r, 20))
-
-    const attachChunk = output.allText().slice(preAttachLen)
-    expect(attachChunk).toContain(encodeOscWindowTitle('ENG-261 · ^Q detach'))
-    expect(attachChunk).toContain(encodeOsc7501Title('ENG-261 · ^Q detach'))
-    expect(attachChunk).toContain('LIVE_OK')
-    expect(attachChunk).not.toContain('Cached Agy Title')
-    expect(attachChunk).not.toContain('Cached7501')
-    expect(attachChunk).not.toContain('Live Child WinTitle')
-    expect(attachChunk).not.toContain('Live Child OSC2')
-    expect(attachChunk).not.toContain('title=Antigravity')
-    expect(attachChunk).not.toContain('AgyRunning')
-
-    // 3. Press Ctrl+Q to detach -> restores Supersonic title on both OSC 0/2 and OSC 7501, and worker is now [Running]
-    const preDetachLen = output.allText().length
-    input.write(CTRL_Q)
-    await new Promise((r) => setTimeout(r, 40))
-
-    const detachChunk = output.allText().slice(preDetachLen)
-    expect(detachChunk).toContain(encodeOscWindowTitle('Supersonic · Engineering'))
-    expect(detachChunk).toContain(encodeOsc7501Title('Supersonic · Engineering'))
-    expect(stripAnsi(detachChunk)).toContain('[Running]')
-    expect(stripAnsi(detachChunk)).not.toContain('[Needs attention]')
-
-    // Quit cleanly
-    input.write('q')
-    await new Promise((r) => setTimeout(r, 20))
-    input.write('y')
     await sessionPromise
   })
 
