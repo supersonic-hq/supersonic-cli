@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { basename } from 'node:path'
-import { DEFAULT_SERVER_URL, type WebOpenerConfig } from './config'
+import { DEFAULT_SERVER_URL, resolveWebOpenerFromEnv, type WebOpenerConfig } from './config'
 import {
   detectTerminalEnvironment,
   emitOsc52Clipboard,
@@ -604,9 +604,10 @@ export async function openWebUrl(
   }
 
   const failures: string[] = []
+  const effectiveWebOpener = options.webOpener ?? resolveWebOpenerFromEnv(env)
 
-  if (options.webOpener && !external) {
-    const spec = resolveWebOpenerCommand(options.webOpener, safeUrl)
+  if (effectiveWebOpener && !external) {
+    const spec = resolveWebOpenerCommand(effectiveWebOpener, safeUrl)
     const res = await runCommand(spec.command, spec.args, { env })
     if (res.exitCode === 0) {
       return {

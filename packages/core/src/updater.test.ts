@@ -216,7 +216,6 @@ describe('shouldRunAutoUpdate guards', () => {
       args: [] as string[],
       env: {},
       isStdoutTty: true,
-      userConfig: { auto_update: true },
       channel: 'standalone' as const,
     }
 
@@ -233,7 +232,6 @@ describe('shouldRunAutoUpdate guards', () => {
     expect(shouldRunAutoUpdate({ ...base, env: { CI: 'true' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { SUPERSONIC_NO_AUTO_UPDATE: '1' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { SUPERSONIC_NO_AUTO_UPDATE: 'true' } })).toBe(false)
-    expect(shouldRunAutoUpdate({ ...base, userConfig: { auto_update: false } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, isStdoutTty: false })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, channel: 'dev' })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, channel: 'ephemeral' })).toBe(false)
@@ -786,10 +784,9 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     const sched = maybeScheduleAutoUpdate({
       command: 'status',
       args: [],
-      configDir,
+      cacheDir: configDir,
       env: {},
       isStdoutTty: true,
-      userConfig: { auto_update: true },
       currentVersion: '0.12.0',
       execPath: binPath,
       argv1: '/$bunfs/root/supersonic',
@@ -804,6 +801,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(spawned).toHaveLength(1)
     expect(spawned[0]?.command).toBe(realpathSync(binPath))
     expect(spawned[0]?.args).toEqual(['update', '--background'])
+    expect(spawned[0]?.env['SUPERSONIC_CACHE_DIR']).toBe(configDir)
 
     // Background worker downloads, verifies, swaps, and writes staged_version
     const newBin = Buffer.from('v0.13.0-bin')
@@ -829,11 +827,10 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     )
 
     const workerRes = await runBackgroundUpdateWorker({
-      configDir,
+      cacheDir: configDir,
       env: {},
       platform: 'darwin',
       arch: 'arm64',
-      userConfig: { auto_update: true },
       currentVersion: '0.12.0',
       execPath: binPath,
       argv1: '/$bunfs/root/supersonic',
@@ -851,10 +848,9 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     const sched2 = maybeScheduleAutoUpdate({
       command: 'tui',
       args: [],
-      configDir,
+      cacheDir: configDir,
       env: {},
       isStdoutTty: true,
-      userConfig: { auto_update: true },
       currentVersion: '0.12.0',
       execPath: binPath,
       argv1: '/$bunfs/root/supersonic',

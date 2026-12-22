@@ -41,28 +41,38 @@ supersonic login
 supersonic login --device
 supersonic login --api-key-stdin < ~/.supersonic-api-key
 
-# Inspect auth, .supersonic.json project config, and detected MCP clients
+# Inspect auth, .supersonic/config.json project config, and detected MCP clients
 supersonic status
 
 # Open the live task cockpit
 supersonic tui
 
-# Zero-prompt headless runner (recommended for Claude Code worktrees, which have no CLI folder-trust flag; runs `claude --print` / `-p`)
-supersonic tui --run --headless
+# Start the autonomous queue runner immediately
+supersonic tui --run
 
 # Check for or install CLI updates
 supersonic update --check
 supersonic update
 ```
 
+### Configuration, Credentials & Cache Layout
+
+- `~/.config/supersonic/credentials.json` (`0600`): Multi-server authentication credentials keyed by normalized `server_url` (logging into localhost or staging never overwrites a `https://gosupersonic.sh` login).
+- `~/.cache/supersonic/` (or `$SUPERSONIC_CACHE_DIR` / `$XDG_CACHE_HOME/supersonic`): Auto-update cache (`update-state.json` and `update.lock`).
+- `<repo>/.supersonic/.gitignore` (committed): Ignores `config.local.json`, `runs/`, and `worktrees/`.
+- `<repo>/.supersonic/config.json` (committed): Shared team project config (`project_id`, optional `board_id`, `worktree_bootstrap`, `server_url`, plus optional team defaults for `default_agent`, `custom_templates`, and `runner`).
+- `<repo>/.supersonic/config.local.json` (gitignored): Personal/machine overrides merged on top of `.supersonic/config.json` (written sparsely by the TUI `C` runner setup wizard).
+- `<repo>/.supersonic/runs/` (gitignored): Detached worker logs, auto-pruned to the 50 most recent logs and 7 days max age.
+- Machine-wide overrides via environment variables: `SUPERSONIC_THEME` (`auto`/`dark`/`light`), `SUPERSONIC_NO_AUTO_UPDATE=1`, `SUPERSONIC_WEB_OPENER`.
+
 ### Automatic Updates & Opt-Out
 
-Interactive `supersonic` invocations check for updates at most once every 24 hours (cached in `~/.config/supersonic/update-state.json`):
+Interactive `supersonic` invocations check for updates at most once every 24 hours (cached in `~/.cache/supersonic/update-state.json`):
 
 - **Standalone binaries:** Spawn a detached background worker that verifies `SHA256SUMS.txt` and atomically swaps the binary in place for the next launch.
 - **Global npm / Bun / pnpm installs:** Surface a non-blocking update notice and upgrade when you run `supersonic update`.
-- **Long-running sessions (`supersonic tui`, `supersonic tui --run --headless`):** Show passive update notices only and never auto-restart mid-session.
-- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, and `npx`/`bunx` runs. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` or `"auto_update": false` in `~/.config/supersonic/config.json` (manual `supersonic update` always works).
+- **Long-running sessions (`supersonic tui`, `supersonic tui --run`):** Show passive update notices only and never auto-restart mid-session.
+- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, and `npx`/`bunx` runs. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` (manual `supersonic update` always works).
 
 ## Workspace Layout
 

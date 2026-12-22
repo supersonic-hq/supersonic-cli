@@ -20,7 +20,7 @@ import {
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { resolveConfigDir, SUPERSONIC_VERSION, type SupersonicUserConfig } from './config'
+import { resolveCacheDir, SUPERSONIC_VERSION } from './config'
 
 export const GITHUB_REPO = 'supersonic-hq/supersonic-cli'
 export const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
@@ -351,19 +351,11 @@ export interface ShouldRunAutoUpdateOptions {
   args?: readonly string[]
   env?: NodeJS.ProcessEnv
   isStdoutTty?: boolean
-  userConfig?: Pick<SupersonicUserConfig, 'auto_update'>
   channel: InstallChannel
 }
 
 export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolean {
-  const {
-    command,
-    args = [],
-    env = process.env,
-    isStdoutTty = false,
-    userConfig,
-    channel,
-  } = options
+  const { command, args = [], env = process.env, isStdoutTty = false, channel } = options
 
   if (
     !command ||
@@ -394,10 +386,6 @@ export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolea
     return false
   }
 
-  if (userConfig?.auto_update === false) {
-    return false
-  }
-
   if (!isStdoutTty) {
     return false
   }
@@ -409,12 +397,12 @@ export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolea
   return true
 }
 
-export function updateStateFilePath(configDir: string = resolveConfigDir()): string {
-  return join(configDir, UPDATE_STATE_FILENAME)
+export function updateStateFilePath(cacheDir: string = resolveCacheDir()): string {
+  return join(cacheDir, UPDATE_STATE_FILENAME)
 }
 
-export function loadUpdateState(configDir: string = resolveConfigDir()): UpdateState {
-  const statePath = updateStateFilePath(configDir)
+export function loadUpdateState(cacheDir: string = resolveCacheDir()): UpdateState {
+  const statePath = updateStateFilePath(cacheDir)
   if (!existsSync(statePath)) {
     return {}
   }
@@ -430,13 +418,13 @@ export function loadUpdateState(configDir: string = resolveConfigDir()): UpdateS
 
 export function saveUpdateState(
   state: UpdateState,
-  configDir: string = resolveConfigDir(),
+  cacheDir: string = resolveCacheDir(),
   pid: number = process.pid,
 ): string {
   const validated = UpdateStateSchema.parse(state)
-  mkdirSync(configDir, { recursive: true, mode: 0o700 })
-  const statePath = updateStateFilePath(configDir)
-  const tempPath = join(configDir, `.${UPDATE_STATE_FILENAME}.${String(pid)}.tmp`)
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+  const statePath = updateStateFilePath(cacheDir)
+  const tempPath = join(cacheDir, `.${UPDATE_STATE_FILENAME}.${String(pid)}.tmp`)
   try {
     writeFileSync(tempPath, `${JSON.stringify(validated, null, 2)}\n`, {
       encoding: 'utf8',
@@ -550,7 +538,7 @@ function isLockStale(
 }
 
 export function acquireUpdateLock(
-  configDir: string = resolveConfigDir(),
+  cacheDir: string = resolveCacheDir(),
   options: AcquireUpdateLockOptions = {},
 ): UpdateLockHandle | null {
   const nowMs = options.nowMs ?? Date.now()
@@ -558,8 +546,8 @@ export function acquireUpdateLock(
   const pid = options.pid ?? process.pid
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive
 
-  mkdirSync(configDir, { recursive: true, mode: 0o700 })
-  const lockPath = join(configDir, UPDATE_LOCK_FILENAME)
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+  const lockPath = join(cacheDir, UPDATE_LOCK_FILENAME)
 
   const tryCreate = (): UpdateLockHandle | null => {
     let fd: number | undefined
@@ -1207,10 +1195,9 @@ export function formatCliUpdateNotice(notice: PassiveUpdateNotice, currentVersio
 export interface ScheduleAutoUpdateOptions {
   command?: string | undefined
   args?: readonly string[]
-  configDir: string
+  cacheDir: string
   env?: NodeJS.ProcessEnv
   isStdoutTty?: boolean
-  userConfig?: Pick<SupersonicUserConfig, 'auto_update'>
   currentVersion?: string
   execPath?: string
   argv1?: string | undefined
@@ -1247,7 +1234,6 @@ export function maybeScheduleAutoUpdate(
     ...(options.args ? { args: options.args } : {}),
     env,
     ...(options.isStdoutTty !== undefined ? { isStdoutTty: options.isStdoutTty } : {}),
-    ...(options.userConfig ? { userConfig: options.userConfig } : {}),
     channel: channelInfo.channel,
   })
 
@@ -1260,7 +1246,7 @@ export function maybeScheduleAutoUpdate(
     }
   }
 
-  const state = loadUpdateState(options.configDir)
+  const state = loadUpdateState(options.cacheDir)
   const notice = resolvePassiveUpdateNotice({
     state,
     currentVersion,
@@ -1272,7 +1258,7 @@ export function maybeScheduleAutoUpdate(
     const spawner = options.spawnBackground ?? defaultBackgroundUpdateSpawner
     const childEnv: NodeJS.ProcessEnv = {
       ...env,
-      SUPERSONIC_CONFIG_DIR: options.configDir,
+      SUPERSONIC_CACHE_DIR: options.cacheDir,
     }
     const spec: BackgroundUpdateSpawnSpec =
       channelInfo.channel === 'standalone' && channelInfo.binaryPath
@@ -1309,11 +1295,10 @@ export function maybeScheduleAutoUpdate(
 }
 
 export interface RunBackgroundUpdateOptions {
-  configDir: string
+  cacheDir: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   arch?: string
-  userConfig?: Pick<SupersonicUserConfig, 'auto_update'>
   currentVersion?: string
   execPath?: string
   argv1?: string | undefined
@@ -1342,7 +1327,7 @@ export async function runBackgroundUpdateWorker(
   const currentVersion = options.currentVersion ?? SUPERSONIC_VERSION
   const nowMs = options.nowMs ?? Date.now()
 
-  if (isAutoUpdateDisabledByEnv(env) || options.userConfig?.auto_update === false) {
+  if (isAutoUpdateDisabledByEnv(env)) {
     return { skipped: true, reason: 'disabled' }
   }
 
@@ -1357,7 +1342,7 @@ export async function runBackgroundUpdateWorker(
     return { skipped: true, reason: channelInfo.channel }
   }
 
-  const lock = acquireUpdateLock(options.configDir, {
+  const lock = acquireUpdateLock(options.cacheDir, {
     nowMs,
     ...(options.pid !== undefined ? { pid: options.pid } : {}),
     ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
@@ -1367,7 +1352,7 @@ export async function runBackgroundUpdateWorker(
   }
 
   try {
-    const existing = loadUpdateState(options.configDir)
+    const existing = loadUpdateState(options.cacheDir)
     if (!isUpdateCheckDue(existing, nowMs)) {
       return { skipped: true, reason: 'cache_fresh' }
     }
@@ -1390,7 +1375,7 @@ export async function runBackgroundUpdateWorker(
           channel: channelInfo.channel,
           last_error: msg,
         },
-        options.configDir,
+        options.cacheDir,
         options.pid,
       )
       return { skipped: false, reason: 'check_failed' }
@@ -1434,7 +1419,7 @@ export async function runBackgroundUpdateWorker(
       }
     }
 
-    saveUpdateState(nextState, options.configDir, options.pid)
+    saveUpdateState(nextState, options.cacheDir, options.pid)
     return {
       skipped: false,
       latestVersion: discovered.version,

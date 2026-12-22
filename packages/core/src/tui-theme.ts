@@ -16,6 +16,37 @@ export interface ThemeResolutionOptions {
   env?: NodeJS.ProcessEnv
 }
 
+export const OSC_11_QUERY = '\u001b]11;?\u0007'
+export const DEFAULT_OSC_11_TIMEOUT_MS = 50
+
+export interface Osc11InputStream {
+  isTTY?: boolean
+  isRaw?: boolean
+  setRawMode?: (mode: boolean) => unknown
+  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  off(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  resume?: () => unknown
+  pause?: () => unknown
+}
+
+export interface Osc11OutputStream {
+  isTTY?: boolean
+  write(chunk: string): unknown
+}
+
+export interface Osc11ProbeOptions {
+  input?: Osc11InputStream
+  output?: Osc11OutputStream
+  timeoutMs?: number
+  env?: NodeJS.ProcessEnv
+}
+
+export interface AsyncThemeResolutionOptions extends ThemeResolutionOptions {
+  input?: Osc11InputStream
+  output?: Osc11OutputStream
+  timeoutMs?: number
+}
+
 export type PixelColorToken = 'H' | 'O' | 'D' | 'W' | 'M' | 'S'
 
 export interface PixelColorSpec {
@@ -258,6 +289,135 @@ export function detectThemeFromColorFgBg(colorFgBg: string | undefined): TuiThem
   return relativeLuminance(hex) >= 0.35 ? 'light' : 'dark'
 }
 
+function normalizeOscChannel(hex: string): number {
+  const max = (1 << (hex.length * 4)) - 1
+  if (max <= 0) {
+    return 0
+  }
+  const value = Number.parseInt(hex, 16)
+  return Math.round((value / max) * 255)
+}
+
+/**
+ * Parses a terminal `OSC 11` background color response
+ * (`\x1b]11;rgb:RRRR/GGGG/BBBB\x07` or `\x1b]11;rgb:RRRR/GGGG/BBBB\x1b\\`)
+ * into `'light'` or `'dark'` using WCAG relative luminance.
+ */
+const OSC_11_RESPONSE_RE = new RegExp(
+  `${String.fromCharCode(0x1b)}\\]11;rgb:([0-9a-f]{1,4})/([0-9a-f]{1,4})/([0-9a-f]{1,4})(?:${String.fromCharCode(0x07)}|${String.fromCharCode(0x1b)}\\\\)`,
+  'i',
+)
+
+export function parseOsc11Response(raw: string): TuiTheme | null {
+  const match = OSC_11_RESPONSE_RE.exec(raw)
+  if (!match?.[1] || !match[2] || !match[3]) {
+    return null
+  }
+  const r = normalizeOscChannel(match[1])
+  const g = normalizeOscChannel(match[2])
+  const b = normalizeOscChannel(match[3])
+  const luminance =
+    0.2126 * srgbChannelToLinear(r) +
+    0.7152 * srgbChannelToLinear(g) +
+    0.0722 * srgbChannelToLinear(b)
+  return luminance >= 0.35 ? 'light' : 'dark'
+}
+
+/**
+ * Sends a fast, bounded (`~50ms` default timeout, TTY-only) `OSC 11` background
+ * luminance probe (`\x1b]11;?\x07`) and returns `'dark'`, `'light'`, or `null`
+ * if unsupported or timed out.
+ */
+export function probeTerminalBackgroundTheme(
+  options: Osc11ProbeOptions = {},
+): Promise<TuiTheme | null> {
+  const { input, output } = options
+  const env = options.env ?? process.env
+  if (!input?.isTTY || !output?.isTTY || env['TERM'] === 'dumb') {
+    return Promise.resolve(null)
+  }
+
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_OSC_11_TIMEOUT_MS)
+
+  return new Promise<TuiTheme | null>((resolveProbe) => {
+    let settled = false
+    let buffer = ''
+    const wasRaw = Boolean(input.isRaw)
+    let changedRawMode = false
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      input.off('data', onData)
+      if (changedRawMode && typeof input.setRawMode === 'function') {
+        try {
+          input.setRawMode(wasRaw)
+        } catch {
+          // Best-effort restore
+        }
+      }
+      if (!wasRaw && typeof input.pause === 'function') {
+        try {
+          input.pause()
+        } catch {
+          // Best-effort pause
+        }
+      }
+    }
+
+    const finish = (theme: TuiTheme | null) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      resolveProbe(theme)
+    }
+
+    const onData = (chunk: Buffer | string) => {
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      const parsed = parseOsc11Response(buffer)
+      if (parsed !== null) {
+        finish(parsed)
+        return
+      }
+      if (buffer.length > 256) {
+        finish(null)
+      }
+    }
+
+    const timer = setTimeout(() => {
+      finish(null)
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+
+    if (!wasRaw && typeof input.setRawMode === 'function') {
+      try {
+        input.setRawMode(true)
+        changedRawMode = true
+      } catch {
+        // Proceed without raw mode if unsupported
+      }
+    }
+
+    input.on('data', onData)
+    if (typeof input.resume === 'function') {
+      try {
+        input.resume()
+      } catch {
+        // Ignore resume errors on mock streams
+      }
+    }
+
+    try {
+      output.write(OSC_11_QUERY)
+    } catch {
+      finish(null)
+    }
+  })
+}
+
 /**
  * Resolves the active TUI theme (`'dark'` or `'light'`) with precedence:
  * 1. Explicit `--theme` / `options.theme` (`'light'` or `'dark'`)
@@ -275,6 +435,38 @@ export function resolveTuiTheme(options: ThemeResolutionOptions = {}): TuiTheme 
   const envPref = parseTuiThemePreference(env['SUPERSONIC_THEME'])
   if (envPref === 'light' || envPref === 'dark') {
     return envPref
+  }
+
+  return detectThemeFromColorFgBg(env['COLORFGBG']) ?? 'dark'
+}
+
+/**
+ * Async theme resolution that enhances `auto` mode with a fast, bounded
+ * TTY-only `OSC 11` background luminance probe before falling back to
+ * `COLORFGBG` and `'dark'`.
+ */
+export async function resolveTuiThemeAsync(
+  options: AsyncThemeResolutionOptions = {},
+): Promise<TuiTheme> {
+  const explicit = parseTuiThemePreference(options.theme)
+  if (explicit === 'light' || explicit === 'dark') {
+    return explicit
+  }
+
+  const env = options.env ?? process.env
+  const envPref = parseTuiThemePreference(env['SUPERSONIC_THEME'])
+  if (envPref === 'light' || envPref === 'dark') {
+    return envPref
+  }
+
+  const probed = await probeTerminalBackgroundTheme({
+    ...(options.input ? { input: options.input } : {}),
+    ...(options.output ? { output: options.output } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    env,
+  })
+  if (probed !== null) {
+    return probed
   }
 
   return detectThemeFromColorFgBg(env['COLORFGBG']) ?? 'dark'

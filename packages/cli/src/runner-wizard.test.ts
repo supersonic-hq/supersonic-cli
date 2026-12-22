@@ -5,18 +5,19 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
+  LOCAL_CONFIG_FILENAME,
   OFFICIAL_MCP_CLIENTS,
-  SupersonicUserConfigSchema,
   TUI_THEME_TOKENS,
-  loadUserConfig,
-  saveUserConfig,
+  loadWorkspaceConfig,
+  resolveBoardRunnerRoles,
+  saveLocalConfig,
+  saveProjectConfig,
 } from '@supersonic/core'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -264,41 +265,36 @@ describe('runRunnerSetupWizard', () => {
     },
   }
 
-  it('completes interactively, saves 0600 config.json, sets default_agent, and preserves existing fields', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('completes interactively, saves sparse .supersonic/config.local.json scoped by board_id, ensures .gitignore, and preserves existing fields', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
 
-    const existingConfig = SupersonicUserConfigSchema.parse({
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: sampleBoard.id,
       server_url: 'https://custom.supersonic.test',
+    })
+    saveLocalConfig(workspaceDir, {
       custom_templates: {
         'custom-bot': { command: 'my-bot', args: ['--prompt', '{{prompt}}'] },
       },
       runner: {
         cooldown_ms: 45_000,
-        permissions: 'auto',
-        roles: {},
       },
     })
-    saveUserConfig(existingConfig, configDir)
 
-    // Make pre-existing config loosely permissioned to ensure wizard enforces 0600 on save.
-    const configPath = join(configDir, 'config.json')
-    if (process.platform !== 'win32') {
-      chmodSync(configPath, 0o644)
-    }
-
+    const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
     const { input, output, readOutput } = makeTtyStreams()
     // developer: press Enter (default claude-code), concurrency 2, worktree n
     // reviewer: pick 1 (claude-code), press Enter (default 1), press Enter (default Y)
+    // permissions: press Enter (default auto)
     // pre-save review: press Enter (default Y)
     // start runner now: press Enter (default Y)
     input.end('\n2\nn\n1\n\n\n\n\n\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: existingConfig,
-      configDir,
+      projectName: 'Supersonic',
       workspaceDir,
       homeDir,
       input,
@@ -311,31 +307,44 @@ describe('runRunnerSetupWizard', () => {
       return
     }
     expect(result.startRunner).toBe(true)
-    expect(result.configPath).toBe(configPath)
+    expect(result.configPath).toBe(localConfigPath)
 
-    const saved = loadUserConfig(configDir)
-    expect(saved).toEqual({
-      server_url: 'https://custom.supersonic.test',
+    // Verify sparse JSON on disk (reviewer omits agent/max_concurrency/worktree defaults; permissions omitted when auto)
+    const rawLocal: unknown = JSON.parse(readFileSync(localConfigPath, 'utf8'))
+    expect(rawLocal).toEqual({
       default_agent: 'claude-code',
-      auto_update: true,
       custom_templates: {
         'custom-bot': { command: 'my-bot', args: ['--prompt', '{{prompt}}'] },
       },
       runner: {
         cooldown_ms: 45_000,
-        permissions: 'auto',
-        roles: {
-          developer: { agent: 'claude-code', max_concurrency: 2, worktree: false },
-          reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+        boards: {
+          [sampleBoard.id]: {
+            name: 'Supersonic / ENG',
+            roles: {
+              developer: { max_concurrency: 2, worktree: false },
+              reviewer: {},
+            },
+          },
         },
       },
     })
 
-    if (process.platform !== 'win32') {
-      expect(statSync(configPath).mode & 0o777).toBe(0o600)
-    }
+    // Verify merged workspace resolution inherits default_agent and defaults
+    const loaded = loadWorkspaceConfig(workspaceDir)
+    expect(loaded.config.server_url).toBe('https://custom.supersonic.test')
+    expect(loaded.config.default_agent).toBe('claude-code')
+    expect(resolveBoardRunnerRoles(loaded.config, sampleBoard.id)).toEqual({
+      developer: { agent: 'claude-code', max_concurrency: 2, worktree: false },
+      reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+    })
 
-    const rawSaved = readFileSync(configPath, 'utf8')
+    // Verify .supersonic/.gitignore ignores config.local.json, runs/, worktrees/
+    expect(readFileSync(join(workspaceDir, '.supersonic', '.gitignore'), 'utf8')).toBe(
+      'config.local.json\nruns/\nworktrees/\n',
+    )
+
+    const rawSaved = readFileSync(localConfigPath, 'utf8')
     expect(rawSaved).not.toContain('access_token')
     expect(rawSaved).not.toContain('Bearer')
 
@@ -348,22 +357,37 @@ describe('runRunnerSetupWizard', () => {
     expect(rendered).toContain('Start the queue runner now? [Y/n]:')
   })
 
-  it('supports skipping individual roles, invalid input re-prompts, and answering No to start now', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('supports skipping individual roles (including null opt-out of team defaults), invalid input re-prompts, and answering No to start now', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
+
+    // Shared team config enables reviewer; local wizard skips reviewer -> writes null opt-out
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: sampleBoard.id,
+      default_agent: 'pi',
+      runner: {
+        boards: {
+          [sampleBoard.id]: {
+            name: 'Supersonic / ENG',
+            roles: {
+              reviewer: { agent: 'pi' },
+            },
+          },
+        },
+      },
+    })
 
     const { input, output, readOutput } = makeTtyStreams()
     // developer: invalid "99", then "codex", invalid concurrency "0", then "1", invalid yes/no "maybe", then "y"
     // reviewer: "skip"
+    // permissions: Enter
     // pre-save review: press Enter (default Y)
     // start runner now: invalid "wat", then "n"
     input.end('99\ncodex\n0\n1\nmaybe\ny\nskip\n\n\nwat\nn\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({ default_agent: 'pi' }),
-      configDir,
       workspaceDir,
       homeDir,
       input,
@@ -377,12 +401,14 @@ describe('runRunnerSetupWizard', () => {
     }
     expect(result.startRunner).toBe(false)
 
-    const saved = loadUserConfig(configDir)
-    // Existing default_agent ('pi') is preserved when already set.
-    expect(saved.default_agent).toBe('pi')
-    expect(saved.runner.roles).toEqual({
+    const loaded = loadWorkspaceConfig(workspaceDir)
+    // Existing default_agent ('pi') from shared config is preserved.
+    expect(loaded.config.default_agent).toBe('pi')
+    expect(resolveBoardRunnerRoles(loaded.config, sampleBoard.id)).toEqual({
       developer: { agent: 'codex', max_concurrency: 1, worktree: true },
     })
+    // Local file explicitly wrote reviewer: null to opt out of team default
+    expect(loaded.local?.runner?.boards?.[sampleBoard.id]?.roles?.['reviewer']).toBeNull()
 
     const rendered = readOutput()
     expect(rendered).toContain('Invalid selection "99"')
@@ -392,19 +418,16 @@ describe('runRunnerSetupWizard', () => {
     expect(rendered).toContain('Runner configuration saved.')
   })
 
-  it('exits cleanly without creating or modifying config.json when all roles are skipped', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('exits cleanly without creating or modifying config.local.json when all roles are skipped', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
-    const configPath = join(configDir, 'config.json')
+    const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
 
     const { input, output, readOutput } = makeTtyStreams()
     input.end('0\nskip\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       input,
@@ -413,32 +436,32 @@ describe('runRunnerSetupWizard', () => {
     })
 
     expect(result).toEqual({ status: 'skipped_all', startRunner: false })
-    expect(existsSync(configPath)).toBe(false)
-    expect(readOutput()).toContain('No roles were enabled; config.json was not modified.')
+    expect(existsSync(localConfigPath)).toBe(false)
+    expect(readOutput()).toContain(
+      `No roles were enabled; ${LOCAL_CONFIG_FILENAME} was not modified.`,
+    )
   })
 
-  it('exits cleanly without corrupting config.json on Ctrl+C and EOF mid-wizard', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('exits cleanly without corrupting config.local.json on Ctrl+C and EOF mid-wizard', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
-    const configPath = join(configDir, 'config.json')
+    const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
 
+    mkdirSync(join(workspaceDir, '.supersonic'), { recursive: true })
     const original = JSON.stringify(
       {
         server_url: 'https://keep-me.supersonic.test',
-        runner: { cooldown_ms: 12_000, roles: {} },
+        runner: { cooldown_ms: 12_000 },
       },
       null,
       2,
     )
-    writeFileSync(configPath, original, 'utf8')
+    writeFileSync(localConfigPath, original, 'utf8')
 
     // 1. Ctrl+C (\u0003)
     const sigintStreams = makeTtyStreams()
     const sigintPromise = runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: loadUserConfig(configDir),
-      configDir,
       workspaceDir,
       homeDir,
       input: sigintStreams.input,
@@ -448,9 +471,9 @@ describe('runRunnerSetupWizard', () => {
     sigintStreams.input.write('\u0003')
     const sigintResult = await sigintPromise
     expect(sigintResult).toEqual({ status: 'cancelled', startRunner: false })
-    expect(readFileSync(configPath, 'utf8')).toBe(original)
+    expect(readFileSync(localConfigPath, 'utf8')).toBe(original)
     expect(sigintStreams.readOutput()).toContain(
-      'Runner setup cancelled; config.json was not modified.',
+      `Runner setup cancelled; ${LOCAL_CONFIG_FILENAME} was not modified.`,
     )
 
     // 2. EOF mid-wizard
@@ -458,8 +481,6 @@ describe('runRunnerSetupWizard', () => {
     eofStreams.input.end('1\n')
     const eofResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: loadUserConfig(configDir),
-      configDir,
       workspaceDir,
       homeDir,
       input: eofStreams.input,
@@ -467,11 +488,10 @@ describe('runRunnerSetupWizard', () => {
       isBinaryInstalled: () => true,
     })
     expect(eofResult).toEqual({ status: 'cancelled', startRunner: false })
-    expect(readFileSync(configPath, 'utf8')).toBe(original)
+    expect(readFileSync(localConfigPath, 'utf8')).toBe(original)
   })
 
-  it('keeps saved config.json and exits cleanly if cancelled at the final Start now prompt', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('keeps saved config.local.json and exits cleanly if cancelled at the final Start now prompt', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
 
@@ -481,8 +501,6 @@ describe('runRunnerSetupWizard', () => {
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       input,
@@ -495,13 +513,14 @@ describe('runRunnerSetupWizard', () => {
       return
     }
     expect(result.startRunner).toBe(false)
-    expect(loadUserConfig(configDir).runner.roles).toEqual({
+    expect(
+      resolveBoardRunnerRoles(loadWorkspaceConfig(workspaceDir).config, sampleBoard.id),
+    ).toEqual({
       developer: { agent: 'codex', max_concurrency: 1, worktree: true },
     })
   })
 
   it('styles output with shared tui-theme tokens for dark/light/auto and strips ANSI under NO_COLOR', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
 
@@ -510,8 +529,6 @@ describe('runRunnerSetupWizard', () => {
     darkStreams.input.end('\n\n\n0\n\ny\nn\n')
     const darkResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { COLORTERM: 'truecolor' },
@@ -531,8 +548,6 @@ describe('runRunnerSetupWizard', () => {
     lightStreams.input.end('\n\n\n0\n\ny\nn\n')
     const lightResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { COLORTERM: 'truecolor', SUPERSONIC_THEME: 'light' },
@@ -548,13 +563,10 @@ describe('runRunnerSetupWizard', () => {
     expect(lightOut).toContain(`\u001b[38;2;${TUI_THEME_TOKENS.light.coral.rgb}m`)
 
     // 3. NO_COLOR=1 produces zero SGR color/style escape sequences while keeping all text intact
-    //    (readline in TTY mode may still emit cursor-positioning CSI sequences when TERM !== 'dumb')
     const noColorStreams = makeTtyStreams()
     noColorStreams.input.end('\n\n\n0\n\ny\nn\n')
     const noColorResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { COLORTERM: 'truecolor', NO_COLOR: '1' },
@@ -573,23 +585,14 @@ describe('runRunnerSetupWizard', () => {
   })
 
   it('warns when selecting an agent not found on PATH and supports re-selection or intentional proceed', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
 
     const { input, output, readOutput } = makeTtyStreams()
-    // developer:
-    //   pick "pi" (not on PATH) -> invalid confirmation "maybe" -> decline (n) -> pick "codex" (installed), 1, y
-    // reviewer:
-    //   pick "opencode" (not on PATH) -> proceed intentionally (y), 1, n
-    // pre-save review: confirm save (y)
-    // start runner now: n
     input.end('pi\nmaybe\nn\ncodex\n1\ny\nopencode\ny\n1\nn\n\ny\nn\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { NO_COLOR: '1' },
@@ -603,7 +606,9 @@ describe('runRunnerSetupWizard', () => {
       return
     }
     expect(result.startRunner).toBe(false)
-    expect(loadUserConfig(configDir).runner.roles).toEqual({
+    expect(
+      resolveBoardRunnerRoles(loadWorkspaceConfig(workspaceDir).config, sampleBoard.id),
+    ).toEqual({
       developer: { agent: 'codex', max_concurrency: 1, worktree: true },
       reviewer: { agent: 'opencode', max_concurrency: 1, worktree: false },
     })
@@ -617,20 +622,16 @@ describe('runRunnerSetupWizard', () => {
     expect(rendered).toContain('[opencode not on PATH]')
   })
 
-  it('supports pre-save review, edit-before-save, back navigation, and cancel-before-save without touching config.json', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
+  it('supports pre-save review, edit-before-save, back navigation, and cancel-before-save without touching config.local.json', async () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
-    const configPath = join(configDir, 'config.json')
+    const localConfigPath = join(workspaceDir, LOCAL_CONFIG_FILENAME)
 
-    // 1. Cancel at pre-save summary leaves config.json untouched
+    // 1. Cancel at pre-save summary leaves config.local.json untouched
     const cancelStreams = makeTtyStreams()
-    // developer: codex, 1, y; reviewer: 0 (skip); pre-save: invalid "x", then "n" (cancel)
     cancelStreams.input.end('codex\n1\ny\n0\n\nx\nn\n')
     const cancelResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { NO_COLOR: '1' },
@@ -639,30 +640,19 @@ describe('runRunnerSetupWizard', () => {
       isBinaryInstalled: (bin) => bin === 'codex' || bin === 'claude',
     })
     expect(cancelResult).toEqual({ status: 'cancelled', startRunner: false })
-    expect(existsSync(configPath)).toBe(false)
+    expect(existsSync(localConfigPath)).toBe(false)
     const cancelOut = cancelStreams.readOutput()
     expect(cancelOut).toContain('Review runner configuration')
     expect(cancelOut).toContain('Invalid choice "x"')
-    expect(cancelOut).toContain('Runner setup cancelled; config.json was not modified.')
+    expect(cancelOut).toContain(
+      `Runner setup cancelled; ${LOCAL_CONFIG_FILENAME} was not modified.`,
+    )
 
     // 2. Back navigation (b) from reviewer -> developer, then edit (e) from pre-save summary, then save
     const editStreams = makeTtyStreams()
-    // Pass 1:
-    //   developer: codex, 1, y
-    //   reviewer: b (go back to developer)
-    //   developer (re-entered): keep codex (\n), change concurrency to 3, keep worktree (\n)
-    //   reviewer: skip (0)
-    // Pre-save summary -> "e" (edit)
-    // Pass 2:
-    //   developer: switch to claude-code (1), keep concurrency 3 (\n), worktree n
-    //   reviewer: default is now skip; pick codex (2), concurrency 2, worktree y
-    // Pre-save summary -> "y" (save)
-    // Start runner now -> "n"
     editStreams.input.end('codex\n1\ny\nb\n\n3\n\n0\n\ne\n1\n\nn\n2\n2\ny\nprompt\ny\nn\n')
     const editResult = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { NO_COLOR: '1' },
@@ -675,15 +665,12 @@ describe('runRunnerSetupWizard', () => {
       return
     }
     expect(editResult.startRunner).toBe(false)
-    expect(loadUserConfig(configDir)).toMatchObject({
-      default_agent: 'claude-code',
-      runner: {
-        permissions: 'prompt',
-        roles: {
-          developer: { agent: 'claude-code', max_concurrency: 3, worktree: false },
-          reviewer: { agent: 'codex', max_concurrency: 2, worktree: true },
-        },
-      },
+    const loaded = loadWorkspaceConfig(workspaceDir)
+    expect(loaded.config.default_agent).toBe('claude-code')
+    expect(loaded.config.runner.permissions).toBe('prompt')
+    expect(resolveBoardRunnerRoles(loaded.config, sampleBoard.id)).toEqual({
+      developer: { agent: 'claude-code', max_concurrency: 3, worktree: false },
+      reviewer: { agent: 'codex', max_concurrency: 2, worktree: true },
     })
     const editOut = editStreams.readOutput()
     expect(editOut).toContain('Re-editing role configuration')
@@ -693,17 +680,13 @@ describe('runRunnerSetupWizard', () => {
   })
 
   it('re-prompts on invalid permissions mode and saves auto or prompt cleanly', async () => {
-    const configDir = makeTempDir('supersonic-cfg-')
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
     const streams = makeTtyStreams()
-    // developer: codex, concurrency 1, worktree y; reviewer: skip; permissions: invalid -> prompt; save y; start n
     streams.input.end('codex\n1\ny\n0\nbogus\nprompt\ny\nn\n')
 
     const result = await runRunnerSetupWizard({
       board: sampleBoard,
-      userConfig: SupersonicUserConfigSchema.parse({}),
-      configDir,
       workspaceDir,
       homeDir,
       env: { NO_COLOR: '1' },
@@ -713,7 +696,7 @@ describe('runRunnerSetupWizard', () => {
     })
 
     expect(result.status).toBe('saved')
-    expect(loadUserConfig(configDir).runner.permissions).toBe('prompt')
+    expect(loadWorkspaceConfig(workspaceDir).config.runner.permissions).toBe('prompt')
     expect(streams.readOutput()).toContain('Invalid permissions mode "bogus"')
   })
 })

@@ -739,6 +739,7 @@ export type CockpitAction =
   | { type: 'none' }
   | { type: 'quit' }
   | { type: 'refresh' }
+  | { type: 'toggle_theme' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }
   | { type: 'load_document'; documentId: string; debounce?: boolean }
   | { type: 'search_docs'; query: string }
@@ -1971,6 +1972,14 @@ export function handleCockpitKey(
     return {
       state: { ...state, statusMessage: label },
       action: { type: 'refresh' },
+    }
+  }
+
+  // Global: Toggle light/dark theme (`T` anywhere, or `t` outside Docs view where `t` toggles sidebar)
+  if (key === 'T' || (key === 't' && state.activeView !== 'docs')) {
+    return {
+      state,
+      action: { type: 'toggle_theme' },
     }
   }
 

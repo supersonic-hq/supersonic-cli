@@ -3,19 +3,31 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import {
+  DEFAULT_CONFIG_PERMISSIONS,
+  LOCAL_CONFIG_FILENAME,
   OFFICIAL_MCP_CLIENT_SPECS,
+  SupersonicLocalConfigSchema,
   createTuiPalette,
   detectAllMcpClients,
   detectColorDepth,
+  loadWorkspaceConfig,
+  mergeWorkspaceConfigs,
+  resolveBoardRunnerRoles,
   resolveColorDepth,
   resolveTuiTheme,
-  saveUserConfig,
+  saveLocalConfig,
   type AgentPermissionMode,
   type BoardSnapshot,
   type ColorDepth,
+  type CustomAgentTemplate,
+  type LocalBoardRunnerConfig,
+  type LocalRunnerConfig,
   type OfficialMcpClientId,
+  type ResolvedRoleRunnerConfig,
+  type ResolvedWorkspaceConfig,
   type RoleRunnerConfig,
-  type SupersonicUserConfig,
+  type SupersonicLocalConfig,
+  type SupersonicLocalConfigInput,
   type TuiPalette,
   type TuiThemePreference,
 } from '@supersonic/core'
@@ -34,8 +46,7 @@ export interface DetectedAgentOption {
 
 export interface RunnerWizardOptions {
   board: BoardSnapshot['board']
-  userConfig: SupersonicUserConfig
-  configDir: string
+  projectName?: string
   workspaceDir: string
   homeDir?: string
   env?: NodeJS.ProcessEnv
@@ -52,7 +63,8 @@ export type RunnerWizardResult =
   | {
       status: 'saved'
       configPath: string
-      config: SupersonicUserConfig
+      config: ResolvedWorkspaceConfig
+      localConfig: SupersonicLocalConfig
       startRunner: boolean
     }
   | {
@@ -140,7 +152,7 @@ export function detectAvailableAgents(options: {
   homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
-  customTemplates?: SupersonicUserConfig['custom_templates']
+  customTemplates?: Record<string, CustomAgentTemplate>
   isBinaryInstalled?: BinaryInstalledChecker
 }): DetectedAgentOption[] {
   const env = options.env ?? process.env
@@ -221,7 +233,7 @@ export function discoverBoardRoles(board: BoardSnapshot['board']): {
 }
 
 export function pickDefaultAgentForRole(options: {
-  existingRole?: RoleRunnerConfig
+  existingRole?: ResolvedRoleRunnerConfig | RoleRunnerConfig
   defaultAgent?: string
   agents: readonly DetectedAgentOption[]
 }): string | null {
@@ -525,14 +537,23 @@ function createPromptSession(options: {
 export async function runRunnerSetupWizard(
   options: RunnerWizardOptions,
 ): Promise<RunnerWizardResult> {
-  const { board, userConfig, configDir, output } = options
+  const { board, output } = options
+  const loaded = loadWorkspaceConfig(options.workspaceDir)
+  const workspaceConfig = loaded.config
+  const existingBoardRoles: Record<string, ResolvedRoleRunnerConfig> = (() => {
+    try {
+      return resolveBoardRunnerRoles(workspaceConfig, board.id)
+    } catch {
+      return {}
+    }
+  })()
   const palette = resolveWizardPalette(options)
   const agents = detectAvailableAgents({
-    workspaceDir: options.workspaceDir,
+    workspaceDir: loaded.rootDir,
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options.env ? { env: options.env } : {}),
     ...(options.platform ? { platform: options.platform } : {}),
-    customTemplates: userConfig.custom_templates,
+    customTemplates: workspaceConfig.custom_templates,
     ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
   })
   const { roles: boardRoles, usedFallback } = discoverBoardRoles(board)
@@ -576,21 +597,24 @@ export async function runRunnerSetupWizard(
   })
 
   try {
-    const configuredForBoard: Record<string, RoleRunnerConfig> = {}
+    const configuredForBoard: Record<string, ResolvedRoleRunnerConfig> = {}
     const skippedInDraft = new Set<string>()
-    let nextConfig: SupersonicUserConfig | null = null
+    let nextLocalConfig: SupersonicLocalConfig | null = null
+    let nextResolvedConfig: ResolvedWorkspaceConfig | null = null
 
     for (;;) {
       let roleIndex = 0
       while (roleIndex < boardRoles.length) {
         const role = boardRoles[roleIndex]!
         const draftRole = configuredForBoard[role]
-        const existingRole = draftRole ?? userConfig.runner.roles[role]
+        const existingRole = draftRole ?? existingBoardRoles[role]
         const defaultAgentChoice = skippedInDraft.has(role)
           ? null
           : pickDefaultAgentForRole({
               ...(existingRole ? { existingRole } : {}),
-              ...(userConfig.default_agent ? { defaultAgent: userConfig.default_agent } : {}),
+              ...(workspaceConfig.default_agent
+                ? { defaultAgent: workspaceConfig.default_agent }
+                : {}),
               agents,
             })
 
@@ -702,19 +726,11 @@ export async function runRunnerSetupWizard(
         roleIndex += 1
       }
 
-      const nextRoles: Record<string, RoleRunnerConfig> = { ...userConfig.runner.roles }
-      for (const role of boardRoles) {
-        const nextRoleConfig = configuredForBoard[role]
-        if (nextRoleConfig) {
-          nextRoles[role] = nextRoleConfig
-        } else {
-          delete nextRoles[role]
-        }
-      }
-
       if (Object.keys(configuredForBoard).length === 0) {
         writeLine('')
-        writeLine(palette.amber('No roles were enabled; config.json was not modified.'))
+        writeLine(
+          palette.amber(`No roles were enabled; ${LOCAL_CONFIG_FILENAME} was not modified.`),
+        )
         writeLine(
           palette.slate(
             'Run "supersonic tui --configure-runner" anytime to configure runner roles.',
@@ -723,7 +739,7 @@ export async function runRunnerSetupWizard(
         return { status: 'skipped_all', startRunner: false }
       }
 
-      let chosenPermissions: AgentPermissionMode = userConfig.runner.permissions
+      let chosenPermissions: AgentPermissionMode = workspaceConfig.runner.permissions
       writeLine('')
       for (;;) {
         const answer = await session.ask(
@@ -740,29 +756,103 @@ export async function runRunnerSetupWizard(
       const firstConfiguredAgent = boardRoles
         .map((role) => configuredForBoard[role]?.agent)
         .find((agent): agent is string => Boolean(agent))
-      const nextDefaultAgent = userConfig.default_agent ?? firstConfiguredAgent
-      const draftConfig: SupersonicUserConfig = {
-        ...(userConfig.server_url ? { server_url: userConfig.server_url } : {}),
-        ...(nextDefaultAgent ? { default_agent: nextDefaultAgent } : {}),
-        ...(userConfig.web_opener ? { web_opener: userConfig.web_opener } : {}),
-        auto_update: userConfig.auto_update,
-        custom_templates: userConfig.custom_templates,
-        runner: {
-          cooldown_ms: userConfig.runner.cooldown_ms,
-          permissions: chosenPermissions,
-          roles: nextRoles,
-        },
+      const effectiveDefaultAgent = workspaceConfig.default_agent ?? firstConfiguredAgent
+
+      const sharedBoard = loaded.shared?.runner?.boards?.[board.id]
+      const existingLocalBoard = loaded.local?.runner?.boards?.[board.id]
+      const nextLocalBoardRoles: Record<string, RoleRunnerConfig | null> = {
+        ...(existingLocalBoard ? (existingLocalBoard.roles ?? {}) : {}),
       }
 
-      const targetConfigPath = join(configDir, 'config.json')
+      for (const role of boardRoles) {
+        const nextRoleConfig = configuredForBoard[role]
+        const sharedRole = sharedBoard?.roles?.[role]
+        if (nextRoleConfig) {
+          const sparseRole: RoleRunnerConfig = {}
+          if (
+            nextRoleConfig.agent !== effectiveDefaultAgent ||
+            (sharedRole?.agent !== undefined && sharedRole.agent !== nextRoleConfig.agent)
+          ) {
+            sparseRole.agent = nextRoleConfig.agent
+          }
+          if (
+            nextRoleConfig.max_concurrency !== 1 ||
+            (sharedRole?.max_concurrency !== undefined &&
+              sharedRole.max_concurrency !== nextRoleConfig.max_concurrency)
+          ) {
+            sparseRole.max_concurrency = nextRoleConfig.max_concurrency
+          }
+          if (
+            !nextRoleConfig.worktree ||
+            (sharedRole?.worktree !== undefined && sharedRole.worktree !== nextRoleConfig.worktree)
+          ) {
+            sparseRole.worktree = nextRoleConfig.worktree
+          }
+          nextLocalBoardRoles[role] = sparseRole
+        } else if (sharedRole !== undefined) {
+          nextLocalBoardRoles[role] = null
+        } else {
+          delete nextLocalBoardRoles[role]
+        }
+      }
+
+      const boardLabel = options.projectName
+        ? `${options.projectName} / ${board.key || board.name}`
+        : board.key
+          ? `${board.name} / ${board.key}`
+          : board.name
+
+      const nextLocalBoard: LocalBoardRunnerConfig = {
+        name: boardLabel,
+        roles: nextLocalBoardRoles,
+      }
+
+      const nextLocalBoards: Record<string, LocalBoardRunnerConfig | null> = {
+        ...loaded.local?.runner?.boards,
+        [board.id]: nextLocalBoard,
+      }
+
+      const nextLocalRunner: LocalRunnerConfig = {
+        ...(loaded.local?.runner?.cooldown_ms !== undefined
+          ? { cooldown_ms: loaded.local.runner.cooldown_ms }
+          : {}),
+        ...(chosenPermissions !== DEFAULT_CONFIG_PERMISSIONS ||
+        (loaded.shared?.runner?.permissions !== undefined &&
+          loaded.shared.runner.permissions !== chosenPermissions)
+          ? { permissions: chosenPermissions }
+          : {}),
+        boards: nextLocalBoards,
+      }
+
+      const draftLocalInput: SupersonicLocalConfigInput = {
+        ...(loaded.local?.$schema ? { $schema: loaded.local.$schema } : {}),
+        ...(loaded.local?.board_id ? { board_id: loaded.local.board_id } : {}),
+        ...(loaded.local?.worktree_bootstrap
+          ? { worktree_bootstrap: loaded.local.worktree_bootstrap }
+          : {}),
+        ...(loaded.local?.server_url ? { server_url: loaded.local.server_url } : {}),
+        ...(effectiveDefaultAgent && effectiveDefaultAgent !== loaded.shared?.default_agent
+          ? { default_agent: effectiveDefaultAgent }
+          : {}),
+        ...(loaded.local?.custom_templates && Object.keys(loaded.local.custom_templates).length > 0
+          ? { custom_templates: loaded.local.custom_templates }
+          : {}),
+        runner: nextLocalRunner,
+      }
+
+      const parsedDraftLocal = SupersonicLocalConfigSchema.parse(draftLocalInput)
+      const draftResolvedConfig = mergeWorkspaceConfigs(loaded.shared, parsedDraftLocal)
+
+      const targetConfigPath = join(loaded.rootDir, LOCAL_CONFIG_FILENAME)
       writeLine('')
       writeLine(palette.boldOrange('Review runner configuration'))
       writeLine(divider)
-      writeLine(`  ${palette.slate(`Target: ${targetConfigPath} (0600)`)}`)
-      if (draftConfig.default_agent) {
-        writeLine(`  ${palette.slate(`default_agent: ${draftConfig.default_agent}`)}`)
+      writeLine(`  ${palette.slate(`Target: ${targetConfigPath} (gitignored)`)}`)
+      writeLine(`  ${palette.slate(`Board: ${boardLabel} (${board.id})`)}`)
+      if (draftResolvedConfig.default_agent) {
+        writeLine(`  ${palette.slate(`default_agent: ${draftResolvedConfig.default_agent}`)}`)
       }
-      writeLine(`  ${palette.slate(`permissions: ${draftConfig.runner.permissions}`)}`)
+      writeLine(`  ${palette.slate(`permissions: ${draftResolvedConfig.runner.permissions}`)}`)
       for (const role of boardRoles) {
         const roleCfg = configuredForBoard[role]
         if (!roleCfg) {
@@ -778,13 +868,16 @@ export async function runRunnerSetupWizard(
           `  ${palette.boldPaper(role)}: ${palette.teal(`agent=${roleCfg.agent}`)}, ${palette.paper(`max_concurrency=${String(roleCfg.max_concurrency)}`)}, ${palette.paper(`worktree=${String(roleCfg.worktree)}`)}${missingBadge}`,
         )
       }
-      for (const [role, roleCfg] of Object.entries(nextRoles)) {
-        if (boardRoles.includes(role)) {
+      for (const [otherBoardId, otherBoard] of Object.entries(draftResolvedConfig.runner.boards)) {
+        if (otherBoardId === board.id) {
           continue
         }
-        writeLine(
-          `  ${palette.slate(`${role} (other board): agent=${roleCfg.agent}, max_concurrency=${String(roleCfg.max_concurrency)}, worktree=${String(roleCfg.worktree)}`)}`,
-        )
+        const otherRoles = Object.keys(otherBoard.roles)
+        if (otherRoles.length > 0) {
+          writeLine(
+            `  ${palette.slate(`${otherBoard.name ?? otherBoardId} (other board): ${otherRoles.join(', ')}`)}`,
+          )
+        }
       }
       writeLine('')
 
@@ -808,22 +901,26 @@ export async function runRunnerSetupWizard(
 
       if (saveDecision === 'cancel') {
         writeLine('')
-        writeLine(palette.amber('Runner setup cancelled; config.json was not modified.'))
+        writeLine(
+          palette.amber(`Runner setup cancelled; ${LOCAL_CONFIG_FILENAME} was not modified.`),
+        )
         return { status: 'cancelled', startRunner: false }
       }
 
-      nextConfig = draftConfig
+      nextLocalConfig = parsedDraftLocal
+      nextResolvedConfig = draftResolvedConfig
       break
     }
 
-    const configPath = saveUserConfig(nextConfig, configDir)
+    const configPath = saveLocalConfig(loaded.rootDir, nextLocalConfig)
+    const resolvedRoles = resolveBoardRunnerRoles(nextResolvedConfig, board.id)
 
     writeLine('')
-    writeLine(palette.boldTeal(`Saved runner configuration to ${configPath} (0600):`))
-    if (nextConfig.default_agent) {
-      writeLine(`  ${palette.slate(`default_agent: ${nextConfig.default_agent}`)}`)
+    writeLine(palette.boldTeal(`Saved runner configuration to ${configPath}:`))
+    if (nextResolvedConfig.default_agent) {
+      writeLine(`  ${palette.slate(`default_agent: ${nextResolvedConfig.default_agent}`)}`)
     }
-    for (const [role, roleCfg] of Object.entries(nextConfig.runner.roles)) {
+    for (const [role, roleCfg] of Object.entries(resolvedRoles)) {
       writeLine(
         `  ${palette.paper(`${role}: agent=${roleCfg.agent}, max_concurrency=${String(roleCfg.max_concurrency)}, worktree=${String(roleCfg.worktree)}`)}`,
       )
@@ -851,7 +948,13 @@ export async function runRunnerSetupWizard(
             'Runner configuration saved. Press R in "supersonic tui" or run "supersonic tui --run" whenever you are ready.',
           ),
         )
-        return { status: 'saved', configPath, config: nextConfig, startRunner: false }
+        return {
+          status: 'saved',
+          configPath,
+          config: nextResolvedConfig,
+          localConfig: nextLocalConfig,
+          startRunner: false,
+        }
       }
       throw err
     }
@@ -867,13 +970,14 @@ export async function runRunnerSetupWizard(
     return {
       status: 'saved',
       configPath,
-      config: nextConfig,
+      config: nextResolvedConfig,
+      localConfig: nextLocalConfig,
       startRunner,
     }
   } catch (err) {
     if (err instanceof WizardCancelledError) {
       writeLine('')
-      writeLine(palette.amber('Runner setup cancelled; config.json was not modified.'))
+      writeLine(palette.amber(`Runner setup cancelled; ${LOCAL_CONFIG_FILENAME} was not modified.`))
       return { status: 'cancelled', startRunner: false }
     }
     throw err

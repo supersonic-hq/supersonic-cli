@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { PROJECT_CONFIG_FILENAME, saveCredential } from '@supersonic/core'
+import { saveCredential, saveProjectConfig } from '@supersonic/core'
 import { createRestHandlers, createTestServer } from '@supersonic/core/testing/msw'
 import { runCli } from './cli'
 
@@ -43,7 +43,6 @@ function makeEnv(): { cwd: string; configDir: string } {
       access_token: 'ss_key_test',
       token_type: 'Bearer',
       server_url: SERVER_URL,
-      mcp_endpoint: `${SERVER_URL}/mcp`,
       created_at: new Date().toISOString(),
     },
     configDir,
@@ -576,12 +575,8 @@ describe('scriptable --json CLI CRUD commands (MSW)', () => {
       },
     })
 
-    // Pin .supersonic.json and verify REST 409 structured JSON error
-    writeFileSync(
-      join(cwd, '..', PROJECT_CONFIG_FILENAME),
-      JSON.stringify({ project_id: PROJECT_ID, board_id: BOARD_ID }),
-      'utf8',
-    )
+    // Pin .supersonic/config.json and verify REST 409 structured JSON error
+    saveProjectConfig(join(cwd, '..'), { project_id: PROJECT_ID, board_id: BOARD_ID })
     const conflict = await runCli(
       ['tasks', 'claim', 't-locked', '--project', PROJECT_ID, '--board', BOARD_ID, '--json'],
       { cwd, configDir, stdin, stdout },
