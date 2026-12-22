@@ -14,6 +14,7 @@ import {
   REX_INIT_END_MARKER,
   REX_INIT_START_MARKER,
   isSetupTarget,
+  registerEmbeddedPluginAssets,
   resolveAssetsDir,
   runSetup,
   type SetupCommandRunner,
@@ -1112,5 +1113,25 @@ describe('supersonic setup', () => {
     expect(forceRes.exitCode).toBe(0)
     expect(forceRes.stdout).toContain('overwritten:')
     expect(readFileSync(modJsonPath, 'utf8')).toBe('{"name":"supersonic","version":"0.33.0"}\n')
+  })
+
+  it('uses module-registered embedded plugin assets when embeddedAssets option is omitted', async () => {
+    const homeDir = makeTempDir('supersonic-registered-embedded-home-')
+    registerEmbeddedPluginAssets({
+      'herdr/mods/supersonic/mod.json': '{"name":"supersonic","version":"0.33.0"}\n',
+    })
+    try {
+      const res = await runSetup({
+        target: 'herdr',
+        dryRun: true,
+        homeDir,
+        env: {},
+        runCommand: missingBinRunner,
+      })
+      expect(res.exitCode).toBe(0)
+      expect(res.stdout).toContain('[dry-run] create:')
+    } finally {
+      registerEmbeddedPluginAssets(undefined)
+    }
   })
 })

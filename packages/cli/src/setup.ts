@@ -14,12 +14,16 @@ import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-declare const SUPERSONIC_EMBEDDED_PLUGIN_ASSETS: Readonly<Record<string, string>> | undefined
+let registeredEmbeddedPluginAssets: Readonly<Record<string, string>> | undefined
+
+export function registerEmbeddedPluginAssets(
+  assets: Readonly<Record<string, string>> | undefined,
+): void {
+  registeredEmbeddedPluginAssets = assets
+}
 
 function getEmbeddedPluginAssets(): Readonly<Record<string, string>> | undefined {
-  return typeof SUPERSONIC_EMBEDDED_PLUGIN_ASSETS !== 'undefined'
-    ? SUPERSONIC_EMBEDDED_PLUGIN_ASSETS
-    : undefined
+  return registeredEmbeddedPluginAssets
 }
 
 export type SetupTarget = 'herdr' | 'orca' | 'rex'
