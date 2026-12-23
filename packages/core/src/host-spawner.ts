@@ -11,6 +11,12 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { AgentLaunchSpec } from './agent-clients'
+import {
+  isProcessAlive,
+  manifestPathForLogPath,
+  readWorkerRunManifest,
+  removeManifestForLogPath,
+} from './run-manifests'
 import type { AgentSpawner, SpawnedAgentExit, SpawnedAgentHandle, WorkerTargetInfo } from './runner'
 import { sanitizeTaskKey } from './worktree'
 
@@ -25,6 +31,7 @@ export interface PruneWorkerLogsOptions {
   maxAgeMs?: number
   nowMs?: number
   activeLogPaths?: ReadonlySet<string> | readonly string[]
+  killProcess?: ProcessKillFn
 }
 
 export interface ReadWorkerOutputOptions {
@@ -132,8 +139,9 @@ export function pruneWorkerLogs(repoRoot: string, options: PruneWorkerLogsOption
   }
 
   const entries: Array<{ path: string; name: string; mtimeMs: number }> = []
+  const manifestEntries: Array<{ path: string; name: string; mtimeMs: number }> = []
   for (const name of names) {
-    if (!name.endsWith('.log')) {
+    if (!name.endsWith('.log') && !name.endsWith('.json')) {
       continue
     }
     const fullPath = resolve(runsDir, name)
@@ -142,9 +150,28 @@ export function pruneWorkerLogs(repoRoot: string, options: PruneWorkerLogsOption
       if (!st.isFile()) {
         continue
       }
-      entries.push({ path: fullPath, name, mtimeMs: st.mtimeMs })
+      if (name.endsWith('.log')) {
+        entries.push({ path: fullPath, name, mtimeMs: st.mtimeMs })
+      } else {
+        manifestEntries.push({ path: fullPath, name, mtimeMs: st.mtimeMs })
+      }
     } catch {
       // Ignore vanished files
+    }
+  }
+
+  const activeManifestSet = new Set<string>()
+  for (const activeLog of activeSet) {
+    activeManifestSet.add(resolve(manifestPathForLogPath(activeLog)))
+  }
+
+  for (const entry of manifestEntries) {
+    const manifest = readWorkerRunManifest(entry.path)
+    if (manifest?.status === 'running' && isProcessAlive(manifest.pid, options.killProcess)) {
+      activeManifestSet.add(entry.path)
+      if (manifest.logPath) {
+        activeSet.add(resolve(manifest.logPath))
+      }
     }
   }
 
@@ -156,6 +183,7 @@ export function pruneWorkerLogs(repoRoot: string, options: PruneWorkerLogsOption
   })
 
   let removed = 0
+  const removedManifestPaths = new Set<string>()
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!
     if (activeSet.has(entry.path)) {
@@ -167,6 +195,36 @@ export function pruneWorkerLogs(repoRoot: string, options: PruneWorkerLogsOption
       try {
         rmSync(entry.path, { force: true })
         removed += 1
+        if (removeManifestForLogPath(entry.path)) {
+          removedManifestPaths.add(resolve(manifestPathForLogPath(entry.path)))
+        }
+      } catch {
+        // Best-effort pruning
+      }
+    }
+  }
+
+  // Also prune stale or over-limit manifest files (including orphans without a .log file)
+  const remainingManifests = manifestEntries.filter(
+    (entry) => !removedManifestPaths.has(entry.path),
+  )
+  remainingManifests.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) {
+      return b.mtimeMs - a.mtimeMs
+    }
+    return b.name.localeCompare(a.name)
+  })
+
+  for (let i = 0; i < remainingManifests.length; i += 1) {
+    const entry = remainingManifests[i]!
+    if (activeManifestSet.has(entry.path)) {
+      continue
+    }
+    const isTooOld = nowMs - entry.mtimeMs > maxAgeMs
+    const isOverLimit = i >= maxFiles
+    if (isTooOld || isOverLimit) {
+      try {
+        rmSync(entry.path, { force: true })
       } catch {
         // Best-effort pruning
       }
@@ -379,7 +437,10 @@ export function createHeadlessSpawner(options: HeadlessSpawnerOptions): Headless
   let workerSeq = 0
 
   try {
-    pruneWorkerLogs(options.repoRoot)
+    pruneWorkerLogs(
+      options.repoRoot,
+      options.killProcess ? { killProcess: options.killProcess } : undefined,
+    )
   } catch {
     // Best-effort startup log pruning
   }
@@ -405,7 +466,10 @@ export function createHeadlessSpawner(options: HeadlessSpawnerOptions): Headless
         .filter((w) => !w.closed)
         .map((w) => w.logPath)
       activePaths.push(logPath)
-      pruneWorkerLogs(options.repoRoot, { activeLogPaths: activePaths })
+      pruneWorkerLogs(options.repoRoot, {
+        activeLogPaths: activePaths,
+        ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+      })
     } catch {
       // Best-effort spawn log pruning
     }

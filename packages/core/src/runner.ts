@@ -1,9 +1,17 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
+import { buildWorkerLogPath } from './host-spawner'
 import { SupersonicRestClient } from './rest-client'
+import {
+  updateWorkerRunManifest,
+  writeWorkerRunManifest,
+  type WorkerRunManifest,
+  type WorkerRunStatus,
+} from './run-manifests'
 import {
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
@@ -160,6 +168,7 @@ export interface QueueRunnerOptions {
   waitForIdleOnAbort?: boolean
   onLog?: (message: string) => void
   onStateChange?: () => void
+  onRunFinished?: (manifest: WorkerRunManifest) => void
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
 }
 
@@ -531,6 +540,36 @@ export class AutonomousQueueRunner {
     this.log(
       `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
+    if (existsSync(this.options.repoRoot)) {
+      try {
+        const logPath =
+          slot.target?.logPath ??
+          slot.target?.target ??
+          buildWorkerLogPath(this.options.repoRoot, taskKey, runId)
+        writeWorkerRunManifest(this.options.repoRoot, {
+          runId,
+          pid: spawned.pid ?? slot.target?.pid ?? null,
+          taskId,
+          taskKey,
+          role,
+          agent: roleConfig.agent,
+          worktreePath: slot.worktreePath,
+          logPath,
+          startedAt: slot.startedAt,
+          endedAt: null,
+          exitCode: null,
+          status: 'running',
+          launchMode: 'runner',
+          summary: null,
+          projectId: this.options.projectId,
+          boardId: this.options.boardId,
+          ...(slot.dispatchedStatus ? { preLaunchStatus: slot.dispatchedStatus } : {}),
+          preLaunchCheckpoint: checkpoint ?? null,
+        })
+      } catch {
+        // Best-effort manifest persistence
+      }
+    }
     this.notifyStateChange()
     const completion = this.monitorSlot(slot, spawned).finally(() => {
       this.pendingCompletions.delete(completion)
@@ -631,6 +670,97 @@ export class AutonomousQueueRunner {
     )
 
     this.state = resolution.state
+
+    if (resolution.outcome !== 'detached') {
+      const endedAt = this.now()
+      let manifestStatus: Exclude<WorkerRunStatus, 'running'>
+      let manifestSummary: string
+      switch (resolution.outcome) {
+        case 'handoff':
+          manifestStatus = 'completed'
+          manifestSummary = `Handed off${observation?.status ? ` (${observation.status})` : ''}`
+          break
+        case 'task_locked':
+          manifestStatus = 'completed'
+          manifestSummary = 'Already claimed by another worker'
+          break
+        case 'operator_stopped':
+          manifestStatus = 'stopped'
+          manifestSummary = 'Stopped by operator'
+          break
+        case 'paused':
+          manifestStatus =
+            resolution.pausedRole?.reason === 'crash_without_handoff' ? 'failed' : 'needs_attention'
+          manifestSummary =
+            resolution.pausedRole?.reason === 'crash_without_handoff'
+              ? `Exited with code ${exitCode === null ? (signal ?? 'unknown') : String(exitCode)}`
+              : resolution.pausedRole?.reason === 'blocked'
+                ? 'Blocked'
+                : 'Exited without handoff'
+          break
+        case 'task_blocked':
+          manifestStatus = 'needs_attention'
+          manifestSummary = 'Blocked by prerequisites'
+          break
+        case 'no_progress':
+          manifestStatus = 'needs_attention'
+          manifestSummary = `Exited without claiming (${resolution.taskStatus ?? 'claimable'})`
+          break
+        case 'circuit_breaker_tripped':
+          manifestStatus = 'needs_attention'
+          manifestSummary = 'Circuit breaker tripped (no progress)'
+          break
+      }
+
+      const logPath =
+        currentSlot.target?.logPath ??
+        currentSlot.target?.target ??
+        buildWorkerLogPath(this.options.repoRoot, currentSlot.taskKey, currentSlot.runId)
+
+      let finishedManifest: WorkerRunManifest | null = null
+      if (existsSync(this.options.repoRoot)) {
+        try {
+          finishedManifest = updateWorkerRunManifest(
+            this.options.repoRoot,
+            {
+              taskKey: currentSlot.taskKey,
+              runId: currentSlot.runId,
+              logPath,
+            },
+            {
+              endedAt,
+              exitCode,
+              status: manifestStatus,
+              summary: manifestSummary,
+            },
+          )
+        } catch {
+          // Best-effort manifest update
+        }
+      }
+      if (!finishedManifest) {
+        finishedManifest = {
+          runId: currentSlot.runId,
+          pid: currentSlot.target?.pid ?? null,
+          taskId: currentSlot.taskId,
+          taskKey: currentSlot.taskKey,
+          role: currentSlot.role,
+          agent: currentSlot.agent,
+          worktreePath: currentSlot.worktreePath,
+          logPath,
+          startedAt: currentSlot.startedAt,
+          endedAt,
+          exitCode,
+          status: manifestStatus,
+          launchMode: 'runner',
+          summary: manifestSummary,
+          projectId: this.options.projectId,
+          boardId: this.options.boardId,
+        }
+      }
+      this.options.onRunFinished?.(finishedManifest)
+    }
+
     this.notifyStateChange()
 
     if (resolution.statusChange) {

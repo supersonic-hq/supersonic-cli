@@ -36,6 +36,7 @@ import {
   visibleLength,
   wrapText,
   type CockpitState,
+  type CockpitWorkerItem,
   type ColorDepth,
 } from './tui'
 import type { TuiMouseEvent } from './tui-components'
@@ -5006,5 +5007,110 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     )
     expect(afterSecondClick.handled).toBe(true)
     expect(afterSecondClick.state.expandedActivityIndex).toBeNull()
+  })
+
+  it('renders Recently finished workers with status badges and supports Enter/l log viewing across 60/90/140 cols & NO_COLOR (ENG-298)', () => {
+    const base = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+
+    const recentCompleted: CockpitWorkerItem = {
+      taskId: 't-done',
+      taskKey: 'ENG-298',
+      role: 'developer',
+      agent: 'claude-code',
+      runId: 'run-done-1',
+      worktreePath: '/tmp/wt/ENG-298',
+      state: 'done',
+      host: 'headless',
+      target: '/tmp/repo/.supersonic/runs/ENG-298-run-done-1.log',
+      logPath: '/tmp/repo/.supersonic/runs/ENG-298-run-done-1.log',
+      exitCode: 0,
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_060_000,
+      launchMode: 'manual',
+      runStatus: 'completed',
+      summary: 'Finished (In review)',
+    }
+
+    const recentAttention: CockpitWorkerItem = {
+      taskId: 't-attn',
+      taskKey: 'ENG-299',
+      role: 'developer',
+      agent: 'codex',
+      runId: 'run-attn-1',
+      worktreePath: '/tmp/wt/ENG-299',
+      state: 'error',
+      host: 'headless',
+      target: '/tmp/repo/.supersonic/runs/ENG-299-run-attn-1.log',
+      logPath: '/tmp/repo/.supersonic/runs/ENG-299-run-attn-1.log',
+      exitCode: 0,
+      startedAt: 1_700_000_070_000,
+      endedAt: 1_700_000_080_000,
+      launchMode: 'manual',
+      runStatus: 'needs_attention',
+      attentionReason: 'Exited 0 without claiming (still in Ready)',
+      summary: 'Exited 0 without claiming (still in Ready)',
+    }
+
+    expect(formatWorkerStateBadge(recentCompleted)).toEqual({
+      label: 'Completed',
+      kind: 'exited',
+    })
+    expect(formatWorkerStateBadge(recentAttention)).toEqual({
+      label: 'Needs attention',
+      kind: 'attention',
+    })
+    expect(formatWorkerStateBadge({ ...recentAttention, runStatus: 'stopped' })).toEqual({
+      label: 'Stopped',
+      kind: 'exited',
+    })
+    expect(formatWorkerStateBadge({ ...recentAttention, runStatus: 'failed' })).toEqual({
+      label: 'Failed',
+      kind: 'attention',
+    })
+
+    const state: CockpitState = {
+      ...base,
+      workers: [],
+      recentWorkers: [recentAttention, recentCompleted],
+      selectedWorkerIndex: 0,
+    }
+
+    for (const width of [60, 90, 140] as const) {
+      const rendered = renderCockpit(state, {
+        width,
+        height: 24,
+        color: width === 60 ? 'none' : 'truecolor',
+        interactive: true,
+      })
+      assertFitsViewport(rendered, width, 24)
+      const plain = stripAnsi(rendered)
+      expect(plain).toContain('Recently finished')
+      expect(plain).toContain('ENG-299')
+      expect(plain).toContain('ENG-298')
+      if (width >= 90) {
+        expect(plain).toContain('[Needs attention]')
+        expect(plain).toContain('[Completed]')
+      }
+    }
+
+    // Enter on a Recently finished row opens its log directly
+    const onEnter = handleCockpitKey(state, '\r')
+    expect(onEnter.action).toEqual({ type: 'focus_worker', worker: recentAttention })
+
+    // Navigate down to second recent row and press `l` to open log
+    const moved = handleCockpitKey(state, 'j')
+    expect(moved.state.selectedWorkerIndex).toBe(1)
+    const onL = handleCockpitKey(moved.state, 'l')
+    expect(onL.action).toEqual({ type: 'focus_worker', worker: recentCompleted })
+
+    // `s` on a finished worker reports that it has already finished
+    const onStop = handleCockpitKey(moved.state, 's')
+    expect(onStop.action).toEqual({ type: 'none' })
+    expect(onStop.state.statusMessage).toContain('already finished')
   })
 })

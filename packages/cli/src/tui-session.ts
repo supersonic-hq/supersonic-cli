@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process'
 import type { EventEmitter } from 'node:events'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import {
   AutonomousQueueRunner,
   CockpitViewComponent,
+  DEFAULT_MAX_RECENT_WORKERS,
   LOCAL_CONFIG_FILENAME,
   ProcessTerminal,
   SUPERSONIC_VERSION,
@@ -14,6 +16,7 @@ import {
   buildAgentResumeSpec,
   buildDocsTreeNodes,
   buildRunnerSetupLocalConfig,
+  buildWorkerLogPath,
   createHeadlessSpawner,
   createRunnerSetupState,
   dedupeById,
@@ -30,7 +33,10 @@ import {
   getSelectedTask,
   handleCockpitKey,
   handleCockpitMouse,
+  inferExitedManifestOutcome,
   isCompletedStage,
+  isManualExitUnclaimedNoOp,
+  isProcessAlive,
   launchTaskFromCockpit,
   loadUpdateState,
   loadWorkspaceConfig,
@@ -38,6 +44,7 @@ import {
   mergeDedupeById,
   openWebUrl,
   readWorkerOutput,
+  rehydrateWorkerRuns,
   renderCockpitFrame,
   resolveBoardRunnerRoles,
   resolveCacheDir,
@@ -48,9 +55,12 @@ import {
   stopWorkerTarget,
   subscribeSep3415Events,
   updateCockpitSnapshot,
+  updateWorkerRunManifest,
+  writeWorkerRunManifest,
   type AgentLaunchSpec,
   type AgentSpawner,
   type BinaryInstalledChecker,
+  type BoardTaskSummary,
   type CockpitAction,
   type CockpitLayoutHitMap,
   type CockpitRoleConcurrency,
@@ -70,6 +80,7 @@ import {
   type TuiMouseEventResult,
   type TuiThemePreference,
   type WebOpenerCommandRunner,
+  type WorkerRunManifest,
   type WorktreeProvider,
 } from '@supersonic/core'
 import { isInteractiveTty } from './runner-wizard'
@@ -163,6 +174,7 @@ export interface InteractiveTuiSessionOptions {
   takeoverStopTimeoutMs?: number
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
+  rehydratedPollMs?: number
   docLoadDebounceMs?: number
   isBinaryInstalled?: BinaryInstalledChecker
   signal?: AbortSignal
@@ -242,6 +254,71 @@ function buildRoleSlots(
     active: workers.filter((w) => w.role === role && w.state === 'working').length,
     max: cfg.max_concurrency,
   }))
+}
+
+function manifestToCockpitWorkerItem(
+  manifest: WorkerRunManifest,
+  options?: { rehydrated?: boolean },
+): CockpitWorkerItem {
+  const state: CockpitWorkerItem['state'] =
+    manifest.status === 'running'
+      ? 'working'
+      : manifest.status === 'completed' || manifest.status === 'stopped'
+        ? 'done'
+        : 'error'
+  return {
+    taskId: manifest.taskId,
+    taskKey: manifest.taskKey,
+    role: manifest.role,
+    agent: manifest.agent,
+    runId: manifest.runId,
+    worktreePath: manifest.worktreePath,
+    state,
+    host: 'headless',
+    target: manifest.logPath,
+    logPath: manifest.logPath,
+    ...(manifest.pid !== undefined && manifest.pid !== null ? { pid: manifest.pid } : {}),
+    ...(manifest.exitCode !== undefined ? { exitCode: manifest.exitCode } : {}),
+    ...(manifest.summary
+      ? {
+          summary: manifest.summary,
+          ...(manifest.status === 'needs_attention' || manifest.status === 'failed'
+            ? { attentionReason: manifest.summary }
+            : {}),
+        }
+      : {}),
+    startedAt: manifest.startedAt,
+    ...(manifest.endedAt !== undefined && manifest.endedAt !== null
+      ? { endedAt: manifest.endedAt }
+      : {}),
+    launchMode: manifest.launchMode,
+    runStatus: manifest.status,
+    ...(options?.rehydrated ? { rehydrated: true } : {}),
+  }
+}
+
+function mergeRecentWorkers(
+  existing: readonly CockpitWorkerItem[],
+  incoming: readonly CockpitWorkerItem[],
+  maxRecent = DEFAULT_MAX_RECENT_WORKERS,
+): CockpitWorkerItem[] {
+  const byRunId = new Map<string, CockpitWorkerItem>()
+  for (const item of existing) {
+    byRunId.set(item.runId, item)
+  }
+  for (const item of incoming) {
+    byRunId.set(item.runId, item)
+  }
+  const merged = [...byRunId.values()]
+  merged.sort((a, b) => {
+    const aTime = a.endedAt ?? a.startedAt
+    const bTime = b.endedAt ?? b.startedAt
+    if (bTime !== aTime) {
+      return bTime - aTime
+    }
+    return b.runId.localeCompare(a.runId)
+  })
+  return merged.slice(0, maxRecent)
 }
 
 function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): string {
@@ -362,6 +439,97 @@ export async function runInteractiveTuiSession(
   const manualWorkers = new Map<string, CockpitWorkerItem>(
     options.initialState.workers.map((w) => [w.taskId, w]),
   )
+  const rehydratedWorkers = new Map<
+    string,
+    { worker: CockpitWorkerItem; manifest: WorkerRunManifest }
+  >()
+  let recentWorkersList: CockpitWorkerItem[] = [...(options.initialState.recentWorkers ?? [])]
+
+  if (existsSync(cwd)) {
+    try {
+      const rehydrated = rehydrateWorkerRuns(cwd, {
+        projectId,
+        boardId,
+        snapshot: state.snapshot,
+        ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+      })
+      for (const manifest of rehydrated.active) {
+        if (!manualWorkers.has(manifest.taskId)) {
+          rehydratedWorkers.set(manifest.taskId, {
+            worker: manifestToCockpitWorkerItem(manifest, { rehydrated: true }),
+            manifest,
+          })
+        }
+      }
+      if (rehydrated.recent.length > 0) {
+        recentWorkersList = mergeRecentWorkers(
+          recentWorkersList,
+          rehydrated.recent.map((m) => manifestToCockpitWorkerItem(m)),
+        )
+      }
+    } catch {
+      // Best-effort manifest rehydration on startup
+    }
+  }
+
+  const recordFinishedWorker = (manifest: WorkerRunManifest) => {
+    recentWorkersList = mergeRecentWorkers(recentWorkersList, [
+      manifestToCockpitWorkerItem(manifest),
+    ])
+  }
+
+  const persistWorkerManifest = (manifest: WorkerRunManifest) => {
+    if (!existsSync(cwd)) {
+      return
+    }
+    try {
+      writeWorkerRunManifest(cwd, manifest)
+    } catch {
+      // Best-effort manifest persistence
+    }
+  }
+
+  const updatePersistedWorkerManifest = (
+    worker: CockpitWorkerItem,
+    patch: Partial<Pick<WorkerRunManifest, 'endedAt' | 'exitCode' | 'status' | 'summary'>>,
+  ): WorkerRunManifest => {
+    const logPath = worker.logPath ?? worker.target
+    if (existsSync(cwd)) {
+      try {
+        const updated = updateWorkerRunManifest(
+          cwd,
+          { taskKey: worker.taskKey, runId: worker.runId, logPath },
+          patch,
+        )
+        if (updated) {
+          return updated
+        }
+      } catch {
+        // Fall through to synthesized manifest
+      }
+    }
+    const synthesized: WorkerRunManifest = {
+      runId: worker.runId,
+      pid: worker.pid ?? null,
+      taskId: worker.taskId,
+      taskKey: worker.taskKey,
+      role: worker.role,
+      agent: worker.agent,
+      worktreePath: worker.worktreePath,
+      logPath,
+      startedAt: worker.startedAt,
+      endedAt: patch.endedAt ?? Date.now(),
+      exitCode: patch.exitCode ?? worker.exitCode ?? null,
+      status: patch.status ?? worker.runStatus ?? 'completed',
+      launchMode: worker.launchMode ?? 'manual',
+      summary: patch.summary ?? worker.summary ?? null,
+      projectId,
+      boardId,
+    }
+    persistWorkerManifest(synthesized)
+    return synthesized
+  }
+
   const manualWorkerHandles = new Map<string, SpawnedAgentHandle>()
   const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
@@ -371,6 +539,8 @@ export async function runInteractiveTuiSession(
   let takeoverInProgress = false
   let workerOutputTimer: ReturnType<typeof setInterval> | null = null
   let workerOutputRefreshInFlight = false
+  let rehydratedPollTimer: ReturnType<typeof setInterval> | null = null
+  let rehydratedPollInFlight = false
   let tuiRunning = false
   let cleanedUp = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
@@ -467,7 +637,14 @@ export async function runInteractiveTuiSession(
     const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
     for (const mw of manualWorkers.values()) {
       if (!seenTaskIds.has(mw.taskId)) {
+        seenTaskIds.add(mw.taskId)
         mergedWorkers.push(mw)
+      }
+    }
+    for (const entry of rehydratedWorkers.values()) {
+      if (!seenTaskIds.has(entry.worker.taskId)) {
+        seenTaskIds.add(entry.worker.taskId)
+        mergedWorkers.push(entry.worker)
       }
     }
 
@@ -491,6 +668,7 @@ export async function runInteractiveTuiSession(
       ...state,
       runnerConfigured: Object.keys(getBoardRoles(cfg)).length > 0,
       workers: mergedWorkers,
+      recentWorkers: recentWorkersList,
       pausedRoles,
       roleSlots,
       activeWorkerLog,
@@ -525,6 +703,99 @@ export async function runInteractiveTuiSession(
     }
     tui.renderNow(force)
     syncOsc7501()
+  }
+
+  const stopRehydratedWorkerPolling = () => {
+    if (rehydratedPollTimer !== null) {
+      clearInterval(rehydratedPollTimer)
+      rehydratedPollTimer = null
+    }
+  }
+
+  const checkRehydratedWorkersLiveness = async () => {
+    if (
+      rehydratedPollInFlight ||
+      rehydratedWorkers.size === 0 ||
+      cleanedUp ||
+      controller.signal.aborted ||
+      takeoverInProgress
+    ) {
+      return
+    }
+    rehydratedPollInFlight = true
+    try {
+      const exitedEntries: Array<{ worker: CockpitWorkerItem; manifest: WorkerRunManifest }> = []
+      for (const entry of rehydratedWorkers.values()) {
+        if (!isProcessAlive(entry.worker.pid, options.killProcess)) {
+          exitedEntries.push(entry)
+        }
+      }
+      if (exitedEntries.length === 0) {
+        return
+      }
+      for (const entry of exitedEntries) {
+        rehydratedWorkers.delete(entry.worker.taskId)
+        let observedTask: BoardTaskSummary | undefined = state.snapshot.tasks.find(
+          (t) => t.id === entry.worker.taskId,
+        )
+        try {
+          if (client.readTask) {
+            const detail = await client.readTask(projectId, boardId, entry.worker.taskId, {
+              signal: controller.signal,
+            })
+            observedTask = detail.task
+          }
+        } catch {
+          // Fall back to cached snapshot task
+        }
+        if (controller.signal.aborted || cleanedUp) {
+          return
+        }
+        const inferred = inferExitedManifestOutcome(
+          entry.manifest,
+          observedTask,
+          state.snapshot.board.statuses,
+        )
+        const updatedManifest = updatePersistedWorkerManifest(entry.worker, {
+          endedAt: Date.now(),
+          status: inferred.status,
+          summary: inferred.summary,
+        })
+        recordFinishedWorker(updatedManifest)
+        const level =
+          inferred.status === 'needs_attention' || inferred.status === 'failed' ? 'warn' : 'info'
+        state = appendRunnerActivity(
+          state,
+          `Detached worker for ${entry.worker.taskKey} exited (${inferred.summary}).`,
+          level,
+        )
+      }
+      if (rehydratedWorkers.size === 0) {
+        stopRehydratedWorkerPolling()
+      }
+      syncWorkersState()
+      redraw()
+    } finally {
+      rehydratedPollInFlight = false
+    }
+  }
+
+  const startRehydratedWorkerPolling = () => {
+    stopRehydratedWorkerPolling()
+    if (rehydratedWorkers.size === 0) {
+      return
+    }
+    const intervalMs = Math.max(50, options.rehydratedPollMs ?? 2_000)
+    rehydratedPollTimer = setInterval(() => {
+      if (rehydratedWorkers.size === 0 || cleanedUp || controller.signal.aborted) {
+        stopRehydratedWorkerPolling()
+        return
+      }
+      void checkRehydratedWorkersLiveness()
+    }, intervalMs)
+    if (typeof rehydratedPollTimer.unref === 'function') {
+      rehydratedPollTimer.unref()
+    }
   }
 
   const stopWorkerOutputPolling = () => {
@@ -1410,6 +1681,14 @@ export async function runInteractiveTuiSession(
         syncWorkersState(latestConfig)
         redraw()
       },
+      onRunFinished: (manifest) => {
+        if (controller.signal.aborted) {
+          return
+        }
+        recordFinishedWorker(manifest)
+        syncWorkersState(latestConfig)
+        redraw()
+      },
       ...(emitOscStatus
         ? {
             onStatusChange: (status, meta) => {
@@ -1650,6 +1929,14 @@ export async function runInteractiveTuiSession(
       }
       manualWorkers.delete(worker.taskId)
       manualWorkerHandles.delete(worker.taskId)
+      if (rehydratedWorkers.delete(worker.taskId)) {
+        const stoppedManifest = updatePersistedWorkerManifest(worker, {
+          endedAt: Date.now(),
+          status: 'stopped',
+          summary: 'Stopped for interactive takeover',
+        })
+        recordFinishedWorker(stoppedManifest)
+      }
     }
 
     if (tuiRunning) {
@@ -1726,7 +2013,8 @@ export async function runInteractiveTuiSession(
     }
 
     syncWorkersState()
-    const totalSelectable = state.workers.length + state.pausedRoles.length
+    const totalSelectable =
+      state.workers.length + state.pausedRoles.length + (state.recentWorkers?.length ?? 0)
     const restoredIndex =
       totalSelectable === 0
         ? 0
@@ -1752,6 +2040,7 @@ export async function runInteractiveTuiSession(
     tui.setFocus(viewComponent)
     tuiRunning = true
     syncWorkersState()
+    startRehydratedWorkerPolling()
     redraw(true)
     triggerRefresh()
 
@@ -1931,6 +2220,13 @@ export async function runInteractiveTuiSession(
         if (res.stopped) {
           manualWorkers.delete(worker.taskId)
           manualWorkerHandles.delete(worker.taskId)
+          rehydratedWorkers.delete(worker.taskId)
+          const stoppedManifest = updatePersistedWorkerManifest(worker, {
+            endedAt: Date.now(),
+            status: 'stopped',
+            summary: 'Stopped by operator',
+          })
+          recordFinishedWorker(stoppedManifest)
           if (
             state.activeWorkerLog &&
             (state.activeWorkerLog.taskId === worker.taskId ||
@@ -2041,6 +2337,12 @@ export async function runInteractiveTuiSession(
       const roleAgent = roleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
       const resolvedPermissions = latestConfig.runner.permissions
+      const preLaunchStatus = taskToLaunch.status
+      const preLaunchStageKind = state.snapshot.board.statuses[preLaunchStatus]?.kind
+      const preLaunchClaimable = taskToLaunch.claimable
+      const preLaunchCheckpoint = taskToLaunch.checkpoint ?? null
+      const preLaunchRole = taskToLaunch.role ?? null
+      const preLaunchAssigneeKind = taskToLaunch.assignee_kind ?? null
       void launchTaskFromCockpit({
         client,
         projectId,
@@ -2060,6 +2362,11 @@ export async function runInteractiveTuiSession(
             return
           }
           const workerPid = res.target?.pid ?? res.handle?.pid
+          const logPath =
+            res.target?.logPath ??
+            res.target?.target ??
+            buildWorkerLogPath(cwd, taskToLaunch.key, res.runId)
+          const startedAt = Date.now()
           const workerEntry: CockpitWorkerItem = {
             taskId: taskToLaunch.id,
             taskKey: taskToLaunch.key,
@@ -2069,40 +2376,147 @@ export async function runInteractiveTuiSession(
             worktreePath: res.worktreePath,
             state: 'working',
             host: 'headless',
-            target: res.target?.target ?? res.worktreePath,
-            ...(res.target?.logPath ? { logPath: res.target.logPath } : {}),
+            target: res.target?.target ?? logPath,
+            logPath,
             ...(workerPid !== undefined ? { pid: workerPid } : {}),
-            startedAt: Date.now(),
+            startedAt,
+            launchMode: 'manual',
+            runStatus: 'running',
           }
           manualWorkers.set(taskToLaunch.id, workerEntry)
 
+          persistWorkerManifest({
+            runId: res.runId,
+            pid: workerPid ?? null,
+            taskId: taskToLaunch.id,
+            taskKey: taskToLaunch.key,
+            role: workerEntry.role,
+            agent: resolvedAgent,
+            worktreePath: res.worktreePath,
+            logPath,
+            startedAt,
+            endedAt: null,
+            exitCode: null,
+            status: 'running',
+            launchMode: 'manual',
+            summary: null,
+            projectId,
+            boardId,
+            preLaunchStatus,
+            preLaunchCheckpoint,
+          })
+
           if (res.handle) {
             manualWorkerHandles.set(taskToLaunch.id, res.handle)
-            void res.handle.waitForExit().then(({ exitCode, signal: exitSig }) => {
+            void res.handle.waitForExit().then(async ({ exitCode, signal: exitSig }) => {
               manualWorkerHandles.delete(taskToLaunch.id)
               if (exitSig === 'DETACHED') {
                 return
               }
               const wasOperatorStopped = operatorStoppedManualTaskIds.delete(taskToLaunch.id)
-              if (!wasOperatorStopped && exitCode !== 0) {
-                manualWorkers.set(taskToLaunch.id, {
-                  ...workerEntry,
-                  state: 'error',
-                  exitCode,
-                  attentionReason:
-                    exitCode !== null ? `exit ${String(exitCode)}` : (exitSig ?? 'failed'),
-                })
-              } else {
-                manualWorkers.delete(taskToLaunch.id)
-              }
-              if (!controller.signal.aborted) {
-                if (!wasOperatorStopped) {
-                  const finishMsg =
-                    exitCode !== 0
-                      ? `Worker for ${taskToLaunch.key} exited (${exitCode !== null ? `code ${String(exitCode)}` : (exitSig ?? 'failed')}) — press a to take over.`
-                      : `Worker finished for ${taskToLaunch.key}.`
-                  state = appendRunnerActivity(state, finishMsg, exitCode !== 0 ? 'warn' : 'info')
+              manualWorkers.delete(taskToLaunch.id)
+
+              if (wasOperatorStopped) {
+                if (!controller.signal.aborted) {
+                  syncWorkersState()
+                  redraw()
                 }
+                return
+              }
+
+              const endedAt = Date.now()
+              if (exitCode !== 0) {
+                const reason =
+                  exitCode !== null ? `exit ${String(exitCode)}` : (exitSig ?? 'failed')
+                const failedManifest = updatePersistedWorkerManifest(workerEntry, {
+                  endedAt,
+                  exitCode,
+                  status: 'failed',
+                  summary: reason,
+                })
+                recordFinishedWorker(failedManifest)
+                if (!controller.signal.aborted) {
+                  const finishMsg = `Worker for ${taskToLaunch.key} exited (${exitCode !== null ? `code ${String(exitCode)}` : (exitSig ?? 'failed')}) — open Workers to view log or press a to take over.`
+                  state = appendRunnerActivity(
+                    { ...state, statusMessage: finishMsg },
+                    finishMsg,
+                    'warn',
+                  )
+                  syncWorkersState()
+                  redraw()
+                }
+                return
+              }
+
+              // Manual `x` exit-0 post-exit verification: re-read task from board
+              let observedTask: BoardTaskSummary | undefined
+              if (!controller.signal.aborted) {
+                try {
+                  if (client.readTask) {
+                    const detail = await client.readTask(projectId, boardId, taskToLaunch.id, {
+                      signal: controller.signal,
+                    })
+                    observedTask = detail.task
+                  } else {
+                    const refreshed = await client.listTasks(projectId, boardId, {
+                      includeCompleted: true,
+                      signal: controller.signal,
+                    })
+                    observedTask = refreshed.tasks.find((t) => t.id === taskToLaunch.id)
+                  }
+                } catch {
+                  // Ignore network failures during post-exit verification
+                }
+              }
+
+              const unclaimedNoOp =
+                observedTask !== undefined &&
+                isManualExitUnclaimedNoOp({
+                  preLaunchStatus,
+                  preLaunchStageKind,
+                  preLaunchClaimable,
+                  preLaunchCheckpoint,
+                  preLaunchRole,
+                  preLaunchAssigneeKind,
+                  observedTask,
+                })
+
+              if (observedTask !== undefined && unclaimedNoOp) {
+                const summary = `Exited 0 without claiming (still in ${observedTask.status})`
+                const attentionManifest = updatePersistedWorkerManifest(workerEntry, {
+                  endedAt,
+                  exitCode: 0,
+                  status: 'needs_attention',
+                  summary,
+                })
+                recordFinishedWorker(attentionManifest)
+                if (!controller.signal.aborted) {
+                  const attnMsg = `${taskToLaunch.key} needs attention: exited 0 without claiming (still in ${observedTask.status}) — view log in Workers.`
+                  state = appendRunnerActivity(
+                    { ...state, statusMessage: attnMsg },
+                    attnMsg,
+                    'warn',
+                  )
+                  syncWorkersState()
+                  redraw()
+                }
+                return
+              }
+
+              const summary = observedTask ? `Finished (${observedTask.status})` : 'Worker finished'
+              const completedManifest = updatePersistedWorkerManifest(workerEntry, {
+                endedAt,
+                exitCode: 0,
+                status: 'completed',
+                summary,
+              })
+              recordFinishedWorker(completedManifest)
+              if (!controller.signal.aborted) {
+                state = appendRunnerActivity(
+                  state,
+                  `Worker finished for ${taskToLaunch.key}.`,
+                  'info',
+                )
                 syncWorkersState()
                 redraw()
               }
@@ -2219,6 +2633,7 @@ export async function runInteractiveTuiSession(
     cleanedUp = true
     clearPendingDocLoadTimer()
     stopWorkerOutputPolling()
+    stopRehydratedWorkerPolling()
     remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     stopActiveRunner()
     controller.abort()
@@ -2257,6 +2672,7 @@ export async function runInteractiveTuiSession(
     tui.setFocus(viewComponent)
     tuiRunning = true
     syncWorkersState()
+    startRehydratedWorkerPolling()
     redraw(true)
 
     if (options.onBeforeLoop) {

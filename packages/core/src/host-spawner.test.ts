@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
+import { manifestPathForLogPath, writeWorkerRunManifest } from './run-manifests'
 import {
   DEFAULT_MAX_RUN_LOGS,
   DEFAULT_MAX_RUN_LOG_AGE_MS,
@@ -273,5 +274,78 @@ describe('host-spawner', () => {
     expect(remainingLogs).toContain('ENG-049.log')
     expect(remainingLogs).not.toContain('ENG-050.log')
     expect(remainingLogs).toContain('ENG-old-active.log')
+  })
+
+  it('prunes companion and orphan .json manifests alongside logs while preserving running live-PID manifests', () => {
+    const repoRoot = makeTempDir()
+    const runsDir = join(repoRoot, '.supersonic', 'runs')
+    mkdirSync(runsDir, { recursive: true })
+
+    const nowMs = Date.parse('2026-12-23T12:00:00.000Z')
+    const eightDaysAgoSec = (nowMs - DEFAULT_MAX_RUN_LOG_AGE_MS - 24 * 60 * 60 * 1000) / 1000
+
+    const staleLog = buildWorkerLogPath(repoRoot, 'ENG-10', 'run-stale')
+    writeFileSync(staleLog, 'old finished log\n')
+    const staleManifest = writeWorkerRunManifest(repoRoot, {
+      runId: 'run-stale',
+      pid: 90001,
+      taskId: 't-stale',
+      taskKey: 'ENG-10',
+      role: 'developer',
+      agent: 'claude-code',
+      worktreePath: repoRoot,
+      logPath: staleLog,
+      startedAt: nowMs - 9 * 24 * 60 * 60 * 1000,
+      endedAt: nowMs - 8 * 24 * 60 * 60 * 1000,
+      exitCode: 0,
+      status: 'completed',
+      launchMode: 'manual',
+      summary: 'Finished',
+    })
+    utimesSync(staleLog, eightDaysAgoSec, eightDaysAgoSec)
+    utimesSync(staleManifest, eightDaysAgoSec, eightDaysAgoSec)
+
+    const liveLog = buildWorkerLogPath(repoRoot, 'ENG-11', 'run-live')
+    writeFileSync(liveLog, 'still running\n')
+    const liveManifest = writeWorkerRunManifest(repoRoot, {
+      runId: 'run-live',
+      pid: 90002,
+      taskId: 't-live',
+      taskKey: 'ENG-11',
+      role: 'developer',
+      agent: 'claude-code',
+      worktreePath: repoRoot,
+      logPath: liveLog,
+      startedAt: nowMs - 9 * 24 * 60 * 60 * 1000,
+      endedAt: null,
+      exitCode: null,
+      status: 'running',
+      launchMode: 'runner',
+      summary: null,
+    })
+    utimesSync(liveLog, eightDaysAgoSec, eightDaysAgoSec)
+    utimesSync(liveManifest, eightDaysAgoSec, eightDaysAgoSec)
+
+    const orphanManifest = join(runsDir, 'ENG-orphan-run.json')
+    writeFileSync(orphanManifest, '{"stale":true}\n')
+    utimesSync(orphanManifest, eightDaysAgoSec, eightDaysAgoSec)
+
+    const removed = pruneWorkerLogs(repoRoot, {
+      nowMs,
+      killProcess: (pid, sig) => {
+        expect(sig).toBe(0)
+        if (pid === 90002) {
+          return
+        }
+        throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+      },
+    })
+
+    expect(removed).toBe(1)
+    expect(existsSync(staleLog)).toBe(false)
+    expect(existsSync(manifestPathForLogPath(staleLog))).toBe(false)
+    expect(existsSync(orphanManifest)).toBe(false)
+    expect(existsSync(liveLog)).toBe(true)
+    expect(existsSync(liveManifest)).toBe(true)
   })
 })

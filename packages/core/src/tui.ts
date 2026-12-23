@@ -115,6 +115,11 @@ export interface CockpitWorkerItem {
   exitCode?: number | null
   attentionReason?: string
   startedAt: number
+  endedAt?: number
+  launchMode?: 'manual' | 'runner'
+  runStatus?: 'running' | 'completed' | 'needs_attention' | 'failed' | 'stopped'
+  summary?: string
+  rehydrated?: boolean
 }
 
 export type WorkerStateBadgeKind = 'running' | 'waiting' | 'attention' | 'expired' | 'exited'
@@ -199,10 +204,22 @@ export function formatTaskLeaseStatus(
 }
 
 export function formatWorkerStateBadge(
-  worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'attentionReason'>,
+  worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'attentionReason' | 'runStatus'>,
   compact = false,
   options?: { leaseExpired?: boolean },
 ): WorkerStateBadge {
+  if (worker.runStatus === 'completed') {
+    return { label: 'Completed', kind: 'exited' }
+  }
+  if (worker.runStatus === 'stopped') {
+    return { label: 'Stopped', kind: 'exited' }
+  }
+  if (worker.runStatus === 'needs_attention') {
+    return { label: compact ? 'Attention' : 'Needs attention', kind: 'attention' }
+  }
+  if (worker.runStatus === 'failed') {
+    return { label: 'Failed', kind: 'attention' }
+  }
   if (worker.state === 'done') {
     return { label: 'Exited', kind: 'exited' }
   }
@@ -294,6 +311,7 @@ export interface CockpitState {
   statusMessage: string
   updateNotice?: CockpitUpdateNotice | null
   workers: CockpitWorkerItem[]
+  recentWorkers?: CockpitWorkerItem[]
   pausedRoles: CockpitPausedRoleItem[]
   roleSlots: CockpitRoleConcurrency[]
   runnerActivity: CockpitRunnerActivityEntry[]
@@ -857,6 +875,7 @@ export function createInitialCockpitState(params: {
     statusMessage: 'Ready · Press ? for keyboard shortcuts',
     ...(params.updateNotice !== undefined ? { updateNotice: params.updateNotice } : {}),
     workers: [],
+    recentWorkers: [],
     pausedRoles: [],
     roleSlots: params.roleSlots ?? [],
     runnerActivity: [],
@@ -942,7 +961,8 @@ function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState
 }
 
 function clampWorkerSelection(state: CockpitState, nextIdx: number): CockpitState {
-  const totalSelectable = state.workers.length + state.pausedRoles.length
+  const recentCount = state.recentWorkers?.length ?? 0
+  const totalSelectable = state.workers.length + state.pausedRoles.length + recentCount
   const bounded = Math.max(0, Math.min(Math.max(0, totalSelectable - 1), nextIdx))
   return {
     ...state,
@@ -2336,7 +2356,8 @@ export function handleCockpitKey(
           action: { type: 'none' },
         }
       }
-      const total = state.workers.length + state.pausedRoles.length
+      const total =
+        state.workers.length + state.pausedRoles.length + (state.recentWorkers?.length ?? 0)
       return {
         state: {
           ...clampWorkerSelection(state, Math.max(0, total - 1)),
@@ -2468,6 +2489,8 @@ export function handleCockpitKey(
       }
     }
 
+    const recentWorkers = state.recentWorkers ?? []
+
     if (key === '\r' || key === '\n') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       if (idx < state.workers.length) {
@@ -2490,8 +2513,8 @@ export function handleCockpitKey(
         }
       }
       const pausedIdx = idx - state.workers.length
-      const paused = state.pausedRoles[pausedIdx]
-      if (paused) {
+      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
+        const paused = state.pausedRoles[pausedIdx]!
         const worker = pausedRoleToWorkerItem(paused)
         return {
           state: {
@@ -2501,13 +2524,24 @@ export function handleCockpitKey(
           action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
+      const recentIdx = idx - state.workers.length - state.pausedRoles.length
+      const recentWorker = recentWorkers[recentIdx]
+      if (recentWorker) {
+        return {
+          state: {
+            ...state,
+            statusMessage: `Viewing log for ${recentWorker.taskKey} (${recentWorker.host}:${recentWorker.target})…`,
+          },
+          action: { type: 'focus_worker', worker: recentWorker },
+        }
+      }
       return {
         state: { ...state, statusMessage: 'No active worker selected.' },
         action: { type: 'none' },
       }
     }
 
-    if (key === 'f') {
+    if (key === 'f' || key === 'l') {
       const idx = Math.max(0, state.selectedWorkerIndex)
       if (idx < state.workers.length) {
         const worker = state.workers[idx]!
@@ -2520,8 +2554,8 @@ export function handleCockpitKey(
         }
       }
       const pausedIdx = idx - state.workers.length
-      const paused = state.pausedRoles[pausedIdx]
-      if (paused) {
+      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
+        const paused = state.pausedRoles[pausedIdx]!
         if (paused.target?.logPath) {
           const worker = pausedRoleToWorkerItem(paused)
           return {
@@ -2532,9 +2566,26 @@ export function handleCockpitKey(
             action: { type: 'focus_worker', worker },
           }
         }
+        if (key === 'f') {
+          return {
+            state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
+            action: { type: 'resume_role', role: paused.role },
+          }
+        }
         return {
-          state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
-          action: { type: 'resume_role', role: paused.role },
+          state: { ...state, statusMessage: `No log available for paused role "${paused.role}".` },
+          action: { type: 'none' },
+        }
+      }
+      const recentIdx = idx - state.workers.length - state.pausedRoles.length
+      const recentWorker = recentWorkers[recentIdx]
+      if (recentWorker) {
+        return {
+          state: {
+            ...state,
+            statusMessage: `Viewing log for ${recentWorker.taskKey} (${recentWorker.host}:${recentWorker.target})…`,
+          },
+          action: { type: 'focus_worker', worker: recentWorker },
         }
       }
       return {
@@ -2567,8 +2618,8 @@ export function handleCockpitKey(
         }
       }
       const pausedIdx = idx - state.workers.length
-      const paused = state.pausedRoles[pausedIdx]
-      if (paused) {
+      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
+        const paused = state.pausedRoles[pausedIdx]!
         const worker = pausedRoleToWorkerItem(paused)
         return {
           state: {
@@ -2576,6 +2627,17 @@ export function handleCockpitKey(
             statusMessage: `Taking over ${worker.taskKey} (${worker.agent}) in ${formatShortWorktreePath(worker.worktreePath)}…`,
           },
           action: { type: 'takeover_worker', worker, stopRunning: false },
+        }
+      }
+      const recentIdx = idx - state.workers.length - state.pausedRoles.length
+      const recentWorker = recentWorkers[recentIdx]
+      if (recentWorker) {
+        return {
+          state: {
+            ...state,
+            statusMessage: `Taking over ${recentWorker.taskKey} (${recentWorker.agent}) in ${formatShortWorktreePath(recentWorker.worktreePath)}…`,
+          },
+          action: { type: 'takeover_worker', worker: recentWorker, stopRunning: false },
         }
       }
       return {
@@ -2588,6 +2650,13 @@ export function handleCockpitKey(
       const idx = Math.max(0, state.selectedWorkerIndex)
       const worker = idx < state.workers.length ? state.workers[idx] : undefined
       if (!worker) {
+        const recentIdx = idx - state.workers.length - state.pausedRoles.length
+        if (recentIdx >= 0 && recentIdx < recentWorkers.length) {
+          return {
+            state: { ...state, statusMessage: 'Worker has already finished.' },
+            action: { type: 'none' },
+          }
+        }
         return {
           state: { ...state, statusMessage: 'No active worker selected.' },
           action: { type: 'none' },
@@ -3625,7 +3694,7 @@ export interface CockpitRowHitTarget {
 export interface CockpitWorkerRowHitTarget {
   readonly y: number
   readonly index: number
-  readonly kind: 'worker' | 'paused'
+  readonly kind: 'worker' | 'paused' | 'recent'
   readonly role?: string
   readonly resumeRect?: CockpitRect
 }
@@ -5067,17 +5136,18 @@ function renderActiveWorkerRow(params: {
             : palette.slate(badgeText)
 
   const promptReason =
-    (worker.state === 'blocked' || worker.state === 'error') &&
-    worker.attentionReason &&
-    worker.attentionReason !== 'blocked'
+    worker.attentionReason && worker.attentionReason !== 'blocked'
       ? worker.attentionReason
-      : undefined
+      : worker.summary && worker.state !== 'working'
+        ? worker.summary
+        : undefined
   const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
   const leftCore = `${markerStyled}${dotStyled} ${keyStyled} ${badgeStyled}`
+  const reasonStyled = badge.kind === 'attention' ? palette.amber : palette.slate
   const leftBase = promptReason
     ? width >= 84
-      ? `${leftCore} ${palette.slate(roleAgent)} ${palette.amber(`· ${promptReason}`)}`
-      : `${leftCore} ${palette.amber(promptReason)}`
+      ? `${leftCore} ${palette.slate(roleAgent)} ${reasonStyled(`· ${promptReason}`)}`
+      : `${leftCore} ${reasonStyled(promptReason)}`
     : leaseExpired && leaseExpiry
       ? width >= 84
         ? `${leftCore} ${palette.slate(roleAgent)} ${palette.coral(`· ${leaseExpiry.relativeText}`)}`
@@ -5428,26 +5498,45 @@ function renderWorkersLeftColumn(params: {
   palette: AnsiPalette
   originY?: number
   nowMs?: number
-}): { lines: string[]; workerRows: CockpitWorkerRowHitTarget[]; pausedRuleRowIndex?: number } {
+}): {
+  lines: string[]
+  workerRows: CockpitWorkerRowHitTarget[]
+  sectionRuleRowIndices: ReadonlySet<number>
+} {
   const { state, width, height, palette, nowMs } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const workerRows: CockpitWorkerRowHitTarget[] = []
-  let pausedRuleRowIndex: number | undefined
+  const sectionRuleRowIndices = new Set<number>()
   if (height <= 0) {
-    return { lines, workerRows }
+    return { lines, workerRows, sectionRuleRowIndices }
   }
 
   const workers = state.workers
   const paused = state.pausedRoles
+  const recent = state.recentWorkers ?? []
+  const totalSelectable = workers.length + paused.length + recent.length
   const selectedIdx = Math.max(
     0,
-    Math.min(Math.max(0, workers.length + paused.length - 1), state.selectedWorkerIndex),
+    Math.min(Math.max(0, totalSelectable - 1), state.selectedWorkerIndex),
   )
 
   const pausedReserve =
     paused.length > 0 ? Math.min(paused.length + 1, Math.max(2, Math.floor(height / 2))) : 0
-  const workersAreaHeight = Math.max(1, height - pausedReserve)
+
+  let recentReserve = 0
+  if (recent.length > 0) {
+    const minActiveHeight =
+      workers.length === 0
+        ? 2
+        : Math.min(workers.length + 1, Math.max(2, Math.floor((height - pausedReserve) / 2)))
+    const availableForRecent = Math.max(0, height - pausedReserve - minActiveHeight)
+    if (availableForRecent >= 2) {
+      recentReserve = Math.min(recent.length + 1, availableForRecent)
+    }
+  }
+
+  const workersAreaHeight = Math.max(1, height - pausedReserve - recentReserve)
 
   // Active workers header + rows
   const workerMeta =
@@ -5514,8 +5603,11 @@ function renderWorkersLeftColumn(params: {
 
   // Paused roles section (always visible when paused roles exist, vertically windowed around selection)
   if (pausedReserve > 0 && lines.length < height) {
-    const pausedRowsBudget = Math.max(0, height - lines.length - 1)
-    const selectedPausedOffset = selectedIdx >= workers.length ? selectedIdx - workers.length : 0
+    const pausedRowsBudget = Math.max(0, pausedReserve - 1)
+    const selectedPausedOffset =
+      selectedIdx >= workers.length && selectedIdx < workers.length + paused.length
+        ? selectedIdx - workers.length
+        : 0
     let pausedStart = 0
     if (pausedRowsBudget > 0 && selectedPausedOffset >= pausedRowsBudget) {
       pausedStart = Math.min(
@@ -5526,7 +5618,7 @@ function renderWorkersLeftColumn(params: {
     const pausedEnd = Math.min(paused.length, pausedStart + pausedRowsBudget)
     const pausedScrollArrows = `${pausedStart > 0 ? '▲' : ''}${pausedEnd < paused.length ? '▼' : ''}`
     const pausedMeta = `${String(paused.length)} · u resume${pausedScrollArrows ? ` ${pausedScrollArrows}` : ''}`
-    pausedRuleRowIndex = lines.length
+    sectionRuleRowIndices.add(lines.length)
     lines.push(renderRule(width, palette, 'Paused Roles', pausedMeta))
     for (let i = pausedStart; i < pausedEnd; i++) {
       const p = paused[i]!
@@ -5549,13 +5641,52 @@ function renderWorkersLeftColumn(params: {
     }
   }
 
+  // Recently finished section (persisted runs from .supersonic/runs/)
+  if (recentReserve > 0 && lines.length < height) {
+    const recentRowsBudget = Math.max(0, height - lines.length - 1)
+    const recentBaseIdx = workers.length + paused.length
+    const selectedRecentOffset = selectedIdx >= recentBaseIdx ? selectedIdx - recentBaseIdx : 0
+    let recentStart = 0
+    if (recentRowsBudget > 0 && selectedRecentOffset >= recentRowsBudget) {
+      recentStart = Math.min(
+        Math.max(0, recent.length - recentRowsBudget),
+        selectedRecentOffset - recentRowsBudget + 1,
+      )
+    }
+    const recentEnd = Math.min(recent.length, recentStart + recentRowsBudget)
+    const recentScrollArrows = `${recentStart > 0 ? '▲' : ''}${recentEnd < recent.length ? '▼' : ''}`
+    const recentMeta =
+      width >= 44
+        ? `${String(recent.length)} · Enter/l log${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
+        : `${String(recent.length)}${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
+    sectionRuleRowIndices.add(lines.length)
+    lines.push(renderRule(width, palette, 'Recently finished', recentMeta))
+    for (let i = recentStart; i < recentEnd; i++) {
+      const rw = recent[i]!
+      const rowY = originY + lines.length
+      workerRows.push({
+        y: rowY,
+        index: recentBaseIdx + i,
+        kind: 'recent',
+      })
+      lines.push(
+        renderActiveWorkerRow({
+          worker: rw,
+          selected: recentBaseIdx + i === selectedIdx,
+          width,
+          palette,
+        }),
+      )
+    }
+  }
+
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
   return {
     lines: lines.slice(0, height),
     workerRows,
-    ...(pausedRuleRowIndex !== undefined ? { pausedRuleRowIndex } : {}),
+    sectionRuleRowIndices,
   }
 }
 
@@ -5611,7 +5742,7 @@ function renderWorkersViewWithLayout(params: {
       const sep =
         i === 0
           ? palette.border('─┬─')
-          : i === leftCol.pausedRuleRowIndex
+          : leftCol.sectionRuleRowIndices.has(i)
             ? `${palette.border('─┤')} `
             : ` ${palette.border('│')} `
       lines.push(`${lRow}${sep}${rRow}`)
@@ -5655,6 +5786,7 @@ function renderWorkersViewWithLayout(params: {
 
   // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
   const minLogHeight = remaining >= 6 ? 3 : 2
+  const recentCount = state.recentWorkers?.length ?? 0
   const topDesired = Math.max(
     2,
     Math.min(
@@ -5663,7 +5795,8 @@ function renderWorkersViewWithLayout(params: {
         Math.floor(remaining * 0.48),
         1 +
           Math.max(1, state.workers.length) +
-          (state.pausedRoles.length > 0 ? 1 + state.pausedRoles.length : 0),
+          (state.pausedRoles.length > 0 ? 1 + state.pausedRoles.length : 0) +
+          (recentCount > 0 ? 1 + Math.min(recentCount, 4) : 0),
       ),
     ),
   )

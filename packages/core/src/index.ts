@@ -323,6 +323,32 @@ export {
 } from './host-spawner'
 
 export {
+  DEFAULT_MAX_RECENT_WORKERS,
+  WorkerLaunchModeSchema,
+  WorkerRunManifestSchema,
+  WorkerRunStatusSchema,
+  buildWorkerManifestPath,
+  inferExitedManifestOutcome,
+  isManualExitUnclaimedNoOp,
+  isProcessAlive,
+  listWorkerRunManifests,
+  manifestPathForLogPath,
+  readWorkerRunManifest,
+  rehydrateWorkerRuns,
+  removeManifestForLogPath,
+  resolveWorkerManifestPath,
+  updateWorkerRunManifest,
+  writeWorkerRunManifest,
+  type ListWorkerRunManifestsOptions,
+  type ManifestProcessKillFn,
+  type RehydrateWorkerRunsOptions,
+  type RehydrateWorkerRunsResult,
+  type WorkerLaunchMode,
+  type WorkerRunManifest,
+  type WorkerRunStatus,
+} from './run-manifests'
+
+export {
   INFINITE_SCROLL_THRESHOLD,
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_COMPACT2,
