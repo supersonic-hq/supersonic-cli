@@ -52,6 +52,7 @@ export const BoardTaskSummarySchema = z.object({
   assignee_account_id: z.string().nullable().optional(),
   leased: z.boolean().optional(),
   lease_run: z.string().nullable().optional(),
+  expires_at: z.string().nullable().optional(),
   claimable: z.boolean().optional(),
   cursor: z.union([z.number(), z.string()]).nullable().optional(),
   due_date: z.string().nullable().optional(),

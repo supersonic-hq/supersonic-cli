@@ -174,6 +174,7 @@ export class AutonomousQueueRunner {
 
   private state: RunnerState = createInitialRunnerState()
   private readonly pendingCompletions = new Set<Promise<void>>()
+  private readonly emittedMcpHints = new Set<string>()
   private runSignal?: AbortSignal
 
   constructor(options: QueueRunnerOptions) {
@@ -469,6 +470,9 @@ export class AutonomousQueueRunner {
           ? { bootstrapCommand: this.options.worktreeBootstrap }
           : {}),
       })
+      if (worktree.notice) {
+        this.log(`${taskKey}: ${worktree.notice}`)
+      }
       this.state = updateSlotDetails(this.state, taskId, {
         worktreePath: worktree.path,
         inPlace: worktree.inPlace,
@@ -498,7 +502,8 @@ export class AutonomousQueueRunner {
         ...(this.options.customTemplates ? { customTemplates: this.options.customTemplates } : {}),
       })
 
-      if (launchSpec.mcpSetupHint) {
+      if (launchSpec.mcpSetupHint && !this.emittedMcpHints.has(roleConfig.agent)) {
+        this.emittedMcpHints.add(roleConfig.agent)
         this.log(`Hint: ${launchSpec.mcpSetupHint}`)
       }
 

@@ -2111,6 +2111,13 @@ export async function runInteractiveTuiSession(
 
           const launchMsg = `Launched ${taskToLaunch.key} (${resolvedAgent}) in ${res.worktreePath} (run ${res.runId.slice(0, 8)})`
           state = appendRunnerActivity({ ...state, statusMessage: launchMsg }, launchMsg, 'success')
+          if (res.worktreeNotice) {
+            state = appendRunnerActivity(
+              state,
+              `${taskToLaunch.key}: ${res.worktreeNotice}`,
+              'info',
+            )
+          }
           if (res.mcpSetupHint) {
             state = appendRunnerActivity(state, res.mcpSetupHint, 'warn')
           }

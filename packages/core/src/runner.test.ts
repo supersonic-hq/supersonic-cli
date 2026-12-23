@@ -2119,4 +2119,61 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     expect(paused[0]?.reason).toBe('crash_without_handoff')
     expect(paused[0]?.lastStderrLine).toContain('segmentation fault')
   })
+
+  it('deduplicates MCP setup hints per (agent, session) and logs worktree branch reuse notices (ENG-299)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        { id: 't-1', key: 'ENG-310', title: 'First task', status: 'Ready', role: 'developer' },
+        { id: 't-2', key: 'ENG-311', title: 'Second task', status: 'Ready', role: 'developer' },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const logs: string[] = []
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/nonexistent-repo-for-mcp-hint',
+      homeDir: '/tmp/nonexistent-home-for-mcp-hint',
+      roles: { developer: { agent: 'claude-code', max_concurrency: 2, worktree: true } },
+      worktreeProvider: {
+        async ensureWorktree(opts) {
+          return {
+            path: `/tmp/wt/${opts.taskKey}`,
+            branch: `supersonic/${opts.taskKey.toLowerCase()}`,
+            inPlace: false,
+            created: true,
+            bootstrapped: false,
+            ...(opts.taskKey === 'ENG-310'
+              ? { notice: 'Reused existing branch supersonic/eng-310 (2 ahead, 1 behind main)' }
+              : {}),
+          }
+        },
+        async isClean() {
+          return true
+        },
+        async removeWorktree() {
+          return { removed: true }
+        },
+      },
+      spawner: () => ({
+        waitForExit: async () => ({ exitCode: 0, signal: 'DETACHED' }),
+      }),
+      onLog: (msg) => logs.push(msg),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(2)
+    await runner.waitForIdle()
+
+    // MCP setup hint emitted only once for claude-code across both dispatches
+    const hintLogs = logs.filter((l) => l.includes('No Supersonic MCP config detected'))
+    expect(hintLogs).toHaveLength(1)
+
+    // Worktree branch reuse notice is surfaced in runner activity logs
+    expect(logs).toContain(
+      'ENG-310: Reused existing branch supersonic/eng-310 (2 ahead, 1 behind main)',
+    )
+  })
 })

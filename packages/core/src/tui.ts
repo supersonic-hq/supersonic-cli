@@ -117,16 +117,91 @@ export interface CockpitWorkerItem {
   startedAt: number
 }
 
-export type WorkerStateBadgeKind = 'running' | 'waiting' | 'attention' | 'exited'
+export type WorkerStateBadgeKind = 'running' | 'waiting' | 'attention' | 'expired' | 'exited'
 
 export interface WorkerStateBadge {
   readonly label: string
   readonly kind: WorkerStateBadgeKind
 }
 
+export interface LeaseExpiryInfo {
+  readonly expired: boolean
+  readonly remainingMs: number
+  readonly relativeText: string
+}
+
+function formatRelativeDuration(absMs: number): string {
+  const totalSec = Math.max(1, Math.floor(absMs / 1000))
+  if (totalSec < 60) {
+    return `${String(totalSec)}s`
+  }
+  const totalMin = Math.floor(totalSec / 60)
+  if (totalMin < 60) {
+    return `${String(totalMin)}m`
+  }
+  const totalHours = Math.floor(totalMin / 60)
+  const remMin = totalMin % 60
+  if (totalHours < 24) {
+    return remMin > 0 ? `${String(totalHours)}h ${String(remMin)}m` : `${String(totalHours)}h`
+  }
+  const days = Math.floor(totalHours / 24)
+  const remHours = totalHours % 24
+  return remHours > 0 ? `${String(days)}d ${String(remHours)}h` : `${String(days)}d`
+}
+
+export function getLeaseExpiryInfo(
+  expiresAt: string | null | undefined,
+  nowMs = Date.now(),
+): LeaseExpiryInfo | null {
+  if (!expiresAt) {
+    return null
+  }
+  const expiresMs = Date.parse(expiresAt)
+  if (Number.isNaN(expiresMs)) {
+    return null
+  }
+  const remainingMs = expiresMs - nowMs
+  if (remainingMs <= 0) {
+    const elapsedMs = Math.abs(remainingMs)
+    return {
+      expired: true,
+      remainingMs,
+      relativeText:
+        elapsedMs < 1000 ? 'expired just now' : `expired ${formatRelativeDuration(elapsedMs)} ago`,
+    }
+  }
+  return {
+    expired: false,
+    remainingMs,
+    relativeText: `expires in ${formatRelativeDuration(remainingMs)}`,
+  }
+}
+
+export function formatTaskLeaseStatus(
+  task: Pick<BoardTaskSummary, 'leased' | 'lease_run' | 'expires_at'>,
+  nowMs = Date.now(),
+): { text: string; tone: 'active' | 'expired' | 'none' } {
+  const expiry = getLeaseExpiryInfo(task.expires_at, nowMs)
+  const runSuffix = task.lease_run ? ` (${task.lease_run.slice(0, 8)})` : ''
+  if (expiry?.expired) {
+    return {
+      text: `${expiry.relativeText}${runSuffix}`,
+      tone: 'expired',
+    }
+  }
+  if (task.leased) {
+    return {
+      text: expiry ? `active${runSuffix} · ${expiry.relativeText}` : `active${runSuffix}`,
+      tone: 'active',
+    }
+  }
+  return { text: 'none', tone: 'none' }
+}
+
 export function formatWorkerStateBadge(
   worker: Pick<CockpitWorkerItem, 'state' | 'host' | 'attentionReason'>,
   compact = false,
+  options?: { leaseExpired?: boolean },
 ): WorkerStateBadge {
   if (worker.state === 'done') {
     return { label: 'Exited', kind: 'exited' }
@@ -136,6 +211,9 @@ export function formatWorkerStateBadge(
       return { label: 'Blocked', kind: 'attention' }
     }
     return { label: compact ? 'Failed' : 'Needs attention', kind: 'attention' }
+  }
+  if (options?.leaseExpired) {
+    return { label: compact ? 'Lease exp.' : 'Lease expired', kind: 'expired' }
   }
   return { label: 'Running', kind: 'running' }
 }
@@ -153,6 +231,7 @@ export interface CockpitRunnerActivityEntry {
   timestamp: string
   level: 'info' | 'warn' | 'error' | 'success'
   message: string
+  count?: number
 }
 
 export interface CockpitWorkerLogView {
@@ -220,6 +299,7 @@ export interface CockpitState {
   runnerActivity: CockpitRunnerActivityEntry[]
   selectedWorkerIndex: number
   activityLogScroll: number
+  expandedActivityIndex?: number | null
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
   confirmTakeoverWorker?: CockpitWorkerItem | null
@@ -576,11 +656,55 @@ export function appendRunnerActivity(
     timestamp ??
     `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
 
-  const next = [...state.runnerActivity, { timestamp: ts, level: inferredLevel, message }]
-  const capped = next.length > 500 ? next.slice(next.length - 500) : next
+  const existing = state.runnerActivity
+  const lastIdx = existing.length - 1
+  const lastEntry = lastIdx >= 0 ? existing[lastIdx] : undefined
+  if (lastEntry && lastEntry.level === inferredLevel && lastEntry.message === message) {
+    const next = [...existing]
+    next[lastIdx] = {
+      ...lastEntry,
+      timestamp: ts,
+      count: (lastEntry.count ?? 1) + 1,
+    }
+    return {
+      ...state,
+      runnerActivity: next,
+    }
+  }
+
+  const isDedupableNotice =
+    inferredLevel === 'warn' || message.includes('No Supersonic MCP config detected')
+  if (isDedupableNotice) {
+    for (let i = existing.length - 1; i >= 0; i -= 1) {
+      const candidate = existing[i]!
+      if (candidate.level === inferredLevel && candidate.message === message) {
+        const next = [...existing]
+        next[i] = {
+          ...candidate,
+          timestamp: ts,
+          count: (candidate.count ?? 1) + 1,
+        }
+        return {
+          ...state,
+          runnerActivity: next,
+        }
+      }
+    }
+  }
+
+  const next = [...existing, { timestamp: ts, level: inferredLevel, message }]
+  const dropped = next.length > 500 ? next.length - 500 : 0
+  const capped = dropped > 0 ? next.slice(dropped) : next
+  const nextExpanded =
+    state.expandedActivityIndex != null
+      ? state.expandedActivityIndex - dropped >= 0
+        ? state.expandedActivityIndex - dropped
+        : null
+      : state.expandedActivityIndex
   return {
     ...state,
     runnerActivity: capped,
+    ...(nextExpanded !== undefined ? { expandedActivityIndex: nextExpanded } : {}),
   }
 }
 
@@ -738,6 +862,7 @@ export function createInitialCockpitState(params: {
     runnerActivity: [],
     selectedWorkerIndex: 0,
     activityLogScroll: 0,
+    expandedActivityIndex: null,
     activeWorkerLog: null,
     confirmStopWorker: null,
     confirmTakeoverWorker: null,
@@ -1883,6 +2008,16 @@ export function handleCockpitKey(
         action: { type: 'none' },
       }
     }
+    if (onWorkersTab && state.expandedActivityIndex != null) {
+      return {
+        state: {
+          ...state,
+          expandedActivityIndex: null,
+          statusMessage: 'Collapsed activity entry.',
+        },
+        action: { type: 'none' },
+      }
+    }
     if (state.activeView === 'board' && state.showDetail) {
       return {
         state: { ...state, showDetail: false },
@@ -2211,7 +2346,44 @@ export function handleCockpitKey(
       }
     }
 
+    if (key === 'e' && !state.activeWorkerLog) {
+      const total = state.runnerActivity.length
+      if (total === 0) {
+        return {
+          state: { ...state, statusMessage: 'No activity log entries to expand.' },
+          action: { type: 'none' },
+        }
+      }
+      if (state.expandedActivityIndex != null) {
+        return {
+          state: {
+            ...state,
+            expandedActivityIndex: null,
+            statusMessage: 'Collapsed activity entry.',
+          },
+          action: { type: 'none' },
+        }
+      }
+      const targetIdx = Math.max(0, Math.min(total - 1, total - 1 - state.activityLogScroll))
+      return {
+        state: {
+          ...state,
+          expandedActivityIndex: targetIdx,
+          statusMessage: 'Expanded activity entry (J/K prev/next · e/Esc collapse).',
+        },
+        action: { type: 'none' },
+      }
+    }
+
     if (key === 'J') {
+      if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
+        const total = state.runnerActivity.length
+        const nextIdx = Math.min(Math.max(0, total - 1), state.expandedActivityIndex + 1)
+        return {
+          state: { ...state, expandedActivityIndex: nextIdx },
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampActivityScroll(state, -1),
         action: { type: 'none' },
@@ -2219,6 +2391,13 @@ export function handleCockpitKey(
     }
 
     if (key === 'K') {
+      if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
+        const nextIdx = Math.max(0, state.expandedActivityIndex - 1)
+        return {
+          state: { ...state, expandedActivityIndex: nextIdx },
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampActivityScroll(state, 1),
         action: { type: 'none' },
@@ -2240,6 +2419,13 @@ export function handleCockpitKey(
     }
 
     if (key === '\u001b[5~' || key === '[') {
+      if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
+        const nextIdx = Math.max(0, state.expandedActivityIndex - 1)
+        return {
+          state: { ...state, expandedActivityIndex: nextIdx },
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampActivityScroll(state, halfPage),
         action: { type: 'none' },
@@ -2247,6 +2433,14 @@ export function handleCockpitKey(
     }
 
     if (key === '\u001b[6~' || key === ']') {
+      if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
+        const total = state.runnerActivity.length
+        const nextIdx = Math.min(Math.max(0, total - 1), state.expandedActivityIndex + 1)
+        return {
+          state: { ...state, expandedActivityIndex: nextIdx },
+          action: { type: 'none' },
+        }
+      }
       return {
         state: clampActivityScroll(state, -halfPage),
         action: { type: 'none' },
@@ -2665,6 +2859,7 @@ export interface CockpitRenderOptions {
   hyperlink?: boolean
   interactive?: boolean
   focused?: boolean
+  nowMs?: number
 }
 
 export interface CockpitOsc7501Status {
@@ -4187,8 +4382,9 @@ function renderDetailLines(params: {
   height: number
   palette: AnsiPalette
   hyperlink: boolean
+  nowMs?: number
 }): { lines: string[]; scrollLabel: string; maxScrollOffset: number } {
-  const { state, width, height, palette, hyperlink } = params
+  const { state, width, height, palette, hyperlink, nowMs } = params
   const lines: string[] = []
   if (height <= 0) {
     return { lines, scrollLabel: '', maxScrollOffset: 0 }
@@ -4234,11 +4430,8 @@ function renderDetailLines(params: {
         ? `@${task.assignee_handle} (human)`
         : 'Any human'
       : (task.role ?? 'unassigned')
-    const leasePlain = task.leased
-      ? task.lease_run
-        ? `active (${task.lease_run.slice(0, 8)})`
-        : 'active'
-      : 'none'
+    const leaseStatus = formatTaskLeaseStatus(task, nowMs)
+    const leasePlain = leaseStatus.text
 
     const stageValStyled =
       stageKind === 'working'
@@ -4247,7 +4440,12 @@ function renderDetailLines(params: {
           ? palette.amber(task.status)
           : palette.paper(task.status)
     const ownerValStyled = humanGated ? palette.amber(assigneePlain) : palette.paper(assigneePlain)
-    const leaseValStyled = task.leased ? palette.teal(leasePlain) : palette.slate(leasePlain)
+    const leaseValStyled =
+      leaseStatus.tone === 'expired'
+        ? palette.boldCoral(leasePlain)
+        : leaseStatus.tone === 'active'
+          ? palette.teal(leasePlain)
+          : palette.slate(leasePlain)
 
     const singleLinePlain = `Stage: ${task.status} · Owner: ${assigneePlain} · Lease: ${leasePlain}`
     if (visibleLength(singleLinePlain) <= width) {
@@ -4431,6 +4629,12 @@ const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
     key: 'f / s (or X)',
     compactKey: 'f / s / X',
     desc: 'Worker log / stop worker',
+  },
+  {
+    key: 'e (Workers)',
+    compactKey: 'e (Work)',
+    desc: 'Expand/collapse activity entry',
+    compactDesc: 'Expand activity log',
   },
   {
     key: 'u / G / [/]',
@@ -4816,10 +5020,12 @@ function renderActiveWorkerRow(params: {
   selected: boolean
   width: number
   palette: AnsiPalette
+  leaseExpiry?: LeaseExpiryInfo | null
 }): string {
-  const { worker, selected, width, palette } = params
+  const { worker, selected, width, palette, leaseExpiry } = params
   const compact = width < 64
-  const badge = formatWorkerStateBadge(worker, compact)
+  const leaseExpired = worker.state === 'working' && Boolean(leaseExpiry?.expired)
+  const badge = formatWorkerStateBadge(worker, compact, { leaseExpired })
   const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
   const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
 
@@ -4828,16 +5034,18 @@ function renderActiveWorkerRow(params: {
       ? '*'
       : badge.kind === 'waiting'
         ? 'o'
-        : badge.kind === 'attention'
+        : badge.kind === 'attention' || badge.kind === 'expired'
           ? '!'
           : '+'
     : badge.kind === 'running'
       ? palette.teal('●')
       : badge.kind === 'waiting'
         ? palette.amber('○')
-        : badge.kind === 'attention'
-          ? palette.boldAmber('▲')
-          : palette.slate('✓')
+        : badge.kind === 'expired'
+          ? palette.boldCoral('✖')
+          : badge.kind === 'attention'
+            ? palette.boldAmber('▲')
+            : palette.slate('✓')
 
   const keyStyled = !palette.enabled
     ? worker.taskKey
@@ -4852,9 +5060,11 @@ function renderActiveWorkerRow(params: {
       ? palette.teal(badgeText)
       : badge.kind === 'waiting'
         ? palette.amber(badgeText)
-        : badge.kind === 'attention'
-          ? palette.boldAmber(badgeText)
-          : palette.slate(badgeText)
+        : badge.kind === 'expired'
+          ? palette.boldCoral(badgeText)
+          : badge.kind === 'attention'
+            ? palette.boldAmber(badgeText)
+            : palette.slate(badgeText)
 
   const promptReason =
     (worker.state === 'blocked' || worker.state === 'error') &&
@@ -4868,7 +5078,11 @@ function renderActiveWorkerRow(params: {
     ? width >= 84
       ? `${leftCore} ${palette.slate(roleAgent)} ${palette.amber(`· ${promptReason}`)}`
       : `${leftCore} ${palette.amber(promptReason)}`
-    : `${leftCore} ${palette.slate(roleAgent)}`
+    : leaseExpired && leaseExpiry
+      ? width >= 84
+        ? `${leftCore} ${palette.slate(roleAgent)} ${palette.coral(`· ${leaseExpiry.relativeText}`)}`
+        : `${leftCore} ${palette.coral(leaseExpiry.relativeText)}`
+      : `${leftCore} ${palette.slate(roleAgent)}`
 
   const location = formatWorkerLocation(worker)
   const rightPad = palette.enabled ? 1 : 0
@@ -4957,13 +5171,115 @@ function renderPausedRoleRow(params: {
   return { line: styledLine, ...(resumeRect ? { resumeRect } : {}) }
 }
 
+function formatActivityIcon(
+  level: CockpitRunnerActivityEntry['level'],
+  palette: AnsiPalette,
+): string {
+  if (!palette.enabled) {
+    return level === 'error' ? 'x' : level === 'warn' ? '!' : level === 'success' ? '*' : '-'
+  }
+  return level === 'error'
+    ? palette.boldCoral('✖')
+    : level === 'warn'
+      ? palette.boldAmber('▲')
+      : level === 'success'
+        ? palette.teal('●')
+        : palette.slate('·')
+}
+
+function styleActivityText(
+  text: string,
+  level: CockpitRunnerActivityEntry['level'],
+  palette: AnsiPalette,
+): string {
+  return level === 'error'
+    ? palette.coral(text)
+    : level === 'warn'
+      ? palette.amber(text)
+      : level === 'success'
+        ? palette.paper(text)
+        : palette.slate(text)
+}
+
+function styleActivityCountBadge(
+  countPlain: string,
+  level: CockpitRunnerActivityEntry['level'],
+  palette: AnsiPalette,
+): string {
+  if (!palette.enabled) {
+    return countPlain
+  }
+  return level === 'error'
+    ? palette.boldCoral(countPlain)
+    : level === 'warn'
+      ? palette.boldAmber(countPlain)
+      : level === 'success'
+        ? palette.teal(countPlain)
+        : palette.slate(countPlain)
+}
+
+function renderCollapsedActivityLine(
+  entry: CockpitRunnerActivityEntry,
+  width: number,
+  palette: AnsiPalette,
+): string {
+  const icon = formatActivityIcon(entry.level, palette)
+  const prefixPlain = `${entry.timestamp}  x `
+  const countPlain = (entry.count ?? 1) > 1 ? ` ×${String(entry.count)}` : ''
+  const msgBudget = Math.max(1, width - prefixPlain.length - visibleLength(countPlain))
+  const clipped = truncateText(entry.message, msgBudget)
+  const msgStyled = styleActivityText(clipped, entry.level, palette)
+  const countStyled = countPlain ? styleActivityCountBadge(countPlain, entry.level, palette) : ''
+  return padRightVisible(
+    `${palette.slate(entry.timestamp)}  ${icon} ${msgStyled}${countStyled}`,
+    width,
+  )
+}
+
+function renderExpandedActivityLines(
+  entry: CockpitRunnerActivityEntry,
+  width: number,
+  maxLines: number,
+  palette: AnsiPalette,
+): string[] {
+  const icon = formatActivityIcon(entry.level, palette)
+  const marker = palette.enabled ? palette.boldOrange('▸ ') : '> '
+  const prefixPlain = `> ${entry.timestamp}  x `
+  const textBudget = Math.max(1, width - prefixPlain.length)
+  const countPlain = (entry.count ?? 1) > 1 ? ` (×${String(entry.count)})` : ''
+  const fullMessage = `${entry.message}${countPlain}`
+  const wrapped = wrapText(fullMessage, textBudget, Math.max(1, maxLines))
+  const indent = ' '.repeat(Math.min(Math.max(0, width - 1), prefixPlain.length))
+  const out: string[] = []
+  for (let i = 0; i < wrapped.length; i++) {
+    const chunk = wrapped[i]!
+    const styledChunk = styleActivityText(chunk, entry.level, palette)
+    const rawLine =
+      i === 0
+        ? `${marker}${palette.slate(entry.timestamp)}  ${icon} ${styledChunk}`
+        : `${indent}${styledChunk}`
+    out.push(
+      palette.enabled ? palette.paintRowSurface(rawLine, width) : padRightVisible(rawLine, width),
+    )
+  }
+  return out
+}
+
 function renderActivityLogPane(params: {
   state: CockpitState
   width: number
   height: number
   palette: AnsiPalette
-}): { title: string; meta: string; lines: string[]; maxScrollOffset: number } {
+  originY?: number
+}): {
+  title: string
+  meta: string
+  lines: string[]
+  maxScrollOffset: number
+  rows?: CockpitRowHitTarget[]
+} {
   const { state, width, height, palette } = params
+  const originY = params.originY ?? 0
   const lines: string[] = []
   if (height <= 0) {
     return { title: 'Activity Log', meta: '', lines, maxScrollOffset: 0 }
@@ -5034,12 +5350,9 @@ function renderActivityLogPane(params: {
   const entries = state.runnerActivity
   const total = entries.length
   const maxScroll = Math.max(0, total - height)
-  const scroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll))
-  const end = Math.max(0, total - scroll)
-  const start = Math.max(0, end - height)
-  const visible = entries.slice(start, end)
+  const rows: CockpitRowHitTarget[] = []
 
-  if (visible.length === 0) {
+  if (total === 0) {
     const emptyMsg =
       width >= 48
         ? 'Runner activity (claims, handoffs, blocks, pauses) appears here.'
@@ -5048,37 +5361,54 @@ function renderActivityLogPane(params: {
     for (const wLine of wrapped) {
       lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
     }
-  } else {
-    for (const entry of visible) {
-      const icon = !palette.enabled
-        ? entry.level === 'error'
-          ? 'x'
-          : entry.level === 'warn'
-            ? '!'
-            : entry.level === 'success'
-              ? '*'
-              : '-'
-        : entry.level === 'error'
-          ? palette.boldCoral('✖')
-          : entry.level === 'warn'
-            ? palette.boldAmber('▲')
-            : entry.level === 'success'
-              ? palette.teal('●')
-              : palette.slate('·')
-      const prefixPlain = `${entry.timestamp}  x `
-      const msgBudget = Math.max(1, width - prefixPlain.length)
-      const clipped = truncateText(entry.message, msgBudget)
-      const msgStyled =
-        entry.level === 'error'
-          ? palette.coral(clipped)
-          : entry.level === 'warn'
-            ? palette.amber(clipped)
-            : entry.level === 'success'
-              ? palette.paper(clipped)
-              : palette.slate(clipped)
-      const formatted = `${palette.slate(entry.timestamp)}  ${icon} ${msgStyled}`
-      lines.push(padRightVisible(formatted, width))
+    while (lines.length < height) {
+      lines.push(' '.repeat(width))
     }
+    return { title: 'Activity Log', meta: '0', lines, maxScrollOffset: 0, rows }
+  }
+
+  if (state.expandedActivityIndex != null) {
+    const expandedIdx = Math.max(0, Math.min(total - 1, state.expandedActivityIndex))
+    const expandedEntry = entries[expandedIdx]!
+    const expandedLines = renderExpandedActivityLines(expandedEntry, width, height, palette)
+    const remainingBudget = Math.max(0, height - expandedLines.length)
+    const beforeCount = Math.min(expandedIdx, Math.ceil(remainingBudget / 2))
+    const afterCount = Math.min(total - 1 - expandedIdx, remainingBudget - beforeCount)
+    const extraBefore = Math.min(
+      expandedIdx - beforeCount,
+      remainingBudget - beforeCount - afterCount,
+    )
+    const startIdx = expandedIdx - beforeCount - extraBefore
+    const endIdx = expandedIdx + afterCount
+
+    for (let i = startIdx; i < expandedIdx; i++) {
+      rows.push({ y: originY + lines.length, index: i })
+      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
+    }
+    for (const expLine of expandedLines) {
+      rows.push({ y: originY + lines.length, index: expandedIdx })
+      lines.push(expLine)
+    }
+    for (let i = expandedIdx + 1; i <= endIdx; i++) {
+      rows.push({ y: originY + lines.length, index: i })
+      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
+    }
+    while (lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+    const meta =
+      width >= 44
+        ? `${String(expandedIdx + 1)}/${String(total)} · J/K · Esc`
+        : `${String(expandedIdx + 1)}/${String(total)} · Esc`
+    return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll, rows }
+  }
+
+  const scroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll))
+  const end = Math.max(0, total - scroll)
+  const start = Math.max(0, end - height)
+  for (let i = start; i < end; i++) {
+    rows.push({ y: originY + lines.length, index: i })
+    lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
   }
 
   while (lines.length < height) {
@@ -5086,8 +5416,9 @@ function renderActivityLogPane(params: {
   }
 
   const scrollArrows = `${start > 0 ? '▲' : ''}${end < total ? '▼' : ''}`
-  const meta = total === 0 ? '0' : `${String(total)}${scrollArrows ? ` ${scrollArrows}` : ''}`
-  return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll }
+  const expandHint = width >= 36 ? ' · e expand' : ''
+  const meta = `${String(total)}${scrollArrows ? ` ${scrollArrows}` : ''}${expandHint}`
+  return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll, rows }
 }
 
 function renderWorkersLeftColumn(params: {
@@ -5096,8 +5427,9 @@ function renderWorkersLeftColumn(params: {
   height: number
   palette: AnsiPalette
   originY?: number
+  nowMs?: number
 }): { lines: string[]; workerRows: CockpitWorkerRowHitTarget[]; pausedRuleRowIndex?: number } {
-  const { state, width, height, palette } = params
+  const { state, width, height, palette, nowMs } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const workerRows: CockpitWorkerRowHitTarget[] = []
@@ -5160,12 +5492,17 @@ function renderWorkersLeftColumn(params: {
           index: start + i,
           kind: 'worker',
         })
+        const matchingTask = state.snapshot.tasks.find((t) => t.id === w.taskId)
+        const leaseExpiry = matchingTask?.expires_at
+          ? getLeaseExpiryInfo(matchingTask.expires_at, nowMs)
+          : null
         lines.push(
           renderActiveWorkerRow({
             worker: w,
             selected: start + i === selectedIdx,
             width,
             palette,
+            leaseExpiry,
           }),
         )
       }
@@ -5228,8 +5565,9 @@ function renderWorkersViewWithLayout(params: {
   height: number
   palette: AnsiPalette
   originY?: number
+  nowMs?: number
 }): { lines: string[]; panes: CockpitScrollPaneHitTarget[] } {
-  const { state, width, height, palette } = params
+  const { state, width, height, palette, nowMs } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
@@ -5253,6 +5591,7 @@ function renderWorkersViewWithLayout(params: {
       height: remaining,
       palette,
       originY: contentOriginY,
+      ...(nowMs !== undefined ? { nowMs } : {}),
     })
 
     const logBodyHeight = Math.max(1, remaining - 1)
@@ -5261,6 +5600,7 @@ function renderWorkersViewWithLayout(params: {
       width: rightInnerWidth,
       height: logBodyHeight,
       palette,
+      originY: contentOriginY + 1,
     })
     const rightHeader = renderRule(rightInnerWidth, palette, logPane.title, logPane.meta)
     const rightLines = [rightHeader, ...logPane.lines]
@@ -5286,6 +5626,7 @@ function renderWorkersViewWithLayout(params: {
         kind: 'workers_log',
         rect: { x: leftWidth + 3, y: contentOriginY, width: rightInnerWidth, height: remaining },
         maxScrollOffset: logPane.maxScrollOffset,
+        ...(logPane.rows ? { rows: logPane.rows } : {}),
       },
     )
     return { lines: lines.slice(0, height), panes }
@@ -5335,6 +5676,7 @@ function renderWorkersViewWithLayout(params: {
     height: topHeight,
     palette,
     originY: contentOriginY,
+    ...(nowMs !== undefined ? { nowMs } : {}),
   })
   lines.push(...leftCol.lines)
 
@@ -5344,6 +5686,7 @@ function renderWorkersViewWithLayout(params: {
     width,
     height: Math.max(1, bottomHeight - 1),
     palette,
+    originY: logStartY + 1,
   })
   lines.push(renderRule(width, palette, logPane.title, logPane.meta))
   lines.push(...logPane.lines)
@@ -5361,6 +5704,7 @@ function renderWorkersViewWithLayout(params: {
       kind: 'workers_log',
       rect: { x: 0, y: logStartY, width, height: bottomHeight },
       maxScrollOffset: logPane.maxScrollOffset,
+      ...(logPane.rows ? { rows: logPane.rows } : {}),
     },
   )
   return { lines: lines.slice(0, height), panes }
@@ -5371,6 +5715,7 @@ function renderWorkersView(params: {
   width: number
   height: number
   palette: AnsiPalette
+  nowMs?: number
 }): string[] {
   return renderWorkersViewWithLayout(params).lines
 }
@@ -5499,6 +5844,7 @@ function renderKeyHintsBar(
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
                   ['f', 'log'],
+                  ['e', 'expand'],
                   ['a', 'take over'],
                   ['s', 'stop'],
                   ['u', 'resume'],
@@ -5655,6 +6001,7 @@ function renderInteractiveCockpitFrame(
   palette: AnsiPalette,
   hyperlink: boolean,
   focused = true,
+  nowMs?: number,
 ): CockpitRenderedFrame {
   const safeWidth = Math.max(30, Math.floor(width))
   const safeHeight = Math.max(10, Math.floor(height))
@@ -5773,6 +6120,7 @@ function renderInteractiveCockpitFrame(
       height: bodyHeight,
       palette,
       originY: bodyStartY,
+      ...(nowMs !== undefined ? { nowMs } : {}),
     })
     lines.push(...workersRendered.lines)
     panes.push(...workersRendered.panes)
@@ -5816,6 +6164,7 @@ function renderInteractiveCockpitFrame(
         height: listInnerHeight,
         palette,
         hyperlink,
+        ...(nowMs !== undefined ? { nowMs } : {}),
       })
       const selectedTask = getSelectedTask(state)
       const leftHeaderRule = renderPaneHeaderRule({
@@ -5868,6 +6217,7 @@ function renderInteractiveCockpitFrame(
           height: detailAreaHeight,
           palette,
           hyperlink,
+          ...(nowMs !== undefined ? { nowMs } : {}),
         })
         const fullBackMeta = detailScrollLabel ? `← Esc · ${detailScrollLabel}` : '← Esc'
         const detailBackMeta =
@@ -5919,6 +6269,7 @@ function renderInteractiveCockpitFrame(
           height: detailAreaHeight,
           palette,
           hyperlink,
+          ...(nowMs !== undefined ? { nowMs } : {}),
         })
         lines.push(renderRule(safeWidth, palette, detailTitle, detailScrollLabel || undefined))
         lines.push(...detailLines)
@@ -6039,6 +6390,7 @@ function renderInteractiveCockpit(
   palette: AnsiPalette,
   hyperlink: boolean,
   focused = true,
+  nowMs?: number,
 ): string {
   return renderInteractiveCockpitFrame(
     state,
@@ -6047,6 +6399,7 @@ function renderInteractiveCockpit(
     palette,
     hyperlink,
     focused,
+    nowMs,
   ).lines.join('\n')
 }
 
@@ -6055,6 +6408,7 @@ function renderSnapshotCockpit(
   width: number,
   palette: AnsiPalette,
   hyperlink: boolean,
+  nowMs?: number,
 ): string {
   const safeWidth = Math.max(40, Math.floor(width))
   const lines: string[] = []
@@ -6127,6 +6481,7 @@ function renderSnapshotCockpit(
         width: safeWidth,
         height: 18,
         palette,
+        ...(nowMs !== undefined ? { nowMs } : {}),
       }),
     )
     const footerUpdateNotice =
@@ -6228,7 +6583,15 @@ export function renderCockpitFrame(
   const width = options.width ?? 90
   const height = options.height ?? 28
   const focused = options.focused ?? true
-  return renderInteractiveCockpitFrame(state, width, height, palette, hyperlink, focused)
+  return renderInteractiveCockpitFrame(
+    state,
+    width,
+    height,
+    palette,
+    hyperlink,
+    focused,
+    options.nowMs,
+  )
 }
 
 export function renderCockpitLines(
@@ -6710,6 +7073,26 @@ export function handleCockpitMouse(
     return { state: selectedState, action: { type: 'none' }, handled: true }
   }
 
+  if (hitPane.kind === 'workers_log' && !state.activeWorkerLog && hitPane.rows) {
+    const row = hitPane.rows.find((r) => r.y === event.y)
+    if (!row) {
+      return unhandled()
+    }
+    const nextExpanded = state.expandedActivityIndex === row.index ? null : row.index
+    return {
+      state: {
+        ...state,
+        expandedActivityIndex: nextExpanded,
+        statusMessage:
+          nextExpanded !== null
+            ? 'Expanded activity entry (J/K prev/next · e/Esc collapse).'
+            : 'Collapsed activity entry.',
+      },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
   return unhandled()
 }
 
@@ -6726,10 +7109,11 @@ export function renderCockpit(state: CockpitState, options: CockpitRenderOptions
       palette,
       hyperlink,
       options.focused ?? true,
+      options.nowMs,
     )
   }
 
-  return renderSnapshotCockpit(state, width, palette, hyperlink)
+  return renderSnapshotCockpit(state, width, palette, hyperlink, options.nowMs)
 }
 
 export interface LaunchTaskFromCockpitOptions {
@@ -6753,6 +7137,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
   worktreePath: string
   mcpConfigured: boolean
   mcpSetupHint?: string
+  worktreeNotice?: string
   target?: WorkerTargetInfo
   handle?: SpawnedAgentHandle
 }> {
@@ -6793,6 +7178,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
     worktreePath: wt.path,
     mcpConfigured: spec.mcpConfigured,
     ...(spec.mcpSetupHint ? { mcpSetupHint: spec.mcpSetupHint } : {}),
+    ...(wt.notice ? { worktreeNotice: wt.notice } : {}),
     ...(handle.target ? { target: handle.target } : {}),
     handle,
   }

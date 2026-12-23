@@ -13,12 +13,21 @@ export interface EnsureWorktreeOptions {
   bootstrapCommand?: string
 }
 
+export interface WorktreeBranchInfo {
+  status: 'created' | 'refreshed' | 'reused_unmerged' | 'reused_current'
+  ahead: number
+  behind: number
+  baseRef: string
+}
+
 export interface WorktreeHandle {
   path: string
   branch?: string
   inPlace: boolean
   created: boolean
   bootstrapped: boolean
+  branchInfo?: WorktreeBranchInfo
+  notice?: string
 }
 
 export interface RemoveWorktreeResult {
@@ -115,25 +124,88 @@ export class GitWorktreeManager implements WorktreeProvider {
     const safeKey = sanitizeTaskKey(options.taskKey)
     const targetPath = worktreePathForTask(repoRoot, safeKey)
     const branch = `supersonic/${safeKey.toLowerCase()}`
+    const baseRef = options.baseRef ?? 'HEAD'
+    const baseLabel = await this.resolveBaseLabel(repoRoot, baseRef)
 
     if (existsSync(targetPath)) {
+      let branchInfo: WorktreeBranchInfo | undefined
+      let notice: string | undefined
+      if (await this.branchExists(repoRoot, branch)) {
+        const counts = await this.getBranchAheadBehind(repoRoot, baseRef, branch)
+        if (counts) {
+          if (counts.ahead > 0) {
+            branchInfo = {
+              status: 'reused_unmerged',
+              ahead: counts.ahead,
+              behind: counts.behind,
+              baseRef: baseLabel,
+            }
+            notice = `Reused existing branch ${branch} (${String(counts.ahead)} ahead, ${String(counts.behind)} behind ${baseLabel})`
+          } else {
+            branchInfo = {
+              status: 'reused_current',
+              ahead: 0,
+              behind: counts.behind,
+              baseRef: baseLabel,
+            }
+          }
+        }
+      }
       return {
         path: targetPath,
         branch,
         inPlace: false,
         created: false,
         bootstrapped: false,
+        ...(branchInfo ? { branchInfo } : {}),
+        ...(notice ? { notice } : {}),
       }
     }
 
     mkdirSync(dirname(targetPath), { recursive: true })
 
+    let branchInfo: WorktreeBranchInfo | undefined
+    let notice: string | undefined
     const branchExists = await this.branchExists(repoRoot, branch)
     if (branchExists) {
+      const counts = await this.getBranchAheadBehind(repoRoot, baseRef, branch)
+      const checkedOutElsewhere = await this.isBranchCheckedOut(repoRoot, branch)
+      if (counts !== null && counts.ahead === 0 && !checkedOutElsewhere) {
+        if (counts.behind > 0) {
+          await runGit(repoRoot, ['branch', '-f', branch, baseRef])
+          branchInfo = {
+            status: 'refreshed',
+            ahead: 0,
+            behind: counts.behind,
+            baseRef: baseLabel,
+          }
+          notice = `Refreshed stale branch ${branch} to ${baseLabel} (was ${String(counts.behind)} behind, 0 ahead)`
+        } else {
+          branchInfo = {
+            status: 'reused_current',
+            ahead: 0,
+            behind: 0,
+            baseRef: baseLabel,
+          }
+        }
+      } else if (counts !== null && counts.ahead > 0) {
+        branchInfo = {
+          status: 'reused_unmerged',
+          ahead: counts.ahead,
+          behind: counts.behind,
+          baseRef: baseLabel,
+        }
+        notice = `Reused existing branch ${branch} (${String(counts.ahead)} ahead, ${String(counts.behind)} behind ${baseLabel})`
+      }
       await runGit(repoRoot, ['worktree', 'add', targetPath, branch])
     } else {
-      const baseRef = options.baseRef ?? 'HEAD'
       await runGit(repoRoot, ['worktree', 'add', '-b', branch, targetPath, baseRef])
+      branchInfo = {
+        status: 'created',
+        ahead: 0,
+        behind: 0,
+        baseRef: baseLabel,
+      }
     }
 
     let bootstrapped = false
@@ -148,6 +220,8 @@ export class GitWorktreeManager implements WorktreeProvider {
       inPlace: false,
       created: true,
       bootstrapped,
+      ...(branchInfo ? { branchInfo } : {}),
+      ...(notice ? { notice } : {}),
     }
   }
 
@@ -186,6 +260,55 @@ export class GitWorktreeManager implements WorktreeProvider {
       return true
     } catch {
       return false
+    }
+  }
+
+  private async resolveBaseLabel(repoRoot: string, baseRef: string): Promise<string> {
+    if (baseRef !== 'HEAD') {
+      return baseRef
+    }
+    try {
+      const short = (await runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD'])).trim()
+      return short || 'HEAD'
+    } catch {
+      return 'HEAD'
+    }
+  }
+
+  private async isBranchCheckedOut(repoRoot: string, branch: string): Promise<boolean> {
+    try {
+      const output = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
+      const targetRef = `branch refs/heads/${branch}`
+      return output.split(/\r?\n/).some((line) => line.trim() === targetRef)
+    } catch {
+      return false
+    }
+  }
+
+  private async getBranchAheadBehind(
+    repoRoot: string,
+    baseRef: string,
+    branch: string,
+  ): Promise<{ ahead: number; behind: number } | null> {
+    try {
+      const output = await runGit(repoRoot, [
+        'rev-list',
+        '--left-right',
+        '--count',
+        `${baseRef}...refs/heads/${branch}`,
+      ])
+      const parts = output.trim().split(/\s+/)
+      if (parts.length !== 2) {
+        return null
+      }
+      const behind = Number.parseInt(parts[0]!, 10)
+      const ahead = Number.parseInt(parts[1]!, 10)
+      if (Number.isNaN(behind) || Number.isNaN(ahead)) {
+        return null
+      }
+      return { ahead, behind }
+    } catch {
+      return null
     }
   }
 }
