@@ -11,15 +11,20 @@ import {
   OSC_11_QUERY,
   SupersonicRestClient,
   TUI_THEME_TOKENS,
+  buildWorkerLogPath,
   createInitialCockpitState,
   encodeOsc52Clipboard,
+  listWorkerRunManifests,
   loadWorkspaceConfig,
+  manifestPathForLogPath,
+  readWorkerRunManifest,
   renderCockpitFrame,
   resolveBoardRunnerRoles,
   saveCredential,
   saveLocalConfig,
   saveProjectConfig,
   stripAnsi,
+  writeWorkerRunManifest,
   type AgentLaunchSpec,
   type BoardSnapshot,
   type WorktreeProvider,
@@ -4249,4 +4254,296 @@ sys.stdout.buffer.write(b''.join(chunks))
       await new Promise<void>((resolveClose) => mockHttpServer.close(() => resolveClose()))
     }
   }, 20_000)
+
+  it('rehydrates live & exited detached worker manifests on TUI reopen, supports log/stop/takeover, and flags manual x exit-0 unclaimed runs as Needs attention (ENG-298)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const runsDir = join(repoDir, '.supersonic', 'runs')
+    mkdirSync(runsDir, { recursive: true })
+    const wtAlive = join(repoDir, '.supersonic', 'worktrees', 'ENG-501')
+    const wtExited = join(repoDir, '.supersonic', 'worktrees', 'ENG-502')
+    const wtManual = join(repoDir, '.supersonic', 'worktrees', 'ENG-503')
+    mkdirSync(wtAlive, { recursive: true })
+    mkdirSync(wtExited, { recursive: true })
+    mkdirSync(wtManual, { recursive: true })
+
+    const aliveLog = buildWorkerLogPath(repoDir, 'ENG-501', 'run-alive-501')
+    writeFileSync(aliveLog, 'alive worker line 1\nalive worker line 2\n', 'utf8')
+    writeWorkerRunManifest(repoDir, {
+      runId: 'run-alive-501',
+      pid: 88501,
+      taskId: 't-501',
+      taskKey: 'ENG-501',
+      role: 'developer',
+      agent: 'claude-code',
+      worktreePath: wtAlive,
+      logPath: aliveLog,
+      startedAt: Date.now() - 30_000,
+      endedAt: null,
+      exitCode: null,
+      status: 'running',
+      launchMode: 'runner',
+      summary: null,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      preLaunchStatus: 'Ready',
+      preLaunchCheckpoint: null,
+    })
+
+    const exitedLog = buildWorkerLogPath(repoDir, 'ENG-502', 'run-exited-502')
+    writeFileSync(exitedLog, 'finished worker output line\n', 'utf8')
+    writeWorkerRunManifest(repoDir, {
+      runId: 'run-exited-502',
+      pid: 88502,
+      taskId: 't-502',
+      taskKey: 'ENG-502',
+      role: 'developer',
+      agent: 'codex',
+      worktreePath: wtExited,
+      logPath: exitedLog,
+      startedAt: Date.now() - 60_000,
+      endedAt: null,
+      exitCode: null,
+      status: 'running',
+      launchMode: 'manual',
+      summary: null,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      preLaunchStatus: 'Ready',
+      preLaunchCheckpoint: null,
+    })
+
+    const snapshot: BoardSnapshot = {
+      board: {
+        id: 'b-1',
+        key: 'ENG',
+        name: 'Engineering',
+        stage_order: ['Ready', 'In progress', 'In review', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+          'In review': { kind: 'claimable', role: 'reviewer' },
+          Done: { kind: 'completed', role: null },
+        },
+        roles: ['developer', 'reviewer'],
+      },
+      tasks: [
+        {
+          id: 't-503',
+          key: 'ENG-503',
+          title: 'Unclaimed manual exit test',
+          status: 'Ready',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: true,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-501',
+          key: 'ENG-501',
+          title: 'Still running detached task',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: true,
+          lease_run: 'run-alive-501',
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-502',
+          key: 'ENG-502',
+          title: 'Exited while closed task',
+          status: 'In review',
+          role: 'reviewer',
+          assignee_kind: 'role',
+          claimable: true,
+          leased: false,
+          lease_run: null,
+          checkpoint: 'PR opened',
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: () => snapshot,
+          readTask: (_projectId, taskId) => {
+            const found = snapshot.tasks.find((t) => t.id === taskId) ?? snapshot.tasks[0]!
+            return { task: found, board: snapshot.board }
+          },
+        },
+        TEST_SERVER,
+      ),
+      http.post(TEST_MCP, async () =>
+        HttpResponse.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { events: [], cursor: 'c-298', hasMore: false },
+        }),
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const alivePids = new Set<number>([88501])
+    const killSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const signalTarget = new EventEmitter()
+
+    const spawnedManualChildren: FakeBackgroundChild[] = []
+    const customSpawner = (spec: AgentLaunchSpec) => {
+      const logPath = buildWorkerLogPath(
+        repoDir,
+        spec.env['SUPERSONIC_TASK_KEY'] ?? 'ENG-503',
+        spec.env['SUPERSONIC_RUN_ID'] ?? 'run-503',
+      )
+      mkdirSync(dirname(logPath), { recursive: true })
+      writeFileSync(logPath, 'manual worker silent exit log line\n', 'utf8')
+      const child = new FakeBackgroundChild(88503)
+      spawnedManualChildren.push(child)
+      return {
+        pid: child.pid,
+        target: { host: 'headless' as const, target: logPath, logPath, pid: child.pid },
+        waitForExit: () =>
+          new Promise<{ exitCode: number | null; signal?: string | null }>((resolveExit) => {
+            child.once('exit', (code, sig) => resolveExit({ exitCode: code, signal: sig }))
+          }),
+      }
+    }
+
+    const worktreeProvider: WorktreeProvider = {
+      ensureWorktree: async () => ({
+        path: wtManual,
+        branch: 'supersonic/eng-503',
+        created: false,
+        inPlace: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' }),
+    }
+
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot,
+      initialView: 'workers',
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      spawner: customSpawner,
+      worktreeProvider,
+      workerOutputRefreshMs: 50,
+      rehydratedPollMs: 50,
+      killProcess: (pid, sig) => {
+        if (sig === 0) {
+          if (!alivePids.has(pid)) {
+            throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+          }
+          return
+        }
+        killSignals.push({ pid, signal: sig })
+        alivePids.delete(pid)
+      },
+      signalTarget,
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 1. Rehydrated alive worker (ENG-501) is in Active Workers; exited worker (ENG-502) transitioned to Recently finished
+    const initialPlain = stripAnsi(output.allText())
+    expect(initialPlain).toContain('ENG-501')
+    expect(initialPlain).not.toContain('No active workers')
+    expect(initialPlain).toContain('Recently finished')
+    expect(initialPlain).toContain('ENG-502')
+    expect(readWorkerRunManifest(manifestPathForLogPath(exitedLog))?.status).toBe('completed')
+
+    // 2. View live log of rehydrated worker (Enter), then Esc, then navigate to Recently finished ENG-502 and press `l`
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(stripAnsi(output.allText())).toContain('alive worker line 2')
+
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 30))
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('l')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(stripAnsi(output.allText())).toContain('finished worker output line')
+
+    // 3. Close log, select ENG-501 (top), stop it via s -> y -> transitions manifest to stopped
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('k')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('s')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('y')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(killSignals).toContainEqual({ pid: 88501, signal: 'SIGTERM' })
+    expect(readWorkerRunManifest(manifestPathForLogPath(aliveLog))?.status).toBe('stopped')
+
+    // 4. Switch to Board (1), manually launch ENG-503 with `x`, then exit with code 0 while task remains untouched in Ready
+    input.write('1')
+    await new Promise((r) => setTimeout(r, 30))
+    input.write('x')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(spawnedManualChildren).toHaveLength(1)
+
+    const preExitLen = output.allText().length
+    spawnedManualChildren[0]!.emit('exit', 0, null)
+    await new Promise((r) => setTimeout(r, 80))
+
+    const postExitPlain = stripAnsi(output.allText().slice(preExitLen))
+    expect(postExitPlain).toContain('needs attention')
+    expect(postExitPlain).not.toContain('Worker finished for ENG-503')
+
+    const manifests = listWorkerRunManifests(repoDir, { projectId: 'p-1', boardId: 'b-1' })
+    const manualManifest = manifests.find((m) => m.manifest.taskKey === 'ENG-503')?.manifest
+    expect(manualManifest?.status).toBe('needs_attention')
+    expect(manualManifest?.exitCode).toBe(0)
+    expect(manualManifest?.launchMode).toBe('manual')
+
+    // Switch back to Workers (4) and open ENG-503 log from Recently finished via Enter
+    input.write('4')
+    await new Promise((r) => setTimeout(r, 30))
+    const workersPlain = stripAnsi(output.allText().slice(preExitLen))
+    expect(workersPlain).toContain('Recently finished')
+    expect(workersPlain).toContain('ENG-503')
+    expect(workersPlain).toContain('Needs attention')
+
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(stripAnsi(output.allText().slice(preExitLen))).toContain(
+      'manual worker silent exit log line',
+    )
+
+    input.write('q')
+    await sessionPromise
+  })
 })
