@@ -12,8 +12,11 @@ import {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
+  formatTaskLeaseStatus,
+  formatWorkerStateBadge,
   getCockpitTabs,
   getHumanGatedTasks,
+  getLeaseExpiryInfo,
   getSelectedTask,
   getVisibleTasks,
   handleCockpitKey,
@@ -4723,5 +4726,285 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(narrowBottom).toContain('f / s / X')
     expect(narrowBottom).toContain('u/G/[/]')
     expect(narrowBottom).toContain('?/Esc/q')
+  })
+
+  it('displays lease expiry countdown in Task Detail and expired-lease red warning in Task Detail & Workers (ENG-299)', () => {
+    const nowMs = Date.parse('2026-12-23T15:30:00.000Z')
+    const activeExpiresAt = '2026-12-23T15:48:00.000Z' // +18m
+    const expiredAt = '2026-12-23T15:25:00.000Z' // -5m
+
+    // Direct helper coverage
+    expect(getLeaseExpiryInfo(null, nowMs)).toBeNull()
+    expect(getLeaseExpiryInfo('not-a-date', nowMs)).toBeNull()
+    expect(getLeaseExpiryInfo('2026-12-23T15:30:00.000Z', nowMs)).toMatchObject({
+      expired: true,
+      relativeText: 'expired just now',
+    })
+    expect(getLeaseExpiryInfo('2026-12-23T15:30:45.000Z', nowMs)).toMatchObject({
+      expired: false,
+      relativeText: 'expires in 45s',
+    })
+    expect(getLeaseExpiryInfo('2026-12-23T17:45:00.000Z', nowMs)).toMatchObject({
+      expired: false,
+      relativeText: 'expires in 2h 15m',
+    })
+    expect(getLeaseExpiryInfo('2026-12-25T18:30:00.000Z', nowMs)).toMatchObject({
+      expired: false,
+      relativeText: 'expires in 2d 3h',
+    })
+    expect(
+      formatTaskLeaseStatus(
+        {
+          leased: true,
+          lease_run: 'ea2a5269-1e72-41bd-aa11-63bd20111757',
+          expires_at: activeExpiresAt,
+        },
+        nowMs,
+      ),
+    ).toEqual({
+      text: 'active (ea2a5269) · expires in 18m',
+      tone: 'active',
+    })
+    expect(
+      formatTaskLeaseStatus(
+        { leased: true, lease_run: 'ea2a5269-1e72-41bd-aa11-63bd20111757', expires_at: expiredAt },
+        nowMs,
+      ),
+    ).toEqual({
+      text: 'expired 5m ago (ea2a5269)',
+      tone: 'expired',
+    })
+    expect(
+      formatWorkerStateBadge({ state: 'working', host: 'headless' }, false, { leaseExpired: true }),
+    ).toEqual({
+      label: 'Lease expired',
+      kind: 'expired',
+    })
+    expect(
+      formatWorkerStateBadge({ state: 'working', host: 'headless' }, true, { leaseExpired: true }),
+    ).toEqual({
+      label: 'Lease exp.',
+      kind: 'expired',
+    })
+
+    const leaseSnapshot: BoardSnapshot = {
+      ...sampleSnapshot,
+      tasks: [
+        {
+          id: 't-active-lease',
+          key: 'ENG-101',
+          title: 'Active leased task',
+          status: 'In progress',
+          role: 'developer',
+          leased: true,
+          lease_run: 'ea2a5269-1e72-41bd-aa11-63bd20111757',
+          expires_at: activeExpiresAt,
+          claimable: false,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-expired-lease',
+          key: 'ENG-102',
+          title: 'Expired leased task',
+          status: 'In progress',
+          role: 'developer',
+          leased: true,
+          lease_run: 'deadbeef-1e72-41bd-aa11-63bd20111757',
+          expires_at: expiredAt,
+          claimable: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    // 1. Task Detail shows active countdown
+    const activeDetailState: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: leaseSnapshot,
+      }),
+      showDetail: true,
+      selectedTaskIndex: 0,
+    }
+    const activeDetailPlain = stripAnsi(
+      renderCockpit(activeDetailState, {
+        width: 140,
+        height: 28,
+        color: 'none',
+        interactive: true,
+        nowMs,
+      }),
+    )
+    expect(activeDetailPlain).toContain('Lease: active (ea2a5269) · expires in 18m')
+
+    // 2. Task Detail shows expired lease in red/coral error styling
+    const expiredDetailState: CockpitState = {
+      ...activeDetailState,
+      selectedTaskIndex: 1,
+    }
+    const expiredDetailColored = renderCockpit(expiredDetailState, {
+      width: 140,
+      height: 28,
+      color: 'truecolor',
+      interactive: true,
+      nowMs,
+    })
+    expect(stripAnsi(expiredDetailColored)).toContain('Lease: expired 5m ago (deadbeef)')
+    // TrueColor bold coral (#f87171 -> 248;113;113)
+    expect(expiredDetailColored).toContain('\u001b[1;38;2;248;113;113mexpired 5m ago (deadbeef)')
+
+    // 3. Workers tab cross-checks running worker task expires_at and renders expired warning in red/coral
+    const workersState: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: leaseSnapshot,
+        initialView: 'workers',
+      }),
+      workers: [
+        {
+          taskId: 't-active-lease',
+          taskKey: 'ENG-101',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'ea2a5269',
+          worktreePath: '/tmp/wt/ENG-101',
+          state: 'working',
+          host: 'headless',
+          target: 'pid:1001',
+          startedAt: nowMs - 60_000,
+        },
+        {
+          taskId: 't-expired-lease',
+          taskKey: 'ENG-102',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'deadbeef',
+          worktreePath: '/tmp/wt/ENG-102',
+          state: 'working',
+          host: 'headless',
+          target: 'pid:1002',
+          startedAt: nowMs - 3600_000,
+        },
+      ],
+    }
+
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+      [140, 40],
+    ] as const) {
+      const colored = renderCockpit(workersState, {
+        width: w,
+        height: h,
+        color: 'truecolor',
+        interactive: true,
+        nowMs,
+      })
+      const plain = stripAnsi(colored)
+      assertFitsViewport(plain, w, h)
+      expect(plain).toContain('[Running]')
+      if (w < 64) {
+        expect(plain).toContain('[Lease exp.]')
+        expect(colored).toContain('\u001b[1;38;2;248;113;113m[Lease exp.]')
+      } else {
+        expect(plain).toContain('[Lease expired]')
+        expect(colored).toContain('\u001b[1;38;2;248;113;113m[Lease expired]')
+      }
+      if (w >= 84) {
+        expect(plain).toContain('expired 5m ago')
+      }
+    }
+  })
+
+  it('coalesces repeated activity warnings with ×N count and expands truncated entries via keyboard & mouse (ENG-299)', () => {
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+
+    const mcpWarning =
+      'No Supersonic MCP config detected for Claude Code. Run "supersonic agent setup claude-code" to configure Remote HTTP /mcp.'
+    state = appendRunnerActivity(state, 'Launched ENG-1 (claude-code)', 'success', '10:00:01')
+    state = appendRunnerActivity(state, mcpWarning, 'warn', '10:00:02')
+    state = appendRunnerActivity(state, 'Launched ENG-2 (claude-code)', 'success', '10:01:01')
+    state = appendRunnerActivity(state, mcpWarning, 'warn', '10:01:02')
+    state = appendRunnerActivity(state, 'Launched ENG-3 (claude-code)', 'success', '10:02:01')
+    state = appendRunnerActivity(state, mcpWarning, 'warn', '10:02:02')
+
+    // Interleaved repeated warning is coalesced into a single entry with count = 3
+    expect(state.runnerActivity).toHaveLength(4)
+    const coalesced = state.runnerActivity.find((e) => e.message === mcpWarning)
+    expect(coalesced?.count).toBe(3)
+    expect(coalesced?.timestamp).toBe('10:02:02')
+
+    // Collapsed view at narrow/medium width preserves ×3 count badge even when text is truncated
+    const collapsedFrame = renderCockpitFrame(state, {
+      width: 60,
+      height: 20,
+      color: 'none',
+      interactive: true,
+    })
+    const collapsedPlain = collapsedFrame.lines.join('\n')
+    assertFitsViewport(collapsedPlain, 60, 20)
+    expect(collapsedPlain).toContain('×3')
+    expect(collapsedPlain).not.toContain('configure Remote HTTP /mcp.')
+
+    // Press 'e' to expand the bottom-most activity entry, then 'K' to step up to the long warning entry
+    const afterE = handleCockpitKey(state, 'e', { width: 60 })
+    expect(afterE.state.expandedActivityIndex).toBe(3)
+    const afterK1 = handleCockpitKey(afterE.state, 'K', { width: 60 })
+    const afterK2 = handleCockpitKey(afterK1.state, 'K', { width: 60 })
+    expect(afterK2.state.expandedActivityIndex).toBe(1)
+
+    for (const [w, h] of [
+      [60, 20],
+      [90, 28],
+      [140, 40],
+    ] as const) {
+      const expandedPlain = stripAnsi(
+        renderCockpit(afterK2.state, {
+          width: w,
+          height: h,
+          color: 'none',
+          interactive: true,
+        }),
+      )
+      assertFitsViewport(expandedPlain, w, h)
+      // Full unwrapped text is visible across wrapped lines when expanded!
+      const normalized = expandedPlain.replace(/\s+/g, ' ')
+      expect(normalized).toContain('supersonic agent setup claude-code')
+      expect(normalized).toContain('to configure Remote HTTP /mcp.')
+      expect(normalized).toContain('×3')
+    }
+
+    // Esc collapses the expanded entry
+    const afterEsc = handleCockpitKey(afterK2.state, '\u001b', { width: 60 })
+    expect(afterEsc.state.expandedActivityIndex).toBeNull()
+
+    // Mouse click on the warning row in workers_log pane expands it, and clicking again collapses it
+    const logPane = collapsedFrame.hitMap.panes.find((p) => p.kind === 'workers_log')
+    const warningRow = logPane?.rows?.find((r) => r.index === 1)
+    expect(warningRow).toBeDefined()
+    const afterClick = handleCockpitMouse(
+      state,
+      makeTestClickEvent(logPane!.rect.x + 2, warningRow!.y),
+      collapsedFrame.hitMap,
+    )
+    expect(afterClick.handled).toBe(true)
+    expect(afterClick.state.expandedActivityIndex).toBe(1)
+
+    const afterSecondClick = handleCockpitMouse(
+      afterClick.state,
+      makeTestClickEvent(logPane!.rect.x + 2, warningRow!.y),
+      collapsedFrame.hitMap,
+    )
+    expect(afterSecondClick.handled).toBe(true)
+    expect(afterSecondClick.state.expandedActivityIndex).toBeNull()
   })
 })
