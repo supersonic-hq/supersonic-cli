@@ -5,6 +5,14 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
+export const DEFAULT_WORKTREE_FETCH_THROTTLE_MS = 30_000
+const DEFAULT_GIT_FETCH_TIMEOUT_MS = 15_000
+
+export interface GitWorktreeManagerOptions {
+  fetchThrottleMs?: number
+  now?: () => number
+}
+
 export interface EnsureWorktreeOptions {
   repoRoot: string
   taskKey: string
@@ -100,8 +108,11 @@ export function worktreePathForTask(
   return join(resolve(repoRoot), '.supersonic', 'worktrees', safeKey)
 }
 
-async function runGit(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, { cwd })
+async function runGit(cwd: string, args: string[], timeoutMs?: number): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+  })
   return stdout
 }
 
@@ -110,6 +121,17 @@ async function runShellHook(cwd: string, command: string): Promise<void> {
 }
 
 export class GitWorktreeManager implements WorktreeProvider {
+  private readonly fetchThrottleMs: number
+  private readonly now: () => number
+  private readonly lastFetchAtByRepo = new Map<string, number>()
+  private readonly lastFetchSucceededByRepo = new Map<string, boolean>()
+  private readonly inflightFetchByRepo = new Map<string, Promise<boolean>>()
+
+  constructor(options: GitWorktreeManagerOptions = {}) {
+    this.fetchThrottleMs = options.fetchThrottleMs ?? DEFAULT_WORKTREE_FETCH_THROTTLE_MS
+    this.now = options.now ?? (() => Date.now())
+  }
+
   async ensureWorktree(options: EnsureWorktreeOptions): Promise<WorktreeHandle> {
     const repoRoot = resolve(options.repoRoot)
     if (options.inPlace) {
@@ -124,7 +146,7 @@ export class GitWorktreeManager implements WorktreeProvider {
     const safeKey = sanitizeTaskKey(options.taskKey)
     const targetPath = worktreePathForTask(repoRoot, safeKey)
     const branch = `supersonic/${safeKey.toLowerCase()}`
-    const baseRef = options.baseRef ?? 'HEAD'
+    const baseRef = options.baseRef ?? (await this.resolveDefaultBaseRef(repoRoot))
     const baseLabel = await this.resolveBaseLabel(repoRoot, baseRef)
 
     if (existsSync(targetPath)) {
@@ -199,7 +221,7 @@ export class GitWorktreeManager implements WorktreeProvider {
       }
       await runGit(repoRoot, ['worktree', 'add', targetPath, branch])
     } else {
-      await runGit(repoRoot, ['worktree', 'add', '-b', branch, targetPath, baseRef])
+      await runGit(repoRoot, ['worktree', 'add', '--no-track', '-b', branch, targetPath, baseRef])
       branchInfo = {
         status: 'created',
         ahead: 0,
@@ -254,6 +276,104 @@ export class GitWorktreeManager implements WorktreeProvider {
     return { removed: true }
   }
 
+  private async resolveDefaultBaseRef(repoRoot: string): Promise<string> {
+    if (!(await this.hasOriginRemote(repoRoot))) {
+      return 'HEAD'
+    }
+
+    const fetched = await this.fetchOriginThrottled(repoRoot)
+    const remoteRef = await this.resolveOriginDefaultRef(repoRoot)
+    if (!remoteRef) {
+      return 'HEAD'
+    }
+
+    if (fetched) {
+      return remoteRef
+    }
+
+    // Offline / fetch failed: still prefer a previously-fetched remote tracking ref
+    // if local HEAD is strictly behind it; otherwise fall back gracefully to local HEAD.
+    const headCounts = await this.getRefAheadBehind(repoRoot, remoteRef, 'HEAD')
+    if (headCounts !== null && headCounts.ahead === 0 && headCounts.behind > 0) {
+      return remoteRef
+    }
+    return 'HEAD'
+  }
+
+  private async hasOriginRemote(repoRoot: string): Promise<boolean> {
+    try {
+      const url = (await runGit(repoRoot, ['remote', 'get-url', 'origin'])).trim()
+      return url.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  private async fetchOriginThrottled(repoRoot: string): Promise<boolean> {
+    const inflight = this.inflightFetchByRepo.get(repoRoot)
+    if (inflight) {
+      return await inflight
+    }
+
+    const nowMs = this.now()
+    const lastFetchAt = this.lastFetchAtByRepo.get(repoRoot)
+    if (
+      lastFetchAt !== undefined &&
+      this.fetchThrottleMs > 0 &&
+      nowMs - lastFetchAt < this.fetchThrottleMs
+    ) {
+      return this.lastFetchSucceededByRepo.get(repoRoot) ?? false
+    }
+
+    const fetchPromise = (async (): Promise<boolean> => {
+      let succeeded = false
+      try {
+        await runGit(repoRoot, ['fetch', '--quiet', 'origin'], DEFAULT_GIT_FETCH_TIMEOUT_MS)
+        succeeded = true
+      } catch {
+        succeeded = false
+      } finally {
+        this.lastFetchAtByRepo.set(repoRoot, this.now())
+        this.lastFetchSucceededByRepo.set(repoRoot, succeeded)
+        this.inflightFetchByRepo.delete(repoRoot)
+      }
+      return succeeded
+    })()
+
+    this.inflightFetchByRepo.set(repoRoot, fetchPromise)
+    return await fetchPromise
+  }
+
+  private async resolveOriginDefaultRef(repoRoot: string): Promise<string | null> {
+    try {
+      const headRef = (
+        await runGit(repoRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+      ).trim()
+      if (headRef && (await this.commitRefExists(repoRoot, headRef))) {
+        return headRef
+      }
+    } catch {
+      // origin/HEAD not set; try common default branch tracking refs below
+    }
+
+    for (const candidate of ['origin/main', 'origin/master']) {
+      if (await this.commitRefExists(repoRoot, `refs/remotes/${candidate}`)) {
+        return candidate
+      }
+    }
+
+    return null
+  }
+
+  private async commitRefExists(repoRoot: string, ref: string): Promise<boolean> {
+    try {
+      await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private async branchExists(repoRoot: string, branch: string): Promise<boolean> {
     try {
       await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])
@@ -290,12 +410,20 @@ export class GitWorktreeManager implements WorktreeProvider {
     baseRef: string,
     branch: string,
   ): Promise<{ ahead: number; behind: number } | null> {
+    return await this.getRefAheadBehind(repoRoot, baseRef, `refs/heads/${branch}`)
+  }
+
+  private async getRefAheadBehind(
+    repoRoot: string,
+    baseRef: string,
+    targetRef: string,
+  ): Promise<{ ahead: number; behind: number } | null> {
     try {
       const output = await runGit(repoRoot, [
         'rev-list',
         '--left-right',
         '--count',
-        `${baseRef}...refs/heads/${branch}`,
+        `${baseRef}...${targetRef}`,
       ])
       const parts = output.trim().split(/\s+/)
       if (parts.length !== 2) {

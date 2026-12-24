@@ -139,6 +139,7 @@ export type SlotExitOutcome =
   | 'detached'
   | 'operator_stopped'
   | 'paused'
+  | 'observation_unavailable'
   | 'task_locked'
   | 'task_blocked'
   | 'no_progress'
@@ -553,6 +554,78 @@ export function hasTaskAdvanced(
   return !remainedUnclaimed
 }
 
+function isWorkingStage(
+  status: string | undefined,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+): boolean {
+  if (!status) {
+    return false
+  }
+  const statusMeta = boardStatuses[status]
+  if (statusMeta) {
+    return statusMeta.kind === 'working'
+  }
+  return status.trim().toLowerCase() === 'in progress'
+}
+
+export function hasConfirmedHandoff(
+  slot: RunnerSlot,
+  observation: SlotExitTaskObservation,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+): boolean {
+  if (!hasTaskAdvanced(slot, observation, boardStatuses)) {
+    return false
+  }
+
+  const statusMeta = observation.status ? boardStatuses[observation.status] : undefined
+  const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
+  const routedToOtherRole = effectiveRole !== undefined && effectiveRole !== slot.role
+  const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
+
+  if (isWorkingStage(observation.status, boardStatuses) && !routedToOtherRole && !isHumanAssigned) {
+    return false
+  }
+
+  if (statusMeta?.kind === 'completed' || isHumanAssigned || routedToOtherRole) {
+    return true
+  }
+
+  const observedCursor = normalizeCursor(observation.cursor)
+  if (slot.dispatchedCursor !== undefined && observedCursor !== undefined) {
+    return observedCursor !== slot.dispatchedCursor
+  }
+
+  if (slot.dispatchedStatus !== undefined && observation.status !== undefined) {
+    return observation.status !== slot.dispatchedStatus
+  }
+
+  return false
+}
+
+function buildRolesToDrain(
+  config: RunnerFsmConfig,
+  slotRole: string,
+  deferredRoles: readonly string[],
+  handoffTargetRole?: string,
+): string[] {
+  const ordered = new Set<string>()
+  if (handoffTargetRole && config.roles[handoffTargetRole]) {
+    ordered.add(handoffTargetRole)
+  }
+  for (const deferredRole of deferredRoles) {
+    if (config.roles[deferredRole]) {
+      ordered.add(deferredRole)
+    }
+  }
+  if (config.roles[slotRole]) {
+    ordered.add(slotRole)
+  }
+  for (const configuredRole of Object.keys(config.roles)) {
+    ordered.add(configuredRole)
+  }
+  return [...ordered]
+}
+
 function releaseSlotFromState(
   state: RunnerState,
   taskId: string,
@@ -626,14 +699,66 @@ export function resolveSlotExit(
   const taskStatus = observation?.status
   const handoffTargetRole = observation?.role ?? undefined
   const taskBlockers = observation?.blockers ?? []
+  const crashed = exitCode !== 0
+
+  if (!observation) {
+    const released = releaseSlotFromState(nextState, slot.taskId)
+    if (crashed) {
+      const pausedRole: RunnerPausedRole = {
+        role: slot.role,
+        taskId: slot.taskId,
+        taskKey: slot.taskKey,
+        runId: slot.runId,
+        worktreePath: slot.worktreePath,
+        reason: 'crash_without_handoff',
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(lastStderrLine ? { lastStderrLine } : {}),
+        ...(slot.target ? { target: slot.target } : {}),
+      }
+      const pausedRoles = new Map(released.state.pausedRoles)
+      pausedRoles.set(slot.role, pausedRole)
+
+      return {
+        state: { ...released.state, pausedRoles },
+        outcome: 'paused',
+        removeWorktree: false,
+        rolesToDrain: [],
+        pausedRole,
+        statusChange: {
+          state: 'blocked',
+          meta: {
+            taskKey: slot.taskKey,
+            role: slot.role,
+            runId: slot.runId,
+            reason: 'crash_without_handoff',
+          },
+        },
+      }
+    }
+
+    return {
+      state: released.state,
+      outcome: 'observation_unavailable',
+      removeWorktree: false,
+      rolesToDrain: buildRolesToDrain(config, slot.role, released.deferredRoles),
+      warning: `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role and preserved worktree at ${slot.worktreePath}.`,
+      statusChange: {
+        state: 'idle',
+        meta: {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: 'observation_unavailable',
+        },
+      },
+    }
+  }
 
   let stillLeasedByUs = false
   let leasedByOther = false
   let otherLeaseRun: string | null = null
 
-  if (!observation) {
-    stillLeasedByUs = true
-  } else if (observation.leaseRun === slot.runId) {
+  if (observation.leaseRun === slot.runId) {
     stillLeasedByUs = true
   } else if (observation.leaseRun && observation.leaseRun !== slot.runId) {
     leasedByOther = true
@@ -643,9 +768,19 @@ export function resolveSlotExit(
   }
 
   const isBlocked = taskStatus?.toLowerCase() === 'blocked'
-  const crashed = exitCode !== 0
+  const hasBlockers = taskBlockers.length > 0
+  const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
+  const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
+  const routedToOtherRole = effectiveRole !== undefined && effectiveRole !== slot.role
+  const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
+  const confirmedHandoff =
+    !stillLeasedByUs &&
+    !isBlocked &&
+    !hasBlockers &&
+    (!leasedByOther || routedToOtherRole || isHumanAssigned) &&
+    hasConfirmedHandoff(slot, observation, boardStatuses)
 
-  if (isBlocked || crashed || stillLeasedByUs) {
+  if (isBlocked || stillLeasedByUs || (crashed && !confirmedHandoff)) {
     const reason: RunnerPausedRole['reason'] = isBlocked
       ? 'blocked'
       : crashed
@@ -689,32 +824,14 @@ export function resolveSlotExit(
   const released = releaseSlotFromState(nextState, slot.taskId)
   nextState = released.state
   const deferredRoles = released.deferredRoles
+  const rolesToDrain = buildRolesToDrain(config, slot.role, deferredRoles, handoffTargetRole)
 
-  const buildRolesToDrain = (): string[] => {
-    const ordered = new Set<string>()
-    if (handoffTargetRole && config.roles[handoffTargetRole]) {
-      ordered.add(handoffTargetRole)
-    }
-    for (const deferredRole of deferredRoles) {
-      if (config.roles[deferredRole]) {
-        ordered.add(deferredRole)
-      }
-    }
-    if (config.roles[slot.role]) {
-      ordered.add(slot.role)
-    }
-    for (const configuredRole of Object.keys(config.roles)) {
-      ordered.add(configuredRole)
-    }
-    return [...ordered]
-  }
-
-  if (leasedByOther) {
+  if (leasedByOther && !confirmedHandoff) {
     return {
       state: nextState,
       outcome: 'task_locked',
       removeWorktree: true,
-      rolesToDrain: buildRolesToDrain(),
+      rolesToDrain,
       otherLeaseRun,
       statusChange: {
         state: 'idle',
@@ -728,7 +845,6 @@ export function resolveSlotExit(
     }
   }
 
-  const hasBlockers = taskBlockers.length > 0
   if (hasBlockers) {
     return {
       state: nextState,
@@ -749,7 +865,7 @@ export function resolveSlotExit(
     }
   }
 
-  const advanced = observation ? hasTaskAdvanced(slot, observation, boardStatuses) : false
+  const advanced = hasTaskAdvanced(slot, observation, boardStatuses)
   if (!advanced) {
     const key = taskRoleKey(slot.taskId, slot.role)
     const windowMs = config.circuitBreakerWindowMs ?? DEFAULT_CIRCUIT_BREAKER_WINDOW_MS
@@ -829,6 +945,13 @@ export function resolveSlotExit(
     }
   }
 
+  const exitDetail =
+    exitCode === null ? `signal ${signal ?? 'unknown'}` : `code ${String(exitCode)}`
+  const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
+  const handoffWarning = crashed
+    ? `Warning: worker for ${slot.taskKey} (${slot.role}) exited with ${exitDetail} after completing handoff${taskStatus ? ` (${taskStatus})` : ''}${stderrDetail}; continuing without pausing role.`
+    : undefined
+
   return {
     state: {
       ...nextState,
@@ -837,8 +960,9 @@ export function resolveSlotExit(
     },
     outcome: 'handoff',
     removeWorktree: true,
-    rolesToDrain: buildRolesToDrain(),
+    rolesToDrain,
     ...(taskStatus !== undefined ? { taskStatus } : {}),
+    ...(handoffWarning ? { warning: handoffWarning } : {}),
     statusChange: {
       state: 'done',
       meta: {
