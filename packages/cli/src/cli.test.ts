@@ -36,7 +36,7 @@ import {
 } from '@supersonic/core'
 import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
-  createRestHandlers,
+  createMcpHandler,
   createSupersonicHandlers,
   createTestServer,
 } from '@supersonic/core/testing/msw'
@@ -261,11 +261,46 @@ describe('runCli', () => {
     expect(loginRes.stdout).toContain('Signed in to')
     expect(loginRes.stdout).not.toContain('sup_cli_token_1234')
 
-    // 2. status
+    // 2. status (human + --json)
     const statusRes = await runCli(['status'], { configDir, cwd: workspaceDir, homeDir })
     expect(statusRes.exitCode).toBe(0)
     expect(statusRes.stdout).toContain('Auth: signed in')
     expect(statusRes.stdout).toContain('Claude Code')
+
+    const statusJsonRes = await runCli(['status', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(statusJsonRes.exitCode).toBe(0)
+    expect(statusJsonRes.stderr).toBe('')
+    const statusJson = z
+      .object({
+        schema_version: z.number(),
+        server_url: z.string(),
+        auth: z.object({
+          status: z.string(),
+          signed_in: z.boolean(),
+          kind: z.string(),
+          token_preview: z.string(),
+        }),
+        project: z.object({
+          configured: z.boolean(),
+          project_id: z.string().nullable(),
+        }),
+        mcp_clients: z.array(z.object({ client_id: z.string() })),
+        skills: z.object({ any_outdated: z.boolean() }),
+      })
+      .parse(JSON.parse(statusJsonRes.stdout))
+    expect(statusJson.schema_version).toBe(1)
+    expect(statusJson.server_url).toBe(TEST_SERVER)
+    expect(statusJson.auth.status).toBe('signed_in')
+    expect(statusJson.auth.signed_in).toBe(true)
+    expect(statusJson.auth.kind).toBe('api_key')
+    expect(statusJson.auth.token_preview).not.toContain('sup_cli_token_1234')
+    expect(statusJson.project.configured).toBe(true)
+    expect(statusJson.mcp_clients.some((c) => c.client_id === 'claude-code')).toBe(true)
+    expect(statusJson.skills.any_outdated).toBe(false)
 
     // 3. mcp stdio bridge
     const stdin = new PassThrough()
@@ -3131,37 +3166,49 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     server.use(
-      ...createRestHandlers(
-        {
-          listProjects: () => ({ projects: [{ id: projectId, name: 'Supersonic' }] }),
-          listBoards: () => ({ boards: [{ id: boardId, name: 'Engineering', key: 'ENG' }] }),
-          listTasks: () => ({
-            board: {
-              id: boardId,
-              name: 'Engineering',
-              key: 'ENG',
-              roles: ['developer'],
-              stage_order: ['Ready'],
-              statuses: { Ready: { kind: 'claimable', role: 'developer' } },
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') return {}
+        const name = body.params?.['name']
+        if (name === 'list_projects') {
+          return { structuredContent: { projects: [{ id: projectId, name: 'Supersonic' }] } }
+        }
+        if (name === 'get_project_context') {
+          return {
+            structuredContent: {
+              boards: [{ id: boardId, name: 'Engineering', key: 'ENG', archived: false }],
             },
-            items: [
-              {
-                id: taskId,
-                key: 'ENG-1',
-                title: 'Leading flag task',
-                status: 'Ready',
-                role: 'developer',
-                leased: false,
-                claimable: true,
-                assignee_kind: 'role',
-                assignee_handle: null,
+          }
+        }
+        if (name === 'list_tasks') {
+          return {
+            structuredContent: {
+              board: {
+                id: boardId,
+                name: 'Engineering',
+                key: 'ENG',
+                roles: ['developer'],
+                stage_order: ['Ready'],
+                statuses: { Ready: { kind: 'claimable', role: 'developer' } },
               },
-            ],
-            next: null,
-          }),
-        },
-        overrideServer,
-      ),
+              items: [
+                {
+                  id: taskId,
+                  key: 'ENG-1',
+                  title: 'Leading flag task',
+                  status: 'Ready',
+                  role: 'developer',
+                  leased: false,
+                  claimable: true,
+                  assignee_kind: 'role',
+                  assignee_handle: null,
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        return {}
+      }, `${overrideServer}/mcp`),
     )
 
     const tasksRes = await runCli(

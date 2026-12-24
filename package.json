@@ -17,6 +17,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "sync:contract": "bun run tools/sync-mcp-contract.ts",
+    "validate:parity": "vitest run packages/cli/src/mcp-parity.test.ts",
     "validate:manifests": "bun run tools/validate-manifests.ts",
     "build:cli": "bun run tools/build-cli-binary.ts",
     "build:npm": "bun run tools/build-cli-package.ts",

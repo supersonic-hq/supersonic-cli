@@ -202,9 +202,18 @@ export function normalizeServerUrl(serverUrl?: string): string {
   return raw.endsWith('/') ? raw.slice(0, -1) : raw
 }
 
-export function mcpEndpointForServer(serverUrl?: string): string {
+export interface McpEndpointOptions {
+  readonly?: boolean
+}
+
+export function mcpEndpointForServer(serverUrl?: string, options?: McpEndpointOptions): string {
   const normalized = normalizeServerUrl(serverUrl)
-  return normalized.endsWith('/mcp') ? normalized : `${normalized}/mcp`
+  const base = normalized.endsWith('/mcp/readonly')
+    ? normalized.slice(0, -'/readonly'.length)
+    : normalized.endsWith('/mcp')
+      ? normalized
+      : `${normalized}/mcp`
+  return options?.readonly ? `${base}/readonly` : base
 }
 
 export function resolveConfigDir(env: NodeJS.ProcessEnv = process.env): string {
