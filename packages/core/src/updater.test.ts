@@ -17,6 +17,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import {
+  OFFICIAL_SKILLS_SOURCE,
+  SKILLS_UPSTREAM_COMMIT_URL,
+  formatSkillDriftNotice,
+} from './skills-updater'
 import { createTestServer } from './testing/msw'
 import {
   GITHUB_RELEASES_DOWNLOAD_BASE,
@@ -40,6 +45,7 @@ import {
   isAutoUpdateDisabledByEnv,
   isBinaryDirWritable,
   isNewerVersion,
+  isSkillsCheckDue,
   isUpdateCheckDue,
   loadUpdateState,
   maybeScheduleAutoUpdate,
@@ -895,5 +901,120 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     } finally {
       process.off('uncaughtException', onUncaught)
     }
+  })
+
+  it('tracks 24h skill drift cadence in background worker without ever mutating project skills', async () => {
+    const cacheDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const oldCommit = '618dec4a65aa31859a5dc5b1aa8ac039c05ea0c6'
+    const newCommit = 'f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d'
+
+    mkdirSync(join(repoDir, '.agents', 'skills', 'supersonic'), { recursive: true })
+    const skillMdPath = join(repoDir, '.agents', 'skills', 'supersonic', 'SKILL.md')
+    writeFileSync(skillMdPath, '# Tracked Skill\n', 'utf8')
+    const lockPath = join(repoDir, 'skills-lock.json')
+    const lockContent = `${JSON.stringify(
+      {
+        version: 2,
+        skills: {
+          supersonic: {
+            commit: oldCommit,
+            source: OFFICIAL_SKILLS_SOURCE,
+            sourceType: 'github',
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+    writeFileSync(lockPath, lockContent, 'utf8')
+
+    const t0 = Date.parse('2026-12-24T05:00:00.000Z')
+    expect(isSkillsCheckDue({}, t0)).toBe(true)
+
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
+        HttpResponse.json({ version: '0.12.0' }),
+      ),
+      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: newCommit })),
+    )
+
+    const workerRes = await runBackgroundUpdateWorker({
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      currentVersion: '0.12.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      nowMs: t0,
+    })
+
+    expect(workerRes).toEqual({
+      skipped: false,
+      latestVersion: '0.12.0',
+      skillsLatestCommit: newCommit,
+    })
+
+    // Git-tracked project files are NEVER mutated by background cadence
+    expect(readFileSync(lockPath, 'utf8')).toBe(lockContent)
+    expect(readFileSync(skillMdPath, 'utf8')).toBe('# Tracked Skill\n')
+
+    const state = loadUpdateState(cacheDir)
+    expect(state.skills_latest_commit).toBe(newCommit)
+    expect(isSkillsCheckDue(state, t0 + 60_000)).toBe(false)
+    expect(isSkillsCheckDue(state, t0 + UPDATE_CHECK_INTERVAL_MS)).toBe(true)
+
+    // Interactive TTY surfaces passive skill drift notice without spawning again within 24h
+    const spawned: BackgroundUpdateSpawnSpec[] = []
+    const sched = maybeScheduleAutoUpdate({
+      command: 'status',
+      args: [],
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      isStdoutTty: true,
+      currentVersion: '0.12.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      nowMs: t0 + 60_000,
+      spawnBackground: (spec) => {
+        spawned.push(spec)
+      },
+    })
+    expect(sched.allowed).toBe(true)
+    expect(sched.spawned).toBe(false)
+    expect(sched.skillNotice).not.toBeNull()
+    expect(formatSkillDriftNotice(sched.skillNotice!)).toBe(
+      'Supersonic skills update available — run supersonic update --skills',
+    )
+
+    // Machine modes suppress passive skill drift notice
+    for (const suppressedOpts of [
+      { args: ['--json'], env: {}, isStdoutTty: true },
+      { args: [], env: { CI: '1' }, isStdoutTty: true },
+      { args: [], env: { SUPERSONIC_NO_AUTO_UPDATE: '1' }, isStdoutTty: true },
+      { args: [], env: {}, isStdoutTty: false },
+    ]) {
+      const res = maybeScheduleAutoUpdate({
+        command: 'status',
+        cacheDir,
+        cwd: repoDir,
+        homeDir,
+        currentVersion: '0.12.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        nowMs: t0 + UPDATE_CHECK_INTERVAL_MS,
+        spawnBackground: (spec) => {
+          spawned.push(spec)
+        },
+        ...suppressedOpts,
+      })
+      expect(res.allowed).toBe(false)
+      expect(res.skillNotice).toBeNull()
+    }
+    expect(spawned).toHaveLength(0)
   })
 })

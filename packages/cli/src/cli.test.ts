@@ -14,6 +14,9 @@ import { PassThrough } from 'node:stream'
 import {
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
+  OFFICIAL_SKILLS_SOURCE,
+  SKILLS_UPSTREAM_COMMIT_URL,
+  SkillsUpdateCommandJsonSchema,
   UpdateCommandJsonSchema,
   LOCAL_CONFIG_FILENAME,
   computeBufferSha256,
@@ -3250,5 +3253,526 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(statusRes.stdout).toContain(
       'Antigravity: not configured (run "supersonic agent setup antigravity")',
     )
+  })
+})
+
+function writeProjectSkillsFixture(
+  repoDir: string,
+  commit: string,
+): {
+  lockPath: string
+  skillMdPath: string
+} {
+  const skillDir = join(repoDir, '.agents', 'skills', 'supersonic')
+  mkdirSync(skillDir, { recursive: true })
+  const skillMdPath = join(skillDir, 'SKILL.md')
+  writeFileSync(skillMdPath, '# Local tracked skill\n', 'utf8')
+  const lockPath = join(repoDir, 'skills-lock.json')
+  writeFileSync(
+    lockPath,
+    `${JSON.stringify(
+      {
+        version: 2,
+        skills: {
+          supersonic: {
+            commit,
+            skillPath: 'skills/supersonic/SKILL.md',
+            source: OFFICIAL_SKILLS_SOURCE,
+            sourceType: 'github',
+          },
+          'supersonic-worker': {
+            commit,
+            skillPath: 'skills/supersonic-worker/SKILL.md',
+            source: OFFICIAL_SKILLS_SOURCE,
+            sourceType: 'github',
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  return { lockPath, skillMdPath }
+}
+
+function writeGlobalSkillsFixture(homeDir: string, commit: string): string {
+  const agentsDir = join(homeDir, '.agents')
+  mkdirSync(join(agentsDir, 'skills', 'supersonic'), { recursive: true })
+  writeFileSync(join(agentsDir, 'skills', 'supersonic', 'SKILL.md'), '# Global skill\n', 'utf8')
+  const lockPath = join(agentsDir, '.skill-lock.json')
+  writeFileSync(
+    lockPath,
+    `${JSON.stringify(
+      {
+        dismissed: {},
+        skills: {
+          supersonic: {
+            commit,
+            source: OFFICIAL_SKILLS_SOURCE,
+            sourceType: 'github',
+            sourceUrl: `https://github.com/${OFFICIAL_SKILLS_SOURCE}.git`,
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  return lockPath
+}
+
+describe('skill drift detection, supersonic update --skills & MCP skills bridge', () => {
+  const OLD_SKILL_COMMIT = '618dec4a65aa31859a5dc5b1aa8ac039c05ea0c6'
+  const NEW_SKILL_COMMIT = 'abcdef0123456789abcdef0123456789abcdef01'
+
+  it('detects project skill drift on supersonic status without mutating files and enforces machine-mode suppression', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const { lockPath, skillMdPath } = writeProjectSkillsFixture(repoDir, OLD_SKILL_COMMIT)
+    const originalLock = readFileSync(lockPath, 'utf8')
+
+    let githubHits = 0
+    server.use(
+      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => {
+        githubHits += 1
+        return HttpResponse.json({ sha: NEW_SKILL_COMMIT })
+      }),
+    )
+
+    const ttyOut = makeMockTty(100, 30).ttyOut
+    const nowMs = Date.parse('2026-12-24T06:00:00.000Z')
+    const spawned: BackgroundUpdateSpawnSpec[] = []
+    const updater = {
+      currentVersion: '0.37.3',
+      execPath: '/usr/local/bin/supersonic',
+      argv1: '/$bunfs/root/supersonic',
+      now: () => nowMs,
+      spawnBackground: (spec: BackgroundUpdateSpawnSpec) => {
+        spawned.push(spec)
+      },
+    }
+
+    // 1. Interactive TTY status detects drift, caches upstream commit, emits concise notice, never mutates
+    const statusRes = await runCli(['status'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      stdout: ttyOut,
+      updater,
+    })
+    expect(statusRes.exitCode).toBe(0)
+    expect(githubHits).toBe(1)
+    expect(statusRes.stdout).toContain('Agent Skills:')
+    expect(statusRes.stdout).toContain('618dec4 — update available -> abcdef0')
+    expect(statusRes.stderr).toContain(
+      'Supersonic skills update available — run supersonic update --skills',
+    )
+    expect(readFileSync(lockPath, 'utf8')).toBe(originalLock)
+    expect(readFileSync(skillMdPath, 'utf8')).toBe('# Local tracked skill\n')
+    expect(loadUpdateState(cacheDir).skills_latest_commit).toBe(NEW_SKILL_COMMIT)
+
+    // 2. Machine-mode suppression: CI=1, SUPERSONIC_NO_AUTO_UPDATE=1, and non-TTY suppress stderr notice
+    for (const suppressedEnv of [{ CI: '1' }, { SUPERSONIC_NO_AUTO_UPDATE: '1' }]) {
+      const res = await runCli(['status'], {
+        configDir,
+        cacheDir,
+        cwd: repoDir,
+        homeDir,
+        env: suppressedEnv,
+        stdout: ttyOut,
+        updater,
+      })
+      expect(res.exitCode).toBe(0)
+      expect(res.stderr).toBe('')
+      expect(res.stdout).not.toContain('update available')
+    }
+
+    const nonTtyStatus = await runCli(['status'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      stdout: new PassThrough(),
+      updater,
+    })
+    expect(nonTtyStatus.exitCode).toBe(0)
+    expect(nonTtyStatus.stderr).toBe('')
+    // Cache is fresh within 24h so no extra GitHub call was made
+    expect(githubHits).toBe(1)
+  })
+
+  it('supports supersonic update --skills (--project, --global, --check, --dry-run, --json, and missing-tool fallback)', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const { lockPath } = writeProjectSkillsFixture(repoDir, OLD_SKILL_COMMIT)
+    writeGlobalSkillsFixture(homeDir, OLD_SKILL_COMMIT)
+    const originalProjectLock = readFileSync(lockPath, 'utf8')
+
+    server.use(
+      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: NEW_SKILL_COMMIT })),
+    )
+
+    // Help documents --skills flags
+    const helpRes = await runCli(['update', '--help'])
+    expect(helpRes.exitCode).toBe(0)
+    expect(helpRes.stdout).toContain('--skills')
+    expect(helpRes.stdout).toContain('--project')
+    expect(helpRes.stdout).toContain('--global')
+    expect(helpRes.stdout).toContain('--dry-run')
+
+    // Invalid flag combinations fail cleanly (text & JSON)
+    const conflictRes = await runCli(['update', '--skills', '--project', '--global', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+    })
+    expect(conflictRes.exitCode).toBe(1)
+    expect(JSON.parse(conflictRes.stderr)).toMatchObject({
+      error: { code: 'invalid_option' },
+    })
+
+    const dryWithoutSkills = await runCli(['update', '--dry-run'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+    })
+    expect(dryWithoutSkills.exitCode).toBe(1)
+    expect(dryWithoutSkills.stderr).toContain('requires --skills')
+
+    // 1. --skills --check --json (read-only)
+    const checkRes = await runCli(['update', '--skills', '--project', '--check', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+    })
+    expect(checkRes.exitCode).toBe(0)
+    expect(checkRes.stderr).toBe('')
+    const checkJson = SkillsUpdateCommandJsonSchema.parse(JSON.parse(checkRes.stdout))
+    expect(checkJson).toMatchObject({
+      scope: 'project',
+      action: 'check_only',
+      updated: false,
+      update_available: true,
+      installed_commit: OLD_SKILL_COMMIT,
+      upstream_commit: NEW_SKILL_COMMIT,
+    })
+    expect(readFileSync(lockPath, 'utf8')).toBe(originalProjectLock)
+
+    // 2. --skills --dry-run (never executes skills binary or mutates files)
+    const dryCommands: string[] = []
+    const dryRes = await runCli(['update', '--skills', '--project', '--dry-run'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: (bin) => bin === 'bunx',
+        runSkillsCommand: async (bin) => {
+          dryCommands.push(bin)
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    })
+    expect(dryRes.exitCode).toBe(0)
+    expect(dryRes.stdout).toContain(
+      'bunx skills update -p -y --source supersonic-hq/supersonic-agent-skills',
+    )
+    expect(dryCommands).toHaveLength(0)
+    expect(readFileSync(lockPath, 'utf8')).toBe(originalProjectLock)
+
+    // 3. Missing-tool fallback prints exact fallback command
+    const missingToolRes = await runCli(['update', '--skills', '--project'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: () => false,
+      },
+    })
+    expect(missingToolRes.exitCode).toBe(1)
+    expect(missingToolRes.stderr).toContain(
+      'npx skills update -p -y --source supersonic-hq/supersonic-agent-skills',
+    )
+
+    // 4. Explicit --skills --project runs skills CLI update
+    const projectRuns: Array<{ bin: string; args: readonly string[]; cwd?: string }> = []
+    const projRes = await runCli(['update', '--skills', '--project', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: (bin) => bin === 'skills',
+        runSkillsCommand: async (bin, args, opts) => {
+          projectRuns.push({ bin, args, ...(opts?.cwd ? { cwd: opts.cwd } : {}) })
+          writeProjectSkillsFixture(repoDir, NEW_SKILL_COMMIT)
+          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
+        },
+      },
+    })
+    expect(projRes.exitCode).toBe(0)
+    const projJson = SkillsUpdateCommandJsonSchema.parse(JSON.parse(projRes.stdout))
+    expect(projJson).toMatchObject({
+      scope: 'project',
+      action: 'updated',
+      updated: true,
+      installed_commit: NEW_SKILL_COMMIT,
+    })
+    expect(projectRuns).toEqual([
+      {
+        bin: 'skills',
+        args: ['update', '-p', '-y', '--source', OFFICIAL_SKILLS_SOURCE],
+        cwd: repoDir,
+      },
+    ])
+
+    // 5. Explicit --skills --global updates global skills with -g -y
+    const globalRuns: Array<{ bin: string; args: readonly string[] }> = []
+    const globalRes = await runCli(['update', '--skills', '--global'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: (bin) => bin === 'npx',
+        runSkillsCommand: async (bin, args) => {
+          globalRuns.push({ bin, args })
+          writeGlobalSkillsFixture(homeDir, NEW_SKILL_COMMIT)
+          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
+        },
+      },
+    })
+    expect(globalRes.exitCode).toBe(0)
+    expect(globalRes.stdout).toContain('Updated Supersonic global skills')
+    expect(globalRuns).toEqual([
+      {
+        bin: 'npx',
+        args: ['skills', 'update', '-g', '-y', '--source', OFFICIAL_SKILLS_SOURCE],
+      },
+    ])
+  })
+
+  it('refreshes non-Git-tracked global skills alongside supersonic update without touching project repos', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const { lockPath } = writeProjectSkillsFixture(repoDir, OLD_SKILL_COMMIT)
+    const originalProjectLock = readFileSync(lockPath, 'utf8')
+    writeGlobalSkillsFixture(homeDir, OLD_SKILL_COMMIT)
+
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
+        HttpResponse.json({ version: '0.37.3' }),
+      ),
+      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: NEW_SKILL_COMMIT })),
+    )
+
+    // 1. --check never mutates global or project skills
+    const checkCalls: string[] = []
+    const checkRes = await runCli(['update', '--check', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.37.3',
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        isSkillsBinaryInstalled: () => true,
+        runSkillsCommand: async (bin) => {
+          checkCalls.push(bin)
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    })
+    expect(checkRes.exitCode).toBe(0)
+    const checkJson = UpdateCommandJsonSchema.parse(JSON.parse(checkRes.stdout))
+    expect(checkJson.global_skills).toMatchObject({
+      installed: true,
+      action: 'check_only',
+      updated: false,
+      update_available: true,
+    })
+    expect(checkCalls).toHaveLength(0)
+
+    // 2. SUPERSONIC_NO_AUTO_UPDATE=1 skips auto-refreshing global skills during plain supersonic update
+    const optOutCalls: string[] = []
+    const optOutRes = await runCli(['update', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+      updater: {
+        currentVersion: '0.37.3',
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        isSkillsBinaryInstalled: () => true,
+        runSkillsCommand: async (bin) => {
+          optOutCalls.push(bin)
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    })
+    expect(optOutRes.exitCode).toBe(0)
+    expect(optOutCalls).toHaveLength(0)
+
+    // 3. Plain supersonic update refreshes global skills (-g -y) while leaving project skills-lock.json untouched
+    const ranGlobal: Array<{ bin: string; args: readonly string[] }> = []
+    const updateRes = await runCli(['update', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: repoDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.37.3',
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        isSkillsBinaryInstalled: (bin) => bin === 'skills',
+        runSkillsCommand: async (bin, args) => {
+          ranGlobal.push({ bin, args })
+          writeGlobalSkillsFixture(homeDir, NEW_SKILL_COMMIT)
+          return { ok: true, exitCode: 0, stdout: 'updated', stderr: '' }
+        },
+      },
+    })
+    expect(updateRes.exitCode).toBe(0)
+    const updateJson = UpdateCommandJsonSchema.parse(JSON.parse(updateRes.stdout))
+    expect(updateJson.global_skills).toMatchObject({
+      installed: true,
+      action: 'updated',
+      updated: true,
+      installed_commit: NEW_SKILL_COMMIT,
+    })
+    expect(ranGlobal).toEqual([
+      {
+        bin: 'skills',
+        args: ['update', '-g', '-y', '--source', OFFICIAL_SKILLS_SOURCE],
+      },
+    ])
+    // Project skills-lock.json was NEVER mutated
+    expect(readFileSync(lockPath, 'utf8')).toBe(originalProjectLock)
+  })
+
+  it('forwards SEP-2640 skills methods and negotiated mcp-protocol-version headers through supersonic mcp', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_mcp_skills_cli_token',
+        token_type: 'Bearer',
+        created_at: '2026-12-24T05:00:00Z',
+      },
+      configDir,
+    )
+
+    const seenHeaders: Array<{ method: string; version: string | null }> = []
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = z
+          .object({
+            jsonrpc: z.literal('2.0'),
+            id: z.union([z.string(), z.number()]).optional(),
+            method: z.string(),
+            params: z.record(z.string(), z.unknown()).optional(),
+          })
+          .parse(await request.json())
+
+        seenHeaders.push({
+          method: body.method,
+          version: request.headers.get('mcp-protocol-version'),
+        })
+
+        if (body.method === 'initialize') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2026-07-28',
+              capabilities: {
+                resources: {},
+                extensions: { 'io.modelcontextprotocol/skills': { directoryRead: true } },
+              },
+            },
+          })
+        }
+        if (body.method === 'skills/list') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { resultType: 'complete', ttlMs: 300_000, cacheScope: 'public', skills: [] },
+          })
+        }
+        if (body.method === 'resources/directory/read') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { resultType: 'complete', ttlMs: 300_000, cacheScope: 'public', entries: [] },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const mcpIn = new PassThrough()
+    const mcpOut = new PassThrough()
+    const chunks: string[] = []
+    mcpOut.on('data', (chunk: Buffer) => chunks.push(chunk.toString('utf8')))
+
+    mcpIn.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28' } })}\n`,
+    )
+    mcpIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'skills/list' })}\n`)
+    mcpIn.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/directory/read', params: { uri: 'skill://supersonic/references' } })}\n`,
+    )
+    mcpIn.end()
+
+    const res = await runCli(['mcp', '--server', TEST_SERVER], {
+      configDir,
+      cwd: workspaceDir,
+      env: {},
+      stdin: mcpIn,
+      stdout: mcpOut,
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.stderr).toBe('')
+    expect(seenHeaders).toEqual([
+      { method: 'initialize', version: null },
+      { method: 'skills/list', version: '2026-07-28' },
+      { method: 'resources/directory/read', version: '2026-07-28' },
+    ])
+    const outputLines = chunks.join('').trim().split('\n')
+    expect(outputLines).toHaveLength(3)
+    expect(JSON.parse(outputLines[1]!)).toMatchObject({
+      id: 2,
+      result: { resultType: 'complete', cacheScope: 'public', skills: [] },
+    })
   })
 })

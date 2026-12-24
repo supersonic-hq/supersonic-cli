@@ -223,4 +223,304 @@ describe('runMcpStdioBridge', () => {
     expect(parsed.result.isError).toBeUndefined()
     expect(parsed.result.content[0]?.text).toBe('{"task":{"id":"t-1"}}')
   })
+
+  it('cleanly forwards SEP-2640 skills methods, server/discover, and negotiated mcp-protocol-version headers without mangling payloads', async () => {
+    const rawSkillMarkdown =
+      '---\nname: supersonic\ndescription: "Use for every project request"\n---\n\n# Work in Supersonic\n\n```bash\nsupersonic tasks list --json\n```\n'
+    const digest = `sha256:${'a'.repeat(64)}`
+    const seenRequests: Array<{
+      method: string
+      protocolVersionHeader: string | null
+      params: Record<string, unknown> | undefined
+    }> = []
+
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const raw: unknown = await request.json()
+        const body = z
+          .object({
+            jsonrpc: z.literal('2.0'),
+            id: z.union([z.string(), z.number()]).optional(),
+            method: z.string(),
+            params: z.record(z.string(), z.unknown()).optional(),
+          })
+          .parse(raw)
+
+        seenRequests.push({
+          method: body.method,
+          protocolVersionHeader: request.headers.get('mcp-protocol-version'),
+          params: body.params,
+        })
+
+        if (body.method === 'server/discover') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2026-07-28',
+              capabilities: {
+                resources: {},
+                extensions: {
+                  'io.modelcontextprotocol/skills': { directoryRead: true },
+                },
+              },
+            },
+          })
+        }
+
+        if (body.method === 'initialize') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2026-07-28',
+              capabilities: {
+                tools: {},
+                resources: {},
+                extensions: {
+                  'io.modelcontextprotocol/skills': { directoryRead: true },
+                },
+              },
+              serverInfo: { name: 'supersonic-tasks', version: '0.1.0' },
+            },
+          })
+        }
+
+        if (body.method === 'notifications/initialized') {
+          return new HttpResponse(null, { status: 202 })
+        }
+
+        if (body.method === 'skills/list') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              resultType: 'complete',
+              ttlMs: 300_000,
+              cacheScope: 'public',
+              skills: [
+                {
+                  uri: 'skill://supersonic/SKILL.md',
+                  frontmatter: {
+                    name: 'supersonic',
+                    description: 'Use for every project request',
+                  },
+                  resources: [
+                    {
+                      uri: 'skill://supersonic/SKILL.md',
+                      digest,
+                      size: Buffer.byteLength(rawSkillMarkdown, 'utf8'),
+                    },
+                  ],
+                },
+              ],
+            },
+          })
+        }
+
+        if (body.method === 'skills/get') {
+          if (body.params?.['uri'] === 'skill://missing/SKILL.md') {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              error: { code: -32602, message: 'Unknown skill URI' },
+            })
+          }
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              resultType: 'complete',
+              ttlMs: 300_000,
+              cacheScope: 'public',
+              skill: {
+                uri: 'skill://supersonic/SKILL.md',
+                frontmatter: { name: 'supersonic' },
+                resources: [
+                  {
+                    uri: 'skill://supersonic/SKILL.md',
+                    digest,
+                    size: Buffer.byteLength(rawSkillMarkdown, 'utf8'),
+                  },
+                ],
+              },
+            },
+          })
+        }
+
+        if (body.method === 'resources/read') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              contents: [
+                {
+                  uri: 'skill://supersonic/SKILL.md',
+                  mimeType: 'text/markdown',
+                  text: rawSkillMarkdown,
+                },
+              ],
+            },
+          })
+        }
+
+        if (body.method === 'resources/directory/read') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              resultType: 'complete',
+              ttlMs: 300_000,
+              cacheScope: 'public',
+              entries: [
+                {
+                  uri: 'skill://supersonic/references/queued-work.md',
+                  name: 'queued-work.md',
+                  mimeType: 'text/markdown',
+                },
+              ],
+            },
+          })
+        }
+
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const chunks: string[] = []
+    output.on('data', (chunk: Buffer) => {
+      chunks.push(chunk.toString('utf8'))
+    })
+
+    const bridgePromise = runMcpStdioBridge({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'sup_skills_bridge_token',
+      runId: 'run-should-not-inject-on-skills',
+      input,
+      output,
+    })
+
+    const messages = [
+      { jsonrpc: '2.0', id: 1, method: 'server/discover', params: {} },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { protocolVersion: '2026-07-28', capabilities: {} },
+      },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 3, method: 'skills/list', params: { cursor: 'cur-1' } },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'skills/get',
+        params: { uri: 'skill://supersonic/SKILL.md' },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'skills/get',
+        params: { uri: 'skill://missing/SKILL.md' },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'resources/read',
+        params: { uri: 'skill://supersonic/SKILL.md' },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'resources/directory/read',
+        params: { uri: 'skill://supersonic/references' },
+      },
+      { jsonrpc: '2.0', id: 8, method: 'server/discover' },
+    ]
+
+    for (const msg of messages) {
+      input.write(`${JSON.stringify(msg)}\n`)
+    }
+    input.end()
+
+    await bridgePromise
+
+    // 9 outbound requests, 8 responses (notification emits no line)
+    expect(seenRequests.map((r) => r.method)).toEqual([
+      'server/discover',
+      'initialize',
+      'notifications/initialized',
+      'skills/list',
+      'skills/get',
+      'skills/get',
+      'resources/read',
+      'resources/directory/read',
+      'server/discover',
+    ])
+
+    // Before initialize: no mcp-protocol-version header; initialize omits header; all subsequent requests forward negotiated 2026-07-28
+    expect(seenRequests[0]?.protocolVersionHeader).toBeNull()
+    expect(seenRequests[1]?.protocolVersionHeader).toBeNull()
+    for (const req of seenRequests.slice(2)) {
+      expect(req.protocolVersionHeader).toBe('2026-07-28')
+    }
+
+    // Params forwarded intact with zero run_id injection
+    expect(seenRequests[3]?.params).toEqual({ cursor: 'cur-1' })
+    expect(seenRequests[4]?.params).toEqual({ uri: 'skill://supersonic/SKILL.md' })
+    expect(seenRequests[6]?.params).toEqual({ uri: 'skill://supersonic/SKILL.md' })
+    expect(seenRequests[7]?.params).toEqual({ uri: 'skill://supersonic/references' })
+
+    const lines = chunks.join('').trim().split('\n')
+    expect(lines).toHaveLength(8)
+
+    const parsedResponses = lines.map((line) =>
+      z.record(z.string(), z.unknown()).parse(JSON.parse(line)),
+    )
+    // skills/list payload preserved verbatim
+    expect(parsedResponses[2]).toMatchObject({
+      jsonrpc: '2.0',
+      id: 3,
+      result: {
+        resultType: 'complete',
+        ttlMs: 300_000,
+        cacheScope: 'public',
+      },
+    })
+    // skills/get -32602 JSON-RPC error preserved verbatim
+    expect(parsedResponses[4]).toEqual({
+      jsonrpc: '2.0',
+      id: 5,
+      error: { code: -32602, message: 'Unknown skill URI' },
+    })
+    // resources/read exact raw bytes preserved byte-for-byte
+    const readRes = z
+      .object({
+        id: z.literal(6),
+        result: z.object({
+          contents: z.array(z.object({ uri: z.string(), mimeType: z.string(), text: z.string() })),
+        }),
+      })
+      .parse(parsedResponses[5])
+    expect(readRes.result.contents[0]?.text).toBe(rawSkillMarkdown)
+
+    // resources/directory/read payload preserved verbatim
+    expect(parsedResponses[6]).toMatchObject({
+      jsonrpc: '2.0',
+      id: 7,
+      result: {
+        resultType: 'complete',
+        ttlMs: 300_000,
+        cacheScope: 'public',
+        entries: [
+          {
+            uri: 'skill://supersonic/references/queued-work.md',
+            name: 'queued-work.md',
+            mimeType: 'text/markdown',
+          },
+        ],
+      },
+    })
+  })
 })
