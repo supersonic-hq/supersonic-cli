@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import type { BoardSnapshot, CalendarEvent, DocumentSnapshot, PageRecord } from './mcp-client'
+import type {
+  BoardSnapshot,
+  BoardTaskSummary,
+  CalendarEvent,
+  DocumentSnapshot,
+  PageRecord,
+} from './mcp-client'
 import {
   createInitialCockpitState,
   handleCockpitKey,
@@ -636,5 +642,63 @@ describe('Docs & Calendar TUI views (tui-workspace)', () => {
     expect(narrowClick.handled).toBe(true)
     expect(narrowClick.state.activeView).toBe('docs')
     expect(narrowClick.action).toEqual({ type: 'load_document', documentId: 'doc-adr1' })
+  })
+
+  it('jumps cross-board from 3 Calendar linked tasks on Enter and g (ENG-318)', () => {
+    const crossBoardEvent: CalendarEvent = {
+      id: 'ev-cross',
+      title: 'Content Launch Sync',
+      starts_at: '2026-12-22T15:00:00Z',
+      ends_at: '2026-12-22T16:00:00Z',
+      document_id: null,
+      task_ids: ['t-cnt-7'],
+    }
+    const cntTask: BoardTaskSummary = {
+      id: 't-cnt-7',
+      key: 'CNT-7',
+      title: 'Publish launch announcement',
+      status: 'Drafting',
+      board_id: 'b-cnt',
+      role: 'writer',
+      assignee_kind: 'role',
+      blockers: [],
+      prerequisites: [],
+    }
+
+    const state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-eng',
+      boards: [
+        { id: 'b-eng', key: 'ENG', name: 'Engineering', runnerWatched: true },
+        { id: 'b-cnt', key: 'CNT', name: 'Content', runnerWatched: true },
+      ],
+      projectTasks: [cntTask],
+      snapshot: SAMPLE_BOARD,
+      initialView: 'calendar',
+      calendar: {
+        events: [crossBoardEvent],
+        loaded: true,
+        nowIso: '2026-12-21T12:00:00Z',
+      },
+    })
+
+    // Select the event row (index 1 after t-215 deadline on 2026-12-21)
+    const onEvent = handleCockpitKey(state, 'j').state
+    const viaEnter = handleCockpitKey(onEvent, '\r')
+    expect(viaEnter.action).toEqual({
+      type: 'jump_calendar_task',
+      taskId: 't-cnt-7',
+      boardId: 'b-cnt',
+      taskKey: 'CNT-7',
+    })
+
+    // Pressing 'g' on a cross-board linked task also triggers the cross-board task jump
+    const viaG = handleCockpitKey(onEvent, 'g')
+    expect(viaG.action).toEqual({
+      type: 'jump_calendar_task',
+      taskId: 't-cnt-7',
+      boardId: 'b-cnt',
+      taskKey: 'CNT-7',
+    })
   })
 })

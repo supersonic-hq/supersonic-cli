@@ -75,9 +75,11 @@ import {
 } from './tui-workspace'
 import {
   handleRunnerSetupKey,
+  handleRunnerSetupMouse,
   renderRunnerSetupKeyHints,
   renderRunnerSetupStatusLine,
-  renderRunnerSetupView,
+  renderRunnerSetupViewWithLayout,
+  type RunnerSetupHitMap,
   type RunnerSetupState,
 } from './tui-runner-setup'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
@@ -100,9 +102,25 @@ export interface CockpitUpdateNotice {
   version: string
 }
 
+export interface CockpitBoardOption {
+  id: string
+  key: string
+  name: string
+  activeCount?: number
+  claimableCount?: number
+  runnerWatched: boolean
+}
+
+export interface CockpitBoardSwitcherState {
+  selectedIndex: number
+  scrollOffset: number
+}
+
 export interface CockpitWorkerItem {
   taskId: string
   taskKey: string
+  boardId?: string
+  boardKey?: string
   role: string
   agent: string
   runId: string
@@ -271,6 +289,8 @@ export type CockpitPausedRoleItem = Omit<RunnerPausedRole, 'boardId'> & {
 }
 
 export interface CockpitRoleConcurrency {
+  boardId?: string
+  boardKey?: string
   role: string
   agent: string
   active: number
@@ -282,6 +302,8 @@ export interface CockpitRunnerActivityEntry {
   level: 'info' | 'warn' | 'error' | 'success'
   message: string
   count?: number
+  boardId?: string
+  boardKey?: string
 }
 
 export interface CockpitWorkerLogView {
@@ -323,6 +345,9 @@ export interface CockpitState {
   serverUrl: string
   projectId: string
   boardId: string
+  boards?: CockpitBoardOption[]
+  boardSwitcher?: CockpitBoardSwitcherState | null
+  projectTasks?: BoardTaskSummary[]
   activeView: CockpitWorkspaceView
   snapshot: BoardSnapshot
   includeDoneInAll: boolean
@@ -340,6 +365,8 @@ export interface CockpitState {
   helpScrollOffset: number
   runnerEnabled: boolean
   runnerConfigured: boolean
+  globalMaxConcurrency?: number | null
+  workersBoardFilter?: string | null
   connectionMode: 'connecting' | 'stream' | 'poll' | 'reconnecting' | 'revoked'
   statusMessage: string
   updateNotice?: CockpitUpdateNotice | null
@@ -683,6 +710,7 @@ export function appendRunnerActivity(
   message: string,
   level?: CockpitRunnerActivityEntry['level'],
   timestamp?: string,
+  meta?: { boardId?: string; boardKey?: string },
 ): CockpitState {
   const lower = message.toLowerCase()
   const inferredLevel: CockpitRunnerActivityEntry['level'] =
@@ -701,6 +729,25 @@ export function appendRunnerActivity(
             lower.includes('removed clean')
           ? 'success'
           : 'info')
+
+  // Infer boardKey from explicit meta, task key (e.g. ENG-318), or "ENG · role" prefix
+  let inferredBoardKey = meta?.boardKey
+  if (!inferredBoardKey) {
+    const ticketMatch = /\b([A-Z][A-Z0-9]{1,9})-\d+\b/.exec(message)
+    if (ticketMatch?.[1]) {
+      inferredBoardKey = ticketMatch[1]
+    } else {
+      const prefixMatch = /\b([A-Z][A-Z0-9]{1,9})\s*·\s*[a-zA-Z0-9_-]+/.exec(message)
+      if (prefixMatch?.[1]) {
+        inferredBoardKey = prefixMatch[1]
+      }
+    }
+  }
+  let inferredBoardId = meta?.boardId
+  if (!inferredBoardId && inferredBoardKey && state.boards) {
+    const keyUpper = inferredBoardKey.toUpperCase()
+    inferredBoardId = state.boards.find((b) => b.key.toUpperCase() === keyUpper)?.id
+  }
 
   const now = new Date()
   const ts =
@@ -743,7 +790,14 @@ export function appendRunnerActivity(
     }
   }
 
-  const next = [...existing, { timestamp: ts, level: inferredLevel, message }]
+  const nextEntry: CockpitRunnerActivityEntry = {
+    timestamp: ts,
+    level: inferredLevel,
+    message,
+    ...(inferredBoardId ? { boardId: inferredBoardId } : {}),
+    ...(inferredBoardKey ? { boardKey: inferredBoardKey } : {}),
+  }
+  const next = [...existing, nextEntry]
   const dropped = next.length > 500 ? next.length - 500 : 0
   const capped = dropped > 0 ? next.slice(dropped) : next
   const nextExpanded =
@@ -874,11 +928,14 @@ export function createInitialCockpitState(params: {
   serverUrl?: string
   projectId: string
   boardId: string
+  boards?: CockpitBoardOption[]
+  projectTasks?: BoardTaskSummary[]
   snapshot: BoardSnapshot
   initialView?: CockpitWorkspaceView
   docs?: Partial<DocsViewState>
   calendar?: Partial<CalendarViewState>
   runnerConfigured?: boolean
+  globalMaxConcurrency?: number | null
   roleSlots?: CockpitRoleConcurrency[]
   updateNotice?: CockpitUpdateNotice | null
   runnerSetup?: RunnerSetupState | null
@@ -887,6 +944,9 @@ export function createInitialCockpitState(params: {
     serverUrl: normalizeServerUrl(params.serverUrl ?? DEFAULT_SERVER_URL),
     projectId: params.projectId,
     boardId: params.boardId,
+    ...(params.boards ? { boards: params.boards } : {}),
+    boardSwitcher: null,
+    ...(params.projectTasks ? { projectTasks: params.projectTasks } : {}),
     activeView: params.initialView ?? 'board',
     snapshot: params.snapshot,
     includeDoneInAll: false,
@@ -904,6 +964,10 @@ export function createInitialCockpitState(params: {
     helpScrollOffset: 0,
     runnerEnabled: false,
     runnerConfigured: params.runnerConfigured ?? false,
+    ...(params.globalMaxConcurrency !== undefined
+      ? { globalMaxConcurrency: params.globalMaxConcurrency }
+      : {}),
+    workersBoardFilter: null,
     connectionMode: 'connecting',
     statusMessage: 'Ready · Press ? for keyboard shortcuts',
     ...(params.updateNotice !== undefined ? { updateNotice: params.updateNotice } : {}),
@@ -928,6 +992,9 @@ export type CockpitAction =
   | { type: 'refresh' }
   | { type: 'toggle_theme' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }
+  | { type: 'switch_board'; boardId: string; selectTaskId?: string }
+  | { type: 'refresh_board_summaries' }
+  | { type: 'jump_calendar_task'; taskId: string; boardId?: string; taskKey?: string }
   | { type: 'load_document'; documentId: string; debounce?: boolean }
   | { type: 'search_docs'; query: string }
   | { type: 'load_stage_page'; stage: string; cursor?: string | null }
@@ -944,7 +1011,7 @@ export type CockpitAction =
   | { type: 'focus_worker'; worker: CockpitWorkerItem }
   | { type: 'takeover_worker'; worker: CockpitWorkerItem; stopRunning: boolean }
   | { type: 'stop_worker'; worker: CockpitWorkerItem }
-  | { type: 'resume_role'; role: string }
+  | { type: 'resume_role'; role: string; boardId?: string; boardKey?: string }
 
 export interface HandleCockpitKeyOptions {
   pageSize?: number
@@ -993,9 +1060,281 @@ function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState
   }
 }
 
+function getCalendarTasks(state: CockpitState): BoardTaskSummary[] {
+  const byId = new Map<string, BoardTaskSummary>()
+  for (const task of state.projectTasks ?? []) {
+    byId.set(task.id, task)
+  }
+  for (const task of state.snapshot.tasks) {
+    byId.set(task.id, task.board_id ? task : { ...task, board_id: state.boardId })
+  }
+  return [...byId.values()]
+}
+
+export interface WorkersFilterBoardOption {
+  readonly id: string
+  readonly key: string
+  readonly name: string
+  readonly activeCount: number
+}
+
+export function getWorkersFilterBoards(state: CockpitState): WorkersFilterBoardOption[] {
+  const ordered = new Map<string, { id: string; key: string; name: string }>()
+  const boardMetaById = new Map<string, { key: string; name: string }>()
+  for (const b of state.boards ?? []) {
+    boardMetaById.set(b.id, { key: b.key, name: b.name })
+    if (b.runnerWatched) {
+      ordered.set(b.id, { id: b.id, key: b.key, name: b.name })
+    }
+  }
+  const register = (boardId?: string, boardKey?: string) => {
+    if (!boardId) {
+      return
+    }
+    if (!ordered.has(boardId)) {
+      const meta = boardMetaById.get(boardId)
+      const fallbackKey =
+        boardKey ??
+        meta?.key ??
+        (boardId === state.snapshot.board.id ? state.snapshot.board.key : boardId.slice(0, 6))
+      const fallbackName =
+        meta?.name ??
+        (boardId === state.snapshot.board.id ? state.snapshot.board.name : fallbackKey)
+      ordered.set(boardId, { id: boardId, key: fallbackKey, name: fallbackName })
+    }
+  }
+
+  for (const slot of state.roleSlots) {
+    register(slot.boardId, slot.boardKey)
+  }
+  for (const w of state.workers) {
+    register(w.boardId, w.boardKey)
+  }
+  for (const p of state.pausedRoles) {
+    register(p.boardId, p.boardKey)
+  }
+  for (const r of state.recentWorkers ?? []) {
+    register(r.boardId, r.boardKey)
+  }
+
+  return [...ordered.values()].map((b) => ({
+    ...b,
+    activeCount: state.workers.filter(
+      (w) =>
+        w.state === 'working' &&
+        (w.boardId === b.id || (!w.boardId && w.boardKey?.toUpperCase() === b.key.toUpperCase())),
+    ).length,
+  }))
+}
+
+export function isMultiBoardWorkersFleet(state: CockpitState): boolean {
+  return getWorkersFilterBoards(state).length > 1
+}
+
+function matchesBoardFilter(
+  item: { boardId?: string; boardKey?: string; taskKey?: string },
+  filterId: string,
+  filterKey: string,
+): boolean {
+  if (item.boardId) {
+    return item.boardId === filterId
+  }
+  if (item.boardKey) {
+    return item.boardKey.toUpperCase() === filterKey.toUpperCase()
+  }
+  if (item.taskKey) {
+    return item.taskKey.toUpperCase().startsWith(`${filterKey.toUpperCase()}-`)
+  }
+  return false
+}
+
+function getFilteredWorkersViewData(state: CockpitState): {
+  filterBoards: WorkersFilterBoardOption[]
+  isMultiBoard: boolean
+  activeFilterId: string | null
+  activeFilterBoard: WorkersFilterBoardOption | null
+  workers: CockpitWorkerItem[]
+  pausedRoles: CockpitPausedRoleItem[]
+  recentEntries: RecentWorkerDisplayEntry[]
+  roleSlots: CockpitRoleConcurrency[]
+  runnerActivity: CockpitRunnerActivityEntry[]
+} {
+  const filterBoards = getWorkersFilterBoards(state)
+  const isMultiBoard = filterBoards.length > 1
+  const requestedFilter = state.workersBoardFilter ?? null
+  const activeFilterBoard =
+    isMultiBoard && requestedFilter
+      ? (filterBoards.find((b) => b.id === requestedFilter) ?? null)
+      : null
+  const activeFilterId = activeFilterBoard?.id ?? null
+
+  if (!activeFilterId || !activeFilterBoard) {
+    return {
+      filterBoards,
+      isMultiBoard,
+      activeFilterId: null,
+      activeFilterBoard: null,
+      workers: state.workers,
+      pausedRoles: state.pausedRoles,
+      recentEntries: collapseRecentWorkers(state.recentWorkers),
+      roleSlots: state.roleSlots,
+      runnerActivity: state.runnerActivity,
+    }
+  }
+
+  const keyUpper = activeFilterBoard.key.toUpperCase()
+  const workers = state.workers.filter((w) =>
+    matchesBoardFilter(w, activeFilterId, activeFilterBoard.key),
+  )
+  const pausedRoles = state.pausedRoles.filter((p) =>
+    matchesBoardFilter(p, activeFilterId, activeFilterBoard.key),
+  )
+  const recentRaw = (state.recentWorkers ?? []).filter((r) =>
+    matchesBoardFilter(r, activeFilterId, activeFilterBoard.key),
+  )
+  const roleSlots = state.roleSlots.filter((s) =>
+    matchesBoardFilter(s, activeFilterId, activeFilterBoard.key),
+  )
+  const runnerActivity = state.runnerActivity.filter((entry) => {
+    if (entry.boardId) {
+      return entry.boardId === activeFilterId
+    }
+    if (entry.boardKey) {
+      return entry.boardKey.toUpperCase() === keyUpper
+    }
+    const upperMsg = entry.message.toUpperCase()
+    return upperMsg.includes(`${keyUpper}-`) || upperMsg.includes(`${keyUpper} ·`)
+  })
+
+  return {
+    filterBoards,
+    isMultiBoard,
+    activeFilterId,
+    activeFilterBoard,
+    workers,
+    pausedRoles,
+    recentEntries: collapseRecentWorkers(recentRaw),
+    roleSlots,
+    runnerActivity,
+  }
+}
+
+function openBoardSwitcher(state: CockpitState): { state: CockpitState; action: CockpitAction } {
+  const boards = state.boards ?? []
+  if (boards.length <= 1) {
+    return {
+      state: {
+        ...state,
+        statusMessage: `Only one active board in this project (${state.snapshot.board.key}).`,
+      },
+      action: { type: 'none' },
+    }
+  }
+  const currentIdx = Math.max(
+    0,
+    boards.findIndex((b) => b.id === state.boardId),
+  )
+  return {
+    state: {
+      ...state,
+      boardSwitcher: {
+        selectedIndex: currentIdx,
+        scrollOffset: 0,
+      },
+      statusMessage: 'Select a board (↑/↓ move · Enter switch · Esc cancel)',
+    },
+    action: { type: 'refresh_board_summaries' },
+  }
+}
+
+function handleBoardSwitcherKey(
+  state: CockpitState,
+  key: string,
+): { state: CockpitState; action: CockpitAction } {
+  const switcher = state.boardSwitcher
+  const boards = state.boards ?? []
+  if (!switcher || boards.length === 0) {
+    return { state: { ...state, boardSwitcher: null }, action: { type: 'none' } }
+  }
+
+  if (key === '\u001b' || key === 'b') {
+    return {
+      state: {
+        ...state,
+        boardSwitcher: null,
+        statusMessage: 'Closed board switcher.',
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
+    const nextIdx = Math.min(boards.length - 1, switcher.selectedIndex + 1)
+    return {
+      state: { ...state, boardSwitcher: { ...switcher, selectedIndex: nextIdx } },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
+    const nextIdx = Math.max(0, switcher.selectedIndex - 1)
+    return {
+      state: { ...state, boardSwitcher: { ...switcher, selectedIndex: nextIdx } },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+    return {
+      state: { ...state, boardSwitcher: { ...switcher, selectedIndex: 0 } },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
+    return {
+      state: {
+        ...state,
+        boardSwitcher: { ...switcher, selectedIndex: Math.max(0, boards.length - 1) },
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  if (key === '\r' || key === '\n' || key === ' ') {
+    const chosen = boards[Math.max(0, Math.min(boards.length - 1, switcher.selectedIndex))]
+    if (!chosen) {
+      return { state: { ...state, boardSwitcher: null }, action: { type: 'none' } }
+    }
+    if (chosen.id === state.boardId) {
+      return {
+        state: {
+          ...state,
+          activeView: 'board',
+          boardSwitcher: null,
+          statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
+        },
+        action: { type: 'none' },
+      }
+    }
+    return {
+      state: {
+        ...state,
+        activeView: 'board',
+        boardSwitcher: null,
+        statusMessage: `Switching board to ${chosen.name} (${chosen.key})…`,
+      },
+      action: { type: 'switch_board', boardId: chosen.id },
+    }
+  }
+
+  return { state, action: { type: 'none' } }
+}
+
 function clampWorkerSelection(state: CockpitState, nextIdx: number): CockpitState {
-  const recentCount = collapseRecentWorkers(state.recentWorkers).length
-  const totalSelectable = state.workers.length + state.pausedRoles.length + recentCount
+  const filtered = getFilteredWorkersViewData(state)
+  const totalSelectable =
+    filtered.workers.length + filtered.pausedRoles.length + filtered.recentEntries.length
   const bounded = Math.max(0, Math.min(Math.max(0, totalSelectable - 1), nextIdx))
   return {
     ...state,
@@ -1016,7 +1355,8 @@ function clampActivityScroll(state: CockpitState, delta: number): CockpitState {
       },
     }
   }
-  const maxScroll = Math.max(0, state.runnerActivity.length - 1)
+  const filteredActivity = getFilteredWorkersViewData(state).runnerActivity
+  const maxScroll = Math.max(0, filteredActivity.length - 1)
   const nextScroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll + delta))
   return {
     ...state,
@@ -1644,8 +1984,9 @@ function jumpToCalendarLink(
   linkIndex?: number,
 ): { state: CockpitState; action: CockpitAction } {
   const calendar = state.calendar
-  const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
-  const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
+  const calendarTasks = getCalendarTasks(state)
+  const selectedItem = getSelectedCalendarItem(calendar, calendarTasks)
+  const links = getCalendarItemLinks(selectedItem, state.docs.pages, calendarTasks)
   if (links.length === 0) {
     return {
       state: { ...state, statusMessage: 'Selected event has no linked doc or task.' },
@@ -1681,7 +2022,29 @@ function jumpToCalendarLink(
     }
   }
 
-  // Jump to Board task
+  // Cross-board task jump: if the linked task belongs to another board (or is not on the viewed board),
+  // switch `1 Board` to that task's board, persist `last_board_id`, and select the task.
+  const onCurrentBoard =
+    (!target.boardId || target.boardId === state.boardId) &&
+    state.snapshot.tasks.some((t) => t.id === target.id)
+
+  if (!onCurrentBoard) {
+    return {
+      state: {
+        ...state,
+        calendar: nextCalendar,
+        statusMessage: `Switching to ${target.key}…`,
+      },
+      action: {
+        type: 'jump_calendar_task',
+        taskId: target.id,
+        ...(target.boardId ? { boardId: target.boardId } : {}),
+        taskKey: target.key,
+      },
+    }
+  }
+
+  // Same-board task jump
   const targetTask = state.snapshot.tasks.find((t) => t.id === target.id)
   const nextIncludeDone =
     state.includeDoneInAll ||
@@ -1712,7 +2075,8 @@ function handleCalendarKey(
   hitMap?: CockpitLayoutHitMap | null,
 ): { state: CockpitState; action: CockpitAction } {
   const calendar = state.calendar
-  const model = buildCalendarAgenda(calendar.events, state.snapshot.tasks, {
+  const calendarTasks = getCalendarTasks(state)
+  const model = buildCalendarAgenda(calendar.events, calendarTasks, {
     showPast: calendar.showPast,
     ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
   })
@@ -1766,7 +2130,24 @@ function handleCalendarKey(
   if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
     return moveItem(calendar.selectedItemIndex - 1, false)
   }
-  if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
+  if (key === 'g') {
+    const selectedItem = getSelectedCalendarItem(calendar, calendarTasks)
+    const links = getCalendarItemLinks(selectedItem, state.docs.pages, calendarTasks)
+    const target =
+      links.length > 0
+        ? links[Math.max(0, Math.min(links.length - 1, calendar.selectedLinkIndex))]
+        : undefined
+    const isCrossBoardTask =
+      target?.kind === 'task' &&
+      (target.boardId
+        ? target.boardId !== state.boardId
+        : !state.snapshot.tasks.some((t) => t.id === target.id))
+    if (isCrossBoardTask) {
+      return jumpToCalendarLink(state)
+    }
+    return moveItem(0, false)
+  }
+  if (key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
     return moveItem(0, false)
   }
   if (key === 'G' || key === '\u001b[F' || key === '\u001bOF' || key === '\u001b[4~') {
@@ -1867,8 +2248,8 @@ function handleCalendarKey(
 
   // Tab cycles linked items on selected event
   if (key === '\t' || key === '\u001b[Z') {
-    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
-    const links = getCalendarItemLinks(selectedItem, state.docs.pages, state.snapshot.tasks)
+    const selectedItem = getSelectedCalendarItem(calendar, calendarTasks)
+    const links = getCalendarItemLinks(selectedItem, state.docs.pages, calendarTasks)
     if (links.length > 1) {
       const delta = key === '\t' ? 1 : -1
       const nextLink = (calendar.selectedLinkIndex + delta + links.length) % links.length
@@ -1887,7 +2268,7 @@ function handleCalendarKey(
 
   // Open event or task deadline in Supersonic web app
   if (key === 'o') {
-    const selectedItem = getSelectedCalendarItem(calendar, state.snapshot.tasks)
+    const selectedItem = getSelectedCalendarItem(calendar, calendarTasks)
     if (!selectedItem) {
       const url = calendarWebUrl(state.serverUrl, state.projectId)
       return {
@@ -1981,6 +2362,11 @@ export function handleCockpitKey(
       state: { ...state, runnerSetup: res.state },
       action: { type: 'none' },
     }
+  }
+
+  // Native in-TUI Board Switcher popover captures navigation input when open (unless Help is open)
+  if (state.boardSwitcher && !state.showHelp) {
+    return handleBoardSwitcherKey(state, key)
   }
 
   // Inline y/N confirmation prompt for stopping a running headless worker and taking over interactively
@@ -2319,6 +2705,10 @@ export function handleCockpitKey(
     if (key === 'd' && state.selectedColumnIndex === 0) {
       return toggleIncludeDoneInAll(state)
     }
+
+    if (key === 'b') {
+      return openBoardSwitcher(state)
+    }
   }
 
   // Workers tab controls
@@ -2326,6 +2716,40 @@ export function handleCockpitKey(
     const halfPage = Math.max(1, Math.floor(pageSize / 2))
     const isNarrowWorkerOutput =
       Boolean(state.activeWorkerLog) && options.width !== undefined && options.width < 80
+    const filteredFleet = getFilteredWorkersViewData(state)
+    const filteredWorkers = filteredFleet.workers
+    const filteredPaused = filteredFleet.pausedRoles
+    const filteredRecentWorkers = filteredFleet.recentEntries.map((entry) => entry.worker)
+    const filteredActivity = filteredFleet.runnerActivity
+
+    // Lightweight board filter toggle (`All` vs individual board) inside 4 Workers
+    if (key === 'b' && !state.activeWorkerLog) {
+      if (!filteredFleet.isMultiBoard) {
+        return {
+          state: { ...state, statusMessage: 'Workers filter applies when >1 board is watched.' },
+          action: { type: 'none' },
+        }
+      }
+      const cycleIds: Array<string | null> = [null, ...filteredFleet.filterBoards.map((b) => b.id)]
+      const curIdx = cycleIds.indexOf(filteredFleet.activeFilterId)
+      const nextFilterId = cycleIds[(curIdx + 1) % cycleIds.length] ?? null
+      const nextBoard = nextFilterId
+        ? filteredFleet.filterBoards.find((b) => b.id === nextFilterId)
+        : null
+      return {
+        state: {
+          ...state,
+          workersBoardFilter: nextFilterId,
+          selectedWorkerIndex: 0,
+          activityLogScroll: 0,
+          expandedActivityIndex: null,
+          statusMessage: nextBoard
+            ? `Workers filter: ${nextBoard.key} (${nextBoard.name}) · press b for next`
+            : 'Workers filter: All boards',
+        },
+        action: { type: 'none' },
+      }
+    }
 
     if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
       if (isNarrowWorkerOutput) {
@@ -2389,10 +2813,7 @@ export function handleCockpitKey(
           action: { type: 'none' },
         }
       }
-      const total =
-        state.workers.length +
-        state.pausedRoles.length +
-        collapseRecentWorkers(state.recentWorkers).length
+      const total = filteredWorkers.length + filteredPaused.length + filteredRecentWorkers.length
       return {
         state: {
           ...clampWorkerSelection(state, Math.max(0, total - 1)),
@@ -2403,7 +2824,7 @@ export function handleCockpitKey(
     }
 
     if (key === 'e' && !state.activeWorkerLog) {
-      const total = state.runnerActivity.length
+      const total = filteredActivity.length
       if (total === 0) {
         return {
           state: { ...state, statusMessage: 'No activity log entries to expand.' },
@@ -2433,7 +2854,7 @@ export function handleCockpitKey(
 
     if (key === 'J') {
       if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
-        const total = state.runnerActivity.length
+        const total = filteredActivity.length
         const nextIdx = Math.min(Math.max(0, total - 1), state.expandedActivityIndex + 1)
         return {
           state: { ...state, expandedActivityIndex: nextIdx },
@@ -2490,7 +2911,7 @@ export function handleCockpitKey(
 
     if (key === '\u001b[6~' || key === ']') {
       if (!state.activeWorkerLog && state.expandedActivityIndex != null) {
-        const total = state.runnerActivity.length
+        const total = filteredActivity.length
         const nextIdx = Math.min(Math.max(0, total - 1), state.expandedActivityIndex + 1)
         return {
           state: { ...state, expandedActivityIndex: nextIdx },
@@ -2505,10 +2926,16 @@ export function handleCockpitKey(
 
     const pausedRoleToWorkerItem = (paused: CockpitPausedRoleItem): CockpitWorkerItem => {
       const roleAgent =
-        state.roleSlots.find((slot) => slot.role === paused.role)?.agent ?? 'claude-code'
+        state.roleSlots.find(
+          (slot) =>
+            slot.role === paused.role &&
+            (!paused.boardId || !slot.boardId || slot.boardId === paused.boardId),
+        )?.agent ?? 'claude-code'
       return {
         taskId: paused.taskId,
         taskKey: paused.taskKey,
+        ...(paused.boardId ? { boardId: paused.boardId } : {}),
+        ...(paused.boardKey ? { boardKey: paused.boardKey } : {}),
         role: paused.role,
         agent: roleAgent,
         runId: paused.runId,
@@ -2524,12 +2951,10 @@ export function handleCockpitKey(
       }
     }
 
-    const recentWorkers = collapseRecentWorkers(state.recentWorkers).map((entry) => entry.worker)
-
     if (key === '\r' || key === '\n') {
       const idx = Math.max(0, state.selectedWorkerIndex)
-      if (idx < state.workers.length) {
-        const worker = state.workers[idx]!
+      if (idx < filteredWorkers.length) {
+        const worker = filteredWorkers[idx]!
         if (worker.state !== 'working') {
           return {
             state: {
@@ -2547,9 +2972,9 @@ export function handleCockpitKey(
           action: { type: 'focus_worker', worker },
         }
       }
-      const pausedIdx = idx - state.workers.length
-      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
-        const paused = state.pausedRoles[pausedIdx]!
+      const pausedIdx = idx - filteredWorkers.length
+      if (pausedIdx >= 0 && pausedIdx < filteredPaused.length) {
+        const paused = filteredPaused[pausedIdx]!
         const worker = pausedRoleToWorkerItem(paused)
         return {
           state: {
@@ -2559,8 +2984,8 @@ export function handleCockpitKey(
           action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
-      const recentIdx = idx - state.workers.length - state.pausedRoles.length
-      const recentWorker = recentWorkers[recentIdx]
+      const recentIdx = idx - filteredWorkers.length - filteredPaused.length
+      const recentWorker = filteredRecentWorkers[recentIdx]
       if (recentWorker) {
         return {
           state: {
@@ -2578,8 +3003,8 @@ export function handleCockpitKey(
 
     if (key === 'f' || key === 'l') {
       const idx = Math.max(0, state.selectedWorkerIndex)
-      if (idx < state.workers.length) {
-        const worker = state.workers[idx]!
+      if (idx < filteredWorkers.length) {
+        const worker = filteredWorkers[idx]!
         return {
           state: {
             ...state,
@@ -2588,9 +3013,9 @@ export function handleCockpitKey(
           action: { type: 'focus_worker', worker },
         }
       }
-      const pausedIdx = idx - state.workers.length
-      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
-        const paused = state.pausedRoles[pausedIdx]!
+      const pausedIdx = idx - filteredWorkers.length
+      if (pausedIdx >= 0 && pausedIdx < filteredPaused.length) {
+        const paused = filteredPaused[pausedIdx]!
         if (paused.target?.logPath) {
           const worker = pausedRoleToWorkerItem(paused)
           return {
@@ -2602,9 +3027,18 @@ export function handleCockpitKey(
           }
         }
         if (key === 'f') {
+          const roleLabel =
+            filteredFleet.isMultiBoard && paused.boardKey
+              ? `${paused.boardKey} · ${paused.role}`
+              : paused.role
           return {
-            state: { ...state, statusMessage: `Resuming role "${paused.role}"…` },
-            action: { type: 'resume_role', role: paused.role },
+            state: { ...state, statusMessage: `Resuming role "${roleLabel}"…` },
+            action: {
+              type: 'resume_role',
+              role: paused.role,
+              ...(paused.boardId ? { boardId: paused.boardId } : {}),
+              ...(paused.boardKey ? { boardKey: paused.boardKey } : {}),
+            },
           }
         }
         return {
@@ -2612,8 +3046,8 @@ export function handleCockpitKey(
           action: { type: 'none' },
         }
       }
-      const recentIdx = idx - state.workers.length - state.pausedRoles.length
-      const recentWorker = recentWorkers[recentIdx]
+      const recentIdx = idx - filteredWorkers.length - filteredPaused.length
+      const recentWorker = filteredRecentWorkers[recentIdx]
       if (recentWorker) {
         return {
           state: {
@@ -2631,8 +3065,8 @@ export function handleCockpitKey(
 
     if (key === 'a') {
       const idx = Math.max(0, state.selectedWorkerIndex)
-      if (idx < state.workers.length) {
-        const worker = state.workers[idx]!
+      if (idx < filteredWorkers.length) {
+        const worker = filteredWorkers[idx]!
         if (worker.state === 'working') {
           const shortWorktree = formatShortWorktreePath(worker.worktreePath)
           return {
@@ -2652,9 +3086,9 @@ export function handleCockpitKey(
           action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
-      const pausedIdx = idx - state.workers.length
-      if (pausedIdx >= 0 && pausedIdx < state.pausedRoles.length) {
-        const paused = state.pausedRoles[pausedIdx]!
+      const pausedIdx = idx - filteredWorkers.length
+      if (pausedIdx >= 0 && pausedIdx < filteredPaused.length) {
+        const paused = filteredPaused[pausedIdx]!
         const worker = pausedRoleToWorkerItem(paused)
         return {
           state: {
@@ -2664,8 +3098,8 @@ export function handleCockpitKey(
           action: { type: 'takeover_worker', worker, stopRunning: false },
         }
       }
-      const recentIdx = idx - state.workers.length - state.pausedRoles.length
-      const recentWorker = recentWorkers[recentIdx]
+      const recentIdx = idx - filteredWorkers.length - filteredPaused.length
+      const recentWorker = filteredRecentWorkers[recentIdx]
       if (recentWorker) {
         return {
           state: {
@@ -2683,10 +3117,10 @@ export function handleCockpitKey(
 
     if (key === 's' || key === 'X') {
       const idx = Math.max(0, state.selectedWorkerIndex)
-      const worker = idx < state.workers.length ? state.workers[idx] : undefined
+      const worker = idx < filteredWorkers.length ? filteredWorkers[idx] : undefined
       if (!worker) {
-        const recentIdx = idx - state.workers.length - state.pausedRoles.length
-        if (recentIdx >= 0 && recentIdx < recentWorkers.length) {
+        const recentIdx = idx - filteredWorkers.length - filteredPaused.length
+        if (recentIdx >= 0 && recentIdx < filteredRecentWorkers.length) {
           return {
             state: { ...state, statusMessage: 'Worker has already finished.' },
             action: { type: 'none' },
@@ -2708,18 +3142,27 @@ export function handleCockpitKey(
     }
 
     if (key === 'u') {
-      const pausedIdx = state.selectedWorkerIndex - state.workers.length
+      const pausedIdx = state.selectedWorkerIndex - filteredWorkers.length
       const targetPaused =
-        (pausedIdx >= 0 ? state.pausedRoles[pausedIdx] : undefined) ?? state.pausedRoles[0]
+        (pausedIdx >= 0 ? filteredPaused[pausedIdx] : undefined) ?? filteredPaused[0]
       if (!targetPaused) {
         return {
           state: { ...state, statusMessage: 'No paused roles to resume.' },
           action: { type: 'none' },
         }
       }
+      const roleLabel =
+        filteredFleet.isMultiBoard && targetPaused.boardKey
+          ? `${targetPaused.boardKey} · ${targetPaused.role}`
+          : targetPaused.role
       return {
-        state: { ...state, statusMessage: `Resuming role "${targetPaused.role}"…` },
-        action: { type: 'resume_role', role: targetPaused.role },
+        state: { ...state, statusMessage: `Resuming role "${roleLabel}"…` },
+        action: {
+          type: 'resume_role',
+          role: targetPaused.role,
+          ...(targetPaused.boardId ? { boardId: targetPaused.boardId } : {}),
+          ...(targetPaused.boardKey ? { boardKey: targetPaused.boardKey } : {}),
+        },
       }
     }
 
@@ -3501,8 +3944,9 @@ function renderBrandMasthead(
   width: number,
   palette: AnsiPalette,
   layout: MastheadLayout,
-): { lines: string[]; renderedUpdateBadge: boolean } {
+): { lines: string[]; renderedUpdateBadge: boolean; boardPillRect?: CockpitRect } {
   const board = state.snapshot.board
+  const hasMultipleBoards = (state.boards?.length ?? 0) > 1
   const humanGatedCount = getHumanGatedTasks(state).length
   const taskCount = getAllTabDisplayCount(
     state.snapshot,
@@ -3531,12 +3975,18 @@ function renderBrandMasthead(
     const compactRightParts = [connDot, runnerBadge, ...(gateBadge ? [gateBadge] : [])]
     const minimalRightParts = [connDot, ...(gateBadge ? [gateBadge] : [])]
 
-    const fullLeft = `${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} ${palette.boldOrange(board.key)}`
-    const compactLeft = `${palette.boldPaper('SUPERSONIC')} ${palette.boldOrange(board.key)}`
-    const tinyLeft = palette.boldOrange(board.key)
+    const boardPillStyled = hasMultipleBoards
+      ? `${palette.boldOrange(board.key)}${palette.slate(' ▾')}`
+      : palette.boldOrange(board.key)
+    const fullLeftPrefix = `${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} `
+    const compactLeftPrefix = `${palette.boldPaper('SUPERSONIC')} `
+    const fullLeft = `${fullLeftPrefix}${boardPillStyled}`
+    const compactLeft = `${compactLeftPrefix}${boardPillStyled}`
+    const tinyLeft = boardPillStyled
 
     const attempts: Array<{
       left: string
+      pillStartX: number
       right: string
       minGap: number
       renderedUpdateBadge: boolean
@@ -3545,44 +3995,81 @@ function renderBrandMasthead(
         ? [
             {
               left: fullLeft,
+              pillStartX: visibleLength(fullLeftPrefix),
               right: fullRightWithUpdate.join('  '),
               minGap: 2,
               renderedUpdateBadge: true,
             },
           ]
         : []),
-      { left: fullLeft, right: fullRightParts.join('  '), minGap: 2, renderedUpdateBadge: false },
-      { left: fullLeft, right: fullRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
-      { left: fullLeft, right: compactRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
       {
-        left: compactLeft,
+        left: fullLeft,
+        pillStartX: visibleLength(fullLeftPrefix),
+        right: fullRightParts.join('  '),
+        minGap: 2,
+        renderedUpdateBadge: false,
+      },
+      {
+        left: fullLeft,
+        pillStartX: visibleLength(fullLeftPrefix),
+        right: fullRightParts.join(' '),
+        minGap: 1,
+        renderedUpdateBadge: false,
+      },
+      {
+        left: fullLeft,
+        pillStartX: visibleLength(fullLeftPrefix),
         right: compactRightParts.join(' '),
         minGap: 1,
         renderedUpdateBadge: false,
       },
       {
         left: compactLeft,
+        pillStartX: visibleLength(compactLeftPrefix),
+        right: compactRightParts.join(' '),
+        minGap: 1,
+        renderedUpdateBadge: false,
+      },
+      {
+        left: compactLeft,
+        pillStartX: visibleLength(compactLeftPrefix),
         right: minimalRightParts.join(' '),
         minGap: 1,
         renderedUpdateBadge: false,
       },
-      { left: tinyLeft, right: minimalRightParts.join(' '), minGap: 1, renderedUpdateBadge: false },
+      {
+        left: tinyLeft,
+        pillStartX: 0,
+        right: minimalRightParts.join(' '),
+        minGap: 1,
+        renderedUpdateBadge: false,
+      },
     ]
 
     for (const attempt of attempts) {
       const lw = visibleLength(attempt.left)
       const rw = visibleLength(attempt.right)
       if (lw + attempt.minGap + rw <= width) {
+        const pillW = visibleLength(boardPillStyled)
+        const boardPillRect: CockpitRect | undefined = hasMultipleBoards
+          ? { x: attempt.pillStartX, y: 0, width: pillW, height: 1 }
+          : undefined
         return {
           lines: [`${attempt.left}${' '.repeat(width - lw - rw)}${attempt.right}`],
           renderedUpdateBadge: attempt.renderedUpdateBadge,
+          ...(boardPillRect ? { boardPillRect } : {}),
         }
       }
     }
 
+    const clipped = truncateText(fullLeft, width)
+    const fallbackRect: CockpitRect | undefined = hasMultipleBoards
+      ? { x: 0, y: 0, width: visibleLength(clipped), height: 1 }
+      : undefined
     return {
-      lines: [truncateText(fullLeft, width)],
+      lines: [clipped],
       renderedUpdateBadge: false,
+      ...(fallbackRect ? { boardPillRect: fallbackRect } : {}),
     }
   }
 
@@ -3594,7 +4081,9 @@ function renderBrandMasthead(
   const subtitlePlain =
     width >= 90 ? `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}` : 'Cockpit'
 
-  const keyBadge = palette.boldOrange(board.key)
+  const keyBadge = hasMultipleBoards
+    ? `${palette.boldOrange(board.key)} ${palette.slate('▾')}`
+    : palette.boldOrange(board.key)
   const sepDot = palette.slate(' · ')
 
   const connBadge = renderConnectionBadge(state.connectionMode, false, palette)
@@ -3612,13 +4101,21 @@ function renderBrandMasthead(
 
   const rightStatusRow = [connBadge, runnerBadge, ...(gateBadge ? [gateBadge] : [])].join('  ')
 
-  const buildRightTitleRow = (leftRow: string): string => {
+  const buildRightTitleRow = (
+    leftRow: string,
+    rowY: number,
+  ): { text: string; boardPillRect?: CockpitRect } => {
     const maxBoardNameWidth = Math.max(
       6,
       width - visibleLength(leftRow) - visibleLength(keyBadge) - 5,
     )
     const boardNameStyled = palette.boldPaper(truncateText(board.name, maxBoardNameWidth))
-    return `${boardNameStyled}${sepDot}${keyBadge}`
+    const text = `${boardNameStyled}${sepDot}${keyBadge}`
+    const pillW = visibleLength(text)
+    const boardPillRect: CockpitRect | undefined = hasMultipleBoards
+      ? { x: Math.max(0, width - pillW), y: rowY, width: Math.min(width, pillW), height: 1 }
+      : undefined
+    return { text, ...(boardPillRect ? { boardPillRect } : {}) }
   }
 
   if (!palette.enabled) {
@@ -3626,12 +4123,14 @@ function renderBrandMasthead(
     const asciiRow1 = '//===\\/ '
     const left0 = `${asciiRow0}  ${wordmark}`
     const left1 = `${asciiRow1}  ${subtitlePlain}`
+    const right0 = buildRightTitleRow(left0, 0)
     return {
       lines: [
-        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left0, right0.text, width),
         joinBalancedMastheadRow(left1, rightStatusRow, width),
       ],
       renderedUpdateBadge: false,
+      ...(right0.boardPillRect ? { boardPillRect: right0.boardPillRect } : {}),
     }
   }
 
@@ -3646,18 +4145,21 @@ function renderBrandMasthead(
   if (layout === 'compact2') {
     const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
     const left1 = `${jetRows[1] ?? ''}  ${palette.slate(subtitlePlain)}`
+    const right0 = buildRightTitleRow(left0, 0)
     return {
       lines: [
-        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left0, right0.text, width),
         joinBalancedMastheadRow(left1, rightStatusRow, width),
       ],
       renderedUpdateBadge: false,
+      ...(right0.boardPillRect ? { boardPillRect: right0.boardPillRect } : {}),
     }
   }
 
   if (layout === 'compact3') {
     const left0 = `${jetRows[0] ?? ''}  ${wordmark}`
     const left1 = `${jetRows[1] ?? ''}  ${palette.slate(subtitlePlain)}`
+    const right0 = buildRightTitleRow(left0, 0)
     const jet2 = jetRows[2] ?? ''
     let row2 = jet2
     let renderedUpdateBadge = false
@@ -3671,17 +4173,19 @@ function renderBrandMasthead(
     }
     return {
       lines: [
-        joinBalancedMastheadRow(left0, buildRightTitleRow(left0), width),
+        joinBalancedMastheadRow(left0, right0.text, width),
         joinBalancedMastheadRow(left1, rightStatusRow, width),
         row2,
       ],
       renderedUpdateBadge,
+      ...(right0.boardPillRect ? { boardPillRect: right0.boardPillRect } : {}),
     }
   }
 
   // Full 4-row masthead: 15x8 pixel-art origami jet on the left with vertically centered wordmark & status on rows 1..2
   const left1 = `${jetRows[1] ?? ''}  ${wordmark}`
   const left2 = `${jetRows[2] ?? ''}  ${palette.slate(subtitlePlain)}`
+  const right1 = buildRightTitleRow(left1, 1)
   const jet3 = jetRows[3] ?? ''
   let row3 = jet3
   let renderedUpdateBadge = false
@@ -3696,11 +4200,12 @@ function renderBrandMasthead(
   return {
     lines: [
       jetRows[0] ?? '',
-      joinBalancedMastheadRow(left1, buildRightTitleRow(left1), width),
+      joinBalancedMastheadRow(left1, right1.text, width),
       joinBalancedMastheadRow(left2, rightStatusRow, width),
       row3,
     ],
     renderedUpdateBadge,
+    ...(right1.boardPillRect ? { boardPillRect: right1.boardPillRect } : {}),
   }
 }
 
@@ -3721,6 +4226,11 @@ export interface CockpitStageTabHitTarget {
   readonly rect: CockpitRect
 }
 
+export interface CockpitWorkersBoardFilterHitTarget {
+  readonly boardId: string | null
+  readonly rect: CockpitRect
+}
+
 export interface CockpitRowHitTarget {
   readonly y: number
   readonly index: number
@@ -3731,6 +4241,8 @@ export interface CockpitWorkerRowHitTarget {
   readonly index: number
   readonly kind: 'worker' | 'paused' | 'recent'
   readonly role?: string
+  readonly boardId?: string
+  readonly boardKey?: string
   readonly resumeRect?: CockpitRect
 }
 
@@ -3754,6 +4266,11 @@ export interface CockpitScrollPaneHitTarget {
 export interface CockpitLayoutHitMap {
   readonly width: number
   readonly height: number
+  readonly boardPillRect?: CockpitRect
+  readonly boardSwitcherBox?: CockpitRect
+  readonly boardSwitcherRows?: readonly CockpitRowHitTarget[]
+  readonly workersBoardFilterTabs?: readonly CockpitWorkersBoardFilterHitTarget[]
+  readonly runnerSetupHitMap?: RunnerSetupHitMap
   readonly viewTabs: readonly CockpitViewTabHitTarget[]
   readonly stageTabs: readonly CockpitStageTabHitTarget[]
   readonly doneToggleRect?: CockpitRect
@@ -4747,6 +5264,12 @@ const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
     compactDesc: 'Resume / tail / page log',
   },
   {
+    key: 'b',
+    compactKey: 'b',
+    desc: 'Switch board / filter Workers',
+    compactDesc: 'Switch / filter board',
+  },
+  {
     key: '? / Esc / q',
     compactKey: '?/Esc/q',
     desc: 'Help / back or close / quit',
@@ -5061,6 +5584,8 @@ function formatWorkerLocation(worker: CockpitWorkerItem): string {
 }
 
 function renderRunnerHeaderStrip(state: CockpitState, width: number, palette: AnsiPalette): string {
+  const filtered = getFilteredWorkersViewData(state)
+  const isMultiBoard = filtered.isMultiBoard
   const statusPlain = state.runnerEnabled
     ? palette.enabled
       ? '● Runner ON'
@@ -5072,25 +5597,48 @@ function renderRunnerHeaderStrip(state: CockpitState, width: number, palette: An
     ? palette.boldTeal(statusPlain)
     : palette.slate(statusPlain)
 
-  const pausedSet = new Set(state.pausedRoles.map((p) => p.role))
+  // Global concurrency cap usage across all watched boards (e.g. `2/3 global`)
+  const totalActiveGlobal = state.workers.filter((w) => w.state === 'working').length
+  let globalCapStyled = ''
+  if (state.globalMaxConcurrency !== undefined && state.globalMaxConcurrency !== null) {
+    const capText = `${String(totalActiveGlobal)}/${String(state.globalMaxConcurrency)} global`
+    const atCap = totalActiveGlobal >= state.globalMaxConcurrency
+    const capRendered = !palette.enabled
+      ? `[${capText}]`
+      : atCap
+        ? palette.boldAmber(capText)
+        : totalActiveGlobal > 0
+          ? palette.tealHi(capText)
+          : palette.slate(capText)
+    globalCapStyled = `${palette.border(' · ')}${capRendered}`
+  }
+
+  const pausedCompositeSet = new Set(state.pausedRoles.map((p) => `${p.boardId ?? ''}:${p.role}`))
 
   let slotsStyled = ''
-  if (state.roleSlots.length > 0) {
-    const parts = state.roleSlots.map((slot) => {
+  if (filtered.roleSlots.length > 0) {
+    const parts = filtered.roleSlots.map((slot) => {
       const activeCount = state.workers.filter(
-        (w) => w.role === slot.role && w.state === 'working',
+        (w) =>
+          w.role === slot.role &&
+          w.state === 'working' &&
+          (!slot.boardId || !w.boardId || w.boardId === slot.boardId),
       ).length
       const effectiveActive = Math.max(slot.active, activeCount)
-      const isPaused = pausedSet.has(slot.role)
+      const isPaused =
+        pausedCompositeSet.has(`${slot.boardId ?? ''}:${slot.role}`) ||
+        (!slot.boardId && state.pausedRoles.some((p) => p.role === slot.role))
+      const roleLabel =
+        isMultiBoard && slot.boardKey ? `${slot.boardKey} · ${slot.role}` : slot.role
       const ratio = `${String(effectiveActive)}/${String(slot.max)}`
       if (!palette.enabled) {
-        return isPaused ? `${slot.role} ${ratio} [PAUSED]` : `${slot.role} ${ratio}`
+        return isPaused ? `${roleLabel} ${ratio} [PAUSED]` : `${roleLabel} ${ratio}`
       }
       const roleStyled = isPaused
-        ? palette.boldAmber(`${slot.role} ${ratio} ▲`)
+        ? palette.boldAmber(`${roleLabel} ${ratio} ▲`)
         : effectiveActive > 0
-          ? `${palette.paper(slot.role)} ${palette.tealHi(ratio)}`
-          : `${palette.slate(slot.role)} ${palette.slate(ratio)}`
+          ? `${palette.paper(roleLabel)} ${palette.tealHi(ratio)}`
+          : `${palette.slate(roleLabel)} ${palette.slate(ratio)}`
       return roleStyled
     })
     slotsStyled = `${palette.border(' · ')}${parts.join(palette.border(' · '))}`
@@ -5110,13 +5658,85 @@ function renderRunnerHeaderStrip(state: CockpitState, width: number, palette: An
           : '[R/C]'
         : ''
 
-  const leftFull = `${statusStyled}${slotsStyled}`
+  const leftFull = `${statusStyled}${globalCapStyled}${slotsStyled}`
   if (rightHints && visibleLength(leftFull) + 2 + visibleLength(rightHints) <= width) {
     const gap = width - visibleLength(leftFull) - visibleLength(rightHints)
     return `${leftFull}${' '.repeat(gap)}${rightHints}`
   }
 
   return padRightVisible(truncateText(leftFull, width), width)
+}
+
+function renderWorkersBoardFilterStrip(params: {
+  state: CockpitState
+  width: number
+  palette: AnsiPalette
+  y: number
+}): { line: string; tabs: CockpitWorkersBoardFilterHitTarget[] } {
+  const { state, width, palette, y } = params
+  const filtered = getFilteredWorkersViewData(state)
+  const totalActive = state.workers.filter((w) => w.state === 'working').length
+
+  const pills: Array<{ boardId: string | null; label: string; count: number }> = [
+    { boardId: null, label: 'All', count: totalActive },
+    ...filtered.filterBoards.map((b) => ({
+      boardId: b.id,
+      label: b.key,
+      count: b.activeCount,
+    })),
+  ]
+
+  const prefixPlain = 'Boards: '
+  const prefixStyled = palette.slate(prefixPlain)
+  const rightHintPlain = width >= 62 ? '[b] filter' : ''
+  const rightHintStyled = rightHintPlain ? palette.slate(rightHintPlain) : ''
+  const rightReserved = rightHintPlain ? visibleLength(rightHintPlain) + 2 : 0
+  const maxLeftWidth = Math.max(12, width - rightReserved)
+
+  const tabs: CockpitWorkersBoardFilterHitTarget[] = []
+  const renderedParts: string[] = []
+  let cursorX = visibleLength(prefixPlain)
+  const sep = '  '
+  const sepW = 2
+
+  for (let i = 0; i < pills.length; i++) {
+    const pill = pills[i]!
+    const isActive = filtered.activeFilterId === pill.boardId
+    const countSuffix = pill.count > 0 ? ` ${String(pill.count)}` : ''
+    const plain = !palette.enabled
+      ? isActive
+        ? `[${pill.label}${countSuffix}]`
+        : `${pill.label}${countSuffix}`
+      : isActive
+        ? `▸ ${pill.label}${countSuffix}`
+        : `${pill.label}${countSuffix}`
+    const pillW = visibleLength(plain)
+    const addedW = (renderedParts.length > 0 ? sepW : 0) + pillW
+    if (cursorX + addedW > maxLeftWidth && renderedParts.length > 0) {
+      break
+    }
+    if (renderedParts.length > 0) {
+      cursorX += sepW
+    }
+    const styled = !palette.enabled
+      ? plain
+      : isActive
+        ? `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(pill.label))}${countSuffix ? palette.boldTeal(countSuffix) : ''}`
+        : `${palette.slate(pill.label)}${countSuffix ? palette.teal(countSuffix) : ''}`
+    tabs.push({
+      boardId: pill.boardId,
+      rect: { x: cursorX, y, width: pillW, height: 1 },
+    })
+    renderedParts.push(styled)
+    cursorX += pillW
+  }
+
+  const leftLine = `${prefixStyled}${renderedParts.join(sep)}`
+  if (rightHintStyled && visibleLength(leftLine) + 2 + visibleLength(rightHintPlain) <= width) {
+    const gap = width - visibleLength(leftLine) - visibleLength(rightHintPlain)
+    return { line: `${leftLine}${' '.repeat(gap)}${rightHintStyled}`, tabs }
+  }
+  return { line: padRightVisible(truncateText(leftLine, width), width), tabs }
 }
 
 function renderActiveWorkerRow(params: {
@@ -5237,12 +5857,15 @@ function renderPausedRoleRow(params: {
   width: number
   palette: AnsiPalette
   rowY?: number
+  showBoardPrefix?: boolean
 }): { line: string; resumeRect?: CockpitRect } {
-  const { paused, selected, width, palette } = params
+  const { paused, selected, width, palette, showBoardPrefix = false } = params
   const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
   const markerStyled = selected && palette.enabled ? palette.boldOrange('▸ ') : markerPlain
   const icon = palette.enabled ? palette.boldAmber('▲') : '!'
-  const roleStyled = palette.boldAmber(paused.role)
+  const roleDisplay =
+    showBoardPrefix && paused.boardKey ? `${paused.boardKey} · ${paused.role}` : paused.role
+  const roleStyled = palette.boldAmber(roleDisplay)
   const reasonLabel =
     paused.reason === 'crash_without_handoff' &&
     paused.exitCode !== undefined &&
@@ -5418,10 +6041,33 @@ function formatCompactActivityMessage(message: string, maxWidth: number): string
   return clipped
 }
 
+function formatActivityMessageWithBoardPrefix(
+  entry: CockpitRunnerActivityEntry,
+  showBoardPrefix: boolean,
+): string {
+  if (!showBoardPrefix || !entry.boardKey) {
+    return entry.message
+  }
+  const key = entry.boardKey.trim()
+  if (!key) {
+    return entry.message
+  }
+  const trimmed = entry.message.trimStart()
+  if (
+    trimmed.startsWith(`${key} ·`) ||
+    trimmed.startsWith(`${key}-`) ||
+    trimmed.startsWith(`${key} `)
+  ) {
+    return entry.message
+  }
+  return `${key} · ${entry.message}`
+}
+
 function renderCollapsedActivityLine(
   entry: CockpitRunnerActivityEntry,
   width: number,
   palette: AnsiPalette,
+  showBoardPrefix = false,
 ): string {
   const compact = width < 64
   const icon = formatActivityIcon(entry.level, palette)
@@ -5433,9 +6079,10 @@ function renderCollapsedActivityLine(
   const prefixPlain = `${displayTs}${tsSep}x `
   const countPlain = (entry.count ?? 1) > 1 ? ` ×${String(entry.count)}` : ''
   const msgBudget = Math.max(1, width - prefixPlain.length - visibleLength(countPlain))
+  const displayMessage = formatActivityMessageWithBoardPrefix(entry, showBoardPrefix)
   const clipped = compact
-    ? formatCompactActivityMessage(entry.message, msgBudget)
-    : truncateText(entry.message, msgBudget)
+    ? formatCompactActivityMessage(displayMessage, msgBudget)
+    : truncateText(displayMessage, msgBudget)
   const msgStyled = styleActivityText(clipped, entry.level, palette)
   const countStyled = countPlain ? styleActivityCountBadge(countPlain, entry.level, palette) : ''
   return padRightVisible(
@@ -5449,13 +6096,14 @@ function renderExpandedActivityLines(
   width: number,
   maxLines: number,
   palette: AnsiPalette,
+  showBoardPrefix = false,
 ): string[] {
   const icon = formatActivityIcon(entry.level, palette)
   const marker = palette.enabled ? palette.boldOrange('▸ ') : '> '
   const prefixPlain = `> ${entry.timestamp}  x `
   const textBudget = Math.max(1, width - prefixPlain.length)
   const countPlain = (entry.count ?? 1) > 1 ? ` (×${String(entry.count)})` : ''
-  const fullMessage = `${entry.message}${countPlain}`
+  const fullMessage = `${formatActivityMessageWithBoardPrefix(entry, showBoardPrefix)}${countPlain}`
   const wrapped = wrapText(fullMessage, textBudget, Math.max(1, maxLines))
   const indent = ' '.repeat(Math.min(Math.max(0, width - 1), prefixPlain.length))
   const out: string[] = []
@@ -5555,16 +6203,20 @@ function renderActivityLogPane(params: {
     }
   }
 
-  const entries = state.runnerActivity
+  const filteredFleet = getFilteredWorkersViewData(state)
+  const entries = filteredFleet.runnerActivity
+  const showBoardPrefix = filteredFleet.isMultiBoard
   const total = entries.length
   const maxScroll = Math.max(0, total - height)
   const rows: CockpitRowHitTarget[] = []
 
   if (total === 0) {
     const emptyMsg =
-      width >= 48
-        ? 'Runner activity (claims, handoffs, blocks, pauses) appears here.'
-        : 'No runner activity yet.'
+      filteredFleet.activeFilterBoard !== null
+        ? `No runner activity for ${filteredFleet.activeFilterBoard.key} yet.`
+        : width >= 48
+          ? 'Runner activity (claims, handoffs, blocks, pauses) appears here.'
+          : 'No runner activity yet.'
     const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
     for (const wLine of wrapped) {
       lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
@@ -5578,7 +6230,13 @@ function renderActivityLogPane(params: {
   if (state.expandedActivityIndex != null) {
     const expandedIdx = Math.max(0, Math.min(total - 1, state.expandedActivityIndex))
     const expandedEntry = entries[expandedIdx]!
-    const expandedLines = renderExpandedActivityLines(expandedEntry, width, height, palette)
+    const expandedLines = renderExpandedActivityLines(
+      expandedEntry,
+      width,
+      height,
+      palette,
+      showBoardPrefix,
+    )
     const remainingBudget = Math.max(0, height - expandedLines.length)
     const beforeCount = Math.min(expandedIdx, Math.ceil(remainingBudget / 2))
     const afterCount = Math.min(total - 1 - expandedIdx, remainingBudget - beforeCount)
@@ -5591,7 +6249,7 @@ function renderActivityLogPane(params: {
 
     for (let i = startIdx; i < expandedIdx; i++) {
       rows.push({ y: originY + lines.length, index: i })
-      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
+      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette, showBoardPrefix))
     }
     for (const expLine of expandedLines) {
       rows.push({ y: originY + lines.length, index: expandedIdx })
@@ -5599,7 +6257,7 @@ function renderActivityLogPane(params: {
     }
     for (let i = expandedIdx + 1; i <= endIdx; i++) {
       rows.push({ y: originY + lines.length, index: i })
-      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
+      lines.push(renderCollapsedActivityLine(entries[i]!, width, palette, showBoardPrefix))
     }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
@@ -5616,7 +6274,7 @@ function renderActivityLogPane(params: {
   const start = Math.max(0, end - height)
   for (let i = start; i < end; i++) {
     rows.push({ y: originY + lines.length, index: i })
-    lines.push(renderCollapsedActivityLine(entries[i]!, width, palette))
+    lines.push(renderCollapsedActivityLine(entries[i]!, width, palette, showBoardPrefix))
   }
 
   while (lines.length < height) {
@@ -5672,9 +6330,11 @@ function renderWorkersLeftColumn(params: {
     return { lines, workerRows, sectionRuleRowIndices }
   }
 
-  const workers = state.workers
-  const paused = state.pausedRoles
-  const recentEntries = collapseRecentWorkers(state.recentWorkers)
+  const filteredFleet = getFilteredWorkersViewData(state)
+  const workers = filteredFleet.workers
+  const paused = filteredFleet.pausedRoles
+  const recentEntries = filteredFleet.recentEntries
+  const showBoardPrefix = filteredFleet.isMultiBoard
   const totalSelectable = workers.length + paused.length + recentEntries.length
   const selectedIdx = Math.max(
     0,
@@ -5827,12 +6487,15 @@ function renderWorkersLeftColumn(params: {
         width,
         palette,
         rowY,
+        showBoardPrefix,
       })
       workerRows.push({
         y: rowY,
         index: workers.length + i,
         kind: 'paused',
         role: p.role,
+        ...(p.boardId ? { boardId: p.boardId } : {}),
+        ...(p.boardKey ? { boardKey: p.boardKey } : {}),
         ...(rendered.resumeRect ? { resumeRect: rendered.resumeRect } : {}),
       })
       lines.push(rendered.line)
@@ -5903,21 +6566,46 @@ function renderWorkersViewWithLayout(params: {
   palette: AnsiPalette
   originY?: number
   nowMs?: number
-}): { lines: string[]; panes: CockpitScrollPaneHitTarget[] } {
+}): {
+  lines: string[]
+  panes: CockpitScrollPaneHitTarget[]
+  workersBoardFilterTabs: CockpitWorkersBoardFilterHitTarget[]
+} {
   const { state, width, height, palette, nowMs } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
+  let workersBoardFilterTabs: CockpitWorkersBoardFilterHitTarget[] = []
   if (height <= 0) {
-    return { lines, panes }
+    return { lines, panes, workersBoardFilterTabs }
   }
 
-  // 1. Runner ON/OFF + per-role concurrency header strip
+  const filteredFleet = getFilteredWorkersViewData(state)
+
+  // 1. Runner ON/OFF + global cap + per-role concurrency header strip
   lines.push(renderRunnerHeaderStrip(state, width, palette))
   if (height === 1) {
-    return { lines, panes }
+    return { lines, panes, workersBoardFilterTabs }
   }
-  const afterRunner = height - 1
+
+  // 1b. Multi-board lightweight filter strip (`All` vs individual watched board) when >1 board is watched
+  if (filteredFleet.isMultiBoard && !state.activeWorkerLog && height >= 4) {
+    const filterY = originY + lines.length
+    const filterBar = renderWorkersBoardFilterStrip({
+      state,
+      width,
+      palette,
+      y: filterY,
+    })
+    lines.push(filterBar.line)
+    workersBoardFilterTabs = filterBar.tabs
+  }
+
+  const headerRowsUsed = lines.length
+  const afterRunner = height - headerRowsUsed
+  if (afterRunner <= 0) {
+    return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
+  }
 
   if (width >= 110 && afterRunner >= 4) {
     // Wide layout (e.g. 120x34, 140x40): side-by-side Active Workers / Paused Roles / Recently finished (left) + Activity / Worker Log (right)
@@ -5926,7 +6614,7 @@ function renderWorkersViewWithLayout(params: {
       lines.push(' '.repeat(width))
     }
     const remaining = afterRunner - (hasTopSpacer ? 1 : 0)
-    const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
+    const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
     const leftWidth = Math.floor(width * 0.54)
     const rightInnerWidth = width - leftWidth - 3
 
@@ -5976,7 +6664,7 @@ function renderWorkersViewWithLayout(params: {
         ...(logPane.rows ? { rows: logPane.rows } : {}),
       },
     )
-    return { lines: lines.slice(0, height), panes }
+    return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
   // Phone / narrow layout (< 80 cols): when viewing worker output, take over main viewport (like Docs reader)
@@ -5986,7 +6674,7 @@ function renderWorkersViewWithLayout(params: {
       lines.push(' '.repeat(width))
     }
     const remaining = Math.max(1, afterRunner - (hasTopSpacer ? 1 : 0))
-    const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
+    const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
     const logPane = renderActivityLogPane({
       state,
       width,
@@ -6004,31 +6692,36 @@ function renderWorkersViewWithLayout(params: {
       rect: { x: 0, y: contentOriginY, width, height: remaining },
       maxScrollOffset: logPane.maxScrollOffset,
     })
-    return { lines: lines.slice(0, height), panes }
+    return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
   // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles + capped Recently finished) on top, Activity Log below
-  const recentDisplayCount = collapseRecentWorkers(state.recentWorkers).length
+  const recentDisplayCount = filteredFleet.recentEntries.length
   const stackedMaxRecent =
     width < 64 ? WORKERS_STACKED_MAX_RECENT_NARROW : WORKERS_STACKED_MAX_RECENT_MEDIUM
-  const minTopCore = 2 + (state.pausedRoles.length > 0 ? 2 : 0) + (recentDisplayCount > 0 ? 2 : 0)
+  const minTopCore =
+    2 + (filteredFleet.pausedRoles.length > 0 ? 2 : 0) + (recentDisplayCount > 0 ? 2 : 0)
   const hasLogSpacer = afterRunner >= minTopCore + 2 + 1
   const hasTopSpacer = afterRunner >= minTopCore + 2 + (hasLogSpacer ? 1 : 0) + 1
 
   if (hasTopSpacer) {
     lines.push(' '.repeat(width))
   }
-  const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
+  const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
   const remainingForPanes = Math.max(
     2,
     afterRunner - (hasTopSpacer ? 1 : 0) - (hasLogSpacer ? 1 : 0),
   )
 
   const emptyActiveLines =
-    state.workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
+    filteredFleet.workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
   const activeNeed =
-    1 + (state.workers.length === 0 ? Math.max(1, emptyActiveLines.length) : state.workers.length)
-  const pausedNeed = state.pausedRoles.length > 0 ? 1 + 1 + state.pausedRoles.length : 0
+    1 +
+    (filteredFleet.workers.length === 0
+      ? Math.max(1, emptyActiveLines.length)
+      : filteredFleet.workers.length)
+  const pausedNeed =
+    filteredFleet.pausedRoles.length > 0 ? 1 + 1 + filteredFleet.pausedRoles.length : 0
   const recentNeed =
     recentDisplayCount > 0 ? 1 + 1 + Math.min(recentDisplayCount, stackedMaxRecent) : 0
   const actualTopNeed = activeNeed + pausedNeed + recentNeed
@@ -6085,7 +6778,157 @@ function renderWorkersViewWithLayout(params: {
       ...(logPane.rows ? { rows: logPane.rows } : {}),
     },
   )
-  return { lines: lines.slice(0, height), panes }
+  return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
+}
+
+function renderBoardSwitcherOverlay(params: {
+  state: CockpitState
+  width: number
+  height: number
+  palette: AnsiPalette
+  originY: number
+}): {
+  lines: string[]
+  box: CockpitRect
+  rows: CockpitRowHitTarget[]
+} {
+  const { state, width, height, palette, originY } = params
+  const boards = state.boards ?? []
+  const switcher = state.boardSwitcher
+  const safeHeight = Math.max(1, height)
+  const boxWidth = Math.min(width, Math.max(36, Math.min(82, width)))
+  const leftMargin = Math.max(0, Math.floor((width - boxWidth) / 2))
+  const leftPad = ' '.repeat(leftMargin)
+  const rightPad = ' '.repeat(Math.max(0, width - leftMargin - boxWidth))
+  const innerWidth = Math.max(10, boxWidth - 2)
+  const maxListRows = Math.max(1, safeHeight - 2)
+  const visibleRowCount = Math.min(Math.max(1, boards.length), maxListRows)
+
+  const selectedIdx = Math.max(
+    0,
+    Math.min(Math.max(0, boards.length - 1), switcher?.selectedIndex ?? 0),
+  )
+  let start = switcher?.scrollOffset ?? 0
+  if (selectedIdx < start) {
+    start = selectedIdx
+  } else if (selectedIdx >= start + visibleRowCount) {
+    start = selectedIdx - visibleRowCount + 1
+  }
+  start = Math.max(0, Math.min(Math.max(0, boards.length - visibleRowCount), start))
+
+  const title = 'Switch Board'
+  const hint = innerWidth >= 46 ? 'Enter switch · Esc close' : 'Enter/Esc'
+  const showHint = innerWidth >= visibleLength(title) + visibleLength(hint) + 8
+  const lines: string[] = []
+  const rows: CockpitRowHitTarget[] = []
+
+  if (showHint) {
+    const fill = Math.max(1, innerWidth - visibleLength(title) - visibleLength(hint) - 6)
+    lines.push(
+      `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
+    )
+  } else {
+    const clipped = truncateText(title, Math.max(4, innerWidth - 4))
+    const fill = Math.max(0, innerWidth - visibleLength(clipped) - 3)
+    lines.push(
+      `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
+    )
+  }
+
+  const keyColW = Math.min(
+    10,
+    Math.max(
+      4,
+      boards.reduce((max, b) => Math.max(max, visibleLength(b.key)), 4),
+    ),
+  )
+  const compact = innerWidth < 58
+
+  for (let i = 0; i < visibleRowCount; i++) {
+    const boardIdx = start + i
+    const board = boards[boardIdx]
+    if (!board) {
+      lines.push(
+        `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`,
+      )
+      continue
+    }
+
+    const isSelected = boardIdx === selectedIdx
+    const isCurrent = board.id === state.boardId
+    const cursor = isSelected ? (palette.enabled ? palette.boldOrange('▸ ') : '> ') : '  '
+    const watchDot = !palette.enabled
+      ? board.runnerWatched
+        ? '*'
+        : 'o'
+      : board.runnerWatched
+        ? palette.teal('●')
+        : palette.slate('○')
+    const keyPadded = padRightVisible(truncateText(board.key, keyColW), keyColW)
+    const keyStyled = isSelected
+      ? palette.boldOrange(keyPadded)
+      : isCurrent
+        ? palette.boldPaper(keyPadded)
+        : palette.paper(keyPadded)
+
+    const currentTag = isCurrent ? (palette.enabled ? palette.teal(' ✓') : ' *') : ''
+    let countsPlain = ''
+    let countsStyled = ''
+    if (board.activeCount !== undefined || board.claimableCount !== undefined) {
+      const claimable = board.claimableCount ?? 0
+      const active = board.activeCount ?? 0
+      countsPlain = compact
+        ? `${String(claimable)}r · ${String(active)}a`
+        : `${String(claimable)} ready · ${String(active)} active`
+      countsStyled = palette.enabled
+        ? compact
+          ? `${claimable > 0 ? palette.teal(`${String(claimable)}r`) : palette.slate(`${String(claimable)}r`)}${palette.slate(` · ${String(active)}a`)}`
+          : `${claimable > 0 ? palette.teal(`${String(claimable)} ready`) : palette.slate(`${String(claimable)} ready`)}${palette.slate(` · ${String(active)} active`)}`
+        : countsPlain
+    }
+
+    const prefix = ` ${cursor}${watchDot} ${keyStyled}  `
+    const rightMeta = countsStyled ? `${countsStyled} ` : ''
+    const rightMetaW = visibleLength(rightMeta)
+    const nameBudget = Math.max(
+      4,
+      innerWidth - visibleLength(prefix) - visibleLength(currentTag) - rightMetaW - 2,
+    )
+    const clippedName = truncateText(board.name, nameBudget)
+    const nameStyled = isSelected ? palette.boldPaper(clippedName) : palette.paper(clippedName)
+    const leftFull = `${prefix}${nameStyled}${currentTag}`
+    const gap = rightMetaW > 0 ? Math.max(1, innerWidth - visibleLength(leftFull) - rightMetaW) : 0
+    const rowContent =
+      rightMetaW > 0
+        ? `${leftFull}${' '.repeat(gap)}${rightMeta}`
+        : padRightVisible(leftFull, innerWidth)
+    const fitted = padRightVisible(
+      visibleLength(rowContent) > innerWidth
+        ? truncateToWidth(rowContent, innerWidth, '…')
+        : rowContent,
+      innerWidth,
+    )
+    const painted =
+      isSelected && palette.enabled ? palette.paintRowSurface(fitted, innerWidth) : fitted
+
+    rows.push({ y: originY + lines.length, index: boardIdx })
+    lines.push(`${leftPad}${palette.border('│')}${painted}${palette.border('│')}${rightPad}`)
+  }
+
+  if (safeHeight >= 2) {
+    lines.push(`${leftPad}${palette.border(`└${'─'.repeat(innerWidth)}┘`)}${rightPad}`)
+  }
+
+  const boxHeight = lines.length
+  while (lines.length < safeHeight) {
+    lines.push(' '.repeat(width))
+  }
+
+  return {
+    lines: lines.slice(0, safeHeight),
+    box: { x: leftMargin, y: originY, width: boxWidth, height: boxHeight },
+    rows,
+  }
 }
 
 function renderWorkersView(params: {
@@ -6108,14 +6951,39 @@ function renderKeyHintsBar(
   activeView: CockpitWorkspaceView = 'board',
   showDetail = false,
   hasActiveWorkerOutput = false,
-  options?: { isAllTab?: boolean; includeDoneInAll?: boolean },
+  options?: {
+    isAllTab?: boolean
+    includeDoneInAll?: boolean
+    hasMultipleBoards?: boolean
+    isMultiBoardFleet?: boolean
+    boardSwitcherOpen?: boolean
+  },
 ): string {
+  if (options?.boardSwitcherOpen) {
+    const switcherPairs: ReadonlyArray<readonly [string, string]> = [
+      ['↑/↓', 'move'],
+      ['⏎', 'switch'],
+      ['Esc', 'close'],
+    ]
+    if (!palette.enabled) {
+      return truncateText(switcherPairs.map(([k, l]) => `${k} ${l}`).join(' · '), width)
+    }
+    const sep = ` ${palette.border('·')} `
+    return switcherPairs
+      .map(([key, label]) => `${palette.boldPaper(key)} ${palette.slate(label)}`)
+      .join(sep)
+  }
+
   const onWorkersTab = activeView === 'workers'
   const showDoneHint = activeView === 'board' && Boolean(options?.isAllTab)
+  const showBoardSwitcherHint = activeView === 'board' && Boolean(options?.hasMultipleBoards)
+  const showWorkersFilterHint = onWorkersTab && Boolean(options?.isMultiBoardFleet)
   const doneHintPair: readonly [string, string] = [
     'd',
     options?.includeDoneInAll ? 'hide done' : 'show done',
   ]
+  const boardSwitcherPair: readonly [string, string] = ['b', 'boards']
+  const workersFilterPair: readonly [string, string] = ['b', 'filter']
   const pairs: ReadonlyArray<readonly [string, string]> =
     activeView === 'docs'
       ? width >= 110
@@ -6221,6 +7089,7 @@ function renderKeyHintsBar(
               ? [
                   ['1-4', 'view'],
                   ['↑/↓', 'select'],
+                  ...(showWorkersFilterHint ? [workersFilterPair] : []),
                   ['f', 'log'],
                   ['e', 'expand'],
                   ['a', 'take over'],
@@ -6235,6 +7104,7 @@ function renderKeyHintsBar(
               : width >= 80
                 ? [
                     ['↑↓', 'select'],
+                    ...(showWorkersFilterHint ? [workersFilterPair] : []),
                     ['f', 'log'],
                     ['a', 'take over'],
                     ['s', 'stop'],
@@ -6243,6 +7113,7 @@ function renderKeyHintsBar(
                     ['q', 'quit'],
                   ]
                 : [
+                    ...(showWorkersFilterHint ? [workersFilterPair] : []),
                     ['f', 'log'],
                     ['a', 'take over'],
                     ['s', 'stop'],
@@ -6285,6 +7156,7 @@ function renderKeyHintsBar(
             : width >= 114
               ? [
                   ['1-4', 'view'],
+                  ...(showBoardSwitcherHint ? [boardSwitcherPair] : []),
                   ['←/→/Tab', 'stage'],
                   ['↑/↓/jk', 'move'],
                   ...(showDoneHint ? [doneHintPair] : []),
@@ -6300,6 +7172,7 @@ function renderKeyHintsBar(
               : width >= 88
                 ? [
                     ['1-4', 'view'],
+                    ...(showBoardSwitcherHint ? [boardSwitcherPair] : []),
                     ['←→/Tab', 'stage'],
                     ['↑↓', 'move'],
                     ...(showDoneHint ? [doneHintPair] : []),
@@ -6312,6 +7185,7 @@ function renderKeyHintsBar(
                   ]
                 : [
                     ['1-4', 'view'],
+                    ...(showBoardSwitcherHint ? [boardSwitcherPair] : []),
                     ['←→', 'stage'],
                     ...(showDoneHint ? [['d', 'done'] as const] : []),
                     ['↑↓', 'nav'],
@@ -6386,6 +7260,10 @@ function renderInteractiveCockpitFrame(
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
   let stageTabs: CockpitStageTabHitTarget[] = []
+  let workersBoardFilterTabs: CockpitWorkersBoardFilterHitTarget[] | undefined
+  let boardSwitcherBox: CockpitRect | undefined
+  let boardSwitcherRows: CockpitRowHitTarget[] | undefined
+  let runnerSetupHitMap: RunnerSetupHitMap | undefined
   let doneToggleRect: CockpitRect | undefined
   let emptyDoneToggleRect: CockpitRect | undefined
   let helpBox: CockpitRect | undefined
@@ -6396,6 +7274,7 @@ function renderInteractiveCockpitFrame(
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
   const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
+  const boardPillRect = masthead.boardPillRect
   lines.push(...masthead.lines)
   lines.push(renderRule(safeWidth, palette))
 
@@ -6417,8 +7296,9 @@ function renderInteractiveCockpitFrame(
   const viewTabs: CockpitViewTabHitTarget[] = [...switcher.tabs]
 
   const inRunnerSetup = Boolean(state.runnerSetup) && !state.showHelp
+  const inBoardSwitcher = Boolean(state.boardSwitcher) && !state.showHelp && !inRunnerSetup
 
-  if (state.activeView === 'board' && !inRunnerSetup) {
+  if (state.activeView === 'board' && !inRunnerSetup && !inBoardSwitcher) {
     const stageY = lines.length
     const strip = renderTabStripWithLayout(state, safeWidth, palette, stageY)
     lines.push(strip.line)
@@ -6428,7 +7308,11 @@ function renderInteractiveCockpitFrame(
   // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
   let humanGateBanner: CockpitRect | undefined
   const gateBanner =
-    state.activeView === 'board' && safeHeight >= 16 && !state.showHelp && !inRunnerSetup
+    state.activeView === 'board' &&
+    safeHeight >= 16 &&
+    !state.showHelp &&
+    !inRunnerSetup &&
+    !inBoardSwitcher
       ? renderHumanGateBanner(state, safeWidth, palette)
       : null
   if (gateBanner) {
@@ -6456,12 +7340,25 @@ function renderInteractiveCockpitFrame(
       maxScrollOffset: help.maxScrollOffset,
     })
   } else if (state.runnerSetup) {
-    const setupLines = renderRunnerSetupView(state.runnerSetup, {
+    const setupRendered = renderRunnerSetupViewWithLayout(state.runnerSetup, {
       width: safeWidth,
       height: bodyHeight,
       palette,
+      originY: bodyStartY,
     })
-    lines.push(...setupLines)
+    lines.push(...setupRendered.lines)
+    runnerSetupHitMap = setupRendered.hitMap
+  } else if (inBoardSwitcher) {
+    const switcherRendered = renderBoardSwitcherOverlay({
+      state,
+      width: safeWidth,
+      height: bodyHeight,
+      palette,
+      originY: bodyStartY,
+    })
+    lines.push(...switcherRendered.lines)
+    boardSwitcherBox = switcherRendered.box
+    boardSwitcherRows = switcherRendered.rows
   } else if (state.activeView === 'docs') {
     const docsRendered = renderDocsViewWithLayout({
       docs: state.docs,
@@ -6480,6 +7377,7 @@ function renderInteractiveCockpitFrame(
     const calRendered = renderCalendarViewWithLayout({
       calendar: state.calendar,
       snapshot: state.snapshot,
+      allTasks: getCalendarTasks(state),
       pages: state.docs.pages,
       serverUrl: state.serverUrl,
       projectId: state.projectId,
@@ -6502,6 +7400,9 @@ function renderInteractiveCockpitFrame(
     })
     lines.push(...workersRendered.lines)
     panes.push(...workersRendered.panes)
+    if (workersRendered.workersBoardFilterTabs.length > 0) {
+      workersBoardFilterTabs = workersRendered.workersBoardFilterTabs
+    }
   } else {
     const tabs = getCockpitTabs(state.snapshot, state.workers.length, {
       includeDoneInAll: state.includeDoneInAll,
@@ -6736,6 +7637,9 @@ function renderInteractiveCockpitFrame(
           {
             isAllTab: state.activeView === 'board' && state.selectedColumnIndex === 0,
             includeDoneInAll: state.includeDoneInAll,
+            hasMultipleBoards: (state.boards?.length ?? 0) > 1,
+            isMultiBoardFleet: isMultiBoardWorkersFleet(state),
+            boardSwitcherOpen: inBoardSwitcher,
           },
         ),
       )
@@ -6747,6 +7651,11 @@ function renderInteractiveCockpitFrame(
     hitMap: {
       width: safeWidth,
       height: safeHeight,
+      ...(boardPillRect ? { boardPillRect } : {}),
+      ...(boardSwitcherBox ? { boardSwitcherBox } : {}),
+      ...(boardSwitcherRows ? { boardSwitcherRows } : {}),
+      ...(workersBoardFilterTabs ? { workersBoardFilterTabs } : {}),
+      ...(runnerSetupHitMap ? { runnerSetupHitMap } : {}),
       viewTabs,
       stageTabs,
       ...(doneToggleRect ? { doneToggleRect } : {}),
@@ -6836,6 +7745,7 @@ function renderSnapshotCockpit(
       ...renderCalendarSnapshot({
         calendar: state.calendar,
         snapshot: state.snapshot,
+        allTasks: getCalendarTasks(state),
         pages: state.docs.pages,
         serverUrl: state.serverUrl,
         projectId: state.projectId,
@@ -7039,7 +7949,7 @@ function selectDocsIndex(
 
 function selectCalendarIndex(state: CockpitState, targetIndex: number): CockpitState {
   const calendar = state.calendar
-  const model = buildCalendarAgenda(calendar.events, state.snapshot.tasks, {
+  const model = buildCalendarAgenda(calendar.events, getCalendarTasks(state), {
     showPast: calendar.showPast,
     ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
   })
@@ -7083,6 +7993,22 @@ export function handleCockpitMouse(
         action: { type: 'none' },
         handled: true,
       }
+    }
+
+    if (state.boardSwitcher) {
+      const boards = state.boards ?? []
+      if (boards.length > 0) {
+        const nextIdx = Math.max(
+          0,
+          Math.min(boards.length - 1, state.boardSwitcher.selectedIndex + listStep),
+        )
+        return {
+          state: { ...state, boardSwitcher: { ...state.boardSwitcher, selectedIndex: nextIdx } },
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      return { state, action: { type: 'none' }, handled: true }
     }
 
     const hitPane = layout.panes.find((pane) => rectContains(pane.rect, event.x, event.y))
@@ -7138,7 +8064,7 @@ export function handleCockpitMouse(
         }
       }
       case 'calendar_agenda': {
-        const model = buildCalendarAgenda(state.calendar.events, state.snapshot.tasks, {
+        const model = buildCalendarAgenda(state.calendar.events, getCalendarTasks(state), {
           showPast: state.calendar.showPast,
           ...(state.calendar.nowIso ? { nowIso: state.calendar.nowIso } : {}),
         })
@@ -7226,9 +8152,80 @@ export function handleCockpitMouse(
     return { state, action: { type: 'none' }, handled: false }
   }
 
-  // Native Runner Setup screen: absorb clicks so background tabs/rows cannot be clicked through
+  // Native Runner Setup screen: delegate clicks to Runner Setup hit map and absorb clicks outside
   if (state.runnerSetup) {
+    if (layout.runnerSetupHitMap) {
+      const res = handleRunnerSetupMouse(state.runnerSetup, event, layout.runnerSetupHitMap)
+      return {
+        state: { ...state, runnerSetup: res.state },
+        action:
+          res.action.type === 'save'
+            ? { type: 'runner_setup_save', startRunner: res.action.startRunner }
+            : res.action.type === 'cancel'
+              ? { type: 'runner_setup_cancel' }
+              : { type: 'none' },
+        handled: true,
+      }
+    }
     return { state, action: { type: 'none' }, handled: true }
+  }
+
+  // Native Board Switcher popover: click row to switch board, click outside to close
+  if (state.boardSwitcher) {
+    const boards = state.boards ?? []
+    if (layout.boardSwitcherRows) {
+      const hitRow = layout.boardSwitcherRows.find((r) => r.y === event.y)
+      if (
+        hitRow &&
+        layout.boardSwitcherBox &&
+        rectContains(layout.boardSwitcherBox, event.x, event.y)
+      ) {
+        const chosen = boards[hitRow.index]
+        if (!chosen) {
+          return {
+            state: { ...state, boardSwitcher: null },
+            action: { type: 'none' },
+            handled: true,
+          }
+        }
+        if (chosen.id === state.boardId) {
+          return {
+            state: {
+              ...state,
+              activeView: 'board',
+              boardSwitcher: null,
+              statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
+            },
+            action: { type: 'none' },
+            handled: true,
+          }
+        }
+        return {
+          state: {
+            ...state,
+            activeView: 'board',
+            boardSwitcher: null,
+            statusMessage: `Switching board to ${chosen.name} (${chosen.key})…`,
+          },
+          action: { type: 'switch_board', boardId: chosen.id },
+          handled: true,
+        }
+      }
+    }
+    if (layout.boardSwitcherBox && !rectContains(layout.boardSwitcherBox, event.x, event.y)) {
+      return {
+        state: { ...state, boardSwitcher: null, statusMessage: 'Closed board switcher.' },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    return { state, action: { type: 'none' }, handled: true }
+  }
+
+  // Click active board pill in Masthead to open Board Switcher (multi-board projects)
+  if (layout.boardPillRect && rectContains(layout.boardPillRect, event.x, event.y)) {
+    const opened = openBoardSwitcher(state)
+    return { ...opened, handled: true }
   }
 
   // Interactive takeover confirmation: clicking confirm stops running headless worker and takes over;
@@ -7335,6 +8332,32 @@ export function handleCockpitMouse(
     }
   }
 
+  // Workers board filter strip pills (`All` vs individual watched board)
+  if (state.activeView === 'workers' && layout.workersBoardFilterTabs) {
+    const hitFilter = layout.workersBoardFilterTabs.find((t) =>
+      rectContains(t.rect, event.x, event.y),
+    )
+    if (hitFilter) {
+      const nextBoard = hitFilter.boardId
+        ? getWorkersFilterBoards(state).find((b) => b.id === hitFilter.boardId)
+        : null
+      return {
+        state: {
+          ...state,
+          workersBoardFilter: hitFilter.boardId,
+          selectedWorkerIndex: 0,
+          activityLogScroll: 0,
+          expandedActivityIndex: null,
+          statusMessage: nextBoard
+            ? `Workers filter: ${nextBoard.key} (${nextBoard.name})`
+            : 'Workers filter: All boards',
+        },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+  }
+
   // Pane row hit-testing
   const hitPane = layout.panes.find((pane) => rectContains(pane.rect, event.x, event.y))
   if (!hitPane) {
@@ -7425,7 +8448,7 @@ export function handleCockpitMouse(
     if (!row) {
       return unhandled()
     }
-    // Single tap on [u] resume affordance immediately resumes that paused role
+    // Single tap on [u] resume affordance immediately resumes that paused (board, role)
     if (
       row.kind === 'paused' &&
       row.role &&
@@ -7433,12 +8456,19 @@ export function handleCockpitMouse(
       rectContains(row.resumeRect, event.x, event.y)
     ) {
       const selectedState = clampWorkerSelection(state, row.index)
+      const label =
+        isMultiBoardWorkersFleet(state) && row.boardKey ? `${row.boardKey} · ${row.role}` : row.role
       return {
         state: {
           ...selectedState,
-          statusMessage: `Resuming role "${row.role}"…`,
+          statusMessage: `Resuming role "${label}"…`,
         },
-        action: { type: 'resume_role', role: row.role },
+        action: {
+          type: 'resume_role',
+          role: row.role,
+          ...(row.boardId ? { boardId: row.boardId } : {}),
+          ...(row.boardKey ? { boardKey: row.boardKey } : {}),
+        },
         handled: true,
       }
     }

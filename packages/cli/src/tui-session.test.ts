@@ -8,22 +8,26 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   McpClient,
+  NO_ENABLED_BOARDS_NOTICE,
   OSC_11_QUERY,
   SupersonicRestClient,
   TUI_THEME_TOKENS,
   buildWorkerLogPath,
   createInitialCockpitState,
   encodeOsc52Clipboard,
+  getLastAccessedBoardId,
   listWorkerRunManifests,
   loadWorkspaceConfig,
   manifestPathForLogPath,
   readWorkerRunManifest,
   renderCockpitFrame,
   resolveBoardRunnerRoles,
+  resolveEnabledRunnerBoards,
   saveCredential,
   saveLocalConfig,
   saveProjectConfig,
   stripAnsi,
+  tuiStateFilePath,
   writeWorkerRunManifest,
   type AgentLaunchSpec,
   type BoardSnapshot,
@@ -1071,14 +1075,16 @@ describe('runInteractiveTuiSession', () => {
     expect(output.allText()).toContain('Slots:')
     expect(input.rawModeCalls).toEqual([true])
 
-    // Resize back to desktop 90x28, skip reviewer (j, →), press Enter (Save & Start)
+    // Resize back to desktop 90x28, explicitly enable board + developer (leave reviewer OFF), press Enter (Save & Start)
     output.columns = 90
     output.rows = 28
     output.emit('resize')
     await new Promise((r) => setTimeout(r, 20))
-    input.write('j')
+    input.write(' ') // enable board
     await new Promise((r) => setTimeout(r, 15))
-    input.write('\u001b[C')
+    input.write('j') // move to developer
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(' ') // enable developer
     await new Promise((r) => setTimeout(r, 15))
     input.write('\r')
     await new Promise((r) => setTimeout(r, 50))
@@ -2450,6 +2456,7 @@ env["NO_COLOR"] = "1"
 env["SUPERSONIC_CONFIG_DIR"] = sys.argv[2]
 env["SUPERSONIC_SERVER_URL"] = sys.argv[3]
 env["SUPERSONIC_DISABLE_AUTO_UPDATE"] = "1"
+env["SUPERSONIC_NO_AUTO_UPDATE"] = "1"
 
 proc = subprocess.Popen(
     [sys.argv[1], "tui"],
@@ -4106,7 +4113,9 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
 
       const runPtyDriver = async (args: string[], stepsJson: string): Promise<string> => {
         const py = `
-import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+
+ANSI_RE = re.compile(r'\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)')
 
 master, slave = pty.openpty()
 def set_size(rows, cols):
@@ -4139,9 +4148,28 @@ def drain(duration):
         except OSError:
             break
 
+def drain_until(token, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        plain = ANSI_RE.sub('', b''.join(chunks).decode('utf-8', 'ignore'))
+        if token in plain:
+            return
+        r, _, _ = select.select([master], [], [], min(0.05, max(0.01, deadline - time.time())))
+        if not r:
+            continue
+        try:
+            data = os.read(master, 8192)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+
 steps = json.loads(os.environ['PTY_STEPS'])
 for step in steps:
-    if 'wait' in step:
+    if 'waitFor' in step:
+        drain_until(step['waitFor'], step.get('timeout', 4.0))
+    elif 'wait' in step:
         drain(step['wait'])
     elif 'resize' in step:
         rows, cols = step['resize']
@@ -4170,6 +4198,7 @@ sys.stdout.buffer.write(b''.join(chunks))
               XDG_CONFIG_HOME: join(homeDir, '.config'),
               XDG_CACHE_HOME: join(homeDir, '.cache'),
               SUPERSONIC_CACHE_DIR: cacheDir,
+              SUPERSONIC_NO_AUTO_UPDATE: '1',
               PATH: `${binDir}:/usr/bin:/bin`,
               TERM: 'xterm-256color',
               COLORTERM: 'truecolor',
@@ -4197,11 +4226,22 @@ sys.stdout.buffer.write(b''.join(chunks))
         })
       }
 
-      // Scenario A: `supersonic tui --configure-runner` with live resize 120x36 -> 52x24 -> 42x24 and `s` save
+      // Scenario A: `supersonic tui --configure-runner` with live resize 120x36 -> 52x24 -> 42x24, explicit enable, and `s` save
       const outConfigure = await runPtyDriver(
         ['tui', '--configure-runner', '--theme', 'dark'],
         JSON.stringify([
-          { wait: 0.45 },
+          { waitFor: 'Runner Setup', timeout: 5.0 },
+          { wait: 0.08 },
+          { send: ' ' }, // enable board
+          { wait: 0.08 },
+          { send: 'j' }, // row 0 (developer)
+          { wait: 0.08 },
+          { send: ' ' }, // enable developer
+          { wait: 0.08 },
+          { send: 'j' }, // row 1 (reviewer)
+          { wait: 0.08 },
+          { send: ' ' }, // enable reviewer
+          { wait: 0.08 },
           { resize: [24, 52] },
           { wait: 0.2 },
           { resize: [24, 42] },
@@ -4227,18 +4267,26 @@ sys.stdout.buffer.write(b''.join(chunks))
         reviewer: { agent: 'antigravity', max_concurrency: 1, worktree: true },
       })
 
-      // Scenario B: remove config.local.json, launch `supersonic tui`, press `R` (unconfigured) -> Esc -> `C` -> Enter (Save & Start)
+      // Scenario B: remove config.local.json, launch `supersonic tui`, press `R` (unconfigured -> nothing auto-enabled + notice) -> Esc -> `C` -> enable board & role -> Enter (Save & Start)
       rmSync(join(workspaceDir, '.supersonic', 'config.local.json'), { force: true })
       const outKeys = await runPtyDriver(
         ['tui', '--theme', 'light'],
         JSON.stringify([
-          { wait: 0.45 },
+          { waitFor: 'Engineering', timeout: 5.0 },
+          { wait: 0.08 },
           { send: 'R' },
-          { wait: 0.25 },
+          { waitFor: 'No boards enabled yet', timeout: 4.0 },
+          { wait: 0.08 },
           { send: '\u001b' },
           { wait: 0.2 },
           { send: 'C' },
           { wait: 0.25 },
+          { send: ' ' }, // enable board
+          { wait: 0.08 },
+          { send: 'j' }, // developer
+          { wait: 0.08 },
+          { send: ' ' }, // enable developer
+          { wait: 0.08 },
           { send: '\r' },
           { wait: 0.3 },
           { send: 'q' },
@@ -4246,6 +4294,7 @@ sys.stdout.buffer.write(b''.join(chunks))
       )
       const plainKeys = stripAnsi(outKeys)
       expect(plainKeys).toContain('Runner Setup')
+      expect(plainKeys).toContain('No boards enabled yet')
       expect(plainKeys).toContain('Runner setup cancelled.')
       expect(plainKeys).toContain('Runner:ON')
       expect(plainKeys).not.toContain('Supersonic Runner Setup')
@@ -4927,7 +4976,9 @@ sys.stdout.buffer.write(b''.join(chunks))
     })
     await new Promise((r) => setTimeout(r, 40))
     expect(stripAnsi(outputEmpty.allText())).toContain('[Enter] Save & Start')
-    // Press Enter in Runner Setup to invoke saveNativeRunnerSetup(true) -> startRunnerWithConfig([])
+    // Explicitly enable ENG board in Runner Setup, then press Enter to invoke saveNativeRunnerSetup(true) -> startRunnerWithConfig([])
+    inputEmpty.write(' ')
+    await new Promise((r) => setTimeout(r, 15))
     inputEmpty.write('\r')
     await new Promise((r) => setTimeout(r, 40))
     expect(stripAnsi(outputEmpty.allText())).toContain(
@@ -4936,5 +4987,572 @@ sys.stdout.buffer.write(b''.join(chunks))
     inputEmpty.write('q')
     project.closeStreams()
     await expect(emptyPromise).resolves.toBeUndefined()
+  })
+
+  it('switches viewed boards via b and board pill without interrupting multi-board workers, persists last_board_id to cacheDir, and jumps cross-board from 3 Calendar (ENG-318)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const engBoardId = '22222222-2222-4222-8222-222222222222'
+    const cntBoardId = '33333333-3333-4333-8333-333333333333'
+
+    saveProjectConfig(repoDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    saveLocalConfig(repoDir, {
+      runner: {
+        max_concurrency: 2,
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+          },
+          [cntBoardId]: {
+            name: 'Content',
+            enabled: true,
+            roles: { writer: { agent: 'claude-code', max_concurrency: 1, worktree: false } },
+          },
+        },
+      },
+    })
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      stageOrder: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'developer' },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      tasks: [
+        {
+          id: 't-eng-1',
+          key: 'ENG-1',
+          title: 'Long running backend job',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      stageOrder: ['Drafting', 'Writing', 'Published'],
+      statuses: {
+        Drafting: { kind: 'claimable', role: 'writer' },
+        Writing: { kind: 'working', role: null },
+        Published: { kind: 'completed', role: null },
+      },
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Write release blog post',
+          status: 'Drafting',
+          role: 'writer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+    })
+
+    // Add calendar event linking CNT-1 across boards
+    server.use(
+      ...project.createHandlers(),
+      http.get(`${TEST_SERVER}/api/v1/projects/:projectId/calendar/events`, () => {
+        return HttpResponse.json({
+          items: [
+            {
+              id: 'ev-launch',
+              title: 'Launch Blog Review',
+              starts_at: '2099-12-25T10:00:00Z',
+              ends_at: '2099-12-25T11:00:00Z',
+              document_id: null,
+              task_ids: ['t-cnt-1'],
+            },
+          ],
+          next: null,
+        })
+      }),
+      http.get(`${TEST_SERVER}/api/v1/projects/:projectId/documents`, () => {
+        return HttpResponse.json({ items: [], next: null })
+      }),
+    )
+
+    let releaseEngWorker!: () => void
+    const engWorkerExit = new Promise<{ exitCode: number }>((resolveExit) => {
+      releaseEngWorker = () => resolveExit({ exitCode: 0 })
+    })
+    const spawnedKeys: string[] = []
+    let engWorkerKilled = false
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialSnapshot = await client.listTasks(projectId, engBoardId, {
+      includeCompleted: false,
+    })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId: engBoardId,
+      snapshot: initialSnapshot,
+      runnerConfigured: true,
+    })
+
+    const memoryWt: WorktreeProvider = {
+      ensureWorktree: async ({ repoRoot }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: engBoardId,
+      watchedBoardMeta: [
+        { id: engBoardId, key: 'ENG', name: 'Engineering' },
+        { id: cntBoardId, key: 'CNT', name: 'Content' },
+      ],
+      cwd: repoDir,
+      configDir,
+      cacheDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      autoStartRunner: true,
+      input,
+      output,
+      isBinaryInstalled: () => true,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        spawnedKeys.push(key)
+        if (key === 'ENG-1') {
+          return {
+            pid: 99001,
+            kill: () => {
+              engWorkerKilled = true
+            },
+            waitForExit: () => engWorkerExit,
+          }
+        }
+        // Complete CNT-1 immediately so ENG-1 stays actively running while switching boards
+        return {
+          pid: 99002,
+          waitForExit: async () => {
+            const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run-cnt'
+            const claimed = cntBoard.claimTask('t-cnt-1', runId)
+            if (claimed.lease_id) {
+              cntBoard.handoffTask({
+                taskId: 't-cnt-1',
+                leaseId: claimed.lease_id,
+                runId,
+                status: 'Published',
+                checkpoint: 'Published post',
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    // Wait for both boards' initial dispatch (ENG-1 stays running)
+    for (let i = 0; i < 40 && !spawnedKeys.includes('ENG-1'); i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(spawnedKeys).toContain('ENG-1')
+
+    // 1. Press 'b' to open compact Board Switcher, move down to CNT, press Enter -> switches 1 Board to CNT
+    input.write('b')
+    await new Promise((r) => setTimeout(r, 35))
+    expect(stripAnsi(output.allText())).toContain('Switch Board')
+    expect(stripAnsi(output.allText())).toContain('Content')
+
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 60))
+
+    const afterSwitchPlain = stripAnsi(output.allText())
+    expect(afterSwitchPlain).toContain('Content · CNT')
+    expect(afterSwitchPlain).toContain('Drafting')
+    // Switching viewed board never interrupted or killed the running ENG-1 worker!
+    expect(engWorkerKilled).toBe(false)
+    // Persisted last_board_id in cacheDir/tui-state.json without writing untracked files into .supersonic/
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(cntBoardId)
+    expect(existsSync(tuiStateFilePath(cacheDir))).toBe(true)
+    expect(existsSync(join(repoDir, '.supersonic', 'tui-state.json'))).toBe(false)
+
+    // 2. Switch back to ENG via 'b' -> 'k' -> Enter, then jump cross-board from 3 Calendar (`g`) to CNT-1!
+    input.write('b')
+    await new Promise((r) => setTimeout(r, 25))
+    input.write('k')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(engBoardId)
+
+    // Switch to 3 Calendar -> press 'g' on Launch Blog Review linked to CNT-1
+    input.write('3')
+    await new Promise((r) => setTimeout(r, 60))
+    expect(stripAnsi(output.allText())).toContain('Launch Blog Review')
+    input.write('g')
+    await new Promise((r) => setTimeout(r, 80))
+
+    const afterCalJump = stripAnsi(output.allText())
+    expect(afterCalJump).toContain('Jumped to CNT-1 on Content (CNT)')
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(cntBoardId)
+
+    // Cleanly release worker & exit
+    releaseEngWorker()
+    await new Promise((r) => setTimeout(r, 25))
+    input.write('q')
+    project.closeStreams()
+    await sessionPromise
+  })
+
+  it('rehydrates multi-board runs in 4 Workers, filters by board, resumes targeted (board, role) on u, hot-reloads C without killing active workers, and leaves R unconfigured OFF (ENG-318)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const engBoardId = '22222222-2222-4222-8222-222222222222'
+    const cntBoardId = '33333333-3333-4333-8333-333333333333'
+
+    // Write finished worker run manifests for BOTH boards before startup
+    const runsDir = join(repoDir, '.supersonic', 'runs')
+    mkdirSync(runsDir, { recursive: true })
+    const engLog = buildWorkerLogPath(repoDir, 'ENG-90', 'run-hist-eng')
+    const cntLog = buildWorkerLogPath(repoDir, 'CNT-91', 'run-hist-cnt')
+    writeFileSync(engLog, 'eng done\n', 'utf8')
+    writeFileSync(cntLog, 'cnt done\n', 'utf8')
+    writeWorkerRunManifest(repoDir, {
+      runId: 'run-hist-eng',
+      pid: 91001,
+      taskId: 't-hist-eng',
+      taskKey: 'ENG-90',
+      role: 'developer',
+      agent: 'codex',
+      worktreePath: repoDir,
+      logPath: engLog,
+      startedAt: Date.now() - 60_000,
+      endedAt: Date.now() - 50_000,
+      exitCode: 0,
+      status: 'completed',
+      launchMode: 'runner',
+      summary: 'Finished (Done)',
+      projectId,
+      boardId: engBoardId,
+    })
+    writeWorkerRunManifest(repoDir, {
+      runId: 'run-hist-cnt',
+      pid: 91002,
+      taskId: 't-hist-cnt',
+      taskKey: 'CNT-91',
+      role: 'writer',
+      agent: 'claude-code',
+      worktreePath: repoDir,
+      logPath: cntLog,
+      startedAt: Date.now() - 40_000,
+      endedAt: Date.now() - 30_000,
+      exitCode: 0,
+      status: 'completed',
+      launchMode: 'runner',
+      summary: 'Finished (Published)',
+      projectId,
+      boardId: cntBoardId,
+    })
+
+    saveProjectConfig(repoDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    // Start with ZERO enabled boards to verify pressing R opens Runner Setup with nothing auto-enabled + notice
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      stageOrder: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'developer' },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      tasks: [
+        {
+          id: 't-eng-crash',
+          key: 'ENG-101',
+          title: 'Crash test task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['developer'],
+      stageOrder: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'developer' },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      tasks: [
+        {
+          id: 't-cnt-long',
+          key: 'CNT-201',
+          title: 'Active content task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+    })
+    server.use(...project.createHandlers())
+
+    let releaseCntWorker!: () => void
+    const cntWorkerExit = new Promise<{ exitCode: number }>((resolveExit) => {
+      releaseCntWorker = () => resolveExit({ exitCode: 0 })
+    })
+    let cntWorkerKilled = false
+    let engSpawnCount = 0
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialSnapshot = await client.listTasks(projectId, engBoardId, {
+      includeCompleted: false,
+    })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId: engBoardId,
+      snapshot: initialSnapshot,
+      initialView: 'workers',
+      runnerConfigured: false,
+    })
+
+    const memoryWt: WorktreeProvider = {
+      ensureWorktree: async ({ repoRoot }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(130, 34)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: engBoardId,
+      watchedBoardMeta: [
+        { id: engBoardId, key: 'ENG', name: 'Engineering' },
+        { id: cntBoardId, key: 'CNT', name: 'Content' },
+      ],
+      cwd: repoDir,
+      configDir,
+      cacheDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      isBinaryInstalled: (bin) => bin === 'codex',
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        const key = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        if (key === 'ENG-101') {
+          engSpawnCount += 1
+          if (engSpawnCount === 1) {
+            // Crash after claiming so (ENG, developer) pauses!
+            return {
+              pid: 98101,
+              waitForExit: async () => {
+                const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run-e-crash'
+                engBoard.claimTask('t-eng-crash', runId)
+                return { exitCode: 1, stderr: 'boom' }
+              },
+            }
+          }
+          // Second spawn (after 'u' resume) succeeds cleanly
+          return {
+            pid: 98102,
+            waitForExit: async () => {
+              const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run-e-ok'
+              const task = engBoard.getTask('t-eng-crash')
+              if (task?.lease) {
+                engBoard.handoffTask({
+                  taskId: 't-eng-crash',
+                  leaseId: task.lease.leaseId,
+                  runId: task.lease.runId,
+                  status: 'Done',
+                  checkpoint: 'Recovered',
+                })
+              } else {
+                const c = engBoard.claimTask('t-eng-crash', runId)
+                if (c.lease_id) {
+                  engBoard.handoffTask({
+                    taskId: 't-eng-crash',
+                    leaseId: c.lease_id,
+                    runId,
+                    status: 'Done',
+                    checkpoint: 'Recovered',
+                  })
+                }
+              }
+              return { exitCode: 0 }
+            },
+          }
+        }
+        return {
+          pid: 98201,
+          kill: () => {
+            cntWorkerKilled = true
+          },
+          waitForExit: () => cntWorkerExit,
+        }
+      },
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+    // Recently finished runs from BOTH ENG-90 and CNT-91 are rehydrated in 4 Workers!
+    const startupPlain = stripAnsi(output.allText())
+    expect(startupPlain).toContain('ENG-90')
+    expect(startupPlain).toContain('CNT-91')
+
+    // 1. Pressing R with zero enabled boards opens Runner Setup with nothing auto-enabled + inline notice
+    input.write('R')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(output.allText())).toContain(NO_ENABLED_BOARDS_NOTICE)
+    expect(stripAnsi(output.allText())).toContain('[ ] Disabled · Engineering (ENG)')
+
+    // Pressing Enter immediately still refuses to start
+    input.write('\r')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(stripAnsi(output.allText())).not.toContain('Runner:ON')
+
+    // Enable ENG board + developer, switch tab ']' to CNT, enable CNT board + developer, set global cap = 2, Save & Start (Enter)
+    input.write(' ') // enable ENG board
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('j') // developer
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(' ') // enable ENG developer
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(']') // switch to CNT tab
+    await new Promise((r) => setTimeout(r, 25))
+    input.write('k') // board enabled row
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(' ') // enable CNT board
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('j') // CNT developer
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(' ') // enable CNT developer
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('j') // Permissions
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('j') // Global max concurrency
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('+') // unlimited -> 1
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('+') // 1 -> 2
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('\r') // Save & Start!
+
+    // Wait for ENG-101 to pause and CNT-201 to run
+    for (let i = 0; i < 40 && !stripAnsi(output.allText()).includes('Paused Roles'); i++) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+
+    const fleetPlain = stripAnsi(output.allText())
+    expect(fleetPlain).toContain('Runner:ON')
+    expect(fleetPlain).toContain('/2 global')
+    expect(fleetPlain).toContain('ENG · developer')
+    expect(fleetPlain).toContain('CNT · developer')
+    expect(fleetPlain).toContain('CNT-201')
+    expect(fleetPlain).toContain('Paused Roles')
+
+    // 2. Press 'u' to resume (ENG, developer) cleanly
+    input.write('u')
+    await new Promise((r) => setTimeout(r, 80))
+    expect(stripAnsi(output.allText())).toContain('Resumed role "ENG · developer"')
+
+    // 3. Open Runner Setup ('C'), disable ENG board, press 's' (Save only) -> hot-reloads runner WITHOUT killing active CNT-201 worker!
+    input.write('C')
+    await new Promise((r) => setTimeout(r, 40))
+    input.write('k') // move to ENG board enabled row (-1)
+    await new Promise((r) => setTimeout(r, 15))
+    input.write(' ') // disable ENG board (preserves developer config)
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('s') // Save & live hot-reload!
+    await new Promise((r) => setTimeout(r, 60))
+
+    expect(cntWorkerKilled).toBe(false)
+    const reloadedCfg = loadWorkspaceConfig(repoDir).config
+    expect(reloadedCfg.runner.max_concurrency).toBe(2)
+    expect(reloadedCfg.runner.boards[engBoardId]?.enabled).toBe(false)
+    // Saved ENG developer role settings preserved despite board disabled!
+    expect(reloadedCfg.runner.boards[engBoardId]?.roles['developer']).toBeDefined()
+    expect(Object.keys(resolveEnabledRunnerBoards(reloadedCfg))).toEqual([cntBoardId])
+
+    releaseCntWorker()
+    await new Promise((r) => setTimeout(r, 25))
+    input.write('q')
+    project.closeStreams()
+    await sessionPromise
   })
 })

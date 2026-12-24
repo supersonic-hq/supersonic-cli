@@ -117,7 +117,7 @@ export interface CalendarAgendaModel {
 
 export type CalendarLinkTarget =
   | { kind: 'document'; id: string; title: string }
-  | { kind: 'task'; id: string; key: string; title: string }
+  | { kind: 'task'; id: string; key: string; title: string; boardId?: string }
 
 export type WorkspacePalette = TuiPalette
 
@@ -1162,7 +1162,15 @@ export function getCalendarItemLinks(
     return []
   }
   if (item.kind === 'deadline') {
-    return [{ kind: 'task', id: item.task.id, key: item.task.key, title: item.task.title }]
+    return [
+      {
+        kind: 'task',
+        id: item.task.id,
+        key: item.task.key,
+        title: item.task.title,
+        ...(item.task.board_id ? { boardId: item.task.board_id } : {}),
+      },
+    ]
   }
 
   const targets: CalendarLinkTarget[] = []
@@ -1177,7 +1185,20 @@ export function getCalendarItemLinks(
   for (const taskId of item.event.task_ids) {
     const task = tasks.find((t) => t.id === taskId)
     if (task) {
-      targets.push({ kind: 'task', id: task.id, key: task.key, title: task.title })
+      targets.push({
+        kind: 'task',
+        id: task.id,
+        key: task.key,
+        title: task.title,
+        ...(task.board_id ? { boardId: task.board_id } : {}),
+      })
+    } else {
+      targets.push({
+        kind: 'task',
+        id: taskId,
+        key: 'Task',
+        title: `Task ${taskId.slice(0, 8)}`,
+      })
     }
   }
   return targets
@@ -1598,6 +1619,7 @@ function renderCalendarDetailPane(params: {
 export function renderCalendarViewWithLayout(params: {
   calendar: CalendarViewState
   snapshot: BoardSnapshot
+  allTasks?: readonly BoardTaskSummary[]
   pages: readonly PageRecord[]
   serverUrl: string
   projectId: string
@@ -1609,6 +1631,7 @@ export function renderCalendarViewWithLayout(params: {
 }): { lines: string[]; panes: WorkspacePaneHitTarget[] } {
   const { calendar, snapshot, pages, serverUrl, projectId, width, height, palette, hyperlink } =
     params
+  const tasksForCalendar = params.allTasks ?? snapshot.tasks
   const originY = params.originY ?? 0
   const lines: string[] = []
   const panes: WorkspacePaneHitTarget[] = []
@@ -1616,7 +1639,7 @@ export function renderCalendarViewWithLayout(params: {
     return { lines, panes }
   }
 
-  const model = buildCalendarAgenda(calendar.events, snapshot.tasks, {
+  const model = buildCalendarAgenda(calendar.events, tasksForCalendar, {
     showPast: calendar.showPast,
     ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
   })
@@ -1658,7 +1681,7 @@ export function renderCalendarViewWithLayout(params: {
       calendar,
       item: selectedItem,
       pages,
-      tasks: snapshot.tasks,
+      tasks: tasksForCalendar,
       serverUrl,
       projectId,
       width: rightWidth,
@@ -1721,7 +1744,7 @@ export function renderCalendarViewWithLayout(params: {
     calendar,
     item: selectedItem,
     pages,
-    tasks: snapshot.tasks,
+    tasks: tasksForCalendar,
     serverUrl,
     projectId,
     width,
@@ -1755,6 +1778,7 @@ export function renderCalendarViewWithLayout(params: {
 export function renderCalendarView(params: {
   calendar: CalendarViewState
   snapshot: BoardSnapshot
+  allTasks?: readonly BoardTaskSummary[]
   pages: readonly PageRecord[]
   serverUrl: string
   projectId: string
@@ -1769,6 +1793,7 @@ export function renderCalendarView(params: {
 export function renderCalendarSnapshot(params: {
   calendar: CalendarViewState
   snapshot: BoardSnapshot
+  allTasks?: readonly BoardTaskSummary[]
   pages: readonly PageRecord[]
   serverUrl: string
   projectId: string
@@ -1777,7 +1802,8 @@ export function renderCalendarSnapshot(params: {
   hyperlink: boolean
 }): string[] {
   const { calendar, snapshot, width, palette } = params
-  const model = buildCalendarAgenda(calendar.events, snapshot.tasks, {
+  const tasksForCalendar = params.allTasks ?? snapshot.tasks
+  const model = buildCalendarAgenda(calendar.events, tasksForCalendar, {
     showPast: calendar.showPast,
     ...(calendar.nowIso ? { nowIso: calendar.nowIso } : {}),
   })

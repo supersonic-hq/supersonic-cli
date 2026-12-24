@@ -8,6 +8,7 @@ import {
   CockpitViewComponent,
   DEFAULT_MAX_RECENT_WORKERS,
   LOCAL_CONFIG_FILENAME,
+  NO_ENABLED_BOARDS_NOTICE,
   ProcessTerminal,
   SUPERSONIC_VERSION,
   StreamTerminal,
@@ -30,6 +31,8 @@ import {
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   getActiveBoardStage,
+  getActiveTasksTotalCount,
+  getAllOrderedTasks,
   getCompletedStages,
   getSelectedTask,
   handleCockpitKey,
@@ -38,6 +41,7 @@ import {
   isCompletedStage,
   isManualExitUnclaimedNoOp,
   isProcessAlive,
+  isTaskClaimable,
   launchTaskFromCockpit,
   loadUpdateState,
   loadWorkspaceConfig,
@@ -53,6 +57,7 @@ import {
   resolvePassiveUpdateNotice,
   resolveTuiTheme,
   resolveTuiThemeAsync,
+  saveLastAccessedBoardId,
   saveLocalConfig,
   stopWorkerTarget,
   subscribeSep3415Events,
@@ -63,8 +68,11 @@ import {
   type AgentSpawner,
   type BinaryInstalledChecker,
   type BoardListItem,
+  type BoardMetadata,
+  type BoardSnapshot,
   type BoardTaskSummary,
   type CockpitAction,
+  type CockpitBoardOption,
   type CockpitLayoutHitMap,
   type CockpitRoleConcurrency,
   type CockpitState,
@@ -73,6 +81,7 @@ import {
   type InstallChannel,
   type SupersonicRestClient,
   type OpenWebUrlResult,
+  type PaginationCursorState,
   type ProcessKillFn,
   type ResolvedWorkspaceConfig,
   type SpawnedAgentHandle,
@@ -147,7 +156,12 @@ export interface InteractiveTuiSessionOptions {
     Partial<
       Pick<
         SupersonicRestClient,
-        'listTasksPage' | 'searchLinksPage' | 'listEventsPage' | 'readTask'
+        | 'listTasksPage'
+        | 'searchLinksPage'
+        | 'listEventsPage'
+        | 'readTask'
+        | 'openBoard'
+        | 'listBoardOptions'
       >
     >
   endpoint: string
@@ -171,6 +185,7 @@ export interface InteractiveTuiSessionOptions {
   output: TtyWritable
   autoStartRunner?: boolean
   openRunnerSetup?: boolean
+  openRunnerSetupNotice?: string
   openBrowser?: (url: string) => void | Promise<void>
   runOpenerCommand?: WebOpenerCommandRunner
   worktreeProvider?: WorktreeProvider
@@ -243,28 +258,38 @@ export function readViewportSize(output: TtyWritable): { width: number; height: 
   return { width, height }
 }
 
-function buildRoleSlots(
-  config: ResolvedWorkspaceConfig,
-  boardId: string,
+function buildMultiBoardRoleSlots(
+  watchedBoards: readonly WatchedBoardRunnerConfig[],
   workers: readonly CockpitWorkerItem[],
 ): CockpitRoleConcurrency[] {
-  let resolvedRoles: ReturnType<typeof resolveBoardRunnerRoles>
-  try {
-    resolvedRoles = resolveBoardRunnerRoles(config, boardId)
-  } catch {
-    resolvedRoles = {}
+  const slots: CockpitRoleConcurrency[] = []
+  for (const board of watchedBoards) {
+    for (const [role, cfg] of Object.entries(board.roles)) {
+      const active = workers.filter(
+        (w) =>
+          w.role === role && w.state === 'working' && (!w.boardId || w.boardId === board.boardId),
+      ).length
+      slots.push({
+        boardId: board.boardId,
+        ...(board.boardKey ? { boardKey: board.boardKey } : {}),
+        role,
+        agent: cfg.agent,
+        active,
+        max: cfg.max_concurrency,
+      })
+    }
   }
-  return Object.entries(resolvedRoles).map(([role, cfg]) => ({
-    role,
-    agent: cfg.agent,
-    active: workers.filter((w) => w.role === role && w.state === 'working').length,
-    max: cfg.max_concurrency,
-  }))
+  return slots
+}
+
+function inferBoardKeyFromTaskKey(taskKey: string): string | undefined {
+  const match = /^([A-Z][A-Z0-9]{1,9})-\d+$/.exec(taskKey.trim())
+  return match?.[1]
 }
 
 function manifestToCockpitWorkerItem(
   manifest: WorkerRunManifest,
-  options?: { rehydrated?: boolean },
+  options?: { rehydrated?: boolean; boardKeyById?: ReadonlyMap<string, string> },
 ): CockpitWorkerItem {
   const state: CockpitWorkerItem['state'] =
     manifest.status === 'running'
@@ -272,9 +297,14 @@ function manifestToCockpitWorkerItem(
       : manifest.status === 'completed' || manifest.status === 'stopped'
         ? 'done'
         : 'error'
+  const boardKey =
+    (manifest.boardId ? options?.boardKeyById?.get(manifest.boardId) : undefined) ??
+    inferBoardKeyFromTaskKey(manifest.taskKey)
   return {
     taskId: manifest.taskId,
     taskKey: manifest.taskKey,
+    ...(manifest.boardId ? { boardId: manifest.boardId } : {}),
+    ...(boardKey ? { boardKey } : {}),
     role: manifest.role,
     agent: manifest.agent,
     runId: manifest.runId,
@@ -410,10 +440,56 @@ export async function runInteractiveTuiSession(
     : resolveTuiTheme({ theme: options.theme, env })
   const useHyperlink = environment.isHeadless || isOutputTty
 
+  let currentBoardId = boardId
+  const initialBoardMeta: BoardListItem = {
+    id: options.initialState.snapshot.board.id,
+    key: options.initialState.snapshot.board.key,
+    name: options.initialState.snapshot.board.name,
+  }
+  const activeBoardsList: BoardListItem[] = []
+  const activeBoardIdsSeen = new Set<string>()
+  for (const b of options.watchedBoardMeta ?? []) {
+    if (!activeBoardIdsSeen.has(b.id)) {
+      activeBoardIdsSeen.add(b.id)
+      activeBoardsList.push({ id: b.id, key: b.key, name: b.name })
+    }
+  }
+  if (!activeBoardIdsSeen.has(initialBoardMeta.id)) {
+    activeBoardIdsSeen.add(initialBoardMeta.id)
+    activeBoardsList.unshift(initialBoardMeta)
+  }
+
+  const boardKeyById = new Map<string, string>()
+  for (const b of activeBoardsList) {
+    boardKeyById.set(b.id, b.key)
+  }
+
+  const boardSnapshotsById = new Map<string, BoardSnapshot>([
+    [boardId, options.initialState.snapshot],
+  ])
+  const boardMetadataById = new Map<string, BoardMetadata>([
+    [
+      options.initialState.snapshot.board.id,
+      {
+        id: options.initialState.snapshot.board.id,
+        name: options.initialState.snapshot.board.name,
+        key: options.initialState.snapshot.board.key,
+        roles: [...options.initialState.snapshot.board.roles],
+        stage_order: [...options.initialState.snapshot.board.stage_order],
+        statuses: { ...options.initialState.snapshot.board.statuses },
+      },
+    ],
+  ])
+  const boardStagePaginationById = new Map<string, Record<string, PaginationCursorState>>()
+  const boardViewTabById = new Map<
+    string,
+    { selectedColumnIndex: number; lastStageColumnIndex: number; includeDoneInAll: boolean }
+  >()
+
   const loadCurrentWorkspaceConfig = (): ResolvedWorkspaceConfig => loadWorkspaceConfig(cwd).config
-  const getBoardRoles = (cfg: ResolvedWorkspaceConfig) => {
+  const getBoardRoles = (cfg: ResolvedWorkspaceConfig, targetBoardId = currentBoardId) => {
     try {
-      return resolveBoardRunnerRoles(cfg, boardId)
+      return resolveBoardRunnerRoles(cfg, targetBoardId)
     } catch {
       return {}
     }
@@ -430,7 +506,7 @@ export async function runInteractiveTuiSession(
       ? new Set(options.watchedBoardMeta.map((board) => board.id))
       : null
     const metaById = new Map<string, { key: string; name: string }>()
-    for (const board of options.watchedBoardMeta ?? []) {
+    for (const board of activeBoardsList) {
       metaById.set(board.id, { key: board.key, name: board.name })
     }
     if (!metaById.has(activeBoard.id)) {
@@ -466,13 +542,53 @@ export async function runInteractiveTuiSession(
     return watchedBoards
   }
 
+  const buildBoardOptions = (
+    cfg: ResolvedWorkspaceConfig,
+    watchedBoardsOverride?: readonly WatchedBoardRunnerConfig[],
+  ): CockpitBoardOption[] => {
+    const watched =
+      watchedBoardsOverride ??
+      resolveWatchedRunnerBoards(cfg, state?.snapshot.board ?? options.initialState.snapshot.board)
+    const watchedIds = new Set(watched.map((b) => b.boardId))
+    return activeBoardsList.map((board) => {
+      const snap = boardSnapshotsById.get(board.id)
+      const activeCount = snap ? getActiveTasksTotalCount(snap) : undefined
+      const claimableCount = snap
+        ? snap.tasks.filter((task) => isTaskClaimable(task, snap.board.statuses)).length
+        : undefined
+      return {
+        id: board.id,
+        key: board.key,
+        name: board.name,
+        ...(activeCount !== undefined ? { activeCount } : {}),
+        ...(claimableCount !== undefined ? { claimableCount } : {}),
+        runnerWatched: watchedIds.has(board.id),
+      }
+    })
+  }
+
+  const collectProjectTasks = (): BoardTaskSummary[] => {
+    const byId = new Map<string, BoardTaskSummary>()
+    for (const [bId, snap] of boardSnapshotsById) {
+      for (const task of snap.tasks) {
+        byId.set(task.id, task.board_id ? task : { ...task, board_id: bId })
+      }
+    }
+    return [...byId.values()]
+  }
+
   const initialWorkspaceConfig = loadCurrentWorkspaceConfig()
+  const initialWatchedBoards = resolveWatchedRunnerBoards(
+    initialWorkspaceConfig,
+    options.initialState.snapshot.board,
+  )
   let state: CockpitState = {
     ...options.initialState,
-    runnerConfigured:
-      resolveWatchedRunnerBoards(initialWorkspaceConfig, options.initialState.snapshot.board)
-        .length > 0,
-    roleSlots: buildRoleSlots(initialWorkspaceConfig, boardId, options.initialState.workers),
+    boards: buildBoardOptions(initialWorkspaceConfig, initialWatchedBoards),
+    projectTasks: collectProjectTasks(),
+    runnerConfigured: initialWatchedBoards.length > 0,
+    globalMaxConcurrency: initialWorkspaceConfig.runner.max_concurrency ?? null,
+    roleSlots: buildMultiBoardRoleSlots(initialWatchedBoards, options.initialState.workers),
   }
 
   let lastOscSequence = ''
@@ -505,14 +621,18 @@ export async function runInteractiveTuiSession(
     try {
       const rehydrated = rehydrateWorkerRuns(cwd, {
         projectId,
-        boardId,
+        ...(options.scopedBoardIds ? { boardIds: options.scopedBoardIds } : {}),
         snapshot: state.snapshot,
+        snapshotsByBoardId: boardSnapshotsById,
         ...(options.killProcess ? { killProcess: options.killProcess } : {}),
       })
       for (const manifest of rehydrated.active) {
         if (!manualWorkers.has(manifest.taskId)) {
           rehydratedWorkers.set(manifest.taskId, {
-            worker: manifestToCockpitWorkerItem(manifest, { rehydrated: true }),
+            worker: manifestToCockpitWorkerItem(manifest, {
+              rehydrated: true,
+              boardKeyById,
+            }),
             manifest,
           })
         }
@@ -520,7 +640,7 @@ export async function runInteractiveTuiSession(
       if (rehydrated.recent.length > 0) {
         recentWorkersList = mergeRecentWorkers(
           recentWorkersList,
-          rehydrated.recent.map((m) => manifestToCockpitWorkerItem(m)),
+          rehydrated.recent.map((m) => manifestToCockpitWorkerItem(m, { boardKeyById })),
         )
       }
     } catch {
@@ -530,7 +650,7 @@ export async function runInteractiveTuiSession(
 
   const recordFinishedWorker = (manifest: WorkerRunManifest) => {
     recentWorkersList = mergeRecentWorkers(recentWorkersList, [
-      manifestToCockpitWorkerItem(manifest),
+      manifestToCockpitWorkerItem(manifest, { boardKeyById }),
     ])
   }
 
@@ -580,7 +700,7 @@ export async function runInteractiveTuiSession(
       launchMode: worker.launchMode ?? 'manual',
       summary: patch.summary ?? worker.summary ?? null,
       projectId,
-      boardId,
+      boardId: worker.boardId ?? currentBoardId,
     }
     persistWorkerManifest(synthesized)
     return synthesized
@@ -603,7 +723,7 @@ export async function runInteractiveTuiSession(
   let resolveSessionLoop: (() => void) | null = null
   let rejectSessionLoop: ((err: Error) => void) | null = null
 
-  const defaultWindowTitle = `Supersonic · ${state.snapshot.board.name}`
+  const getWindowTitle = () => `Supersonic · ${state.snapshot.board.name}`
 
   const terminal = createTerminalForSession(input, output, env)
 
@@ -689,9 +809,13 @@ export async function runInteractiveTuiSession(
           continue
         }
         seenTaskIds.add(slot.taskId)
+        const slotBoardKey =
+          slot.boardKey ?? boardKeyById.get(slot.boardId) ?? inferBoardKeyFromTaskKey(slot.taskKey)
         runnerWorkers.push({
           taskId: slot.taskId,
           taskKey: slot.taskKey,
+          boardId: slot.boardId,
+          ...(slotBoardKey ? { boardKey: slotBoardKey } : {}),
           role: slot.role,
           agent: slot.agent,
           runId: slot.runId,
@@ -716,7 +840,13 @@ export async function runInteractiveTuiSession(
     }
 
     const mergedWorkers = [...runnerWorkers]
-    const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
+    const pausedRoles = (activeRunner?.getPausedRoles() ?? state.pausedRoles).map((p) => {
+      const pBoardKey =
+        p.boardKey ??
+        (p.boardId ? boardKeyById.get(p.boardId) : undefined) ??
+        inferBoardKeyFromTaskKey(p.taskKey)
+      return pBoardKey ? { ...p, boardKey: pBoardKey } : p
+    })
     for (const mw of manualWorkers.values()) {
       if (!seenTaskIds.has(mw.taskId)) {
         seenTaskIds.add(mw.taskId)
@@ -730,7 +860,8 @@ export async function runInteractiveTuiSession(
       }
     }
 
-    const roleSlots = buildRoleSlots(cfg, boardId, mergedWorkers)
+    const watchedBoards = resolveWatchedRunnerBoards(cfg)
+    const roleSlots = buildMultiBoardRoleSlots(watchedBoards, mergedWorkers)
 
     let activeWorkerLog = state.activeWorkerLog ?? null
     if (activeWorkerLog) {
@@ -748,7 +879,10 @@ export async function runInteractiveTuiSession(
 
     state = {
       ...state,
-      runnerConfigured: resolveWatchedRunnerBoards(cfg).length > 0,
+      boards: buildBoardOptions(cfg, watchedBoards),
+      projectTasks: collectProjectTasks(),
+      runnerConfigured: watchedBoards.length > 0,
+      globalMaxConcurrency: cfg.runner.max_concurrency ?? null,
       workers: mergedWorkers,
       recentWorkers: recentWorkersList,
       pausedRoles,
@@ -817,12 +951,14 @@ export async function runInteractiveTuiSession(
       }
       for (const entry of exitedEntries) {
         rehydratedWorkers.delete(entry.worker.taskId)
-        let observedTask: BoardTaskSummary | undefined = state.snapshot.tasks.find(
+        const entryBoardId = entry.manifest.boardId ?? currentBoardId
+        const entrySnapshot = boardSnapshotsById.get(entryBoardId) ?? state.snapshot
+        let observedTask: BoardTaskSummary | undefined = entrySnapshot.tasks.find(
           (t) => t.id === entry.worker.taskId,
         )
         try {
           if (client.readTask) {
-            const detail = await client.readTask(projectId, boardId, entry.worker.taskId, {
+            const detail = await client.readTask(projectId, entryBoardId, entry.worker.taskId, {
               signal: controller.signal,
             })
             observedTask = detail.task
@@ -836,7 +972,7 @@ export async function runInteractiveTuiSession(
         const inferred = inferExitedManifestOutcome(
           entry.manifest,
           observedTask,
-          state.snapshot.board.statuses,
+          entrySnapshot.board.statuses,
         )
         const updatedManifest = updatePersistedWorkerManifest(entry.worker, {
           endedAt: Date.now(),
@@ -850,6 +986,11 @@ export async function runInteractiveTuiSession(
           state,
           `Detached worker for ${entry.worker.taskKey} exited (${inferred.summary}).`,
           level,
+          undefined,
+          {
+            boardId: entryBoardId,
+            ...(entry.worker.boardKey ? { boardKey: entry.worker.boardKey } : {}),
+          },
         )
       }
       if (rehydratedWorkers.size === 0) {
@@ -998,13 +1139,28 @@ export async function runInteractiveTuiSession(
           refreshDirty = false
           const shouldReportStatus = refreshReportStatus
           refreshReportStatus = false
+          const targetBoardId = currentBoardId
           try {
-            const updated = await client.listTasks(projectId, boardId, {
+            const updated = await client.listTasks(projectId, targetBoardId, {
               includeCompleted: false,
               signal: controller.signal,
             })
             if (controller.signal.aborted) {
               return
+            }
+            boardSnapshotsById.set(targetBoardId, updated)
+            boardMetadataById.set(updated.board.id, {
+              id: updated.board.id,
+              name: updated.board.name,
+              key: updated.board.key,
+              roles: [...updated.board.roles],
+              stage_order: [...updated.board.stage_order],
+              statuses: { ...updated.board.statuses },
+            })
+            if (targetBoardId !== currentBoardId) {
+              syncWorkersState()
+              redraw()
+              continue
             }
             const nextState = refreshPassiveUpdateNotice(
               mergeBoardSnapshotPreservingCompleted(state, updated),
@@ -1032,12 +1188,303 @@ export async function runInteractiveTuiSession(
     })()
   }
 
+  let summariesRefreshInFlight = false
+  const refreshOtherBoardsSnapshots = async (opts: { force?: boolean } = {}) => {
+    if (controller.signal.aborted || cleanedUp || summariesRefreshInFlight) {
+      return
+    }
+    const targets = activeBoardsList.filter(
+      (b) => b.id !== currentBoardId && (opts.force || !boardSnapshotsById.has(b.id)),
+    )
+    if (targets.length === 0) {
+      return
+    }
+    summariesRefreshInFlight = true
+    try {
+      await Promise.allSettled(
+        targets.map(async (b) => {
+          try {
+            const snap = await client.listTasks(projectId, b.id, {
+              includeCompleted: false,
+              signal: controller.signal,
+            })
+            if (controller.signal.aborted) {
+              return
+            }
+            boardSnapshotsById.set(b.id, snap)
+            boardMetadataById.set(snap.board.id, {
+              id: snap.board.id,
+              name: snap.board.name,
+              key: snap.board.key,
+              roles: [...snap.board.roles],
+              stage_order: [...snap.board.stage_order],
+              statuses: { ...snap.board.statuses },
+            })
+          } catch {
+            // Best-effort summary fetch for non-active boards
+          }
+        }),
+      )
+      if (!controller.signal.aborted && !cleanedUp) {
+        syncWorkersState()
+        redraw()
+      }
+    } finally {
+      summariesRefreshInFlight = false
+    }
+  }
+
+  const prefetchBoardMetadata = async () => {
+    if (controller.signal.aborted || cleanedUp) {
+      return
+    }
+    const missing = activeBoardsList.filter((b) => !boardMetadataById.has(b.id))
+    if (missing.length === 0) {
+      return
+    }
+    await Promise.allSettled(
+      missing.map(async (b) => {
+        try {
+          if (client.openBoard) {
+            const meta = await client.openBoard(projectId, b.id, controller.signal)
+            if (!controller.signal.aborted) {
+              boardMetadataById.set(meta.id, meta)
+            }
+            return
+          }
+          const snap = await client.listTasks(projectId, b.id, {
+            includeCompleted: false,
+            signal: controller.signal,
+          })
+          if (!controller.signal.aborted) {
+            boardSnapshotsById.set(b.id, snap)
+            boardMetadataById.set(snap.board.id, {
+              id: snap.board.id,
+              name: snap.board.name,
+              key: snap.board.key,
+              roles: [...snap.board.roles],
+              stage_order: [...snap.board.stage_order],
+              statuses: { ...snap.board.statuses },
+            })
+          }
+        } catch {
+          // Best-effort metadata prefetch
+        }
+      }),
+    )
+  }
+
+  let boardSwitchSeq = 0
+  const switchToBoard = async (
+    targetBoardId: string,
+    opts: { selectTaskId?: string; persistLastBoard?: boolean } = {},
+  ) => {
+    if (controller.signal.aborted || cleanedUp) {
+      return
+    }
+    const seq = ++boardSwitchSeq
+
+    // Preserve current board's pagination & stage tab before switching
+    if (state.stagePagination) {
+      boardStagePaginationById.set(currentBoardId, state.stagePagination)
+    }
+    boardViewTabById.set(currentBoardId, {
+      selectedColumnIndex: state.selectedColumnIndex,
+      lastStageColumnIndex: state.lastStageColumnIndex,
+      includeDoneInAll: state.includeDoneInAll,
+    })
+
+    const applyBoardSnapshot = (snap: BoardSnapshot, statusText: string, selectTaskId?: string) => {
+      const savedPagination = boardStagePaginationById.get(targetBoardId) ?? {}
+      const savedTabs = boardViewTabById.get(targetBoardId)
+      let nextIncludeDone = savedTabs?.includeDoneInAll ?? false
+      let nextSelectedCol = savedTabs?.selectedColumnIndex ?? 0
+      let nextLastStageCol =
+        savedTabs?.lastStageColumnIndex ?? (snap.board.stage_order.length > 0 ? 1 : 0)
+      let nextSelectedTaskIdx = 0
+      let nextShowDetail = false
+
+      if (selectTaskId) {
+        const targetTask = snap.tasks.find((t) => t.id === selectTaskId)
+        if (targetTask && isCompletedStage(snap, targetTask.status)) {
+          nextIncludeDone = true
+        }
+        nextSelectedCol = 0
+        const ordered = getAllOrderedTasks(snap, { includeCompleted: nextIncludeDone })
+        const foundIdx = ordered.findIndex((t) => t.id === selectTaskId)
+        nextSelectedTaskIdx = foundIdx !== -1 ? foundIdx : 0
+        nextShowDetail = foundIdx !== -1
+      }
+
+      const maxCol = snap.board.stage_order.length
+      state = {
+        ...state,
+        boardId: targetBoardId,
+        activeView: 'board',
+        boardSwitcher: null,
+        snapshot: snap,
+        stagePagination: savedPagination,
+        includeDoneInAll: nextIncludeDone,
+        selectedColumnIndex: Math.max(0, Math.min(maxCol, nextSelectedCol)),
+        lastStageColumnIndex: Math.max(0, Math.min(maxCol, nextLastStageCol)),
+        selectedTaskIndex: nextSelectedTaskIdx,
+        scrollOffset: 0,
+        detailScrollOffset: 0,
+        showDetail: nextShowDetail,
+        statusMessage: statusText,
+      }
+      syncWorkersState()
+      redraw()
+    }
+
+    currentBoardId = targetBoardId
+    if (opts.persistLastBoard !== false) {
+      try {
+        saveLastAccessedBoardId(cacheDir, state.serverUrl, projectId, targetBoardId)
+      } catch {
+        // Best-effort cache write
+      }
+    }
+
+    // Apply cached snapshot immediately if available for instant perceived switch
+    const cachedSnap = boardSnapshotsById.get(targetBoardId)
+    if (cachedSnap) {
+      applyBoardSnapshot(
+        cachedSnap,
+        opts.selectTaskId
+          ? `Switched to ${cachedSnap.board.name} (${cachedSnap.board.key}).`
+          : `Switched board to ${cachedSnap.board.name} (${cachedSnap.board.key}).`,
+        opts.selectTaskId,
+      )
+    }
+
+    try {
+      let fresh = await client.listTasks(projectId, targetBoardId, {
+        includeCompleted: false,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || seq !== boardSwitchSeq) {
+        return
+      }
+      if (opts.selectTaskId && !fresh.tasks.some((t) => t.id === opts.selectTaskId)) {
+        try {
+          const withCompleted = await client.listTasks(projectId, targetBoardId, {
+            includeCompleted: true,
+            signal: controller.signal,
+          })
+          if (controller.signal.aborted || seq !== boardSwitchSeq) {
+            return
+          }
+          fresh = withCompleted
+        } catch {
+          // Keep active snapshot if completed fetch fails
+        }
+      }
+      boardSnapshotsById.set(targetBoardId, fresh)
+      boardMetadataById.set(fresh.board.id, {
+        id: fresh.board.id,
+        name: fresh.board.name,
+        key: fresh.board.key,
+        roles: [...fresh.board.roles],
+        stage_order: [...fresh.board.stage_order],
+        statuses: { ...fresh.board.statuses },
+      })
+      const targetTask = opts.selectTaskId
+        ? fresh.tasks.find((t) => t.id === opts.selectTaskId)
+        : undefined
+      applyBoardSnapshot(
+        fresh,
+        targetTask
+          ? `Jumped to ${targetTask.key} on ${fresh.board.name} (${fresh.board.key}).`
+          : `Switched board to ${fresh.board.name} (${fresh.board.key}).`,
+        opts.selectTaskId,
+      )
+      if (useAltScreen) {
+        try {
+          output.write(encodeOscWindowTitle(getWindowTitle()))
+        } catch {
+          // Ignore window title write errors
+        }
+      }
+      if (targetTask) {
+        void loadTaskHistory(targetTask.id, null)
+      }
+    } catch (err: unknown) {
+      if (controller.signal.aborted || seq !== boardSwitchSeq) {
+        return
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      state = {
+        ...state,
+        statusMessage: `Board switch failed: ${msg}`,
+      }
+      redraw()
+    }
+  }
+
+  const jumpToCalendarTask = async (taskId: string, hintedBoardId?: string, taskKey?: string) => {
+    if (controller.signal.aborted || cleanedUp) {
+      return
+    }
+    if (hintedBoardId) {
+      await switchToBoard(hintedBoardId, { selectTaskId: taskId, persistLastBoard: true })
+      return
+    }
+    // Check cached snapshots first
+    for (const [bId, snap] of boardSnapshotsById) {
+      if (snap.tasks.some((t) => t.id === taskId)) {
+        await switchToBoard(bId, { selectTaskId: taskId, persistLastBoard: true })
+        return
+      }
+    }
+    // Probe remaining active boards to locate the task's board
+    for (const b of activeBoardsList) {
+      if (controller.signal.aborted) {
+        return
+      }
+      if (client.readTask) {
+        try {
+          const detail = await client.readTask(projectId, b.id, taskId, {
+            signal: controller.signal,
+          })
+          const ownerBoardId = detail.board?.id ?? detail.task.board_id ?? b.id
+          await switchToBoard(ownerBoardId, { selectTaskId: taskId, persistLastBoard: true })
+          return
+        } catch {
+          // Not on this board; keep searching
+        }
+      } else {
+        try {
+          const snap = await client.listTasks(projectId, b.id, {
+            includeCompleted: true,
+            signal: controller.signal,
+          })
+          boardSnapshotsById.set(b.id, snap)
+          if (snap.tasks.some((t) => t.id === taskId)) {
+            await switchToBoard(b.id, { selectTaskId: taskId, persistLastBoard: true })
+            return
+          }
+        } catch {
+          // Continue probing other boards
+        }
+      }
+    }
+    if (!controller.signal.aborted) {
+      state = {
+        ...state,
+        statusMessage: `Could not locate linked task ${taskKey ?? taskId.slice(0, 8)} on any active board.`,
+      }
+      redraw()
+    }
+  }
+
   const stagePageInFlight = new Set<string>()
   const loadCompletedStagePage = async (stage: string, cursor: string | null = null) => {
     if (controller.signal.aborted) {
       return
     }
-    const flightKey = `${stage}:${cursor ?? '__initial__'}`
+    const targetBoardId = currentBoardId
+    const flightKey = `${targetBoardId}:${stage}:${cursor ?? '__initial__'}`
     if (stagePageInFlight.has(flightKey)) {
       return
     }
@@ -1062,14 +1509,14 @@ export async function runInteractiveTuiSession(
 
     try {
       const page = client.listTasksPage
-        ? await client.listTasksPage(projectId, boardId, {
+        ? await client.listTasksPage(projectId, targetBoardId, {
             stage,
             includeCompleted: true,
             ...(cursor ? { cursor } : {}),
             signal: controller.signal,
           })
         : await client
-            .listTasks(projectId, boardId, {
+            .listTasks(projectId, targetBoardId, {
               stage,
               includeCompleted: true,
               signal: controller.signal,
@@ -1082,7 +1529,7 @@ export async function runInteractiveTuiSession(
               stage_counts: snap.stage_counts,
             }))
 
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || targetBoardId !== currentBoardId) {
         return
       }
 
@@ -1198,7 +1645,7 @@ export async function runInteractiveTuiSession(
     redraw()
 
     try {
-      const detail = await client.readTask(projectId, boardId, taskId, {
+      const detail = await client.readTask(projectId, currentBoardId, taskId, {
         ...(cursor ? { cursor } : {}),
         signal: controller.signal,
       })
@@ -1736,6 +2183,11 @@ export async function runInteractiveTuiSession(
         retiredRunners.add(activeRunner)
       }
     }
+    if (activeRunnerAbort) {
+      const prevAbort = activeRunnerAbort
+      activeRunnerAbort = null
+      prevAbort.abort()
+    }
     const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
     if (watchedBoards.length === 0) {
       const msg =
@@ -1872,7 +2324,7 @@ export async function runInteractiveTuiSession(
     activeRunnerTask = task
   }
 
-  const openNativeRunnerSetup = () => {
+  const openNativeRunnerSetup = (opts?: { initialNotice?: string }) => {
     if (controller.signal.aborted || cleanedUp) {
       return
     }
@@ -1887,6 +2339,25 @@ export async function runInteractiveTuiSession(
       return
     }
 
+    const buildRunnerSetupBoards = () =>
+      activeBoardsList.map((b) => {
+        const cachedMeta = boardMetadataById.get(b.id)
+        if (cachedMeta) {
+          return cachedMeta
+        }
+        const cachedSnap = boardSnapshotsById.get(b.id)
+        if (cachedSnap) {
+          return cachedSnap.board
+        }
+        return {
+          id: b.id,
+          name: b.name,
+          key: b.key,
+          roles: [],
+          statuses: {},
+        }
+      })
+
     const loaded = loadWorkspaceConfig(cwd)
     const agents = detectAvailableAgents({
       workspaceDir: loaded.rootDir,
@@ -1898,20 +2369,78 @@ export async function runInteractiveTuiSession(
     })
     const setupState = createRunnerSetupState({
       board: state.snapshot.board,
+      boards: buildRunnerSetupBoards(),
+      initialBoardId: currentBoardId,
       workspaceConfig: loaded.config,
       agents,
       returnView: state.activeView,
+      ...(opts?.initialNotice ? { initialNotice: opts.initialNotice } : {}),
     })
 
     state = {
       ...state,
       showHelp: false,
+      boardSwitcher: null,
       confirmStopWorker: null,
       confirmTakeoverWorker: null,
       runnerSetup: setupState,
-      statusMessage: 'Configure runner roles · [Enter] Save & Start · [s] Save · [Esc] Cancel',
+      statusMessage:
+        opts?.initialNotice ??
+        'Configure runner roles · [Enter] Save & Start · [s] Save · [Esc] Cancel',
     }
     redraw()
+
+    // Background-hydrate roles for any other active boards whose metadata isn't cached yet
+    if (activeBoardsList.some((b) => !boardMetadataById.has(b.id))) {
+      void prefetchBoardMetadata().then(() => {
+        if (controller.signal.aborted || cleanedUp || !state.runnerSetup) {
+          return
+        }
+        const currentSetup = state.runnerSetup
+        const latestLoaded = loadWorkspaceConfig(cwd)
+        const refreshed = createRunnerSetupState({
+          board: state.snapshot.board,
+          boards: buildRunnerSetupBoards(),
+          initialBoardId: currentSetup.boardId,
+          workspaceConfig: latestLoaded.config,
+          agents: currentSetup.agents,
+          returnView: currentSetup.returnView,
+          ...(currentSetup.validationNotice
+            ? { initialNotice: currentSetup.validationNotice }
+            : {}),
+        })
+        // Preserve any edits the user already made while merging discovered roles for untouched boards
+        const mergedBoards = refreshed.boards.map((freshBoard) => {
+          const prev = currentSetup.boards.find((b) => b.boardId === freshBoard.boardId)
+          if (!prev) {
+            return freshBoard
+          }
+          if (!prev.usedFallbackRoles || freshBoard.usedFallbackRoles) {
+            return prev
+          }
+          return {
+            ...freshBoard,
+            enabled: prev.enabled,
+          }
+        })
+        const activeIdx = Math.max(
+          0,
+          mergedBoards.findIndex((b) => b.boardId === currentSetup.boardId),
+        )
+        const activeBoard = mergedBoards[activeIdx]!
+        state = {
+          ...state,
+          runnerSetup: {
+            ...currentSetup,
+            boards: mergedBoards,
+            activeBoardIndex: activeIdx,
+            roles: activeBoard.roles,
+            usedFallbackRoles: activeBoard.usedFallbackRoles,
+          },
+        }
+        redraw()
+      })
+    }
   }
 
   const saveNativeRunnerSetup = (startRunner: boolean) => {
@@ -1923,9 +2452,21 @@ export async function runInteractiveTuiSession(
       const loaded = loadWorkspaceConfig(cwd)
       const { localConfig, resolvedConfig } = buildRunnerSetupLocalConfig(setupState, loaded)
       saveLocalConfig(loaded.rootDir, localConfig)
-      const savedRoles = Object.keys(getBoardRoles(resolvedConfig))
-      const savedMsg = `Saved runner roles (${savedRoles.join(', ')}).`
+      const nextWatchedBoards = resolveWatchedRunnerBoards(resolvedConfig)
+      const savedLabels =
+        nextWatchedBoards.length <= 1
+          ? Object.keys(nextWatchedBoards[0]?.roles ?? {})
+          : nextWatchedBoards.flatMap((b) =>
+              Object.keys(b.roles).map(
+                (role) => `${b.boardKey ?? b.boardId.slice(0, 8)} · ${role}`,
+              ),
+            )
+      const savedMsg =
+        savedLabels.length > 0
+          ? `Saved runner roles (${savedLabels.join(', ')}).`
+          : 'Saved runner config (all boards disabled).'
 
+      const runnerWasRunning = Boolean(activeRunnerAbort)
       state = appendRunnerActivity(
         {
           ...state,
@@ -1939,11 +2480,35 @@ export async function runInteractiveTuiSession(
       syncWorkersState(resolvedConfig)
 
       if (startRunner) {
-        if (activeRunnerAbort) {
-          stopActiveRunner()
-        }
         startRunnerWithConfig(resolvedConfig)
         return
+      }
+
+      // Live hot-reload when saving while the runner is already active, without killing unrelated active workers
+      if (runnerWasRunning) {
+        if (nextWatchedBoards.length > 0) {
+          startRunnerWithConfig(resolvedConfig)
+          return
+        }
+        if (activeRunner) {
+          activeRunner.stop()
+          if (activeRunner.getActiveSlots().length > 0) {
+            retiredRunners.add(activeRunner)
+          }
+        }
+        stopActiveRunner()
+        state = appendRunnerActivity(
+          {
+            ...state,
+            runnerEnabled: false,
+            runnerConfigured: false,
+            statusMessage:
+              'Runner paused (no boards enabled); active workers continue to completion.',
+          },
+          'Runner hot-reloaded with zero enabled boards; active workers unaffected.',
+          'info',
+        )
+        syncWorkersState(resolvedConfig)
       }
       redraw()
     } catch (err: unknown) {
@@ -1985,7 +2550,7 @@ export async function runInteractiveTuiSession(
     const latestConfig = loadCurrentWorkspaceConfig()
     const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
     if (watchedBoards.length === 0) {
-      openNativeRunnerSetup()
+      openNativeRunnerSetup({ initialNotice: NO_ENABLED_BOARDS_NOTICE })
       return
     }
 
@@ -2077,7 +2642,7 @@ export async function runInteractiveTuiSession(
       customTemplates: latestConfig.custom_templates,
       taskContext: {
         projectId,
-        boardId,
+        boardId: worker.boardId ?? currentBoardId,
         taskId: worker.taskId,
         taskKey: worker.taskKey,
         runId: worker.runId,
@@ -2117,7 +2682,7 @@ export async function runInteractiveTuiSession(
     }
 
     try {
-      output.write(`${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(defaultWindowTitle)}`)
+      output.write(`${TERMINAL_MODE_RESET_SEQUENCE}${encodeOscWindowTitle(getWindowTitle())}`)
     } catch {
       // Ignore restore errors on virtual streams
     }
@@ -2208,7 +2773,31 @@ export async function runInteractiveTuiSession(
         if (!state.docs.loaded && !state.docs.loading) {
           void refreshDocsPages()
         }
+        if (activeBoardsList.length > 1) {
+          void refreshOtherBoardsSnapshots()
+        }
       }
+      return
+    }
+
+    if (action.type === 'switch_board') {
+      redraw()
+      void switchToBoard(action.boardId, {
+        ...(action.selectTaskId ? { selectTaskId: action.selectTaskId } : {}),
+        persistLastBoard: true,
+      })
+      return
+    }
+
+    if (action.type === 'refresh_board_summaries') {
+      redraw()
+      void refreshOtherBoardsSnapshots({ force: true })
+      return
+    }
+
+    if (action.type === 'jump_calendar_task') {
+      redraw()
+      void jumpToCalendarTask(action.taskId, action.boardId, action.taskKey)
       return
     }
 
@@ -2376,16 +2965,21 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'resume_role') {
       const role = action.role
-      const matchedPaused = state.pausedRoles.find((p) => p.role === role)
-      const resumedInRunner = activeRunner?.resumeRole(role, matchedPaused?.boardId) ?? false
+      const targetBoardId =
+        action.boardId ?? state.pausedRoles.find((p) => p.role === role)?.boardId
+      const targetBoardKey =
+        action.boardKey ??
+        (targetBoardId ? boardKeyById.get(targetBoardId) : undefined) ??
+        state.pausedRoles.find(
+          (p) => p.role === role && (!targetBoardId || p.boardId === targetBoardId),
+        )?.boardKey
+      const resumedInRunner = activeRunner?.resumeRole(role, targetBoardId) ?? false
       const nextPaused = state.pausedRoles.filter(
-        (p) =>
-          !(
-            p.role === role &&
-            (!matchedPaused?.boardId || !p.boardId || p.boardId === matchedPaused.boardId)
-          ),
+        (p) => !(p.role === role && (!targetBoardId || !p.boardId || p.boardId === targetBoardId)),
       )
-      const msg = resumedInRunner ? `Resumed role "${role}".` : `Cleared paused role "${role}".`
+      const label =
+        targetBoardKey && activeBoardsList.length > 1 ? `${targetBoardKey} · ${role}` : role
+      const msg = resumedInRunner ? `Resumed role "${label}".` : `Cleared paused role "${label}".`
       state = appendRunnerActivity(
         {
           ...state,
@@ -2394,6 +2988,11 @@ export async function runInteractiveTuiSession(
         },
         msg,
         'success',
+        undefined,
+        {
+          ...(targetBoardId ? { boardId: targetBoardId } : {}),
+          ...(targetBoardKey ? { boardKey: targetBoardKey } : {}),
+        },
       )
       syncWorkersState()
       redraw()
@@ -2455,8 +3054,13 @@ export async function runInteractiveTuiSession(
           ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
         })
       }
+      const launchBoardId = currentBoardId
+      const launchBoardKey =
+        boardKeyById.get(launchBoardId) ??
+        state.snapshot.board.key ??
+        inferBoardKeyFromTaskKey(taskToLaunch.key)
       const latestConfig = loadCurrentWorkspaceConfig()
-      const boardRoles = getBoardRoles(latestConfig)
+      const boardRoles = getBoardRoles(latestConfig, launchBoardId)
       const roleConfig = taskToLaunch.role ? boardRoles[taskToLaunch.role] : undefined
       const roleAgent = roleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
@@ -2470,7 +3074,7 @@ export async function runInteractiveTuiSession(
       void launchTaskFromCockpit({
         client,
         projectId,
-        boardId,
+        boardId: launchBoardId,
         task: taskToLaunch,
         agent: resolvedAgent,
         ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
@@ -2494,6 +3098,8 @@ export async function runInteractiveTuiSession(
           const workerEntry: CockpitWorkerItem = {
             taskId: taskToLaunch.id,
             taskKey: taskToLaunch.key,
+            boardId: launchBoardId,
+            ...(launchBoardKey ? { boardKey: launchBoardKey } : {}),
             role: taskToLaunch.role ?? 'worker',
             agent: resolvedAgent,
             runId: res.runId,
@@ -2525,7 +3131,7 @@ export async function runInteractiveTuiSession(
             launchMode: 'manual',
             summary: null,
             projectId,
-            boardId,
+            boardId: launchBoardId,
             preLaunchStatus,
             preLaunchCheckpoint,
           })
@@ -2577,12 +3183,17 @@ export async function runInteractiveTuiSession(
               if (!controller.signal.aborted) {
                 try {
                   if (client.readTask) {
-                    const detail = await client.readTask(projectId, boardId, taskToLaunch.id, {
-                      signal: controller.signal,
-                    })
+                    const detail = await client.readTask(
+                      projectId,
+                      launchBoardId,
+                      taskToLaunch.id,
+                      {
+                        signal: controller.signal,
+                      },
+                    )
                     observedTask = detail.task
                   } else {
-                    const refreshed = await client.listTasks(projectId, boardId, {
+                    const refreshed = await client.listTasks(projectId, launchBoardId, {
                       includeCompleted: true,
                       signal: controller.signal,
                     })
@@ -2804,7 +3415,14 @@ export async function runInteractiveTuiSession(
     }
 
     if (options.openRunnerSetup) {
-      openNativeRunnerSetup()
+      if (activeBoardsList.length > 1) {
+        await prefetchBoardMetadata()
+      }
+      openNativeRunnerSetup(
+        options.openRunnerSetupNotice
+          ? { initialNotice: options.openRunnerSetupNotice }
+          : undefined,
+      )
     } else if (options.autoStartRunner) {
       triggerRunnerToggle(true)
     }
@@ -2815,6 +3433,9 @@ export async function runInteractiveTuiSession(
       void refreshCalendarEvents()
       if (!state.docs.loaded) {
         void refreshDocsPages()
+      }
+      if (activeBoardsList.length > 1) {
+        void refreshOtherBoardsSnapshots()
       }
     }
 
@@ -2829,7 +3450,10 @@ export async function runInteractiveTuiSession(
         'document.updated',
         'calendar.event_changed',
       ],
-      arguments: { project_id: projectId, board_id: boardId },
+      arguments:
+        activeBoardsList.length > 1
+          ? { project_id: projectId }
+          : { project_id: projectId, board_id: currentBoardId },
       signal: controller.signal,
       onOpen: ({ mode }) => {
         if (controller.signal.aborted) {
@@ -2876,7 +3500,13 @@ export async function runInteractiveTuiSession(
           scheduleBoardRefresh()
           return
         }
-        scheduleBoardRefresh()
+        const evBoardId =
+          typeof ev.payload['board_id'] === 'string' ? ev.payload['board_id'] : undefined
+        if (!evBoardId || evBoardId === currentBoardId) {
+          scheduleBoardRefresh()
+        } else if (state.boardSwitcher || state.activeView === 'calendar') {
+          void refreshOtherBoardsSnapshots({ force: true })
+        }
       },
       onFallbackTick: () => {
         scheduleBoardRefresh()

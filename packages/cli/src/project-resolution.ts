@@ -89,6 +89,9 @@ export interface ResolveProjectAndBoardOptions {
   onReauthenticateWithOAuth?: () => Promise<ProjectResolutionClient | null>
   signal?: AbortSignal
   pickProjectBoard?: (client: ProjectResolutionClient) => Promise<SupersonicProjectConfig>
+  getRememberedBoardId?: (projectId: string) => string | undefined
+  enabledRunnerBoardIds?: readonly string[]
+  autoSelectBoardWhenLinked?: boolean
 }
 
 export interface ResolvedProjectAndBoard {
@@ -98,6 +101,8 @@ export interface ResolvedProjectAndBoard {
   projectName?: string
   boardName?: string
   boardKey?: string
+  activeBoards?: BoardListItem[]
+  archivedBoards?: BoardListItem[]
   savedConfigPath?: string
   linkedInSession?: boolean
   worktreeBootstrap?: string
@@ -730,7 +735,38 @@ export async function resolveProjectAndBoard(
   let boardName: string | undefined
   let boardKey: string | undefined
 
-  if (requestedBoardId) {
+  const rememberedBoardId =
+    !options.boardIdArg && options.getRememberedBoardId
+      ? options.getRememberedBoardId(projectId)
+      : undefined
+  const matchedRememberedBoard = rememberedBoardId
+    ? matchBoardByIdOrKey(activeBoards, rememberedBoardId)
+    : undefined
+
+  if (options.boardIdArg) {
+    const matchedActive = matchBoardByIdOrKey(activeBoards, options.boardIdArg)
+    if (matchedActive) {
+      boardId = matchedActive.id
+      boardName = matchedActive.name
+      boardKey = matchedActive.key
+    } else {
+      const matchedArchived = matchBoardByIdOrKey(archivedBoards, options.boardIdArg)
+      const originLabel = boardOrigin ?? '--board'
+      const availableSection = formatAvailableBoardsSection(activeBoards)
+      if (matchedArchived) {
+        throw new Error(
+          `Board "${options.boardIdArg}" (from ${originLabel}) in project ${projectId} is archived.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+        )
+      }
+      throw new Error(
+        `Board "${options.boardIdArg}" (from ${originLabel}) was not found in project ${projectId}.${availableSection}\nPass --board <id> or update ${PROJECT_CONFIG_FILENAME}.`,
+      )
+    }
+  } else if (matchedRememberedBoard) {
+    boardId = matchedRememberedBoard.id
+    boardName = matchedRememberedBoard.name
+    boardKey = matchedRememberedBoard.key
+  } else if (requestedBoardId) {
     const matchedActive = matchBoardByIdOrKey(activeBoards, requestedBoardId)
     if (matchedActive) {
       boardId = matchedActive.id
@@ -755,6 +791,14 @@ export async function resolveProjectAndBoard(
     boardId = activeBoards[0]!.id
     boardName = activeBoards[0]!.name
     boardKey = activeBoards[0]!.key
+  } else if (options.autoSelectBoardWhenLinked && !prompted) {
+    const enabledRunnerMatch = (options.enabledRunnerBoardIds ?? [])
+      .map((id) => activeBoards.find((b) => b.id === id))
+      .find((b): b is BoardListItem => Boolean(b))
+    const selected = enabledRunnerMatch ?? activeBoards[0]!
+    boardId = selected.id
+    boardName = selected.name
+    boardKey = selected.key
   } else if (canPrompt) {
     const chosen = await promptForBoard({
       boards: activeBoards,
@@ -823,6 +867,8 @@ export async function resolveProjectAndBoard(
     ...(projectName ? { projectName } : {}),
     ...(boardName ? { boardName } : {}),
     ...(boardKey ? { boardKey } : {}),
+    activeBoards,
+    archivedBoards,
     ...(savedConfigPath ? { savedConfigPath } : {}),
     ...(linkedInSession ? { linkedInSession } : {}),
     ...(loaded.config.worktree_bootstrap

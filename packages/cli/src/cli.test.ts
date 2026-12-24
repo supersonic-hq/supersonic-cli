@@ -20,10 +20,12 @@ import {
   UpdateCommandJsonSchema,
   LOCAL_CONFIG_FILENAME,
   computeBufferSha256,
+  getLastAccessedBoardId,
   loadUpdateState,
   loadWorkspaceConfig,
   resolveBoardRunnerRoles,
   saveCredential,
+  saveLastAccessedBoardId,
   saveLocalConfig,
   saveProjectConfig,
   saveUpdateState,
@@ -1538,11 +1540,13 @@ describe('runCli', () => {
       isBinaryInstalled: (bin) => bin === 'codex',
     })
     await new Promise((r) => setTimeout(r, 35))
+    ttyIn1.write(' ') // enable board
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn1.write('j') // move to developer enabled col
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn1.write(' ') // enable developer
+    await new Promise((r) => setTimeout(r, 15))
     ttyIn1.write('+') // developer concurrency: 1 -> 2
-    await new Promise((r) => setTimeout(r, 15))
-    ttyIn1.write('j') // move to reviewer
-    await new Promise((r) => setTimeout(r, 15))
-    ttyIn1.write('\u001b[C') // reviewer agent: codex -> skip
     await new Promise((r) => setTimeout(r, 15))
     ttyIn1.write('s') // Save only (does not start runner)
     await new Promise((r) => setTimeout(r, 25))
@@ -1597,17 +1601,19 @@ describe('runCli', () => {
       isBinaryInstalled: (bin) => bin === 'codex' || bin === 'claude',
     })
     await new Promise((r) => setTimeout(r, 35))
-    // Move to reviewer (currently skip), cycle left twice to claude-code (ordered: claude-code, codex, null, ...),
+    // Move to reviewer (currently disabled), enable it, tab to agent, cycle codex -> claude-code,
     // tab to worktree, toggle off with Space, then press Enter to Save & Start!
-    ttyIn2.write('j')
+    ttyIn2.write('j') // row 1 (reviewer), enabled col
     await new Promise((r) => setTimeout(r, 15))
-    ttyIn2.write('\u001b[D') // skip -> codex
+    ttyIn2.write(' ') // enable reviewer
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\t') // agent col
     await new Promise((r) => setTimeout(r, 15))
     ttyIn2.write('\u001b[D') // codex -> claude-code
     await new Promise((r) => setTimeout(r, 15))
-    ttyIn2.write('\t') // concurrency
+    ttyIn2.write('\t') // concurrency col
     await new Promise((r) => setTimeout(r, 15))
-    ttyIn2.write('\t') // worktree
+    ttyIn2.write('\t') // worktree col
     await new Promise((r) => setTimeout(r, 15))
     ttyIn2.write(' ') // worktree -> false
     await new Promise((r) => setTimeout(r, 15))
@@ -3578,6 +3584,188 @@ describe('supersonic update & hybrid auto-update', () => {
     )
     expect(scopedValidRunRes.exitCode).toBe(0)
     expect(launchedScopedValid).toEqual(['t-cnt-1'])
+  })
+
+  it('applies interactive TUI last_board_id precedence (explicit --board > active last_board_id > config board_id > enabled runner board > first active), falls back on archived last_board_id, and isolates non-interactive CLI & runner scope (ENG-318)', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const engBoardId = '22222222-2222-4222-8222-222222222222'
+    const cntBoardId = '33333333-3333-4333-8333-333333333333'
+    const opsBoardId = '44444444-4444-4444-8444-444444444444'
+
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_last_board_tok',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+          },
+          [cntBoardId]: {
+            name: 'Content',
+            enabled: true,
+            roles: { writer: { agent: 'claude-code', max_concurrency: 1, worktree: false } },
+          },
+        },
+      },
+    })
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        { id: 't-eng-1', key: 'ENG-1', title: 'Eng item', status: 'Ready', role: 'developer' },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [{ id: 't-cnt-1', key: 'CNT-1', title: 'Cnt item', status: 'Ready', role: 'writer' }],
+    })
+    const opsBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: opsBoardId,
+      boardName: 'Ops',
+      boardKey: 'OPS',
+      roles: ['operator'],
+      tasks: [
+        { id: 't-ops-1', key: 'OPS-1', title: 'Ops item', status: 'Ready', role: 'operator' },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard, opsBoard],
+      disableStream: true,
+    })
+    server.use(...project.createHandlers())
+
+    const runInteractiveAndQuit = async (cliArgs: string[]): Promise<string> => {
+      const ttyIn = Object.assign(new PassThrough(), {
+        isTTY: true,
+        setRawMode: () => {},
+      })
+      const ttyOut = Object.assign(new PassThrough(), {
+        isTTY: true,
+        columns: 100,
+        rows: 28,
+      })
+      const chunks: string[] = []
+      ttyOut.on('data', (c: Buffer) => chunks.push(c.toString('utf8')))
+      const p = runCli(cliArgs, {
+        configDir,
+        cacheDir,
+        cwd: workspaceDir,
+        homeDir,
+        stdin: ttyIn,
+        stdout: ttyOut,
+        env: { NO_COLOR: '1', SUPERSONIC_NO_AUTO_UPDATE: '1' },
+      })
+      for (let i = 0; i < 40 && !stripAnsi(chunks.join('')).includes('Press ?'); i++) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      ttyIn.write('q')
+      const res = await p
+      expect(res.exitCode).toBe(0)
+      return stripAnsi(chunks.join(''))
+    }
+
+    // Remember CNT in cacheDir/tui-state.json (while workspace config board_id is ENG)
+    saveLastAccessedBoardId(cacheDir, TEST_SERVER, projectId, cntBoardId)
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(cntBoardId)
+
+    // 1. Interactive `supersonic tui` uses remembered last_board_id (CNT) over config board_id (ENG)
+    const outRemembered = await runInteractiveAndQuit(['tui'])
+    expect(outRemembered).toContain('Content · CNT')
+    expect(outRemembered).toContain('CNT-1')
+
+    // 2. Explicit CLI --board OPS overrides remembered last_board_id (CNT)
+    const outExplicit = await runInteractiveAndQuit(['tui', '--board', 'OPS'])
+    expect(outExplicit).toContain('Ops · OPS')
+    expect(outExplicit).toContain('OPS-1')
+
+    // 3. Non-interactive commands (--once, --json) IGNORE last_board_id and still use workspace config board_id (ENG)!
+    const onceRes = await runCli(['tui', '--once'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+    })
+    expect(onceRes.exitCode).toBe(0)
+    expect(onceRes.stdout).toContain('ENG-1')
+    expect(onceRes.stdout).not.toContain('CNT-1')
+
+    const jsonRes = await runCli(['tui', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(jsonRes.exitCode).toBe(0)
+    const parsedJson = TuiBoardSnapshotJsonSchema.parse(JSON.parse(jsonRes.stdout))
+    expect(parsedJson.board.id).toBe(engBoardId)
+
+    // 4. Runner scope (--run --headless --once) is NEVER restricted by last_board_id (watches BOTH ENG & CNT!)
+    const memoryWt = {
+      ensureWorktree: async ({ repoRoot }: { repoRoot: string }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+    const dispatchedTasks: string[] = []
+    const runnerRes = await runCli(['tui', '--run', '--headless', '--once'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        dispatchedTasks.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(runnerRes.exitCode).toBe(0)
+    expect(dispatchedTasks.toSorted()).toEqual(['CNT-1', 'ENG-1'])
+
+    // 5. Archived remembered last_board_id falls back silently to workspace config board_id (ENG)
+    project.archiveBoard(cntBoardId, { emitEvent: false })
+    const outArchivedFallback = await runInteractiveAndQuit(['tui'])
+    expect(outArchivedFallback).toContain('Engineering · ENG')
+    expect(outArchivedFallback).toContain('ENG-1')
+
+    project.closeStreams()
   })
 })
 
