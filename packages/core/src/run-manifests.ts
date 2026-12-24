@@ -146,6 +146,7 @@ export function updateWorkerRunManifest(
 export interface ListWorkerRunManifestsOptions {
   projectId?: string
   boardId?: string
+  boardIds?: readonly string[]
 }
 
 export function listWorkerRunManifests(
@@ -164,6 +165,9 @@ export function listWorkerRunManifests(
     return []
   }
 
+  const allowedBoardIds =
+    options.boardIds && options.boardIds.length > 0 ? new Set(options.boardIds) : null
+
   const results: Array<{ path: string; manifest: WorkerRunManifest }> = []
   for (const name of names) {
     if (!name.endsWith('.json')) {
@@ -177,7 +181,11 @@ export function listWorkerRunManifests(
     if (options.projectId && manifest.projectId && manifest.projectId !== options.projectId) {
       continue
     }
-    if (options.boardId && manifest.boardId && manifest.boardId !== options.boardId) {
+    if (allowedBoardIds) {
+      if (manifest.boardId && !allowedBoardIds.has(manifest.boardId)) {
+        continue
+      }
+    } else if (options.boardId && manifest.boardId && manifest.boardId !== options.boardId) {
       continue
     }
     results.push({ path: fullPath, manifest })
@@ -251,7 +259,9 @@ export function inferExitedManifestOutcome(
 export interface RehydrateWorkerRunsOptions {
   projectId?: string
   boardId?: string
+  boardIds?: readonly string[]
   snapshot?: BoardSnapshot
+  snapshotsByBoardId?: ReadonlyMap<string, BoardSnapshot>
   killProcess?: ManifestProcessKillFn
   nowMs?: number
   maxRecent?: number
@@ -271,13 +281,24 @@ export function rehydrateWorkerRuns(
   const maxRecent = Math.max(0, options.maxRecent ?? DEFAULT_MAX_RECENT_WORKERS)
   const entries = listWorkerRunManifests(repoRoot, {
     ...(options.projectId ? { projectId: options.projectId } : {}),
-    ...(options.boardId ? { boardId: options.boardId } : {}),
+    ...(options.boardIds ? { boardIds: options.boardIds } : {}),
+    ...(!options.boardIds && options.boardId ? { boardId: options.boardId } : {}),
   })
 
   const tasksById = new Map<string, BoardTaskSummary>()
+  const statusesByBoardId = new Map<string, BoardSnapshot['board']['statuses']>()
   if (options.snapshot) {
+    statusesByBoardId.set(options.snapshot.board.id, options.snapshot.board.statuses)
     for (const task of options.snapshot.tasks) {
       tasksById.set(task.id, task)
+    }
+  }
+  if (options.snapshotsByBoardId) {
+    for (const [bId, snap] of options.snapshotsByBoardId) {
+      statusesByBoardId.set(bId, snap.board.statuses)
+      for (const task of snap.tasks) {
+        tasksById.set(task.id, task)
+      }
     }
   }
 
@@ -296,7 +317,8 @@ export function rehydrateWorkerRuns(
       const inferred = inferExitedManifestOutcome(
         manifest,
         tasksById.get(manifest.taskId),
-        options.snapshot?.board.statuses,
+        (manifest.boardId ? statusesByBoardId.get(manifest.boardId) : undefined) ??
+          options.snapshot?.board.statuses,
       )
       let endedAt = nowMs
       if (manifest.logPath && existsSync(manifest.logPath)) {

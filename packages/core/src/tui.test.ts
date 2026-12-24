@@ -272,6 +272,22 @@ function assertFitsViewport(rendered: string, width: number, height: number): st
   return lines
 }
 
+function makeBoardSwitcherClick(x: number, y: number, width = 100, height = 28) {
+  return {
+    type: 'click' as const,
+    button: 'left' as const,
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+}
+
 describe('TUI cockpit state, rendering, and keybindings', () => {
   it('parses single-byte keys, multi-byte ANSI sequences, and batched key chunks cleanly', () => {
     expect(parseCockpitKeys('j')).toEqual(['j'])
@@ -5444,5 +5460,384 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(expandedPlain).toContain(
       'Finished reconciling remote worktree state for ENG-319 after retry.',
     )
+  })
+
+  it('supports multi-board switcher (b + board pill click), single-board progressive restraint, and wide/narrow rendering (ENG-318)', () => {
+    const multiBoards = [
+      {
+        id: 'b-1',
+        key: 'ENG',
+        name: 'Engineering',
+        activeCount: 4,
+        claimableCount: 2,
+        runnerWatched: true,
+      },
+      {
+        id: 'b-2',
+        key: 'CNT',
+        name: 'Content',
+        activeCount: 3,
+        claimableCount: 1,
+        runnerWatched: true,
+      },
+      {
+        id: 'b-3',
+        key: 'OPS',
+        name: 'Operations',
+        activeCount: 1,
+        claimableCount: 0,
+        runnerWatched: false,
+      },
+    ]
+    // Single-board progressive restraint: no chevron, no boardPillRect, no 'b boards' hint, pressing b stays clean
+    const singleState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      boards: [multiBoards[0]!],
+      snapshot: sampleSnapshot,
+    })
+    const singleFrame = renderCockpitFrame(singleState, {
+      width: 120,
+      height: 28,
+      color: 'truecolor',
+    })
+    expect(singleFrame.hitMap.boardPillRect).toBeUndefined()
+    const singlePlain = singleFrame.lines.map(stripAnsi).join('\n')
+    expect(singlePlain).not.toContain('ENG ▾')
+    expect(singlePlain).not.toContain('b boards')
+    const singleB = handleCockpitKey(singleState, 'b')
+    expect(singleB.state.boardSwitcher).toBeNull()
+    expect(singleB.state.statusMessage).toContain('Only one active board')
+
+    // Multi-board: masthead renders clickable board pill (`▾`), hints show `b boards`
+    const multiState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      boards: multiBoards,
+      snapshot: sampleSnapshot,
+    })
+    const wideFrame = renderCockpitFrame(multiState, { width: 120, height: 28, color: 'truecolor' })
+    expect(wideFrame.hitMap.boardPillRect).toBeDefined()
+    const widePlain = wideFrame.lines.map(stripAnsi).join('\n')
+    expect(widePlain).toContain('ENG ▾')
+    expect(widePlain).toContain('b boards')
+
+    // Clicking board pill opens board switcher and requests summary refresh
+    const pillRect = wideFrame.hitMap.boardPillRect!
+    const openedViaClick = handleCockpitMouse(
+      multiState,
+      makeBoardSwitcherClick(pillRect.x + 1, pillRect.y, 120, 28),
+      wideFrame.hitMap,
+    )
+    expect(openedViaClick.handled).toBe(true)
+    expect(openedViaClick.state.boardSwitcher).toEqual({ selectedIndex: 0, scrollOffset: 0 })
+    expect(openedViaClick.action).toEqual({ type: 'refresh_board_summaries' })
+
+    // Keyboard navigation inside switcher: j -> CNT -> Enter emits switch_board('b-2')
+    const movedDown = handleCockpitKey(openedViaClick.state, 'j')
+    expect(movedDown.state.boardSwitcher?.selectedIndex).toBe(1)
+    const confirmed = handleCockpitKey(movedDown.state, '\r')
+    expect(confirmed.state.boardSwitcher).toBeNull()
+    expect(confirmed.action).toEqual({ type: 'switch_board', boardId: 'b-2' })
+
+    // Render switcher at wide (140x36), medium (90x28), narrow (60x22), phone (42x24), and NO_COLOR
+    for (const [w, h, color] of [
+      [140, 36, 'truecolor'],
+      [90, 28, 'truecolor'],
+      [60, 22, 'truecolor'],
+      [42, 24, 'none'],
+    ] as const) {
+      const swFrame = renderCockpitFrame(openedViaClick.state, { width: w, height: h, color })
+      assertFitsViewport(swFrame.lines.join('\n'), w, h)
+      const swPlain = swFrame.lines.map(stripAnsi).join('\n')
+      expect(swPlain).toContain('Switch Board')
+      expect(swPlain).toContain('ENG')
+      expect(swPlain).toContain('CNT')
+      expect(swPlain).toContain('OPS')
+      if (color === 'truecolor') {
+        expect(swPlain).toContain('●')
+        expect(swPlain).toContain('○')
+      }
+      expect(swFrame.hitMap.boardSwitcherRows?.length).toBe(3)
+    }
+
+    // Clicking OPS row inside switcher immediately emits switch_board('b-3')
+    const swFrame90 = renderCockpitFrame(openedViaClick.state, {
+      width: 90,
+      height: 28,
+      color: 'none',
+    })
+    const opsRow = swFrame90.hitMap.boardSwitcherRows![2]!
+    const clickedOps = handleCockpitMouse(
+      openedViaClick.state,
+      makeBoardSwitcherClick(swFrame90.hitMap.boardSwitcherBox!.x + 4, opsRow.y, 90, 28),
+      swFrame90.hitMap,
+    )
+    expect(clickedOps.handled).toBe(true)
+    expect(clickedOps.action).toEqual({ type: 'switch_board', boardId: 'b-3' })
+  })
+
+  it('renders unified multi-board 4 Workers fleet with global cap, board prefixes, board filter (b & mouse), and targeted (board, role) resume (ENG-318)', () => {
+    const multiBoards = [
+      { id: 'b-eng', key: 'ENG', name: 'Engineering', runnerWatched: true },
+      { id: 'b-cnt', key: 'CNT', name: 'Content', runnerWatched: true },
+    ]
+    let state: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-eng',
+        boards: multiBoards,
+        snapshot: sampleSnapshot,
+        initialView: 'workers',
+        runnerConfigured: true,
+        globalMaxConcurrency: 3,
+      }),
+      runnerEnabled: true,
+      roleSlots: [
+        { boardId: 'b-eng', boardKey: 'ENG', role: 'developer', agent: 'codex', active: 1, max: 2 },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          role: 'developer',
+          agent: 'claude-code',
+          active: 1,
+          max: 1,
+        },
+      ],
+      workers: [
+        {
+          taskId: 't-eng-1',
+          taskKey: 'ENG-10',
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-e1',
+          worktreePath: '/repo/.supersonic/worktrees/ENG-10',
+          state: 'working',
+          host: 'headless',
+          target: '/repo/.supersonic/runs/ENG-10.log',
+          startedAt: Date.now() - 5_000,
+        },
+        {
+          taskId: 't-cnt-1',
+          taskKey: 'CNT-20',
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-c1',
+          worktreePath: '/repo/.supersonic/worktrees/CNT-20',
+          state: 'working',
+          host: 'headless',
+          target: '/repo/.supersonic/runs/CNT-20.log',
+          startedAt: Date.now() - 3_000,
+        },
+      ],
+      pausedRoles: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          role: 'developer',
+          taskId: 't-eng-2',
+          taskKey: 'ENG-11',
+          runId: 'run-e2',
+          worktreePath: '/repo/.supersonic/worktrees/ENG-11',
+          reason: 'blocked',
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          role: 'developer',
+          taskId: 't-cnt-2',
+          taskKey: 'CNT-21',
+          runId: 'run-c2',
+          worktreePath: '/repo/.supersonic/worktrees/CNT-21',
+          reason: 'crash_without_handoff',
+          exitCode: 1,
+        },
+      ],
+    }
+    state = appendRunnerActivity(state, 'Claimed task for developer', 'success', '12:00:01', {
+      boardId: 'b-eng',
+      boardKey: 'ENG',
+    })
+    state = appendRunnerActivity(state, 'Claimed draft for writer', 'success', '12:00:02', {
+      boardId: 'b-cnt',
+      boardKey: 'CNT',
+    })
+
+    // Wide & narrow frames fit cleanly and display global cap, board prefixes, and board filter strip
+    const wideFrame = renderCockpitFrame(state, { width: 140, height: 34, color: 'truecolor' })
+    assertFitsViewport(wideFrame.lines.join('\n'), 140, 34)
+    const widePlain = wideFrame.lines.map(stripAnsi).join('\n')
+    expect(widePlain).toContain('2/3 global')
+    expect(widePlain).toContain('ENG · developer 1/2')
+    expect(widePlain).toContain('CNT · developer 1/1')
+    expect(widePlain).toContain('Boards:')
+    expect(widePlain).toContain('ENG · Claimed task for developer')
+    expect(widePlain).toContain('CNT · Claimed draft for writer')
+    expect(wideFrame.hitMap.workersBoardFilterTabs?.length).toBe(3) // All, ENG, CNT
+
+    const narrowFrame = renderCockpitFrame(state, { width: 46, height: 28, color: 'none' })
+    assertFitsViewport(narrowFrame.lines.join('\n'), 46, 28)
+
+    // Filter to CNT via pressing 'b' twice (All -> ENG -> CNT)
+    const engFiltered = handleCockpitKey(state, 'b').state
+    expect(engFiltered.workersBoardFilter).toBe('b-eng')
+    const cntFiltered = handleCockpitKey(engFiltered, 'b').state
+    expect(cntFiltered.workersBoardFilter).toBe('b-cnt')
+
+    const cntFrame = renderCockpitFrame(cntFiltered, { width: 140, height: 34, color: 'none' })
+    const cntPlain = cntFrame.lines.map(stripAnsi).join('\n')
+    expect(cntPlain).toContain('CNT-20')
+    expect(cntPlain).toContain('CNT · developer')
+    expect(cntPlain).not.toContain('ENG-10')
+    expect(cntPlain).not.toContain('ENG-11')
+
+    // Pressing 'u' while filtered to CNT resumes ONLY (b-cnt, developer)
+    const resumeCnt = handleCockpitKey(cntFiltered, 'u')
+    expect(resumeCnt.action).toEqual({
+      type: 'resume_role',
+      role: 'developer',
+      boardId: 'b-cnt',
+      boardKey: 'CNT',
+    })
+
+    // Clicking the 'All' filter pill resets workersBoardFilter to null
+    const allPill = cntFrame.hitMap.workersBoardFilterTabs![0]!
+    const resetAll = handleCockpitMouse(
+      cntFiltered,
+      {
+        type: 'click',
+        button: 'left',
+        x: allPill.rect.x + 1,
+        y: allPill.rect.y,
+        screenX: allPill.rect.x + 1,
+        screenY: allPill.rect.y,
+        width: 140,
+        height: 34,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+      cntFrame.hitMap,
+    )
+    expect(resetAll.handled).toBe(true)
+    expect(resetAll.state.workersBoardFilter).toBeNull()
+  })
+
+  it('windows the 4 Workers board filter strip around the active pill on 42–52 col terminals with many watched boards', () => {
+    const manyBoards = [
+      { id: 'b-eng', key: 'ENG', name: 'Engineering', runnerWatched: true },
+      { id: 'b-cnt', key: 'CNT', name: 'Content', runnerWatched: true },
+      { id: 'b-ops', key: 'OPS', name: 'Operations', runnerWatched: true },
+      { id: 'b-mkt', key: 'MKT', name: 'Marketing', runnerWatched: true },
+      { id: 'b-sec', key: 'SEC', name: 'Security', runnerWatched: true },
+      { id: 'b-inf', key: 'INF', name: 'Infrastructure', runnerWatched: true },
+      { id: 'b-dat', key: 'DAT', name: 'Data', runnerWatched: true },
+      { id: 'b-mob', key: 'MOB', name: 'Mobile', runnerWatched: true },
+    ]
+
+    let state: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-eng',
+        boards: manyBoards,
+        snapshot: sampleSnapshot,
+        initialView: 'workers',
+        runnerConfigured: true,
+        globalMaxConcurrency: 6,
+      }),
+      runnerEnabled: true,
+      roleSlots: manyBoards.map((b) => ({
+        boardId: b.id,
+        boardKey: b.key,
+        role: 'developer',
+        agent: 'codex',
+        active: b.id === 'b-mob' ? 1 : 0,
+        max: 1,
+      })),
+      workers: [
+        {
+          taskId: 't-mob-1',
+          taskKey: 'MOB-9',
+          boardId: 'b-mob',
+          boardKey: 'MOB',
+          role: 'developer',
+          agent: 'codex',
+          state: 'working',
+          startedAt: 1_700_000_000_000,
+          target: '/repo/.supersonic/worktrees/MOB-9',
+          worktreePath: '/repo/.supersonic/worktrees/MOB-9',
+          host: 'headless',
+          runId: 'run-mob-1',
+        },
+      ],
+    }
+
+    for (const width of [42, 46, 52]) {
+      // Cycle 'b' across every single board all the way to the last board ('MOB')
+      let cursor = state
+      for (const board of manyBoards) {
+        cursor = handleCockpitKey(cursor, 'b').state
+        expect(cursor.workersBoardFilter).toBe(board.id)
+
+        const plainFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'none' })
+        assertFitsViewport(plainFrame.lines.join('\n'), width, 24)
+        const filterLinePlain =
+          plainFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+        const expectedPill = board.id === 'b-mob' ? `[${board.key} 1]` : `[${board.key}]`
+        expect(filterLinePlain).toContain('Boards:')
+        expect(filterLinePlain).toContain(expectedPill)
+
+        const colorFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'truecolor' })
+        assertFitsViewport(colorFrame.lines.join('\n'), width, 24)
+        const filterLineColor =
+          colorFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+        expect(filterLineColor).toContain(`▸ ${board.key}`)
+        // Active pill must always have a clickable hit target aligned with its rendered columns
+        const activeTarget = colorFrame.hitMap.workersBoardFilterTabs?.find(
+          (t) => t.boardId === board.id,
+        )
+        expect(activeTarget).toBeDefined()
+        expect(activeTarget!.rect.x + activeTarget!.rect.width).toBeLessThanOrEqual(width)
+        expect(
+          filterLineColor.slice(
+            activeTarget!.rect.x,
+            activeTarget!.rect.x + activeTarget!.rect.width,
+          ),
+        ).toContain(board.key)
+      }
+
+      // On the last board ('MOB'), left scroll indicator is shown and clicking a visible neighbor selects it
+      const lastFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'none' })
+      const lastFilterLine =
+        lastFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+      expect(lastFilterLine).toContain('‹ ')
+      expect(lastFilterLine).toContain('[MOB 1]')
+      const visibleTabs = lastFrame.hitMap.workersBoardFilterTabs ?? []
+      const neighbor = visibleTabs.find((t) => t.boardId !== 'b-mob')
+      expect(neighbor).toBeDefined()
+      const clicked = handleCockpitMouse(
+        cursor,
+        {
+          type: 'click',
+          button: 'left',
+          x: neighbor!.rect.x,
+          y: neighbor!.rect.y,
+          screenX: neighbor!.rect.x,
+          screenY: neighbor!.rect.y,
+          width,
+          height: 24,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        },
+        lastFrame.hitMap,
+      )
+      expect(clicked.handled).toBe(true)
+      expect(clicked.state.workersBoardFilter).toBe(neighbor!.boardId)
+    }
   })
 })

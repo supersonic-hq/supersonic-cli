@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
+import { truncateToWidth, visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
 import {
   OFFICIAL_MCP_CLIENT_SPECS,
   detectAllMcpClients,
@@ -11,7 +11,6 @@ import {
   LOCAL_CONFIG_FILENAME,
   SupersonicLocalConfigSchema,
   mergeWorkspaceConfigs,
-  resolveBoardRunnerRoles,
   type AgentPermissionMode,
   type CustomAgentTemplate,
   type LoadedWorkspaceConfig,
@@ -23,7 +22,7 @@ import {
   type SupersonicLocalConfig,
   type SupersonicLocalConfigInput,
 } from './config'
-import type { BoardSnapshot } from './mcp-client'
+import type { BoardMetadata, BoardSnapshot } from './mcp-client'
 import type { TuiPalette } from './tui-theme'
 import type { CockpitWorkspaceView } from './tui-workspace'
 
@@ -39,23 +38,41 @@ export interface DetectedAgentOption {
   configPath?: string
 }
 
-export type RunnerSetupColumn = 'agent' | 'concurrency' | 'worktree'
+export type RunnerSetupColumn = 'enabled' | 'agent' | 'concurrency' | 'worktree'
 
 export interface RunnerSetupRoleDraft {
   role: string
+  /** Whether this role is enabled for autonomous claiming; disabling preserves saved settings. */
+  enabled: boolean
   /** Selected agent id, or `null` when opted out (`skip`). */
   agent: string | null
   maxConcurrency: number
   worktree: boolean
+  /** Whether this role already existed in shared or local config when Runner Setup opened. */
+  wasConfigured?: boolean
+}
+
+export interface RunnerSetupBoardDraft {
+  boardId: string
+  boardName: string
+  boardKey: string
+  enabled: boolean
+  roles: RunnerSetupRoleDraft[]
+  usedFallbackRoles: boolean
+  /** Whether this board already existed in shared or local config when Runner Setup opened. */
+  wasConfigured?: boolean
 }
 
 export interface RunnerSetupAgentPickerState {
+  boardIndex: number
   roleIndex: number
   selectedIndex: number
   scrollOffset: number
 }
 
 export interface RunnerSetupMissingBinaryEntry {
+  boardId: string
+  boardKey: string
   role: string
   agent: string
   binary: string
@@ -66,19 +83,70 @@ export interface RunnerSetupMissingBinaryConfirm {
   missingAgents: RunnerSetupMissingBinaryEntry[]
 }
 
+export interface RunnerSetupRect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface RunnerSetupBoardTabHitTarget {
+  readonly boardIndex: number
+  readonly rect: RunnerSetupRect
+}
+
+export interface RunnerSetupRoleRowHitTarget {
+  readonly roleIndex: number
+  readonly rowRect: RunnerSetupRect
+  readonly enabledRect?: RunnerSetupRect
+  readonly agentRect?: RunnerSetupRect
+  readonly concurrencyRect?: RunnerSetupRect
+  readonly worktreeRect?: RunnerSetupRect
+}
+
+export interface RunnerSetupHitMap {
+  readonly boardTabs: readonly RunnerSetupBoardTabHitTarget[]
+  readonly boardEnabledRect?: RunnerSetupRect
+  readonly roleRows: readonly RunnerSetupRoleRowHitTarget[]
+  readonly permissionsRect?: RunnerSetupRect
+  readonly globalConcurrencyRect?: RunnerSetupRect
+  readonly agentPickerRows?: readonly {
+    readonly choiceIndex: number
+    readonly rect: RunnerSetupRect
+  }[]
+}
+
 export interface RunnerSetupState {
+  /** Active board ID (mirrors `boards[activeBoardIndex].boardId`). */
   boardId: string
+  /** Active board name (mirrors `boards[activeBoardIndex].boardName`). */
   boardName: string
+  /** Active board key (mirrors `boards[activeBoardIndex].boardKey`). */
   boardKey: string
   projectName?: string
+  /** All active project boards editable in this Runner Setup session. */
+  boards: RunnerSetupBoardDraft[]
+  /** Currently viewed board tab index (`0..boards.length - 1`). */
+  activeBoardIndex: number
   agents: DetectedAgentOption[]
   /** Ordered selector choices: installed+configured -> installed -> skip (null) -> missing */
   agentChoices: Array<string | null>
+  /** Active board role drafts (mirrors `boards[activeBoardIndex].roles`). */
   roles: RunnerSetupRoleDraft[]
+  /** Whether the active board fell back to default roles. */
   usedFallbackRoles: boolean
   permissions: AgentPermissionMode
+  /** Optional global concurrency cap across all watched boards (`null` = unlimited). */
+  globalMaxConcurrency: number | null
   returnView: CockpitWorkspaceView
-  /** `0..roles.length - 1` for role rows; `roles.length` for Runner defaults (permissions) row */
+  /**
+   * Focused row in the active board view:
+   * - `-2`: board tab strip (when `boards.length > 1`)
+   * - `-1`: per-board Enabled toggle
+   * - `0..roles.length - 1`: role rows
+   * - `roles.length`: Runner defaults → Permissions
+   * - `roles.length + 1`: Runner defaults → Global max concurrency
+   */
   focusedRow: number
   focusedCol: RunnerSetupColumn
   scrollOffset: number
@@ -92,11 +160,21 @@ export type RunnerSetupAction =
   | { type: 'save'; startRunner: boolean }
   | { type: 'cancel' }
 
+export const RUNNER_SETUP_BOARD_TABS_ROW = -2
+export const RUNNER_SETUP_BOARD_ENABLED_ROW = -1
 export const RUNNER_SETUP_DESKTOP_MIN_WIDTH = 72
 export const RUNNER_SETUP_MIN_CONCURRENCY = 1
 export const RUNNER_SETUP_MAX_CONCURRENCY = 8
+export const RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY = 16
+export const NO_ENABLED_BOARDS_NOTICE =
+  'No boards enabled yet — toggle at least one board and role ON to start'
 
 const DEFAULT_FALLBACK_ROLES = ['developer', 'reviewer'] as const
+
+type RunnerSetupBoardInput = Pick<
+  BoardSnapshot['board'] | BoardMetadata,
+  'id' | 'name' | 'key' | 'roles' | 'statuses'
+>
 
 export function isBinaryOnPath(
   binary: string,
@@ -207,7 +285,14 @@ export function detectAvailableAgents(options: {
   return detected
 }
 
-export function discoverBoardRoles(board: BoardSnapshot['board']): {
+export function discoverBoardRoles(
+  board: Pick<BoardSnapshot['board'], 'roles' | 'statuses'> & {
+    id?: string
+    name?: string
+    key?: string
+    stage_order?: string[]
+  },
+): {
   roles: string[]
   usedFallback: boolean
 } {
@@ -312,90 +397,300 @@ export function pickDefaultAgentForRole(options: {
   return null
 }
 
+function isBoardDraftActivelyWatched(board: RunnerSetupBoardDraft): boolean {
+  return board.enabled && board.roles.some((r) => r.enabled && r.agent !== null)
+}
+
+function syncActiveBoardFields(setup: RunnerSetupState): RunnerSetupState {
+  const clampedIdx = Math.max(
+    0,
+    Math.min(Math.max(0, setup.boards.length - 1), setup.activeBoardIndex),
+  )
+  const active = setup.boards[clampedIdx]
+  if (!active) {
+    return setup
+  }
+  return {
+    ...setup,
+    activeBoardIndex: clampedIdx,
+    boardId: active.boardId,
+    boardName: active.boardName,
+    boardKey: active.boardKey,
+    roles: active.roles,
+    usedFallbackRoles: active.usedFallbackRoles,
+  }
+}
+
+function updateActiveBoardDraft(
+  setup: RunnerSetupState,
+  updater: (board: RunnerSetupBoardDraft) => RunnerSetupBoardDraft,
+): RunnerSetupState {
+  const nextBoards = setup.boards.map((board, idx) =>
+    idx === setup.activeBoardIndex ? updater(board) : board,
+  )
+  return syncActiveBoardFields({
+    ...setup,
+    boards: nextBoards,
+  })
+}
+
 export interface CreateRunnerSetupStateOptions {
-  board: BoardSnapshot['board']
+  /** Current board (used as initial active tab, or sole board when `boards` is omitted). */
+  board: RunnerSetupBoardInput
+  /** All active project boards for multi-board tabs. When omitted, defaults to `[board]`. */
+  boards?: readonly RunnerSetupBoardInput[]
+  /** Optional initial active board ID (defaults to `board.id`). */
+  initialBoardId?: string
   workspaceConfig: ResolvedWorkspaceConfig
   agents: readonly DetectedAgentOption[]
   returnView?: CockpitWorkspaceView
   projectName?: string
+  /** Optional inline notice shown on open (e.g. pressing `R` with zero enabled boards). */
+  initialNotice?: string | null
 }
 
-export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): RunnerSetupState {
-  const { board, workspaceConfig, agents } = options
-  const { roles: boardRoles, usedFallback } = discoverBoardRoles(board)
+function buildBoardDraft(
+  board: RunnerSetupBoardInput,
+  workspaceConfig: ResolvedWorkspaceConfig,
+  agents: readonly DetectedAgentOption[],
+): RunnerSetupBoardDraft {
+  const { roles: discoveredRoles, usedFallback } = discoverBoardRoles(board)
+  const existingBoardCfg = workspaceConfig.runner.boards[board.id]
+  const hasExistingBoard = Boolean(existingBoardCfg)
+  const existingRolesRaw = existingBoardCfg?.roles ?? {}
 
-  let existingBoardRoles: Record<string, ResolvedRoleRunnerConfig> = {}
-  try {
-    existingBoardRoles = resolveBoardRunnerRoles(workspaceConfig, board.id)
-  } catch {
-    existingBoardRoles = {}
+  // Include any configured roles on this board even if they are not currently in board.roles
+  const roleNames = [...discoveredRoles]
+  for (const configuredRole of Object.keys(existingRolesRaw)) {
+    if (!roleNames.includes(configuredRole)) {
+      roleNames.push(configuredRole)
+    }
   }
 
-  const hasExistingBoardConfig = Object.keys(existingBoardRoles).length > 0
+  const defaultSuggestedAgent = pickDefaultAgentForRole({
+    ...(workspaceConfig.default_agent ? { defaultAgent: workspaceConfig.default_agent } : {}),
+    agents,
+  })
 
-  const roleDrafts: RunnerSetupRoleDraft[] = boardRoles.map((role) => {
-    const existingRole = existingBoardRoles[role]
-    if (existingRole) {
+  const roleDrafts: RunnerSetupRoleDraft[] = roleNames.map((role) => {
+    const rawRoleCfg = existingRolesRaw[role]
+    if (rawRoleCfg) {
+      const resolvedAgent =
+        rawRoleCfg.agent ?? workspaceConfig.default_agent ?? defaultSuggestedAgent
       return {
         role,
-        agent: existingRole.agent,
+        enabled: rawRoleCfg.enabled !== false,
+        agent: resolvedAgent,
         maxConcurrency: Math.max(
           RUNNER_SETUP_MIN_CONCURRENCY,
-          Math.min(RUNNER_SETUP_MAX_CONCURRENCY, existingRole.max_concurrency),
+          Math.min(RUNNER_SETUP_MAX_CONCURRENCY, rawRoleCfg.max_concurrency ?? 1),
         ),
-        worktree: existingRole.worktree,
+        worktree: rawRoleCfg.worktree ?? true,
+        wasConfigured: true,
       }
     }
 
-    if (hasExistingBoardConfig) {
-      // Board already has explicit roles configured; roles absent from config start as skipped
-      // so opening `C` faithfully reflects current config rather than silently enabling skipped roles.
-      return {
-        role,
-        agent: null,
-        maxConcurrency: 1,
-        worktree: true,
-      }
-    }
-
-    const defaultAgent = pickDefaultAgentForRole({
-      ...(workspaceConfig.default_agent ? { defaultAgent: workspaceConfig.default_agent } : {}),
-      agents,
-    })
     return {
       role,
-      agent: defaultAgent,
+      enabled: false,
+      agent: defaultSuggestedAgent,
       maxConcurrency: 1,
       worktree: true,
+      wasConfigured: false,
     }
   })
 
-  const agentChoices = orderAgentsForSelector(agents)
-  // Ensure any existing custom/unknown agent id from config is selectable in the list
-  for (const draft of roleDrafts) {
-    if (draft.agent !== null && !agentChoices.includes(draft.agent)) {
-      agentChoices.push(draft.agent)
-    }
-  }
+  // Opt-in enablement: configured boards preserve their `enabled` flag (default `true`);
+  // brand-new or unconfigured boards start OFF (`enabled: false`) so nothing is auto-enabled.
+  const boardEnabled = hasExistingBoard ? (existingBoardCfg?.enabled ?? true) : false
 
   return {
     boardId: board.id,
     boardName: board.name,
     boardKey: board.key ?? '',
-    ...(options.projectName ? { projectName: options.projectName } : {}),
-    agents: [...agents],
-    agentChoices,
+    enabled: boardEnabled,
     roles: roleDrafts,
     usedFallbackRoles: usedFallback,
+    wasConfigured: hasExistingBoard,
+  }
+}
+
+export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): RunnerSetupState {
+  const { board, workspaceConfig, agents } = options
+  const inputBoards: RunnerSetupBoardInput[] =
+    options.boards && options.boards.length > 0 ? [...options.boards] : [board]
+
+  if (!inputBoards.some((b) => b.id === board.id)) {
+    inputBoards.unshift(board)
+  }
+
+  const boardDrafts = inputBoards.map((b) => buildBoardDraft(b, workspaceConfig, agents))
+  const targetBoardId = options.initialBoardId ?? board.id
+  const initialIdx = Math.max(
+    0,
+    boardDrafts.findIndex((b) => b.boardId === targetBoardId),
+  )
+
+  const agentChoices = orderAgentsForSelector(agents)
+  for (const bDraft of boardDrafts) {
+    for (const draft of bDraft.roles) {
+      if (draft.agent !== null && !agentChoices.includes(draft.agent)) {
+        agentChoices.push(draft.agent)
+      }
+    }
+  }
+
+  const activeDraft = boardDrafts[initialIdx]!
+  const initialFocusedRow = activeDraft.enabled ? 0 : RUNNER_SETUP_BOARD_ENABLED_ROW
+  const initialFocusedCol: RunnerSetupColumn = activeDraft.enabled ? 'enabled' : 'enabled'
+
+  return syncActiveBoardFields({
+    boardId: activeDraft.boardId,
+    boardName: activeDraft.boardName,
+    boardKey: activeDraft.boardKey,
+    ...(options.projectName ? { projectName: options.projectName } : {}),
+    boards: boardDrafts,
+    activeBoardIndex: initialIdx,
+    agents: [...agents],
+    agentChoices,
+    roles: activeDraft.roles,
+    usedFallbackRoles: activeDraft.usedFallbackRoles,
     permissions: workspaceConfig.runner.permissions,
+    globalMaxConcurrency: workspaceConfig.runner.max_concurrency ?? null,
     returnView: options.returnView ?? 'board',
-    focusedRow: 0,
-    focusedCol: 'agent',
+    focusedRow: initialFocusedRow,
+    focusedCol: initialFocusedCol,
     scrollOffset: 0,
     agentPicker: null,
-    validationNotice: null,
+    validationNotice: options.initialNotice ?? null,
     confirmMissingBinaries: null,
+  })
+}
+
+/**
+ * Merges asynchronously fetched board metadata (`refreshed`) into an open Runner Setup
+ * state (`currentSetup`), preserving user edits on already-known boards while keeping
+ * `focusedRow` (including Permissions / Global max concurrency offsets), `focusedCol`,
+ * `scrollOffset`, and `agentPicker` valid when fallback roles are replaced.
+ */
+export function hydrateRunnerSetupState(
+  currentSetup: RunnerSetupState,
+  refreshed: RunnerSetupState,
+): RunnerSetupState {
+  const mergedBoards = refreshed.boards.map((freshBoard) => {
+    const prev = currentSetup.boards.find((b) => b.boardId === freshBoard.boardId)
+    if (!prev) {
+      return freshBoard
+    }
+    if (!prev.usedFallbackRoles || freshBoard.usedFallbackRoles) {
+      return prev
+    }
+    return {
+      ...freshBoard,
+      enabled: prev.enabled,
+    }
+  })
+
+  if (mergedBoards.length === 0) {
+    return currentSetup
   }
+
+  const activeIdx = Math.max(
+    0,
+    mergedBoards.findIndex((b) => b.boardId === currentSetup.boardId),
+  )
+  const prevActiveBoard = currentSetup.boards.find((b) => b.boardId === currentSetup.boardId)
+  const activeBoard = mergedBoards[activeIdx]!
+  const prevRolesLen = currentSetup.roles.length
+  const nextRolesLen = activeBoard.roles.length
+  const activeBoardHydratedFromFallback =
+    Boolean(prevActiveBoard?.usedFallbackRoles) && !activeBoard.usedFallbackRoles
+
+  let nextFocusedRow: number
+  if (currentSetup.focusedRow === RUNNER_SETUP_BOARD_TABS_ROW) {
+    nextFocusedRow =
+      mergedBoards.length > 1 ? RUNNER_SETUP_BOARD_TABS_ROW : RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else if (currentSetup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW) {
+    nextFocusedRow = RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else if (currentSetup.focusedRow >= prevRolesLen) {
+    const defaultsOffset = currentSetup.focusedRow - prevRolesLen
+    nextFocusedRow = Math.min(nextRolesLen + 1, nextRolesLen + defaultsOffset)
+  } else if (nextRolesLen === 0) {
+    nextFocusedRow = RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else {
+    nextFocusedRow = Math.min(nextRolesLen - 1, Math.max(0, currentSetup.focusedRow))
+  }
+
+  const targetRole =
+    nextFocusedRow >= 0 && nextFocusedRow < nextRolesLen
+      ? activeBoard.roles[nextFocusedRow]
+      : undefined
+  const nextFocusedCol: RunnerSetupColumn =
+    nextFocusedRow < 0 || nextFocusedRow >= nextRolesLen
+      ? 'enabled'
+      : targetRole && targetRole.agent === null && currentSetup.focusedCol !== 'enabled'
+        ? 'agent'
+        : currentSetup.focusedCol
+
+  const nextAgentChoices = [...currentSetup.agentChoices]
+  for (const choice of refreshed.agentChoices) {
+    if (!nextAgentChoices.includes(choice)) {
+      nextAgentChoices.push(choice)
+    }
+  }
+
+  let nextAgentPicker: RunnerSetupAgentPickerState | null = null
+  if (currentSetup.agentPicker && nextRolesLen > 0 && nextAgentChoices.length > 0) {
+    const picker = currentSetup.agentPicker
+    const clampedSelected = Math.min(nextAgentChoices.length - 1, Math.max(0, picker.selectedIndex))
+    const clampedScroll = Math.min(
+      Math.max(0, nextAgentChoices.length - 1),
+      Math.max(0, picker.scrollOffset),
+    )
+    if (activeBoardHydratedFromFallback) {
+      const prevRoleName = currentSetup.roles[picker.roleIndex]?.role
+      const matchedRoleIdx = prevRoleName
+        ? activeBoard.roles.findIndex((r) => r.role === prevRoleName)
+        : -1
+      if (matchedRoleIdx >= 0) {
+        nextAgentPicker = {
+          ...picker,
+          boardIndex: activeIdx,
+          roleIndex: matchedRoleIdx,
+          selectedIndex: clampedSelected,
+          scrollOffset: clampedScroll,
+        }
+      } else {
+        nextAgentPicker = null
+      }
+    } else {
+      nextAgentPicker = {
+        ...picker,
+        boardIndex: activeIdx,
+        roleIndex: Math.min(nextRolesLen - 1, Math.max(0, picker.roleIndex)),
+        selectedIndex: clampedSelected,
+        scrollOffset: clampedScroll,
+      }
+    }
+  }
+
+  const nextScrollOffset =
+    nextRolesLen === 0
+      ? 0
+      : Math.min(Math.max(0, nextRolesLen - 1), Math.max(0, currentSetup.scrollOffset))
+
+  return syncActiveBoardFields({
+    ...currentSetup,
+    boards: mergedBoards,
+    activeBoardIndex: activeIdx,
+    agentChoices: nextAgentChoices,
+    roles: activeBoard.roles,
+    usedFallbackRoles: activeBoard.usedFallbackRoles,
+    focusedRow: nextFocusedRow,
+    focusedCol: nextFocusedCol,
+    scrollOffset: nextScrollOffset,
+    agentPicker: nextAgentPicker,
+  })
 }
 
 export interface BuildRunnerSetupConfigResult {
@@ -407,75 +702,126 @@ export function buildRunnerSetupLocalConfig(
   setup: RunnerSetupState,
   loaded: LoadedWorkspaceConfig,
 ): BuildRunnerSetupConfigResult {
-  const configuredForBoard: Record<string, ResolvedRoleRunnerConfig> = {}
-  for (const draft of setup.roles) {
-    if (draft.agent !== null) {
-      configuredForBoard[draft.role] = {
-        agent: draft.agent,
-        max_concurrency: draft.maxConcurrency,
-        worktree: draft.worktree,
-      }
-    }
-  }
+  // Keep `setup.roles` edits made directly on top-level `setup.roles` (compat for unit tests)
+  const syncedBoards = setup.boards.map((board, idx) =>
+    idx === setup.activeBoardIndex ? { ...board, roles: setup.roles } : board,
+  )
 
-  const firstConfiguredAgent = setup.roles
-    .map((draft) => draft.agent)
+  const firstConfiguredAgent = syncedBoards
+    .flatMap((b) => b.roles)
+    .filter((r) => r.enabled && r.agent !== null)
+    .map((r) => r.agent)
     .find((agent): agent is string => Boolean(agent))
   const effectiveDefaultAgent = loaded.config.default_agent ?? firstConfiguredAgent
 
-  const sharedBoard = loaded.shared?.runner?.boards?.[setup.boardId]
-  const existingLocalBoard = loaded.local?.runner?.boards?.[setup.boardId]
-  const nextLocalBoardRoles: Record<string, RoleRunnerConfig | null> = {
-    ...(existingLocalBoard ? (existingLocalBoard.roles ?? {}) : {}),
-  }
-
-  for (const draft of setup.roles) {
-    const nextRoleConfig = configuredForBoard[draft.role]
-    const sharedRole = sharedBoard?.roles?.[draft.role]
-    if (nextRoleConfig) {
-      const sparseRole: RoleRunnerConfig = {}
-      if (
-        nextRoleConfig.agent !== effectiveDefaultAgent ||
-        (sharedRole?.agent !== undefined && sharedRole.agent !== nextRoleConfig.agent)
-      ) {
-        sparseRole.agent = nextRoleConfig.agent
-      }
-      if (
-        nextRoleConfig.max_concurrency !== 1 ||
-        (sharedRole?.max_concurrency !== undefined &&
-          sharedRole.max_concurrency !== nextRoleConfig.max_concurrency)
-      ) {
-        sparseRole.max_concurrency = nextRoleConfig.max_concurrency
-      }
-      if (
-        !nextRoleConfig.worktree ||
-        (sharedRole?.worktree !== undefined && sharedRole.worktree !== nextRoleConfig.worktree)
-      ) {
-        sparseRole.worktree = nextRoleConfig.worktree
-      }
-      nextLocalBoardRoles[draft.role] = sparseRole
-    } else if (sharedRole !== undefined) {
-      nextLocalBoardRoles[draft.role] = null
-    } else {
-      delete nextLocalBoardRoles[draft.role]
-    }
-  }
-
-  const boardLabel = setup.projectName
-    ? `${setup.projectName} / ${setup.boardKey || setup.boardName}`
-    : setup.boardKey
-      ? `${setup.boardName} / ${setup.boardKey}`
-      : setup.boardName
-
-  const nextLocalBoard: LocalBoardRunnerConfig = {
-    name: boardLabel,
-    roles: nextLocalBoardRoles,
-  }
-
   const nextLocalBoards: Record<string, LocalBoardRunnerConfig | null> = {
     ...loaded.local?.runner?.boards,
-    [setup.boardId]: nextLocalBoard,
   }
+
+  for (const boardDraft of syncedBoards) {
+    const sharedBoard = loaded.shared?.runner?.boards?.[boardDraft.boardId]
+    const existingLocalBoard = loaded.local?.runner?.boards?.[boardDraft.boardId]
+    const hadAnyBoardConfig =
+      sharedBoard !== undefined ||
+      (existingLocalBoard !== undefined && existingLocalBoard !== null) ||
+      boardDraft.wasConfigured === true
+
+    const hasAnyEnabledRole = boardDraft.roles.some((r) => r.enabled && r.agent !== null)
+    const hasAnyConfiguredRole = boardDraft.roles.some(
+      (r) => r.wasConfigured || r.enabled || sharedBoard?.roles?.[r.role] !== undefined,
+    )
+
+    if (!hadAnyBoardConfig && !boardDraft.enabled && !hasAnyEnabledRole) {
+      // Untouched unconfigured board — do not pollute config.local.json
+      continue
+    }
+
+    const nextLocalBoardRoles: Record<string, RoleRunnerConfig | null> = {
+      ...(existingLocalBoard && existingLocalBoard !== null
+        ? (existingLocalBoard.roles ?? {})
+        : {}),
+    }
+
+    for (const draft of boardDraft.roles) {
+      const sharedRole = sharedBoard?.roles?.[draft.role]
+      const existingLocalRole =
+        existingLocalBoard && existingLocalBoard !== null
+          ? existingLocalBoard.roles?.[draft.role]
+          : undefined
+      const hadRoleConfig =
+        sharedRole !== undefined ||
+        (existingLocalRole !== undefined && existingLocalRole !== null) ||
+        draft.wasConfigured === true
+
+      if (draft.agent === null) {
+        if (sharedRole !== undefined) {
+          nextLocalBoardRoles[draft.role] = null
+        } else {
+          delete nextLocalBoardRoles[draft.role]
+        }
+        continue
+      }
+
+      if (!draft.enabled && !hadRoleConfig) {
+        // Untouched unconfigured role stays omitted
+        delete nextLocalBoardRoles[draft.role]
+        continue
+      }
+
+      const sparseRole: RoleRunnerConfig = {}
+      if (!draft.enabled) {
+        sparseRole.enabled = false
+      } else if (sharedRole?.enabled === false) {
+        sparseRole.enabled = true
+      }
+
+      if (
+        draft.agent !== effectiveDefaultAgent ||
+        (sharedRole?.agent !== undefined && sharedRole.agent !== draft.agent)
+      ) {
+        sparseRole.agent = draft.agent
+      }
+      if (
+        draft.maxConcurrency !== 1 ||
+        (sharedRole?.max_concurrency !== undefined &&
+          sharedRole.max_concurrency !== draft.maxConcurrency)
+      ) {
+        sparseRole.max_concurrency = draft.maxConcurrency
+      }
+      if (
+        !draft.worktree ||
+        (sharedRole?.worktree !== undefined && sharedRole.worktree !== draft.worktree)
+      ) {
+        sparseRole.worktree = draft.worktree
+      }
+      nextLocalBoardRoles[draft.role] = sparseRole
+    }
+
+    if (!hadAnyBoardConfig && !boardDraft.enabled && !hasAnyConfiguredRole) {
+      continue
+    }
+
+    const boardLabel = setup.projectName
+      ? `${setup.projectName} / ${boardDraft.boardKey || boardDraft.boardName}`
+      : boardDraft.boardKey
+        ? `${boardDraft.boardName} / ${boardDraft.boardKey}`
+        : boardDraft.boardName
+
+    const nextLocalBoard: LocalBoardRunnerConfig = {
+      name: boardLabel,
+      enabled: boardDraft.enabled,
+      roles: nextLocalBoardRoles,
+    }
+    nextLocalBoards[boardDraft.boardId] = nextLocalBoard
+  }
+
+  const sharedGlobalCap = loaded.shared?.runner?.max_concurrency
+  const globalCapPatch: Pick<LocalRunnerConfig, 'max_concurrency'> =
+    setup.globalMaxConcurrency !== null
+      ? { max_concurrency: setup.globalMaxConcurrency }
+      : sharedGlobalCap !== undefined
+        ? { max_concurrency: null }
+        : {}
 
   const nextLocalRunner: LocalRunnerConfig = {
     ...(loaded.local?.runner?.cooldown_ms !== undefined
@@ -486,6 +832,7 @@ export function buildRunnerSetupLocalConfig(
       loaded.shared.runner.permissions !== setup.permissions)
       ? { permissions: setup.permissions }
       : {}),
+    ...globalCapPatch,
     boards: nextLocalBoards,
   }
 
@@ -515,17 +862,35 @@ interface FocusStop {
   col: RunnerSetupColumn
 }
 
+function getMinRow(setup: RunnerSetupState): number {
+  return setup.boards.length > 1 ? RUNNER_SETUP_BOARD_TABS_ROW : RUNNER_SETUP_BOARD_ENABLED_ROW
+}
+
+function getPermissionsRow(setup: RunnerSetupState): number {
+  return setup.roles.length
+}
+
+function getGlobalConcurrencyRow(setup: RunnerSetupState): number {
+  return setup.roles.length + 1
+}
+
 function buildFocusStops(setup: RunnerSetupState): FocusStop[] {
   const stops: FocusStop[] = []
+  if (setup.boards.length > 1) {
+    stops.push({ row: RUNNER_SETUP_BOARD_TABS_ROW, col: 'enabled' })
+  }
+  stops.push({ row: RUNNER_SETUP_BOARD_ENABLED_ROW, col: 'enabled' })
   for (let i = 0; i < setup.roles.length; i++) {
     const role = setup.roles[i]!
+    stops.push({ row: i, col: 'enabled' })
     stops.push({ row: i, col: 'agent' })
     if (role.agent !== null) {
       stops.push({ row: i, col: 'concurrency' })
       stops.push({ row: i, col: 'worktree' })
     }
   }
-  stops.push({ row: setup.roles.length, col: 'agent' })
+  stops.push({ row: getPermissionsRow(setup), col: 'enabled' })
+  stops.push({ row: getGlobalConcurrencyRow(setup), col: 'enabled' })
   return stops
 }
 
@@ -553,14 +918,17 @@ function stepFocusStop(setup: RunnerSetupState, delta: 1 | -1, wrap: boolean): R
 }
 
 function stepFocusRow(setup: RunnerSetupState, delta: 1 | -1): RunnerSetupState {
-  const maxRow = setup.roles.length
-  const nextRow = Math.max(0, Math.min(maxRow, setup.focusedRow + delta))
-  if (nextRow === maxRow) {
-    return { ...setup, focusedRow: nextRow, focusedCol: 'agent' }
+  const minRow = getMinRow(setup)
+  const maxRow = getGlobalConcurrencyRow(setup)
+  const nextRow = Math.max(minRow, Math.min(maxRow, setup.focusedRow + delta))
+  if (nextRow < 0 || nextRow >= setup.roles.length) {
+    return { ...setup, focusedRow: nextRow, focusedCol: 'enabled' }
   }
   const targetRole = setup.roles[nextRow]
   const nextCol: RunnerSetupColumn =
-    targetRole && targetRole.agent === null ? 'agent' : setup.focusedCol
+    targetRole && targetRole.agent === null && setup.focusedCol !== 'enabled'
+      ? 'agent'
+      : setup.focusedCol
   return {
     ...setup,
     focusedRow: nextRow,
@@ -568,31 +936,99 @@ function stepFocusRow(setup: RunnerSetupState, delta: 1 | -1): RunnerSetupState 
   }
 }
 
+function switchBoardTab(setup: RunnerSetupState, nextIndex: number): RunnerSetupState {
+  if (setup.boards.length <= 1) {
+    return setup
+  }
+  const bounded = ((nextIndex % setup.boards.length) + setup.boards.length) % setup.boards.length
+  if (bounded === setup.activeBoardIndex) {
+    return setup
+  }
+  const targetBoard = setup.boards[bounded]!
+  const nextRow =
+    setup.focusedRow === RUNNER_SETUP_BOARD_TABS_ROW
+      ? RUNNER_SETUP_BOARD_TABS_ROW
+      : setup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW
+        ? RUNNER_SETUP_BOARD_ENABLED_ROW
+        : setup.focusedRow >= setup.roles.length
+          ? Math.min(
+              targetBoard.roles.length + 1,
+              setup.focusedRow - setup.roles.length + targetBoard.roles.length,
+            )
+          : Math.min(Math.max(0, targetBoard.roles.length - 1), setup.focusedRow)
+
+  const targetRole =
+    nextRow >= 0 && nextRow < targetBoard.roles.length ? targetBoard.roles[nextRow] : undefined
+  const nextCol: RunnerSetupColumn =
+    nextRow < 0 || nextRow >= targetBoard.roles.length
+      ? 'enabled'
+      : targetRole && targetRole.agent === null && setup.focusedCol !== 'enabled'
+        ? 'agent'
+        : setup.focusedCol
+
+  return syncActiveBoardFields({
+    ...setup,
+    activeBoardIndex: bounded,
+    focusedRow: nextRow,
+    focusedCol: nextCol,
+    agentPicker: null,
+  })
+}
+
 function findMissingBinaries(setup: RunnerSetupState): RunnerSetupMissingBinaryEntry[] {
   const missing: RunnerSetupMissingBinaryEntry[] = []
-  for (const draft of setup.roles) {
-    if (draft.agent === null) {
+  for (const board of setup.boards) {
+    if (!board.enabled) {
       continue
     }
-    const meta = setup.agents.find((a) => a.id === draft.agent)
-    if (meta && !meta.installed) {
-      missing.push({ role: draft.role, agent: meta.id, binary: meta.binary })
+    for (const draft of board.roles) {
+      if (!draft.enabled || draft.agent === null) {
+        continue
+      }
+      const meta = setup.agents.find((a) => a.id === draft.agent)
+      if (meta && !meta.installed) {
+        missing.push({
+          boardId: board.boardId,
+          boardKey: board.boardKey || board.boardName,
+          role: draft.role,
+          agent: meta.id,
+          binary: meta.binary,
+        })
+      }
     }
   }
   return missing
+}
+
+function countEnabledBoardRoles(setup: RunnerSetupState): number {
+  let count = 0
+  for (const board of setup.boards) {
+    if (!board.enabled) {
+      continue
+    }
+    for (const role of board.roles) {
+      if (role.enabled && role.agent !== null) {
+        count += 1
+      }
+    }
+  }
+  return count
+}
+
+function hasAnyExistingConfig(setup: RunnerSetupState): boolean {
+  return setup.boards.some((b) => b.wasConfigured)
 }
 
 function attemptSave(
   setup: RunnerSetupState,
   mode: 'save_and_start' | 'save_only',
 ): { state: RunnerSetupState; action: RunnerSetupAction } {
-  const enabledCount = setup.roles.filter((r) => r.agent !== null).length
-  if (enabledCount === 0) {
+  const enabledCount = countEnabledBoardRoles(setup)
+  if (enabledCount === 0 && (mode === 'save_and_start' || !hasAnyExistingConfig(setup))) {
     return {
       state: {
         ...setup,
-        validationNotice:
-          'Enable at least one role before saving (use ←/→ or Space to pick an agent).',
+        validationNotice: NO_ENABLED_BOARDS_NOTICE,
         confirmMissingBinaries: null,
       },
       action: { type: 'none' },
@@ -622,6 +1058,69 @@ function attemptSave(
     },
     action: { type: 'save', startRunner: mode === 'save_and_start' },
   }
+}
+
+function adjustGlobalConcurrency(current: number | null, delta: 1 | -1): number | null {
+  if (delta > 0) {
+    if (current === null) {
+      return 1
+    }
+    return Math.min(RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY, current + 1)
+  }
+  if (current === null) {
+    return null
+  }
+  if (current <= 1) {
+    return null
+  }
+  return current - 1
+}
+
+function cycleGlobalConcurrency(current: number | null): number | null {
+  if (current === null) {
+    return 1
+  }
+  if (current >= RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY) {
+    return null
+  }
+  return current + 1
+}
+
+function toggleRoleEnabled(setup: RunnerSetupState, roleIdx: number): RunnerSetupState {
+  const target = setup.roles[roleIdx]
+  if (!target) {
+    return setup
+  }
+  const nextEnabled = !target.enabled
+  const fallbackAgent =
+    nextEnabled && target.agent === null
+      ? (setup.agentChoices.find((choice): choice is string => choice !== null) ?? null)
+      : target.agent
+  return updateActiveBoardDraft(
+    {
+      ...setup,
+      validationNotice: null,
+    },
+    (board) => ({
+      ...board,
+      roles: board.roles.map((r, i) =>
+        i === roleIdx ? { ...r, enabled: nextEnabled, agent: fallbackAgent } : r,
+      ),
+    }),
+  )
+}
+
+function toggleBoardEnabled(setup: RunnerSetupState): RunnerSetupState {
+  return updateActiveBoardDraft(
+    {
+      ...setup,
+      validationNotice: null,
+    },
+    (board) => ({
+      ...board,
+      enabled: !board.enabled,
+    }),
+  )
 }
 
 export interface HandleRunnerSetupKeyOptions {
@@ -686,18 +1185,22 @@ export function handleRunnerSetupKey(
     }
     if (key === '\r' || key === '\n' || key === ' ') {
       const chosen = setup.agentChoices[picker.selectedIndex] ?? null
-      const nextRoles = setup.roles.map((r, i) =>
-        i === picker.roleIndex ? { ...r, agent: chosen } : r,
-      )
-      return {
-        state: {
+      const nextState = updateActiveBoardDraft(
+        {
           ...setup,
-          roles: nextRoles,
           agentPicker: null,
           validationNotice: null,
         },
-        action: { type: 'none' },
-      }
+        (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === picker.roleIndex
+              ? { ...r, agent: chosen, ...(chosen === null ? { enabled: false } : {}) }
+              : r,
+          ),
+        }),
+      )
+      return { state: nextState, action: { type: 'none' } }
     }
     return { state: setup, action: { type: 'none' } }
   }
@@ -707,7 +1210,17 @@ export function handleRunnerSetupKey(
     return { state: setup, action: { type: 'cancel' } }
   }
 
-  // 4. Save & Start (Enter) / Save only (s)
+  // 4. Direct board tab shortcuts `[` / `]` (and `<` / `>`) when >1 board exists
+  if (setup.boards.length > 1) {
+    if (key === '[' || key === '<') {
+      return { state: switchBoardTab(setup, setup.activeBoardIndex - 1), action: { type: 'none' } }
+    }
+    if (key === ']' || key === '>') {
+      return { state: switchBoardTab(setup, setup.activeBoardIndex + 1), action: { type: 'none' } }
+    }
+  }
+
+  // 5. Save & Start (Enter) / Save only (s)
   if (key === '\r' || key === '\n') {
     return attemptSave(setup, 'save_and_start')
   }
@@ -715,7 +1228,7 @@ export function handleRunnerSetupKey(
     return attemptSave(setup, 'save_only')
   }
 
-  // 5. Row / Field navigation
+  // 6. Row / Field navigation
   if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
     const next = isDesktop ? stepFocusRow(setup, 1) : stepFocusStop(setup, 1, false)
     return { state: next, action: { type: 'none' } }
@@ -731,30 +1244,62 @@ export function handleRunnerSetupKey(
     return { state: stepFocusStop(setup, -1, true), action: { type: 'none' } }
   }
 
-  const onPermissionsRow = setup.focusedRow >= setup.roles.length
-  const currentRole = onPermissionsRow ? undefined : setup.roles[setup.focusedRow]
+  const onBoardTabsRow = setup.focusedRow === RUNNER_SETUP_BOARD_TABS_ROW && setup.boards.length > 1
+  const onBoardEnabledRow = setup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW
+  const onPermissionsRow = setup.focusedRow === getPermissionsRow(setup)
+  const onGlobalConcurrencyRow = setup.focusedRow >= getGlobalConcurrencyRow(setup)
+  const currentRole =
+    setup.focusedRow >= 0 && setup.focusedRow < setup.roles.length
+      ? setup.roles[setup.focusedRow]
+      : undefined
 
-  // 6. Direct concurrency +/- shortcuts on any active role row
-  if ((key === '+' || key === '=' || key === '-') && currentRole && currentRole.agent !== null) {
-    const delta = key === '-' ? -1 : 1
-    const nextConc = Math.max(
-      RUNNER_SETUP_MIN_CONCURRENCY,
-      Math.min(RUNNER_SETUP_MAX_CONCURRENCY, currentRole.maxConcurrency + delta),
-    )
-    const nextRoles = setup.roles.map((r, i) =>
-      i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
-    )
-    return {
-      state: { ...setup, roles: nextRoles, validationNotice: null },
-      action: { type: 'none' },
+  // 7. Direct concurrency +/- shortcuts on role rows or Global max concurrency row
+  if (key === '+' || key === '=' || key === '-') {
+    const delta: 1 | -1 = key === '-' ? -1 : 1
+    if (onGlobalConcurrencyRow) {
+      return {
+        state: {
+          ...setup,
+          globalMaxConcurrency: adjustGlobalConcurrency(setup.globalMaxConcurrency, delta),
+        },
+        action: { type: 'none' },
+      }
+    }
+    if (currentRole && currentRole.agent !== null) {
+      const nextConc = Math.max(
+        RUNNER_SETUP_MIN_CONCURRENCY,
+        Math.min(RUNNER_SETUP_MAX_CONCURRENCY, currentRole.maxConcurrency + delta),
+      )
+      return {
+        state: updateActiveBoardDraft({ ...setup, validationNotice: null }, (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
+          ),
+        })),
+        action: { type: 'none' },
+      }
     }
   }
 
-  // 7. Value editing: Left/Right (and h/l)
+  // 8. Value editing: Left/Right (and h/l)
   const isLeft = key === '\u001b[D' || key === '\u001bOD' || key === 'h'
   const isRight = key === '\u001b[C' || key === '\u001bOC' || key === 'l'
 
   if (isLeft || isRight) {
+    const delta: 1 | -1 = isRight ? 1 : -1
+
+    if (onBoardTabsRow) {
+      return {
+        state: switchBoardTab(setup, setup.activeBoardIndex + delta),
+        action: { type: 'none' },
+      }
+    }
+
+    if (onBoardEnabledRow) {
+      return { state: toggleBoardEnabled(setup), action: { type: 'none' } }
+    }
+
     if (onPermissionsRow) {
       const nextPerm: AgentPermissionMode = setup.permissions === 'auto' ? 'prompt' : 'auto'
       return {
@@ -763,8 +1308,22 @@ export function handleRunnerSetupKey(
       }
     }
 
+    if (onGlobalConcurrencyRow) {
+      return {
+        state: {
+          ...setup,
+          globalMaxConcurrency: adjustGlobalConcurrency(setup.globalMaxConcurrency, delta),
+        },
+        action: { type: 'none' },
+      }
+    }
+
     if (!currentRole) {
       return { state: setup, action: { type: 'none' } }
+    }
+
+    if (setup.focusedCol === 'enabled') {
+      return { state: toggleRoleEnabled(setup, setup.focusedRow), action: { type: 'none' } }
     }
 
     if (setup.focusedCol === 'agent') {
@@ -773,51 +1332,68 @@ export function handleRunnerSetupKey(
         return { state: setup, action: { type: 'none' } }
       }
       const curIdx = choices.indexOf(currentRole.agent)
-      const delta = isRight ? 1 : -1
       const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + choices.length) % choices.length
       const nextAgent = choices[nextIdx] ?? null
-      const nextRoles = setup.roles.map((r, i) =>
-        i === setup.focusedRow ? { ...r, agent: nextAgent } : r,
-      )
-      return {
-        state: {
+      const nextState = updateActiveBoardDraft(
+        {
           ...setup,
-          roles: nextRoles,
           focusedCol: nextAgent === null ? 'agent' : setup.focusedCol,
           validationNotice: null,
         },
-        action: { type: 'none' },
-      }
+        (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow
+              ? { ...r, agent: nextAgent, ...(nextAgent === null ? { enabled: false } : {}) }
+              : r,
+          ),
+        }),
+      )
+      return { state: nextState, action: { type: 'none' } }
     }
 
     if (setup.focusedCol === 'concurrency' && currentRole.agent !== null) {
-      const delta = isRight ? 1 : -1
       const nextConc = Math.max(
         RUNNER_SETUP_MIN_CONCURRENCY,
         Math.min(RUNNER_SETUP_MAX_CONCURRENCY, currentRole.maxConcurrency + delta),
       )
-      const nextRoles = setup.roles.map((r, i) =>
-        i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
-      )
       return {
-        state: { ...setup, roles: nextRoles },
+        state: updateActiveBoardDraft(setup, (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
+          ),
+        })),
         action: { type: 'none' },
       }
     }
 
     if (setup.focusedCol === 'worktree' && currentRole.agent !== null) {
-      const nextRoles = setup.roles.map((r, i) =>
-        i === setup.focusedRow ? { ...r, worktree: !r.worktree } : r,
-      )
       return {
-        state: { ...setup, roles: nextRoles },
+        state: updateActiveBoardDraft(setup, (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow ? { ...r, worktree: !r.worktree } : r,
+          ),
+        })),
         action: { type: 'none' },
       }
     }
   }
 
-  // 8. Space: toggle worktree / permissions, or open inline agent picker on Agent field
+  // 9. Space: toggle board/role enabled, worktree, permissions, global cap, or open agent picker
   if (key === ' ') {
+    if (onBoardTabsRow) {
+      return {
+        state: switchBoardTab(setup, setup.activeBoardIndex + 1),
+        action: { type: 'none' },
+      }
+    }
+
+    if (onBoardEnabledRow) {
+      return { state: toggleBoardEnabled(setup), action: { type: 'none' } }
+    }
+
     if (onPermissionsRow) {
       const nextPerm: AgentPermissionMode = setup.permissions === 'auto' ? 'prompt' : 'auto'
       return {
@@ -826,8 +1402,22 @@ export function handleRunnerSetupKey(
       }
     }
 
+    if (onGlobalConcurrencyRow) {
+      return {
+        state: {
+          ...setup,
+          globalMaxConcurrency: cycleGlobalConcurrency(setup.globalMaxConcurrency),
+        },
+        action: { type: 'none' },
+      }
+    }
+
     if (!currentRole) {
       return { state: setup, action: { type: 'none' } }
+    }
+
+    if (setup.focusedCol === 'enabled') {
+      return { state: toggleRoleEnabled(setup, setup.focusedRow), action: { type: 'none' } }
     }
 
     if (setup.focusedCol === 'agent') {
@@ -836,6 +1426,7 @@ export function handleRunnerSetupKey(
         state: {
           ...setup,
           agentPicker: {
+            boardIndex: setup.activeBoardIndex,
             roleIndex: setup.focusedRow,
             selectedIndex: curIdx,
             scrollOffset: 0,
@@ -846,11 +1437,13 @@ export function handleRunnerSetupKey(
     }
 
     if (setup.focusedCol === 'worktree' && currentRole.agent !== null) {
-      const nextRoles = setup.roles.map((r, i) =>
-        i === setup.focusedRow ? { ...r, worktree: !r.worktree } : r,
-      )
       return {
-        state: { ...setup, roles: nextRoles },
+        state: updateActiveBoardDraft(setup, (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow ? { ...r, worktree: !r.worktree } : r,
+          ),
+        })),
         action: { type: 'none' },
       }
     }
@@ -860,11 +1453,13 @@ export function handleRunnerSetupKey(
         currentRole.maxConcurrency >= RUNNER_SETUP_MAX_CONCURRENCY
           ? RUNNER_SETUP_MIN_CONCURRENCY
           : currentRole.maxConcurrency + 1
-      const nextRoles = setup.roles.map((r, i) =>
-        i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
-      )
       return {
-        state: { ...setup, roles: nextRoles },
+        state: updateActiveBoardDraft(setup, (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.focusedRow ? { ...r, maxConcurrency: nextConc } : r,
+          ),
+        })),
         action: { type: 'none' },
       }
     }
@@ -873,8 +1468,194 @@ export function handleRunnerSetupKey(
   return { state: setup, action: { type: 'none' } }
 }
 
+function rectContains(rect: RunnerSetupRect, x: number, y: number): boolean {
+  return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+export function handleRunnerSetupMouse(
+  setup: RunnerSetupState,
+  event: TuiMouseEvent,
+  hitMap: RunnerSetupHitMap,
+): { state: RunnerSetupState; action: RunnerSetupAction; handled: boolean } {
+  if (event.type !== 'click' || event.button !== 'left') {
+    return { state: setup, action: { type: 'none' }, handled: false }
+  }
+
+  if (setup.confirmMissingBinaries) {
+    return { state: setup, action: { type: 'none' }, handled: true }
+  }
+
+  if (setup.agentPicker && hitMap.agentPickerRows) {
+    const hitChoice = hitMap.agentPickerRows.find((r) => rectContains(r.rect, event.x, event.y))
+    if (hitChoice) {
+      const chosen = setup.agentChoices[hitChoice.choiceIndex] ?? null
+      const nextState = updateActiveBoardDraft(
+        {
+          ...setup,
+          agentPicker: null,
+          validationNotice: null,
+        },
+        (board) => ({
+          ...board,
+          roles: board.roles.map((r, i) =>
+            i === setup.agentPicker!.roleIndex
+              ? { ...r, agent: chosen, ...(chosen === null ? { enabled: false } : {}) }
+              : r,
+          ),
+        }),
+      )
+      return { state: nextState, action: { type: 'none' }, handled: true }
+    }
+    return {
+      state: { ...setup, agentPicker: null },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  // Board tab strip click
+  const hitTab = hitMap.boardTabs.find((t) => rectContains(t.rect, event.x, event.y))
+  if (hitTab) {
+    return {
+      state: switchBoardTab(setup, hitTab.boardIndex),
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  // Per-board enabled toggle click
+  if (hitMap.boardEnabledRect && rectContains(hitMap.boardEnabledRect, event.x, event.y)) {
+    const next = toggleBoardEnabled({
+      ...setup,
+      focusedRow: RUNNER_SETUP_BOARD_ENABLED_ROW,
+      focusedCol: 'enabled',
+    })
+    return { state: next, action: { type: 'none' }, handled: true }
+  }
+
+  // Role row click
+  for (const rowHit of hitMap.roleRows) {
+    if (!rectContains(rowHit.rowRect, event.x, event.y)) {
+      continue
+    }
+    const roleDraft = setup.roles[rowHit.roleIndex]
+    if (!roleDraft) {
+      continue
+    }
+    if (rowHit.enabledRect && rectContains(rowHit.enabledRect, event.x, event.y)) {
+      return {
+        state: toggleRoleEnabled(
+          { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'enabled' },
+          rowHit.roleIndex,
+        ),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (rowHit.agentRect && rectContains(rowHit.agentRect, event.x, event.y)) {
+      const curIdx = Math.max(0, setup.agentChoices.indexOf(roleDraft.agent))
+      return {
+        state: {
+          ...setup,
+          focusedRow: rowHit.roleIndex,
+          focusedCol: 'agent',
+          agentPicker: {
+            boardIndex: setup.activeBoardIndex,
+            roleIndex: rowHit.roleIndex,
+            selectedIndex: curIdx,
+            scrollOffset: 0,
+          },
+        },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (
+      rowHit.concurrencyRect &&
+      roleDraft.agent !== null &&
+      rectContains(rowHit.concurrencyRect, event.x, event.y)
+    ) {
+      const nextConc =
+        roleDraft.maxConcurrency >= RUNNER_SETUP_MAX_CONCURRENCY
+          ? RUNNER_SETUP_MIN_CONCURRENCY
+          : roleDraft.maxConcurrency + 1
+      return {
+        state: updateActiveBoardDraft(
+          { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'concurrency' },
+          (board) => ({
+            ...board,
+            roles: board.roles.map((r, i) =>
+              i === rowHit.roleIndex ? { ...r, maxConcurrency: nextConc } : r,
+            ),
+          }),
+        ),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (
+      rowHit.worktreeRect &&
+      roleDraft.agent !== null &&
+      rectContains(rowHit.worktreeRect, event.x, event.y)
+    ) {
+      return {
+        state: updateActiveBoardDraft(
+          { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'worktree' },
+          (board) => ({
+            ...board,
+            roles: board.roles.map((r, i) =>
+              i === rowHit.roleIndex ? { ...r, worktree: !r.worktree } : r,
+            ),
+          }),
+        ),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    return {
+      state: { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'enabled' },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  // Permissions row click
+  if (hitMap.permissionsRect && rectContains(hitMap.permissionsRect, event.x, event.y)) {
+    const nextPerm: AgentPermissionMode = setup.permissions === 'auto' ? 'prompt' : 'auto'
+    return {
+      state: {
+        ...setup,
+        focusedRow: getPermissionsRow(setup),
+        focusedCol: 'enabled',
+        permissions: nextPerm,
+      },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  // Global max concurrency row click
+  if (
+    hitMap.globalConcurrencyRect &&
+    rectContains(hitMap.globalConcurrencyRect, event.x, event.y)
+  ) {
+    return {
+      state: {
+        ...setup,
+        focusedRow: getGlobalConcurrencyRow(setup),
+        focusedCol: 'enabled',
+        globalMaxConcurrency: cycleGlobalConcurrency(setup.globalMaxConcurrency),
+      },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  return { state: setup, action: { type: 'none' }, handled: true }
+}
+
 // ---------------------------------------------------------------------------
-// Width-safe rendering helpers (zero hardcoded padEnd(32) or ─.repeat(56))
+// Width-safe rendering helpers
 // ---------------------------------------------------------------------------
 
 function clampLine(line: string, width: number): string {
@@ -907,11 +1688,16 @@ function formatPermissionsLabel(mode: AgentPermissionMode): string {
   return mode === 'auto' ? 'full-auto' : 'prompt'
 }
 
+function formatGlobalConcurrencyLabel(cap: number | null): string {
+  return cap === null ? 'unlimited' : String(cap)
+}
+
 function formatAgentInlineBadge(
   agentId: string | null,
   agents: readonly DetectedAgentOption[],
   palette: TuiPalette,
   compact: boolean,
+  dimmed = false,
 ): string {
   if (agentId === null) {
     return ''
@@ -920,21 +1706,23 @@ function formatAgentInlineBadge(
   if (!meta) {
     return palette.slate('(custom)')
   }
+  const tone = (text: string, colorFn: (s: string) => string) =>
+    dimmed ? palette.slate(text) : colorFn(text)
   if (meta.isCustom) {
     return meta.installed
-      ? palette.teal(compact ? '✓' : 'custom ✓')
-      : palette.amber(compact ? '! missing' : '! not on PATH')
+      ? tone(compact ? '✓' : 'custom ✓', palette.teal)
+      : tone(compact ? '! missing' : '! not on PATH', palette.amber)
   }
   if (meta.installed && meta.mcpConfigured) {
-    return palette.teal(compact ? '(MCP ✓)' : 'MCP ✓')
+    return tone(compact ? '(MCP ✓)' : 'MCP ✓', palette.teal)
   }
   if (meta.installed) {
     if (meta.id === 'pi') {
-      return palette.teal(compact ? '(CLI ✓)' : 'CLI ✓')
+      return tone(compact ? '(CLI ✓)' : 'CLI ✓', palette.teal)
     }
-    return palette.amber(compact ? '(no MCP)' : 'installed · no MCP')
+    return tone(compact ? '(no MCP)' : 'installed · no MCP', palette.amber)
   }
-  return palette.amber(compact ? '! missing' : '! not on PATH')
+  return tone(compact ? '! missing' : '! not on PATH', palette.amber)
 }
 
 function formatDetectedAgentsSummary(
@@ -967,7 +1755,6 @@ function formatDetectedAgentsSummary(
     return full
   }
 
-  // Fit as many installed agents as cleanly possible without mid-word breaks
   const compactParts: string[] = []
   let remainingInstalled = installed.length
   for (const agent of installed) {
@@ -1007,7 +1794,140 @@ function formatDetectedAgentsSummary(
   )
 }
 
-function renderHeaderLines(setup: RunnerSetupState, width: number, palette: TuiPalette): string[] {
+function renderBoardTabStrip(
+  setup: RunnerSetupState,
+  width: number,
+  palette: TuiPalette,
+  y: number,
+): { line: string; tabs: RunnerSetupBoardTabHitTarget[] } {
+  const isTabRowFocused = setup.focusedRow === RUNNER_SETUP_BOARD_TABS_ROW
+  const activeIdx = setup.activeBoardIndex
+
+  const formattedTabs = setup.boards.map((board, idx) => {
+    const isActive = idx === activeIdx
+    const isWatched = isBoardDraftActivelyWatched(board)
+    const label = board.boardKey || board.boardName
+    const dotPlain = palette.enabled ? (isWatched ? '●' : '○') : isWatched ? '*' : 'o'
+    const plain = `[${dotPlain} ${label}]`
+    let styled: string
+    if (!palette.enabled) {
+      styled = isActive ? `>[${dotPlain} ${label}]<` : plain
+    } else if (isActive) {
+      const dotStyled = isWatched ? palette.boldTeal('●') : palette.slate('○')
+      const bracketStyled = isTabRowFocused ? palette.boldOrange : palette.orange
+      styled = `${bracketStyled('[')}${dotStyled} ${palette.underline(palette.boldPaper(label))}${bracketStyled(']')}`
+    } else {
+      const dotStyled = isWatched ? palette.teal('●') : palette.slate('○')
+      styled = `${palette.border('[')}${dotStyled} ${palette.slate(label)}${palette.border(']')}`
+    }
+    return {
+      boardIndex: idx,
+      plain: !palette.enabled && isActive ? `>[${dotPlain} ${label}]<` : plain,
+      styled,
+      width: visibleWidth(!palette.enabled && isActive ? `>[${dotPlain} ${label}]<` : plain),
+    }
+  })
+
+  const rightHintPlain = width >= 54 ? '[/] boards' : ''
+  const rightHintStyled = rightHintPlain ? palette.slate(rightHintPlain) : ''
+  const rightHintReserved = rightHintPlain ? visibleWidth(rightHintPlain) + 2 : 0
+  const tabsBudget = Math.max(12, width - rightHintReserved)
+
+  const sep = ' '
+  const sepW = 1
+  const totalWidth =
+    formattedTabs.reduce((sum, t) => sum + t.width, 0) +
+    Math.max(0, formattedTabs.length - 1) * sepW
+
+  const hitTabs: RunnerSetupBoardTabHitTarget[] = []
+  let leftPart: string
+
+  if (totalWidth <= tabsBudget) {
+    let cursorX = 0
+    for (const tab of formattedTabs) {
+      hitTabs.push({
+        boardIndex: tab.boardIndex,
+        rect: { x: cursorX, y, width: tab.width, height: 1 },
+      })
+      cursorX += tab.width + sepW
+    }
+    leftPart = formattedTabs.map((t) => t.styled).join(sep)
+  } else {
+    // Horizontally scrollable window anchored around activeIdx
+    let start = activeIdx
+    let end = activeIdx
+    const activeTab = formattedTabs[activeIdx]!
+    const indW = 2 // "‹ " or " ›"
+    let used = activeTab.width
+
+    const canExpand = (candIdx: number): boolean => {
+      const cand = formattedTabs[candIdx]
+      if (!cand) {
+        return false
+      }
+      const nextStart = Math.min(start, candIdx)
+      const nextEnd = Math.max(end, candIdx)
+      const leftInd = nextStart > 0 ? indW : 0
+      const rightInd = nextEnd < formattedTabs.length - 1 ? indW : 0
+      return used + sepW + cand.width + leftInd + rightInd <= tabsBudget
+    }
+
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      if (end + 1 < formattedTabs.length && canExpand(end + 1)) {
+        end += 1
+        used += sepW + formattedTabs[end]!.width
+        progressed = true
+      }
+      if (start - 1 >= 0 && canExpand(start - 1)) {
+        start -= 1
+        used += sepW + formattedTabs[start]!.width
+        progressed = true
+      }
+    }
+
+    const leftMark = start > 0 ? palette.slate('‹ ') : ''
+    const rightMark = end < formattedTabs.length - 1 ? palette.slate(' ›') : ''
+    let cursorX = start > 0 ? indW : 0
+    for (let i = start; i <= end; i++) {
+      const tab = formattedTabs[i]!
+      const clampedW = Math.max(1, Math.min(tab.width, tabsBudget - cursorX))
+      hitTabs.push({
+        boardIndex: tab.boardIndex,
+        rect: { x: cursorX, y, width: clampedW, height: 1 },
+      })
+      cursorX += tab.width + sepW
+    }
+    leftPart = clampLine(
+      `${leftMark}${formattedTabs
+        .slice(start, end + 1)
+        .map((t) => t.styled)
+        .join(sep)}${rightMark}`,
+      tabsBudget,
+    )
+  }
+
+  let fullLine: string
+  if (rightHintStyled && visibleWidth(leftPart) + 2 + visibleWidth(rightHintPlain) <= width) {
+    const gap = width - visibleWidth(leftPart) - visibleWidth(rightHintPlain)
+    fullLine = `${leftPart}${' '.repeat(gap)}${rightHintStyled}`
+  } else {
+    fullLine = padVisible(leftPart, width)
+  }
+
+  return {
+    line: isTabRowFocused && palette.enabled ? palette.paintRowSurface(fullLine, width) : fullLine,
+    tabs: hitTabs,
+  }
+}
+
+function renderHeaderLines(
+  setup: RunnerSetupState,
+  width: number,
+  palette: TuiPalette,
+  originY: number,
+): { lines: string[]; boardTabs: RunnerSetupBoardTabHitTarget[] } {
   const boardSuffix = setup.boardKey ? `${setup.boardName} (${setup.boardKey})` : setup.boardName
   const backHintPlain = width >= 48 ? '[Esc] Back' : '[Esc]'
   const backHintStyled = palette.slate(backHintPlain)
@@ -1024,8 +1944,21 @@ function renderHeaderLines(setup: RunnerSetupState, width: number, palette: TuiP
   const gap = Math.max(1, width - visibleWidth(titleStyled) - backWidth)
   const headerLine = clampLine(`${titleStyled}${' '.repeat(gap)}${backHintStyled}`, width)
 
+  const lines: string[] = [headerLine]
+  let boardTabs: RunnerSetupBoardTabHitTarget[] = []
+
+  // Top board tab strip across all active project boards (only shown when >1 board exists)
+  if (setup.boards.length > 1) {
+    const tabY = originY + lines.length
+    const strip = renderBoardTabStrip(setup, width, palette, tabY)
+    lines.push(strip.line)
+    boardTabs = strip.tabs
+  }
+
   const detectedLine = formatDetectedAgentsSummary(setup.agents, width, palette)
-  return [headerLine, detectedLine, renderHorizontalRule(width, palette)]
+  lines.push(detectedLine)
+  lines.push(renderHorizontalRule(width, palette))
+  return { lines, boardTabs }
 }
 
 function renderAgentPickerOverlay(
@@ -1033,17 +1966,17 @@ function renderAgentPickerOverlay(
   width: number,
   height: number,
   palette: TuiPalette,
-): string[] {
+  originY: number,
+): { lines: string[]; pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> } {
   const picker = setup.agentPicker
   if (!picker || height <= 0) {
-    return []
+    return { lines: [], pickerRows: [] }
   }
 
   const roleName = setup.roles[picker.roleIndex]?.role ?? 'role'
   const innerWidth = Math.max(16, width - 2)
   const listBudget = Math.max(1, height - 2)
 
-  // Window selection around selectedIndex
   let start = picker.scrollOffset
   if (picker.selectedIndex < start) {
     start = picker.selectedIndex
@@ -1056,6 +1989,7 @@ function renderAgentPickerOverlay(
   const hint = innerWidth >= 46 ? 'Enter pick · Esc back' : 'Enter/Esc'
   const showHint = innerWidth >= visibleWidth(title) + visibleWidth(hint) + 8
   const lines: string[] = []
+  const pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> = []
 
   if (showHint) {
     const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
@@ -1103,6 +2037,12 @@ function renderAgentPickerOverlay(
       rowContent = ` ${cursor}${label}${displaySuffix}${badge ? `  ${badge}` : ''}`
     }
 
+    const rowY = originY + lines.length
+    pickerRows.push({
+      choiceIndex: choiceIdx,
+      rect: { x: 1, y: rowY, width: innerWidth, height: 1 },
+    })
+
     const fitted = padVisible(rowContent, innerWidth)
     const painted = selected ? palette.paintRowSurface(fitted, innerWidth) : fitted
     lines.push(`${palette.border('│')}${painted}${palette.border('│')}`)
@@ -1112,7 +2052,44 @@ function renderAgentPickerOverlay(
     lines.push(palette.border(`└${'─'.repeat(innerWidth)}┘`))
   }
 
-  return lines.slice(0, height)
+  return { lines: lines.slice(0, height), pickerRows }
+}
+
+function renderBoardEnabledToggleRow(
+  setup: RunnerSetupState,
+  width: number,
+  palette: TuiPalette,
+): string {
+  const activeBoard = setup.boards[setup.activeBoardIndex]!
+  const focused = setup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW
+  const pointer = focused ? palette.boldOrange('▸ ') : '  '
+  const checkbox = activeBoard.enabled
+    ? focused
+      ? palette.boldTeal('[x]')
+      : palette.teal('[x]')
+    : focused
+      ? palette.boldAmber('[ ]')
+      : palette.slate('[ ]')
+  const boardTitle = activeBoard.boardKey
+    ? `${activeBoard.boardName} (${activeBoard.boardKey})`
+    : activeBoard.boardName
+  const labelText = activeBoard.enabled ? `Enabled · ${boardTitle}` : `Disabled · ${boardTitle}`
+  const labelStyled = focused
+    ? palette.boldPaper(labelText)
+    : activeBoard.enabled
+      ? palette.boldPaper(labelText)
+      : palette.slate(labelText)
+  const enabledRoleCount = activeBoard.roles.filter((r) => r.enabled && r.agent !== null).length
+  const statusNote = !activeBoard.enabled
+    ? palette.slate(width >= 58 ? ' (muted · saved roles preserved)' : ' (muted)')
+    : enabledRoleCount === 0
+      ? palette.amber(width >= 58 ? ' (toggle a role [x] below)' : ' (no roles on)')
+      : palette.teal(
+          ` (${String(enabledRoleCount)} ${enabledRoleCount === 1 ? 'role' : 'roles'} on)`,
+        )
+
+  const raw = clampLine(`${pointer}${checkbox} ${labelStyled}${statusNote}`, width)
+  return focused ? palette.paintRowSurface(raw, width) : padVisible(raw, width)
 }
 
 function renderDesktopBody(
@@ -1120,32 +2097,67 @@ function renderDesktopBody(
   width: number,
   height: number,
   palette: TuiPalette,
-): string[] {
+  originY: number,
+): {
+  lines: string[]
+  boardEnabledRect?: RunnerSetupRect
+  roleRows: RunnerSetupRoleRowHitTarget[]
+  permissionsRect?: RunnerSetupRect
+  globalConcurrencyRect?: RunnerSetupRect
+} {
   if (height <= 0) {
-    return []
+    return { lines: [], roleRows: [] }
   }
 
-  const maxRoleLen = setup.roles.reduce((max, r) => Math.max(max, visibleWidth(r.role)), 11)
-  const roleColW = Math.min(22, Math.max(14, maxRoleLen + 3))
-  const concColW = 13
-  const wtColW = 16
-  const agentColW = Math.max(20, width - roleColW - concColW - wtColW - 3)
+  const activeBoard = setup.boards[setup.activeBoardIndex]!
+  const boardMuted = !activeBoard.enabled
+
+  const maxRoleLen = setup.roles.reduce((max, r) => Math.max(max, visibleWidth(r.role)), 10)
+  const enabledColW = 5 // "[x]  "
+  const roleColW = Math.min(20, Math.max(12, maxRoleLen + 2))
+  const concColW = 12
+  const wtColW = 15
+  const agentColW = Math.max(16, width - 2 - enabledColW - roleColW - concColW - wtColW - 3)
+
+  const enabledStartX = 2
+  const roleStartX = enabledStartX + enabledColW
+  const agentStartX = roleStartX + roleColW + 1
+  const concStartX = agentStartX + agentColW + 1
+  const wtStartX = concStartX + concColW + 1
 
   const headerRow = clampLine(
-    `${padVisible(palette.slate('  Role'), roleColW)} ${padVisible(palette.slate('Agent'), agentColW)} ${padVisible(palette.slate('Concurrency'), concColW)} ${padVisible(palette.slate('Worktree'), wtColW)}`,
+    `  ${padVisible(palette.slate('On'), enabledColW)}${padVisible(palette.slate('Role'), roleColW)} ${padVisible(palette.slate('Agent'), agentColW)} ${padVisible(palette.slate('Concurrency'), concColW)} ${padVisible(palette.slate('Worktree'), wtColW)}`,
     width,
   )
 
-  const roleRows: string[] = setup.roles.map((draft, idx) => {
+  const roleRowStrings: string[] = setup.roles.map((draft, idx) => {
     const isRowFocused = setup.focusedRow === idx
     const isSkipped = draft.agent === null
+    const isDimmed = boardMuted || !draft.enabled || isSkipped
     const pointer = isRowFocused ? palette.boldOrange('▸ ') : '  '
+
+    // Enabled checkbox cell: [x] / [ ]
+    const enabledFocused = isRowFocused && setup.focusedCol === 'enabled'
+    const enabledBox =
+      draft.enabled && !isSkipped
+        ? enabledFocused
+          ? palette.boldTeal('[x]')
+          : boardMuted
+            ? palette.slate('[x]')
+            : palette.teal('[x]')
+        : enabledFocused
+          ? palette.boldAmber('[ ]')
+          : palette.slate('[ ]')
+    const enabledCell = padVisible(enabledBox, enabledColW)
+
     const roleLabel = isRowFocused
-      ? palette.boldPaper(draft.role)
-      : isSkipped
+      ? isDimmed
+        ? palette.slate(draft.role)
+        : palette.boldPaper(draft.role)
+      : isDimmed
         ? palette.slate(draft.role)
         : palette.paper(draft.role)
-    const roleCell = padVisible(`${pointer}${roleLabel}`, roleColW)
+    const roleCell = padVisible(roleLabel, roleColW)
 
     // Agent cell: ◀ agent ▶ + badge
     const agentFocused = isRowFocused && setup.focusedCol === 'agent'
@@ -1156,10 +2168,14 @@ function renderDesktopBody(
       ? agentFocused
         ? palette.boldPaper('skip')
         : palette.slate('skip')
-      : agentFocused
-        ? palette.boldTeal(agentText)
-        : palette.paper(agentText)
-    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, false)
+      : isDimmed
+        ? agentFocused
+          ? palette.paper(agentText)
+          : palette.slate(agentText)
+        : agentFocused
+          ? palette.boldTeal(agentText)
+          : palette.paper(agentText)
+    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, false, isDimmed)
     const agentCell = padVisible(
       `${arrowsLeft}${agentStyled}${arrowsRight}${badge ? ` ${badge}` : ''}`,
       agentColW,
@@ -1170,7 +2186,7 @@ function renderDesktopBody(
     const concCell = isSkipped
       ? padVisible(palette.slate('  —'), concColW)
       : padVisible(
-          `${concFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')}${concFocused ? palette.boldPaper(String(draft.maxConcurrency)) : palette.paper(String(draft.maxConcurrency))}${concFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')}`,
+          `${concFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')}${concFocused ? palette.boldPaper(String(draft.maxConcurrency)) : isDimmed ? palette.slate(String(draft.maxConcurrency)) : palette.paper(String(draft.maxConcurrency))}${concFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')}`,
           concColW,
         )
 
@@ -1179,14 +2195,18 @@ function renderDesktopBody(
     const wtCheck = draft.worktree
       ? wtFocused
         ? palette.boldTeal('[✓]')
-        : palette.teal('[✓]')
+        : isDimmed
+          ? palette.slate('[✓]')
+          : palette.teal('[✓]')
       : wtFocused
         ? palette.boldAmber('[ ]')
         : palette.slate('[ ]')
     const wtLabel = draft.worktree
       ? wtFocused
         ? palette.boldPaper('Isolated')
-        : palette.paper('Isolated')
+        : isDimmed
+          ? palette.slate('Isolated')
+          : palette.paper('Isolated')
       : wtFocused
         ? palette.boldPaper('Shared')
         : palette.slate('Shared')
@@ -1194,12 +2214,17 @@ function renderDesktopBody(
       ? padVisible(palette.slate('—'), wtColW)
       : padVisible(`${wtCheck} ${wtLabel}`, wtColW)
 
-    const rawLine = clampLine(`${roleCell} ${agentCell} ${concCell} ${wtCell}`, width)
+    const rawLine = clampLine(
+      `${pointer}${enabledCell}${roleCell} ${agentCell} ${concCell} ${wtCell}`,
+      width,
+    )
     return isRowFocused ? palette.paintRowSurface(rawLine, width) : padVisible(rawLine, width)
   })
 
-  // Runner defaults row (Permissions)
-  const permFocused = setup.focusedRow === setup.roles.length
+  // Runner defaults rows: Permissions + Global max concurrency
+  const defaultsLabelW = Math.min(28, Math.max(25, enabledColW + roleColW + 2))
+
+  const permFocused = setup.focusedRow === getPermissionsRow(setup)
   const permPointer = permFocused ? palette.boldOrange('▸ ') : '  '
   const permLabel = permFocused ? palette.boldPaper('Permissions') : palette.paper('Permissions')
   const permLeftArrow = permFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
@@ -1208,36 +2233,100 @@ function renderDesktopBody(
   const permValStyled = permFocused ? palette.boldTeal(permVal) : palette.teal(permVal)
   const permHint = palette.slate('(full-auto | prompt)')
   const permRaw = clampLine(
-    `${padVisible(`${permPointer}${permLabel}`, roleColW)} ${permLeftArrow}${permValStyled}${permRightArrow}  ${permHint}`,
+    `${padVisible(`${permPointer}${permLabel}`, defaultsLabelW)} ${permLeftArrow}${permValStyled}${permRightArrow}  ${permHint}`,
     width,
   )
   const permRow = permFocused ? palette.paintRowSurface(permRaw, width) : padVisible(permRaw, width)
 
+  const globalFocused = setup.focusedRow === getGlobalConcurrencyRow(setup)
+  const globalPointer = globalFocused ? palette.boldOrange('▸ ') : '  '
+  const globalLabel = globalFocused
+    ? palette.boldPaper('Global max concurrency')
+    : palette.paper('Global max concurrency')
+  const globalLeftArrow = globalFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
+  const globalRightArrow = globalFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
+  const globalVal = formatGlobalConcurrencyLabel(setup.globalMaxConcurrency)
+  const globalValStyled = globalFocused
+    ? palette.boldTeal(globalVal)
+    : setup.globalMaxConcurrency !== null
+      ? palette.teal(globalVal)
+      : palette.slate(globalVal)
+  const globalHint = palette.slate('(unlimited | 1–16 across boards)')
+  const globalRaw = clampLine(
+    `${padVisible(`${globalPointer}${globalLabel}`, defaultsLabelW)} ${globalLeftArrow}${globalValStyled}${globalRightArrow}  ${globalHint}`,
+    width,
+  )
+  const globalRow = globalFocused
+    ? palette.paintRowSurface(globalRaw, width)
+    : padVisible(globalRaw, width)
+
   // Window role rows if terminal height is tight
-  const fixedChromeLines = 3 // table header + defaults rule + permissions row
+  const fixedChromeLines = 5 // board enabled + table header + defaults rule + permissions + global concurrency
   const roleBudget = Math.max(1, height - fixedChromeLines)
-  const focusedRoleIdx = Math.min(Math.max(0, setup.roles.length - 1), setup.focusedRow)
+  const focusedRoleIdx = Math.min(
+    Math.max(0, setup.roles.length - 1),
+    Math.max(0, setup.focusedRow),
+  )
   let start = 0
   if (focusedRoleIdx >= roleBudget) {
     start = focusedRoleIdx - roleBudget + 1
   }
-  const visibleRoleRows = roleRows.slice(start, start + roleBudget)
+  const visibleRoleRows = roleRowStrings.slice(start, start + roleBudget)
 
-  const lines: string[] = [headerRow, ...visibleRoleRows]
-  if (lines.length < height - 2) {
-    lines.push('')
+  const lines: string[] = []
+  const roleRows: RunnerSetupRoleRowHitTarget[] = []
+
+  const boardEnabledY = originY + lines.length
+  lines.push(renderBoardEnabledToggleRow(setup, width, palette))
+  const boardEnabledRect: RunnerSetupRect = { x: 0, y: boardEnabledY, width, height: 1 }
+
+  if (lines.length < height) {
+    lines.push(headerRow)
   }
-  if (lines.length < height - 1) {
+
+  for (let i = 0; i < visibleRoleRows.length && lines.length < height; i++) {
+    const roleIndex = start + i
+    const rowY = originY + lines.length
+    lines.push(visibleRoleRows[i]!)
+    roleRows.push({
+      roleIndex,
+      rowRect: { x: 0, y: rowY, width, height: 1 },
+      enabledRect: { x: 0, y: rowY, width: enabledStartX + enabledColW + roleColW, height: 1 },
+      agentRect: { x: agentStartX, y: rowY, width: agentColW, height: 1 },
+      concurrencyRect: { x: concStartX, y: rowY, width: concColW, height: 1 },
+      worktreeRect: { x: wtStartX, y: rowY, width: Math.max(1, width - wtStartX), height: 1 },
+    })
+  }
+
+  if (lines.length < height - 3) {
+    lines.push(' '.repeat(width))
+  }
+  if (lines.length < height - 2) {
     lines.push(renderHorizontalRule(width, palette, 'Runner defaults'))
   }
-  if (lines.length < height) {
+  let permissionsRect: RunnerSetupRect | undefined
+  if (lines.length < height - 1) {
+    const permY = originY + lines.length
     lines.push(permRow)
+    permissionsRect = { x: 0, y: permY, width, height: 1 }
+  }
+  let globalConcurrencyRect: RunnerSetupRect | undefined
+  if (lines.length < height) {
+    const globalY = originY + lines.length
+    lines.push(globalRow)
+    globalConcurrencyRect = { x: 0, y: globalY, width, height: 1 }
   }
 
   while (lines.length < height) {
     lines.push(' '.repeat(width))
   }
-  return lines.slice(0, height)
+  return {
+    lines: lines.slice(0, height),
+    boardEnabledRect,
+    roleRows,
+    ...(permissionsRect ? { permissionsRect } : {}),
+    ...(globalConcurrencyRect ? { globalConcurrencyRect } : {}),
+  }
 }
 
 function renderNarrowCardBody(
@@ -1245,33 +2334,71 @@ function renderNarrowCardBody(
   width: number,
   height: number,
   palette: TuiPalette,
-): string[] {
+  originY: number,
+): {
+  lines: string[]
+  boardEnabledRect?: RunnerSetupRect
+  roleRows: RunnerSetupRoleRowHitTarget[]
+  permissionsRect?: RunnerSetupRect
+  globalConcurrencyRect?: RunnerSetupRect
+} {
   if (height <= 0) {
-    return []
+    return { lines: [], roleRows: [] }
   }
+
+  const activeBoard = setup.boards[setup.activeBoardIndex]!
+  const boardMuted = !activeBoard.enabled
 
   interface CardLine {
     text: string
     isFocusedLine: boolean
+    kind?: 'board_enabled' | 'role_enabled' | 'role_agent' | 'role_slots' | 'permissions' | 'global'
+    roleIndex?: number
   }
 
   const allLines: CardLine[] = []
+
+  // Per-board Enabled toggle card line
+  allLines.push({
+    text: renderBoardEnabledToggleRow(setup, width, palette),
+    isFocusedLine: setup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW,
+    kind: 'board_enabled',
+  })
 
   for (let idx = 0; idx < setup.roles.length; idx++) {
     const draft = setup.roles[idx]!
     const isRoleFocused = setup.focusedRow === idx
     const isSkipped = draft.agent === null
+    const isDimmed = boardMuted || !draft.enabled || isSkipped
 
-    // Line 1: Role header (▸ developer)
+    // Line 1: Role header + [x] Enabled toggle
+    const enabledFocused = isRoleFocused && setup.focusedCol === 'enabled'
     const rolePrefix = isRoleFocused ? palette.boldOrange('▸ ') : palette.slate('· ')
+    const enabledBox =
+      draft.enabled && !isSkipped
+        ? enabledFocused
+          ? palette.boldTeal('[x]')
+          : boardMuted
+            ? palette.slate('[x]')
+            : palette.teal('[x]')
+        : enabledFocused
+          ? palette.boldAmber('[ ]')
+          : palette.slate('[ ]')
     const roleName = isRoleFocused
-      ? palette.boldPaper(draft.role)
-      : isSkipped
+      ? isDimmed
         ? palette.slate(draft.role)
         : palette.boldPaper(draft.role)
+      : isDimmed
+        ? palette.slate(draft.role)
+        : palette.boldPaper(draft.role)
+    const headerRaw = clampLine(`${rolePrefix}${enabledBox} ${roleName}`, width)
     allLines.push({
-      text: padVisible(clampLine(`${rolePrefix}${roleName}`, width), width),
-      isFocusedLine: false,
+      text: enabledFocused
+        ? palette.paintRowSurface(headerRaw, width)
+        : padVisible(headerRaw, width),
+      isFocusedLine: enabledFocused,
+      kind: 'role_enabled',
+      roleIndex: idx,
     })
 
     // Line 2: Agent selector (Agent: ◀ antigravity ▶ (MCP ✓))
@@ -1283,10 +2410,14 @@ function renderNarrowCardBody(
       ? agentFocused
         ? palette.boldPaper('skip')
         : palette.slate('skip')
-      : agentFocused
-        ? palette.boldTeal(agentText)
-        : palette.paper(agentText)
-    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, true)
+      : isDimmed
+        ? agentFocused
+          ? palette.paper(agentText)
+          : palette.slate(agentText)
+        : agentFocused
+          ? palette.boldTeal(agentText)
+          : palette.paper(agentText)
+    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, true, isDimmed)
     const agentRaw = clampLine(
       `  ${palette.slate('Agent:')} ${aLeft}${aVal}${aRight}${badge ? ` ${badge}` : ''}`,
       width,
@@ -1294,6 +2425,8 @@ function renderNarrowCardBody(
     allLines.push({
       text: agentFocused ? palette.paintRowSurface(agentRaw, width) : padVisible(agentRaw, width),
       isFocusedLine: agentFocused,
+      kind: 'role_agent',
+      roleIndex: idx,
     })
 
     // Line 3: Slots + Worktree (only when role is not skipped)
@@ -1304,19 +2437,25 @@ function renderNarrowCardBody(
       const cRight = concFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
       const cVal = concFocused
         ? palette.boldPaper(String(draft.maxConcurrency))
-        : palette.paper(String(draft.maxConcurrency))
+        : isDimmed
+          ? palette.slate(String(draft.maxConcurrency))
+          : palette.paper(String(draft.maxConcurrency))
 
       const wtBox = draft.worktree
         ? wtFocused
           ? palette.boldTeal('[✓]')
-          : palette.teal('[✓]')
+          : isDimmed
+            ? palette.slate('[✓]')
+            : palette.teal('[✓]')
         : wtFocused
           ? palette.boldAmber('[ ]')
           : palette.slate('[ ]')
       const wtVal = draft.worktree
         ? wtFocused
           ? palette.boldPaper('On')
-          : palette.paper('On')
+          : isDimmed
+            ? palette.slate('On')
+            : palette.paper('On')
         : wtFocused
           ? palette.boldPaper('Off')
           : palette.slate('Off')
@@ -1331,18 +2470,19 @@ function renderNarrowCardBody(
           ? palette.paintRowSurface(slotsWtRaw, width)
           : padVisible(slotsWtRaw, width),
         isFocusedLine: lineFocused,
+        kind: 'role_slots',
+        roleIndex: idx,
       })
     }
 
-    // Blank spacing between cards when vertical space permits
     if (idx < setup.roles.length - 1) {
       allLines.push({ text: ' '.repeat(width), isFocusedLine: false })
     }
   }
 
-  // Permissions row
+  // Runner defaults: Permissions + Global max concurrency
   allLines.push({ text: renderHorizontalRule(width, palette), isFocusedLine: false })
-  const permFocused = setup.focusedRow === setup.roles.length
+  const permFocused = setup.focusedRow === getPermissionsRow(setup)
   const permPrefix = permFocused ? palette.boldOrange('▸ ') : '  '
   const pLeft = permFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
   const pRight = permFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
@@ -1355,6 +2495,28 @@ function renderNarrowCardBody(
   allLines.push({
     text: permFocused ? palette.paintRowSurface(permRaw, width) : padVisible(permRaw, width),
     isFocusedLine: permFocused,
+    kind: 'permissions',
+  })
+
+  const globalFocused = setup.focusedRow === getGlobalConcurrencyRow(setup)
+  const globalPrefix = globalFocused ? palette.boldOrange('▸ ') : '  '
+  const gLeft = globalFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
+  const gRight = globalFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
+  const gVal = formatGlobalConcurrencyLabel(setup.globalMaxConcurrency)
+  const gStyled = globalFocused
+    ? palette.boldTeal(gVal)
+    : setup.globalMaxConcurrency !== null
+      ? palette.teal(gVal)
+      : palette.slate(gVal)
+  const gLabel = width >= 46 ? 'Global max:' : 'Global cap:'
+  const globalRaw = clampLine(
+    `${globalPrefix}${palette.slate(gLabel)} ${gLeft}${gStyled}${gRight}`,
+    width,
+  )
+  allLines.push({
+    text: globalFocused ? palette.paintRowSurface(globalRaw, width) : padVisible(globalRaw, width),
+    isFocusedLine: globalFocused,
+    kind: 'global',
   })
 
   // Scroll window keeping the focused line visible
@@ -1364,18 +2526,64 @@ function renderNarrowCardBody(
   )
   let start = 0
   if (allLines.length > height) {
-    // Keep 1 line of context (e.g. role header) above focused line when possible
     const preferredTop = Math.max(0, focusedIdx - 1)
     if (focusedIdx >= height) {
       start = Math.min(allLines.length - height, preferredTop)
     }
   }
 
-  const visible = allLines.slice(start, start + height).map((l) => l.text)
+  const slice = allLines.slice(start, start + height)
+  const visible: string[] = []
+  let boardEnabledRect: RunnerSetupRect | undefined
+  let permissionsRect: RunnerSetupRect | undefined
+  let globalConcurrencyRect: RunnerSetupRect | undefined
+  const roleRows: RunnerSetupRoleRowHitTarget[] = []
+
+  for (let i = 0; i < slice.length; i++) {
+    const item = slice[i]!
+    const rowY = originY + i
+    visible.push(item.text)
+    if (item.kind === 'board_enabled') {
+      boardEnabledRect = { x: 0, y: rowY, width, height: 1 }
+    } else if (item.kind === 'permissions') {
+      permissionsRect = { x: 0, y: rowY, width, height: 1 }
+    } else if (item.kind === 'global') {
+      globalConcurrencyRect = { x: 0, y: rowY, width, height: 1 }
+    } else if (item.roleIndex !== undefined) {
+      if (item.kind === 'role_enabled') {
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          enabledRect: { x: 0, y: rowY, width, height: 1 },
+        })
+      } else if (item.kind === 'role_agent') {
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          agentRect: { x: 0, y: rowY, width, height: 1 },
+        })
+      } else if (item.kind === 'role_slots') {
+        const splitX = Math.floor(width / 2)
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          concurrencyRect: { x: 0, y: rowY, width: splitX, height: 1 },
+          worktreeRect: { x: splitX, y: rowY, width: Math.max(1, width - splitX), height: 1 },
+        })
+      }
+    }
+  }
+
   while (visible.length < height) {
     visible.push(' '.repeat(width))
   }
-  return visible.slice(0, height)
+  return {
+    lines: visible.slice(0, height),
+    ...(boardEnabledRect ? { boardEnabledRect } : {}),
+    roleRows,
+    ...(permissionsRect ? { permissionsRect } : {}),
+    ...(globalConcurrencyRect ? { globalConcurrencyRect } : {}),
+  }
 }
 
 export function renderRunnerSetupStatusLine(
@@ -1408,13 +2616,21 @@ export function renderRunnerSetupStatusLine(
     return clampLine(palette.slate(text), safeWidth)
   }
 
+  const enabledBoards = setup.boards.filter(isBoardDraftActivelyWatched).length
+  const capSummary =
+    setup.globalMaxConcurrency !== null ? ` · max ${String(setup.globalMaxConcurrency)} global` : ''
+  const multiNote =
+    setup.boards.length > 1
+      ? `${String(enabledBoards)}/${String(setup.boards.length)} boards on${capSummary} · `
+      : ''
+
   const fallbackNote = setup.usedFallbackRoles
     ? safeWidth >= 60
-      ? `Default roles (developer, reviewer) · writes ${LOCAL_CONFIG_FILENAME}`
-      : `Default roles · ${LOCAL_CONFIG_FILENAME}`
-    : safeWidth >= 52
-      ? `Writes ${LOCAL_CONFIG_FILENAME} (gitignored)`
-      : `Writes ${LOCAL_CONFIG_FILENAME}`
+      ? `${multiNote}Default roles · writes ${LOCAL_CONFIG_FILENAME}`
+      : `${multiNote}${LOCAL_CONFIG_FILENAME}`
+    : safeWidth >= 56
+      ? `${multiNote}Writes ${LOCAL_CONFIG_FILENAME} (gitignored)`
+      : `${multiNote}${LOCAL_CONFIG_FILENAME}`
   return clampLine(`${palette.slate('·')} ${palette.slate(fallbackNote)}`, safeWidth)
 }
 
@@ -1435,28 +2651,30 @@ export function renderRunnerSetupKeyHints(
     return clampLine(hint, safeWidth)
   }
 
-  if (safeWidth >= 78) {
+  const multiBoardHint =
+    setup.boards.length > 1 ? `  ${palette.boldPaper('[/]')} ${palette.slate('Board')}` : ''
+
+  if (safeWidth >= 88) {
     return clampLine(
-      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}  ${palette.boldPaper('[←/→]')} ${palette.slate('Edit')}  ${palette.boldPaper('[Space]')} ${palette.slate('Pick/Toggle')}  ${palette.boldPaper('[Tab]')} ${palette.slate('Col')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
+      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}${multiBoardHint}  ${palette.boldPaper('[Space]')} ${palette.slate('Toggle/Pick')}  ${palette.boldPaper('[←/→]')} ${palette.slate('Edit')}  ${palette.boldPaper('[Tab]')} ${palette.slate('Col')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
       safeWidth,
     )
   }
 
-  if (safeWidth >= 58) {
+  if (safeWidth >= 66) {
     return clampLine(
-      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}  ${palette.boldPaper('[Space]')} ${palette.slate('Pick')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
+      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}${multiBoardHint}  ${palette.boldPaper('[Space]')} ${palette.slate('Toggle')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
       safeWidth,
     )
   }
 
-  if (safeWidth >= 52) {
+  if (safeWidth >= 54) {
     return clampLine(
-      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}  ${palette.boldPaper('[Space]')} ${palette.slate('Pick')}  ${palette.boldPaper('[Esc]')}`,
+      `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}  ${palette.boldPaper('[Space]')} ${palette.slate('Toggle')}  ${palette.boldPaper('[Esc]')}`,
       safeWidth,
     )
   }
 
-  // Phone SSH (42–51 cols): fits strictly within 42 cols!
   return clampLine(
     `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}  ${palette.boldPaper('[Esc]')}`,
     safeWidth,
@@ -1467,31 +2685,78 @@ export interface RenderRunnerSetupOptions {
   width: number
   height: number
   palette: TuiPalette
+  originY?: number
+}
+
+export function renderRunnerSetupViewWithLayout(
+  setup: RunnerSetupState,
+  options: RenderRunnerSetupOptions,
+): { lines: string[]; hitMap: RunnerSetupHitMap } {
+  const safeWidth = Math.max(30, Math.floor(options.width))
+  const safeHeight = Math.max(1, Math.floor(options.height))
+  const originY = options.originY ?? 0
+  const { palette } = options
+
+  const header = renderHeaderLines(setup, safeWidth, palette, originY)
+  const contentOriginY = originY + header.lines.length
+  const contentHeight = Math.max(0, safeHeight - header.lines.length)
+
+  let bodyLines: string[]
+  let hitMap: RunnerSetupHitMap
+
+  if (setup.agentPicker) {
+    const picker = renderAgentPickerOverlay(
+      setup,
+      safeWidth,
+      contentHeight,
+      palette,
+      contentOriginY,
+    )
+    bodyLines = picker.lines
+    hitMap = {
+      boardTabs: header.boardTabs,
+      roleRows: [],
+      agentPickerRows: picker.pickerRows,
+    }
+  } else if (safeWidth >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
+    const desktop = renderDesktopBody(setup, safeWidth, contentHeight, palette, contentOriginY)
+    bodyLines = desktop.lines
+    hitMap = {
+      boardTabs: header.boardTabs,
+      ...(desktop.boardEnabledRect ? { boardEnabledRect: desktop.boardEnabledRect } : {}),
+      roleRows: desktop.roleRows,
+      ...(desktop.permissionsRect ? { permissionsRect: desktop.permissionsRect } : {}),
+      ...(desktop.globalConcurrencyRect
+        ? { globalConcurrencyRect: desktop.globalConcurrencyRect }
+        : {}),
+    }
+  } else {
+    const narrow = renderNarrowCardBody(setup, safeWidth, contentHeight, palette, contentOriginY)
+    bodyLines = narrow.lines
+    hitMap = {
+      boardTabs: header.boardTabs,
+      ...(narrow.boardEnabledRect ? { boardEnabledRect: narrow.boardEnabledRect } : {}),
+      roleRows: narrow.roleRows,
+      ...(narrow.permissionsRect ? { permissionsRect: narrow.permissionsRect } : {}),
+      ...(narrow.globalConcurrencyRect
+        ? { globalConcurrencyRect: narrow.globalConcurrencyRect }
+        : {}),
+    }
+  }
+
+  const combined = [...header.lines, ...bodyLines].map((line) => clampLine(line, safeWidth))
+  while (combined.length < safeHeight) {
+    combined.push(' '.repeat(safeWidth))
+  }
+  return {
+    lines: combined.slice(0, safeHeight),
+    hitMap,
+  }
 }
 
 export function renderRunnerSetupView(
   setup: RunnerSetupState,
   options: RenderRunnerSetupOptions,
 ): string[] {
-  const safeWidth = Math.max(30, Math.floor(options.width))
-  const safeHeight = Math.max(1, Math.floor(options.height))
-  const { palette } = options
-
-  const headerLines = renderHeaderLines(setup, safeWidth, palette)
-  const contentHeight = Math.max(0, safeHeight - headerLines.length)
-
-  let bodyLines: string[]
-  if (setup.agentPicker) {
-    bodyLines = renderAgentPickerOverlay(setup, safeWidth, contentHeight, palette)
-  } else if (safeWidth >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
-    bodyLines = renderDesktopBody(setup, safeWidth, contentHeight, palette)
-  } else {
-    bodyLines = renderNarrowCardBody(setup, safeWidth, contentHeight, palette)
-  }
-
-  const combined = [...headerLines, ...bodyLines].map((line) => clampLine(line, safeWidth))
-  while (combined.length < safeHeight) {
-    combined.push(' '.repeat(safeWidth))
-  }
-  return combined.slice(0, safeHeight)
+  return renderRunnerSetupViewWithLayout(setup, options).lines
 }

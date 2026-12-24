@@ -6,6 +6,7 @@ import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
   LOCAL_CONFIG_FILENAME,
+  NO_ENABLED_BOARDS_NOTICE,
   NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
   RestApiError,
@@ -36,6 +37,7 @@ import {
   formatSshPortForwardHint,
   formatTerminalLinkLine,
   getHumanGatedTasks,
+  getLastAccessedBoardId,
   isAutoUpdateDisabledByEnv,
   isHumanGatedTask,
   isNewerVersion,
@@ -2186,12 +2188,18 @@ async function runTuiCommand(
   }
 
   const boardIdArg = boardSelectors[0]
+  const isInteractiveLiveTui =
+    interactive && !runWithoutTui && !runOnce && !jsonRequested && !openHumanGatesRequested
   const needsWorkspaceLink =
     isInteractiveOnboardingEligible && !loadedWorkspace.shared && !projectIdArg
 
   if (needsWorkspaceLink) {
     await ensurePromptTheme()
   }
+
+  const enabledRunnerBoardIdsForInit = isInteractiveLiveTui
+    ? Object.keys(resolveEnabledRunnerBoardsSafe(workspaceConfig))
+    : undefined
 
   const resolvedTarget = await resolveProjectAndBoard({
     client,
@@ -2210,6 +2218,16 @@ async function runTuiCommand(
     serverUrl,
     ...(didSignInInSession ? { onboardingStep: '2/2' } : {}),
     ...(needsWorkspaceLink ? { autoSaveConfig: true } : {}),
+    ...(isInteractiveLiveTui
+      ? {
+          getRememberedBoardId: (resolvedProjectId: string) =>
+            getLastAccessedBoardId(ctx.cacheDir, serverUrl, resolvedProjectId),
+          ...(enabledRunnerBoardIdsForInit
+            ? { enabledRunnerBoardIds: enabledRunnerBoardIdsForInit }
+            : {}),
+          autoSelectBoardWhenLinked: true,
+        }
+      : {}),
     openBrowser: ctx.openBrowser ?? defaultOpenBrowser,
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(isInteractiveOnboardingEligible
@@ -2252,15 +2270,19 @@ async function runTuiCommand(
   } = resolvedTarget
 
   let scopedBoardIds: string[] | undefined
-  let activeBoardsMeta: BoardListItem[] | undefined
+  let activeBoardsMeta: BoardListItem[] | undefined = resolvedTarget.activeBoards
+  let archivedBoardsMeta: BoardListItem[] | undefined = resolvedTarget.archivedBoards
   if (boardSelectors.length > 0 || runRequested) {
-    const boardOpts = await client.listBoardOptions(projectId, ctx.signal)
-    activeBoardsMeta = boardOpts.boards
+    if (!activeBoardsMeta || !archivedBoardsMeta) {
+      const boardOpts = await client.listBoardOptions(projectId, ctx.signal)
+      activeBoardsMeta = boardOpts.boards
+      archivedBoardsMeta = boardOpts.archivedBoards
+    }
     if (boardSelectors.length > 0) {
       const scopedBoards = resolveBoardSelectors({
         selectors: boardSelectors,
-        activeBoards: boardOpts.boards,
-        archivedBoards: boardOpts.archivedBoards,
+        activeBoards: activeBoardsMeta,
+        archivedBoards: archivedBoardsMeta,
         projectId,
         originLabel: '--board',
       })
@@ -2326,20 +2348,19 @@ async function runTuiCommand(
     (bId) => !activeIdSet || activeIdSet.has(bId),
   )
 
-  const isInteractiveLiveTui = !runOnce && !jsonRequested && !openHumanGatesRequested
+  const isInteractiveBoardFetch = !runOnce && !jsonRequested && !openHumanGatesRequested
 
   const snapshot = await client.listTasks(
     projectId,
     boardId,
-    isInteractiveLiveTui
+    isInteractiveBoardFetch
       ? { includeCompleted: false, ...(ctx.signal ? { signal: ctx.signal } : {}) }
       : ctx.signal,
   )
 
+  const openRunnerSetupFromRunWithoutEnabled = runRequested && !hasRoles && interactive && !runOnce
   const openRunnerSetupOnStart =
-    configureRequested ||
-    onboardingConfigureRunner ||
-    (runRequested && !hasRoles && interactive && !runOnce)
+    configureRequested || onboardingConfigureRunner || openRunnerSetupFromRunWithoutEnabled
   const autoStartRunner = runRequested && !openRunnerSetupOnStart
 
   const runnerConfigured = hasRoles
@@ -2355,7 +2376,7 @@ async function runTuiCommand(
       initialDocument = await client.readDocument(projectId, targetDocId, ctx.signal)
     }
   } else if (initialView === 'calendar') {
-    if (isInteractiveLiveTui) {
+    if (isInteractiveBoardFetch) {
       const firstEventsPage = await client.listEventsPage(
         projectId,
         ctx.signal ? { signal: ctx.signal } : {},
@@ -2402,6 +2423,9 @@ async function runTuiCommand(
         }
       : {}),
     runnerConfigured,
+    ...(workspaceConfig.runner.max_concurrency !== undefined
+      ? { globalMaxConcurrency: workspaceConfig.runner.max_concurrency }
+      : {}),
     ...(ctx.updateNotice ? { updateNotice: ctx.updateNotice } : {}),
   })
 
@@ -2532,6 +2556,9 @@ async function runTuiCommand(
     output,
     autoStartRunner,
     ...(openRunnerSetupOnStart ? { openRunnerSetup: true } : {}),
+    ...(openRunnerSetupFromRunWithoutEnabled
+      ? { openRunnerSetupNotice: NO_ENABLED_BOARDS_NOTICE }
+      : {}),
     ...(ctx.openBrowser ? { openBrowser: ctx.openBrowser } : {}),
     ...(ctx.runOpenerCommand ? { runOpenerCommand: ctx.runOpenerCommand } : {}),
     ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),

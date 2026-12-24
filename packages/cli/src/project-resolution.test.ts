@@ -567,4 +567,104 @@ describe('resolveProjectAndBoard', () => {
     expect(res.boardId).toBe(BOARD_PRD)
     expect(res.boardKey).toBe('PRD')
   })
+
+  it('still prompts for board selection in an unlinked repo with 1 project and >1 boards even when autoSelectBoardWhenLinked is set', async () => {
+    const cwd = makeTempDir()
+    mockWorkspaceMcp({
+      projects: [{ id: PROJECT_A, name: 'Supersonic' }],
+      boardsByProject: {
+        [PROJECT_A]: {
+          boards: [
+            { id: BOARD_ENG, name: 'Engineering', key: 'ENG' },
+            { id: BOARD_PRD, name: 'Product', key: 'PRD' },
+          ],
+        },
+      },
+    })
+
+    const tty = makeTtyPair(['PRD'])
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const resolved = await resolveProjectAndBoard({
+      client,
+      cwd,
+      interactive: true,
+      jsonMode: false,
+      input: tty.input,
+      output: tty.output,
+      autoSaveConfig: true,
+      autoSelectBoardWhenLinked: true,
+    })
+
+    expect(resolved).toMatchObject({
+      projectId: PROJECT_A,
+      boardId: BOARD_PRD,
+      boardKey: 'PRD',
+      linkedInSession: true,
+    })
+    expect(tty.readOutput()).toContain('Select board')
+    const savedPath = join(cwd, PROJECT_CONFIG_FILENAME)
+    expect(JSON.parse(readFileSync(savedPath, 'utf8'))).toEqual({
+      project_id: PROJECT_A,
+      board_id: BOARD_PRD,
+    })
+  })
+
+  it('auto-selects an enabled runner board (or first active board) without prompting when the workspace is already linked', async () => {
+    const cwd = makeTempDir()
+    saveProjectConfig(cwd, { project_id: PROJECT_A })
+
+    mockWorkspaceMcp({
+      projects: [{ id: PROJECT_A, name: 'Supersonic' }],
+      boardsByProject: {
+        [PROJECT_A]: {
+          boards: [
+            { id: BOARD_ENG, name: 'Engineering', key: 'ENG' },
+            { id: BOARD_PRD, name: 'Product', key: 'PRD' },
+          ],
+        },
+      },
+    })
+
+    const tty = makeTtyPair([])
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const resolvedEnabled = await resolveProjectAndBoard({
+      client,
+      cwd,
+      interactive: true,
+      jsonMode: false,
+      input: tty.input,
+      output: tty.output,
+      autoSelectBoardWhenLinked: true,
+      enabledRunnerBoardIds: [BOARD_PRD],
+    })
+
+    expect(resolvedEnabled).toMatchObject({
+      projectId: PROJECT_A,
+      boardId: BOARD_PRD,
+      boardKey: 'PRD',
+    })
+    expect(tty.readOutput()).toBe('')
+
+    // Also applies when linked via explicit --project override
+    const unlinkedDir = makeTempDir()
+    const overrideTty = makeTtyPair([])
+    const resolvedOverride = await resolveProjectAndBoard({
+      client,
+      cwd: unlinkedDir,
+      projectIdArg: PROJECT_A,
+      interactive: true,
+      jsonMode: false,
+      input: overrideTty.input,
+      output: overrideTty.output,
+      autoSelectBoardWhenLinked: true,
+    })
+    expect(resolvedOverride).toMatchObject({
+      projectId: PROJECT_A,
+      boardId: BOARD_ENG,
+      boardKey: 'ENG',
+    })
+    expect(overrideTty.readOutput()).toBe('')
+  })
 })

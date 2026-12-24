@@ -46,6 +46,7 @@ export const BoardTaskSummarySchema = z.object({
   key: z.string(),
   title: z.string(),
   status: z.string(),
+  board_id: z.string().optional(),
   role: z.string().nullable().optional(),
   assignee_kind: z.string().nullable().optional(),
   assignee_handle: z.string().nullable().optional(),

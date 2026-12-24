@@ -762,8 +762,11 @@ describe('ENG-279 end-to-end interactive onboarding flows', () => {
     await tty.waitForOutput('Set up autonomous runner')
     tty.input.write('r')
 
-    // Native in-TUI Runner Setup screen should open directly inside the TUI frame
+    // Native in-TUI Runner Setup screen should open directly inside the TUI frame (nothing auto-enabled)
     await tty.waitForOutput('Runner Setup')
+    tty.input.write(' ') // Enable board
+    tty.input.write('j') // Move to developer role
+    tty.input.write(' ') // Enable developer role
     tty.input.write('s') // Save only and return to the board
     await tty.waitForOutput('Saved runner roles')
     tty.input.write('q') // quit TUI cleanly

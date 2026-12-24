@@ -1,20 +1,32 @@
-import { visibleWidth } from '@earendil-works/pi-tui'
+import { visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
   mergeWorkspaceConfigs,
   resolveBoardRunnerRoles,
+  resolveEnabledRunnerBoards,
   type LoadedWorkspaceConfig,
 } from './config'
 import type { BoardSnapshot } from './mcp-client'
-import { createInitialCockpitState, handleCockpitKey, renderCockpitFrame, stripAnsi } from './tui'
 import {
+  createInitialCockpitState,
+  handleCockpitKey,
+  handleCockpitMouse,
+  renderCockpitFrame,
+  stripAnsi,
+} from './tui'
+import {
+  NO_ENABLED_BOARDS_NOTICE,
+  RUNNER_SETUP_BOARD_ENABLED_ROW,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   handleRunnerSetupKey,
+  handleRunnerSetupMouse,
+  hydrateRunnerSetupState,
   orderAgentsForSelector,
   renderRunnerSetupKeyHints,
   renderRunnerSetupStatusLine,
   renderRunnerSetupView,
+  renderRunnerSetupViewWithLayout,
   type DetectedAgentOption,
 } from './tui-runner-setup'
 import { createTuiPalette, type ColorDepth, type TuiTheme } from './tui-theme'
@@ -29,6 +41,33 @@ const SAMPLE_BOARD: BoardSnapshot['board'] = {
     Ready: { kind: 'claimable', role: 'developer' },
     'In progress': { kind: 'working', role: null },
     'In review': { kind: 'claimable', role: 'reviewer' },
+    Done: { kind: 'completed', role: null },
+  },
+}
+
+const SAMPLE_CONTENT_BOARD: BoardSnapshot['board'] = {
+  id: 'board-cnt',
+  name: 'Content',
+  key: 'CNT',
+  roles: ['writer', 'editor'],
+  stage_order: ['Ideas', 'Drafting', 'Review', 'Published'],
+  statuses: {
+    Ideas: { kind: 'waiting', role: null },
+    Drafting: { kind: 'claimable', role: 'writer' },
+    Review: { kind: 'claimable', role: 'editor' },
+    Published: { kind: 'completed', role: null },
+  },
+}
+
+const SAMPLE_OPS_BOARD: BoardSnapshot['board'] = {
+  id: 'board-ops',
+  name: 'Operations',
+  key: 'OPS',
+  roles: ['operator'],
+  stage_order: ['Queue', 'Running', 'Done'],
+  statuses: {
+    Queue: { kind: 'claimable', role: 'operator' },
+    Running: { kind: 'working', role: null },
     Done: { kind: 'completed', role: null },
   },
 }
@@ -76,6 +115,22 @@ const SAMPLE_AGENTS: DetectedAgentOption[] = [
   },
 ]
 
+function makeMouseClick(x: number, y: number): TuiMouseEvent {
+  return {
+    type: 'click',
+    button: 'left',
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 100,
+    height: 28,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+}
+
 const EMPTY_WORKSPACE_CONFIG = mergeWorkspaceConfigs(undefined, undefined)
 
 describe('tui-runner-setup', () => {
@@ -90,30 +145,58 @@ describe('tui-runner-setup', () => {
     ])
   })
 
-  it('pre-populates from detected defaults when unconfigured and preserves existing config when configured', () => {
+  it('starts unconfigured boards OFF with suggested defaults and preserves existing enabled/disabled settings when configured', () => {
     const fresh = createRunnerSetupState({
       board: SAMPLE_BOARD,
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
       returnView: 'workers',
+      initialNotice: NO_ENABLED_BOARDS_NOTICE,
     })
 
     expect(fresh.returnView).toBe('workers')
     expect(fresh.usedFallbackRoles).toBe(false)
+    expect(fresh.boards[0]?.enabled).toBe(false)
+    expect(fresh.focusedRow).toBe(RUNNER_SETUP_BOARD_ENABLED_ROW)
+    expect(fresh.validationNotice).toBe(NO_ENABLED_BOARDS_NOTICE)
+    // Nothing auto-enabled on fresh unconfigured board
     expect(fresh.roles).toEqual([
-      { role: 'developer', agent: 'antigravity', maxConcurrency: 1, worktree: true },
-      { role: 'reviewer', agent: 'antigravity', maxConcurrency: 1, worktree: true },
+      {
+        role: 'developer',
+        enabled: false,
+        agent: 'antigravity',
+        maxConcurrency: 1,
+        worktree: true,
+        wasConfigured: false,
+      },
+      {
+        role: 'reviewer',
+        enabled: false,
+        agent: 'antigravity',
+        maxConcurrency: 1,
+        worktree: true,
+        wasConfigured: false,
+      },
     ])
     expect(fresh.permissions).toBe('auto')
+    expect(fresh.globalMaxConcurrency).toBeNull()
 
     const existingConfig = mergeWorkspaceConfigs(undefined, {
       default_agent: 'pi',
       runner: {
         permissions: 'prompt',
+        max_concurrency: 3,
         boards: {
           'board-eng': {
+            enabled: true,
             roles: {
-              developer: { agent: 'antigravity', max_concurrency: 3, worktree: false },
+              developer: {
+                enabled: true,
+                agent: 'antigravity',
+                max_concurrency: 3,
+                worktree: false,
+              },
+              reviewer: { enabled: false, agent: 'pi', max_concurrency: 2, worktree: false },
             },
           },
         },
@@ -121,15 +204,33 @@ describe('tui-runner-setup', () => {
     })
     const existing = createRunnerSetupState({
       board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD],
       workspaceConfig: existingConfig,
       agents: SAMPLE_AGENTS,
     })
 
+    expect(existing.boards[0]?.enabled).toBe(true)
+    expect(existing.boards[1]?.enabled).toBe(false)
     expect(existing.roles).toEqual([
-      { role: 'developer', agent: 'antigravity', maxConcurrency: 3, worktree: false },
-      { role: 'reviewer', agent: null, maxConcurrency: 1, worktree: true },
+      {
+        role: 'developer',
+        enabled: true,
+        agent: 'antigravity',
+        maxConcurrency: 3,
+        worktree: false,
+        wasConfigured: true,
+      },
+      {
+        role: 'reviewer',
+        enabled: false,
+        agent: 'pi',
+        maxConcurrency: 2,
+        worktree: false,
+        wasConfigured: true,
+      },
     ])
     expect(existing.permissions).toBe('prompt')
+    expect(existing.globalMaxConcurrency).toBe(3)
   })
 
   it('falls back to developer/reviewer roles when board reports no explicit roles', () => {
@@ -147,14 +248,29 @@ describe('tui-runner-setup', () => {
     expect(setup.roles.map((r) => r.role)).toEqual(['developer', 'reviewer'])
   })
 
-  it('supports desktop keyboard editing across roles, concurrency (1-8), worktree, permissions, and agent picker', () => {
+  it('supports desktop keyboard editing across board tabs, board/role enabled toggles, concurrency, worktree, permissions, global cap, and agent picker', () => {
     let setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD, SAMPLE_OPS_BOARD],
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
     })
 
-    // Right arrow cycles agent from antigravity -> pi
+    // Initially on Board Enabled row (-1), toggle ENG board ON with Space
+    expect(setup.focusedRow).toBe(RUNNER_SETUP_BOARD_ENABLED_ROW)
+    setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state
+    expect(setup.boards[0]?.enabled).toBe(true)
+
+    // Move down to developer role row (0), toggle role ON with Space
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state
+    expect(setup.focusedRow).toBe(0)
+    expect(setup.focusedCol).toBe('enabled')
+    setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state
+    expect(setup.roles[0]?.enabled).toBe(true)
+
+    // Tab to agent, right arrow cycles agent from antigravity -> pi
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state
+    expect(setup.focusedCol).toBe('agent')
     setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state
     expect(setup.roles[0]?.agent).toBe('pi')
 
@@ -174,26 +290,41 @@ describe('tui-runner-setup', () => {
     setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state
     expect(setup.roles[0]?.worktree).toBe(false)
 
-    // Down arrow moves to reviewer row; Shift+Tab moves back to agent column
-    setup = handleRunnerSetupKey(setup, '\u001b[B', { width: 120 }).state
-    expect(setup.focusedRow).toBe(1)
-    setup = handleRunnerSetupKey(setup, '\u001b[Z', { width: 120 }).state
-    setup = handleRunnerSetupKey(setup, '\u001b[Z', { width: 120 }).state
-    expect(setup.focusedCol).toBe('agent')
-
-    // Space opens inline scrollable agent picker; j moves to 'pi'; Enter selects it
+    // Switch to Content board with ']', enable CNT board and writer role via agent picker
+    setup = handleRunnerSetupKey(setup, ']', { width: 120 }).state
+    expect(setup.boardKey).toBe('CNT')
+    expect(setup.boards[1]?.enabled).toBe(false)
+    setup = handleRunnerSetupKey(setup, 'k', { width: 120 }).state
+    expect(setup.focusedRow).toBe(RUNNER_SETUP_BOARD_ENABLED_ROW)
     setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state
-    expect(setup.agentPicker).not.toBeNull()
+    expect(setup.boards[1]?.enabled).toBe(true)
+
     setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state
+    setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state // enable writer
+    expect(setup.roles[0]?.enabled).toBe(true)
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state // agent col
+    setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state // open agent picker
+    expect(setup.agentPicker).not.toBeNull()
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state // pi
     setup = handleRunnerSetupKey(setup, '\r', { width: 120 }).state
     expect(setup.agentPicker).toBeNull()
-    expect(setup.roles[1]?.agent).toBe('pi')
+    expect(setup.roles[0]?.agent).toBe('pi')
 
-    // Down arrow moves to Permissions row; Space toggles full-auto -> prompt
-    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state
+    // Move down to Permissions (row 2) and Global max concurrency (row 3)
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state // editor (row 1)
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state // permissions (row 2)
     expect(setup.focusedRow).toBe(2)
     setup = handleRunnerSetupKey(setup, ' ', { width: 120 }).state
     expect(setup.permissions).toBe('prompt')
+
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state // global cap (row 3)
+    expect(setup.focusedRow).toBe(3)
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // unlimited -> 1
+    setup = handleRunnerSetupKey(setup, '+', { width: 120 }).state // 1 -> 2
+    setup = handleRunnerSetupKey(setup, '+', { width: 120 }).state // 2 -> 3
+    expect(setup.globalMaxConcurrency).toBe(3)
+    setup = handleRunnerSetupKey(setup, '-', { width: 120 }).state // 3 -> 2
+    expect(setup.globalMaxConcurrency).toBe(2)
 
     // Enter emits Save & Start; s emits Save only; Esc emits Cancel
     const saveStart = handleRunnerSetupKey(setup, '\r', { width: 120 })
@@ -211,61 +342,103 @@ describe('tui-runner-setup', () => {
       agents: SAMPLE_AGENTS,
     })
 
-    // Row 0: agent -> concurrency -> worktree -> Row 1: agent
+    // Start on board_enabled (-1) -> row 0 enabled -> agent -> concurrency -> worktree -> row 1 enabled
+    expect(setup.focusedRow).toBe(RUNNER_SETUP_BOARD_ENABLED_ROW)
+    setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
+    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'enabled' })
+    setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
+    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'agent' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'concurrency' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'worktree' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
-    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 1, col: 'agent' })
+    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 1, col: 'enabled' })
 
     // Up goes back to row 0 worktree
     setup = handleRunnerSetupKey(setup, 'k', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'worktree' })
   })
 
-  it('shows inline amber validation notice when all roles are skipped instead of saving empty config', () => {
-    let setup = createRunnerSetupState({
+  it('shows inline amber validation notice when zero boards/roles are enabled and allows Save only when disabling previously configured boards', () => {
+    const fresh = createRunnerSetupState({
       board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD],
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
     })
-    // Set both roles to skip (index 2 in agentChoices: antigravity -> pi -> null)
-    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state
-    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state
-    expect(setup.roles[0]?.agent).toBeNull()
 
-    setup = handleRunnerSetupKey(setup, 'j', { width: 100 }).state
-    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state
-    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state
-    expect(setup.roles[1]?.agent).toBeNull()
-
-    const attemptEnter = handleRunnerSetupKey(setup, '\r', { width: 100 })
+    const attemptEnter = handleRunnerSetupKey(fresh, '\r', { width: 100 })
     expect(attemptEnter.action).toEqual({ type: 'none' })
-    expect(attemptEnter.state.validationNotice).toContain('Enable at least one role')
+    expect(attemptEnter.state.validationNotice).toBe(NO_ENABLED_BOARDS_NOTICE)
 
     const attemptSaveOnly = handleRunnerSetupKey(attemptEnter.state, 's', { width: 100 })
     expect(attemptSaveOnly.action).toEqual({ type: 'none' })
-    expect(attemptSaveOnly.state.validationNotice).toContain('Enable at least one role')
+    expect(attemptSaveOnly.state.validationNotice).toBe(NO_ENABLED_BOARDS_NOTICE)
+
+    // When a board was previously configured and user toggles it OFF, 's' saves the muted state
+    // while preserving saved values, whereas Enter (Save & Start) still refuses to start with zero enabled.
+    const existingConfig = mergeWorkspaceConfigs(undefined, {
+      runner: {
+        boards: {
+          'board-eng': {
+            enabled: true,
+            roles: {
+              developer: { agent: 'antigravity', max_concurrency: 2, worktree: false },
+            },
+          },
+        },
+      },
+    })
+    let configured = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      workspaceConfig: existingConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    configured = handleRunnerSetupKey(configured, 'k', { width: 100 }).state
+    configured = handleRunnerSetupKey(configured, ' ', { width: 100 }).state // disable board
+    expect(configured.boards[0]?.enabled).toBe(false)
+
+    const saveStartDisabled = handleRunnerSetupKey(configured, '\r', { width: 100 })
+    expect(saveStartDisabled.action).toEqual({ type: 'none' })
+    expect(saveStartDisabled.state.validationNotice).toBe(NO_ENABLED_BOARDS_NOTICE)
+
+    const saveOnlyDisabled = handleRunnerSetupKey(configured, 's', { width: 100 })
+    expect(saveOnlyDisabled.action).toEqual({ type: 'save', startRunner: false })
   })
 
-  it('requires inline confirmation before saving when an enabled role points to a missing binary', () => {
+  it('requires inline confirmation only for missing binaries on enabled boards & roles', () => {
     let setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
     })
-    // Cycle developer to 'codex' (missing binary on PATH)
+    // Enable board + developer role, cycle developer to 'codex' (missing binary on PATH)
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // enable board
+    setup = handleRunnerSetupKey(setup, 'j', { width: 100 }).state // row 0 enabled
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // enable developer
+    setup = handleRunnerSetupKey(setup, '\t', { width: 100 }).state // agent col
     setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state // pi
-    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state // skip
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state // skip (auto-disables role)
     setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 100 }).state // codex (missing)
+    setup = handleRunnerSetupKey(setup, '\u001b[Z', { width: 100 }).state // back to enabled col
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // re-enable developer with codex
     expect(setup.roles[0]?.agent).toBe('codex')
+    expect(setup.roles[0]?.enabled).toBe(true)
 
     const firstAttempt = handleRunnerSetupKey(setup, '\r', { width: 100 })
     expect(firstAttempt.action).toEqual({ type: 'none' })
     expect(firstAttempt.state.confirmMissingBinaries).toEqual({
       mode: 'save_and_start',
-      missingAgents: [{ role: 'developer', agent: 'codex', binary: 'codex' }],
+      missingAgents: [
+        {
+          boardId: 'board-eng',
+          boardKey: 'ENG',
+          role: 'developer',
+          agent: 'codex',
+          binary: 'codex',
+        },
+      ],
     })
 
     // Pressing 'n' cancels confirmation without saving
@@ -280,83 +453,163 @@ describe('tui-runner-setup', () => {
     expect(confirmed.action).toEqual({ type: 'save', startRunner: false })
   })
 
-  it('builds sparse local config preserving other boards, cooldown, and shared-role skip tombstones', () => {
+  it('builds multi-board local config preserving disabled role/board values, global cap, cooldown, and untouched boards', () => {
+    const shared = {
+      project_id: 'proj-1',
+      runner: {
+        max_concurrency: 4,
+        boards: {
+          'board-eng': {
+            roles: {
+              developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+              reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+            },
+          },
+        },
+      },
+    }
+    const local = {
+      runner: {
+        cooldown_ms: 42_000,
+        boards: {
+          'board-other': {
+            name: 'Other',
+            roles: { qa: { agent: 'pi', max_concurrency: 1, worktree: true } },
+          },
+        },
+      },
+    }
     const loaded: LoadedWorkspaceConfig = {
       rootDir: '/tmp/repo',
-      shared: {
-        project_id: 'proj-1',
-        runner: {
-          boards: {
-            'board-eng': {
-              roles: {
-                developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-                reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-              },
-            },
-          },
-        },
-      },
-      local: {
-        runner: {
-          cooldown_ms: 42_000,
-          boards: {
-            'board-other': {
-              name: 'Other',
-              roles: { qa: { agent: 'pi', max_concurrency: 1, worktree: true } },
-            },
-          },
-        },
-      },
-      config: mergeWorkspaceConfigs(
-        {
-          project_id: 'proj-1',
-          runner: {
-            boards: {
-              'board-eng': {
-                roles: {
-                  developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-                  reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
-                },
-              },
-            },
-          },
-        },
-        {
-          runner: {
-            cooldown_ms: 42_000,
-            boards: {
-              'board-other': {
-                name: 'Other',
-                roles: { qa: { agent: 'pi', max_concurrency: 1, worktree: true } },
-              },
-            },
-          },
-        },
-      ),
+      shared,
+      local,
+      config: mergeWorkspaceConfigs(shared, local),
     }
 
-    const setup = createRunnerSetupState({
+    let setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD, SAMPLE_OPS_BOARD],
       workspaceConfig: loaded.config,
       agents: SAMPLE_AGENTS,
     })
-    setup.roles[0] = { role: 'developer', agent: 'antigravity', maxConcurrency: 2, worktree: false }
-    setup.roles[1] = { role: 'reviewer', agent: null, maxConcurrency: 1, worktree: true }
+
+    // On ENG: customize developer (enabled, 2 slots, shared worktree), disable reviewer while preserving saved values
+    setup.roles[0] = {
+      role: 'developer',
+      enabled: true,
+      agent: 'antigravity',
+      maxConcurrency: 2,
+      worktree: false,
+      wasConfigured: true,
+    }
+    setup.roles[1] = {
+      role: 'reviewer',
+      enabled: false,
+      agent: 'pi',
+      maxConcurrency: 3,
+      worktree: false,
+      wasConfigured: true,
+    }
+
+    // Switch to CNT: enable board + writer role
+    setup = handleRunnerSetupKey(setup, ']', { width: 100 }).state
+    setup = handleRunnerSetupKey(setup, 'k', { width: 100 }).state // -1 board enabled
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // enable CNT
+    setup = handleRunnerSetupKey(setup, 'j', { width: 100 }).state // writer
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // enable writer
+    // Leave OPS untouched (OFF)
     setup.permissions = 'prompt'
+    setup.globalMaxConcurrency = null // override shared cap 4 -> unlimited
 
     const { localConfig, resolvedConfig } = buildRunnerSetupLocalConfig(setup, loaded)
     expect(localConfig.runner?.cooldown_ms).toBe(42_000)
     expect(localConfig.runner?.permissions).toBe('prompt')
+    expect(localConfig.runner?.max_concurrency).toBeNull()
+    expect(resolvedConfig.runner.max_concurrency).toBeUndefined()
     expect(localConfig.runner?.boards?.['board-other']).toBeDefined()
-    expect(localConfig.runner?.boards?.['board-eng']?.roles?.['reviewer']).toBeNull()
+    expect(localConfig.runner?.boards?.['board-ops']).toBeUndefined()
+    // Disabled reviewer preserves its saved settings in localConfig!
+    expect(localConfig.runner?.boards?.['board-eng']?.roles?.['reviewer']).toEqual({
+      enabled: false,
+      agent: 'pi',
+      max_concurrency: 3,
+      worktree: false,
+    })
+    // Resolved enabled roles exclude disabled reviewer but include enabled ENG developer + CNT writer
     expect(resolveBoardRunnerRoles(resolvedConfig, 'board-eng')).toEqual({
       developer: { agent: 'antigravity', max_concurrency: 2, worktree: false },
     })
+    const enabledBoards = resolveEnabledRunnerBoards(resolvedConfig)
+    expect(Object.keys(enabledBoards).toSorted()).toEqual(['board-cnt', 'board-eng', 'board-other'])
   })
 
-  it('renders cleanly within width across 120x36, 72x24, 52x24, and 42x24 in dark, light, ansi16, and NO_COLOR', () => {
+  it('supports mouse clicks on board tabs, board enabled toggle, role toggles, permissions, and global concurrency', () => {
     const setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD, SAMPLE_OPS_BOARD],
+      workspaceConfig: EMPTY_WORKSPACE_CONFIG,
+      agents: SAMPLE_AGENTS,
+    })
+    const palette = createTuiPalette('truecolor', 'dark')
+    const rendered = renderRunnerSetupViewWithLayout(setup, {
+      width: 100,
+      height: 20,
+      palette,
+      originY: 0,
+    })
+
+    // Click second board tab ([○ CNT])
+    expect(rendered.hitMap.boardTabs.length).toBe(3)
+    const cntTab = rendered.hitMap.boardTabs[1]!
+    const switched = handleRunnerSetupMouse(
+      setup,
+      makeMouseClick(cntTab.rect.x + 1, cntTab.rect.y),
+      rendered.hitMap,
+    )
+    expect(switched.handled).toBe(true)
+    expect(switched.state.boardKey).toBe('CNT')
+
+    // Re-render on CNT and click board enabled toggle + global max concurrency
+    const renderedCnt = renderRunnerSetupViewWithLayout(switched.state, {
+      width: 100,
+      height: 20,
+      palette,
+      originY: 0,
+    })
+    expect(renderedCnt.hitMap.boardEnabledRect).toBeDefined()
+    const toggledBoard = handleRunnerSetupMouse(
+      switched.state,
+      makeMouseClick(
+        renderedCnt.hitMap.boardEnabledRect!.x + 2,
+        renderedCnt.hitMap.boardEnabledRect!.y,
+      ),
+      renderedCnt.hitMap,
+    )
+    expect(toggledBoard.state.boards[1]?.enabled).toBe(true)
+
+    expect(renderedCnt.hitMap.globalConcurrencyRect).toBeDefined()
+    const clickedGlobal = handleRunnerSetupMouse(
+      toggledBoard.state,
+      makeMouseClick(
+        renderedCnt.hitMap.globalConcurrencyRect!.x + 2,
+        renderedCnt.hitMap.globalConcurrencyRect!.y,
+      ),
+      renderedCnt.hitMap,
+    )
+    expect(clickedGlobal.state.globalMaxConcurrency).toBe(1)
+  })
+
+  it('renders cleanly within width across 120x36, 72x24, 52x24, and 42x24 (multi-board tabs horizontally scrollable & single-board restrained)', () => {
+    const setupMulti = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [
+        SAMPLE_BOARD,
+        SAMPLE_CONTENT_BOARD,
+        SAMPLE_OPS_BOARD,
+        { id: 'b-mkt', name: 'Marketing', key: 'MKT', roles: ['marketer'], statuses: {} },
+        { id: 'b-sup', name: 'Support', key: 'SUP', roles: ['agent'], statuses: {} },
+        { id: 'b-des', name: 'Design', key: 'DES', roles: ['designer'], statuses: {} },
+      ],
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
     })
@@ -376,13 +629,13 @@ describe('tui-runner-setup', () => {
     for (const vp of viewports) {
       for (const palSpec of palettes) {
         const palette = createTuiPalette(palSpec.depth, palSpec.theme)
-        const lines = renderRunnerSetupView(setup, {
+        const lines = renderRunnerSetupView(setupMulti, {
           width: vp.width,
-          height: vp.height - 8,
+          height: vp.height - 6,
           palette,
         })
-        const statusLine = renderRunnerSetupStatusLine(setup, vp.width, palette)
-        const hintsLine = renderRunnerSetupKeyHints(setup, vp.width, palette)
+        const statusLine = renderRunnerSetupStatusLine(setupMulti, vp.width, palette)
+        const hintsLine = renderRunnerSetupKeyHints(setupMulti, vp.width, palette)
 
         for (const line of [...lines, statusLine, hintsLine]) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(vp.width)
@@ -390,19 +643,19 @@ describe('tui-runner-setup', () => {
 
         const plain = lines.map(stripAnsi).join('\n')
         expect(plain).toContain('Runner Setup')
+        expect(plain).toContain('ENG')
         expect(plain).toContain('Detected:')
         expect(plain).toContain('developer')
-        expect(plain).toContain('reviewer')
         expect(plain).toContain('Permissions')
 
         if (vp.mode === 'desktop') {
           expect(plain).toContain('Concurrency')
           expect(plain).toContain('Worktree')
           expect(plain).toContain('Runner defaults')
+          expect(plain).toContain('Global max concurrency')
         } else {
           expect(plain).toContain('Agent:')
           expect(plain).toContain('Slots:')
-          expect(plain).toContain('Worktree:')
         }
         expect(stripAnsi(hintsLine)).toContain('[Enter] Save & Start')
         expect(stripAnsi(hintsLine)).toContain('[s] Save')
@@ -410,8 +663,26 @@ describe('tui-runner-setup', () => {
       }
     }
 
-    // Also verify inline agent picker overlay fits strictly within 42x24 and 120x36
-    const withPicker = handleRunnerSetupKey(setup, ' ', { width: 42 }).state
+    // Single-board restraint: omits multi-board tab strip `[○ ENG]`
+    const setupSingle = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      workspaceConfig: EMPTY_WORKSPACE_CONFIG,
+      agents: SAMPLE_AGENTS,
+    })
+    const singlePlain = renderRunnerSetupView(setupSingle, {
+      width: 100,
+      height: 24,
+      palette: createTuiPalette('truecolor', 'dark'),
+    })
+      .map(stripAnsi)
+      .join('\n')
+    expect(singlePlain).not.toContain('[/] boards')
+    expect(singlePlain).toContain('Global max concurrency')
+
+    // Inline agent picker overlay fits strictly within 42x24 and 120x36
+    let withPicker = handleRunnerSetupKey(setupSingle, 'j', { width: 42 }).state // row 0 enabled
+    withPicker = handleRunnerSetupKey(withPicker, 'j', { width: 42 }).state // row 0 agent
+    withPicker = handleRunnerSetupKey(withPicker, ' ', { width: 42 }).state
     for (const width of [42, 52, 120]) {
       const palette = createTuiPalette('truecolor', 'dark')
       const pickerLines = renderRunnerSetupView(withPicker, { width, height: 14, palette })
@@ -422,10 +693,23 @@ describe('tui-runner-setup', () => {
     }
   })
 
-  it('integrates cleanly with CockpitState handleCockpitKey and renderCockpitFrame', () => {
+  it('integrates cleanly with CockpitState handleCockpitKey, handleCockpitMouse, and renderCockpitFrame', () => {
+    const existingConfig = mergeWorkspaceConfigs(undefined, {
+      runner: {
+        boards: {
+          'board-eng': {
+            enabled: true,
+            roles: {
+              developer: { agent: 'antigravity', max_concurrency: 1, worktree: true },
+            },
+          },
+        },
+      },
+    })
     const setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
-      workspaceConfig: EMPTY_WORKSPACE_CONFIG,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD],
+      workspaceConfig: existingConfig,
       agents: SAMPLE_AGENTS,
       returnView: 'workers',
     })
@@ -449,6 +733,22 @@ describe('tui-runner-setup', () => {
     }
     expect(frame42.lines.map(stripAnsi).join('\n')).toContain('Runner Setup')
 
+    const frame100 = renderCockpitFrame(state, {
+      width: 100,
+      height: 28,
+      color: 'truecolor',
+      theme: 'dark',
+    })
+    expect(frame100.hitMap.runnerSetupHitMap?.boardTabs.length).toBe(2)
+    const cntTabRect = frame100.hitMap.runnerSetupHitMap!.boardTabs[1]!.rect
+    const clickedTab = handleCockpitMouse(
+      state,
+      makeMouseClick(cntTabRect.x + 1, cntTabRect.y),
+      frame100.hitMap,
+    )
+    expect(clickedTab.handled).toBe(true)
+    expect(clickedTab.state.runnerSetup?.boardKey).toBe('CNT')
+
     const toggledTheme = handleCockpitKey(state, 'T', { width: 42 })
     expect(toggledTheme.action).toEqual({ type: 'toggle_theme' })
 
@@ -459,5 +759,131 @@ describe('tui-runner-setup', () => {
     expect(cancelled.action).toEqual({ type: 'runner_setup_cancel' })
     expect(cancelled.state.runnerSetup).toBeNull()
     expect(cancelled.state.activeView).toBe('workers')
+  })
+
+  it('hydrateRunnerSetupState preserves defaults-row focus offsets and clamps role focus and agentPicker indices', () => {
+    const emptyConfig = mergeWorkspaceConfigs(undefined, undefined)
+    const unhydratedCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: [],
+      stage_order: [],
+      statuses: {},
+    }
+    const hydratedManyCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer', 'editor', 'designer', 'publisher'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const hydratedSingleCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const hydratedReorderedCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer', 'editor', 'reviewer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    const initial = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, unhydratedCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    expect(initial.usedFallbackRoles).toBe(true)
+    expect(initial.roles.map((r) => r.role)).toEqual(['developer', 'reviewer'])
+
+    const refreshedMany = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedManyCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    const refreshedSingle = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedSingleCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    const refreshedReordered = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedReorderedCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+
+    // 1. Permissions row (offset +0) and Global max concurrency row (offset +1) stay anchored when roles grow (2 -> 4)
+    const onPermissions = hydrateRunnerSetupState({ ...initial, focusedRow: 2 }, refreshedMany)
+    expect(onPermissions.roles.length).toBe(4)
+    expect(onPermissions.focusedRow).toBe(4)
+
+    const onGlobalMax = hydrateRunnerSetupState({ ...initial, focusedRow: 3 }, refreshedMany)
+    expect(onGlobalMax.focusedRow).toBe(5)
+
+    // 2. Defaults rows also stay anchored when roles shrink (2 -> 1)
+    const shrunkPermissions = hydrateRunnerSetupState(
+      { ...initial, focusedRow: 2 },
+      refreshedSingle,
+    )
+    expect(shrunkPermissions.roles.length).toBe(1)
+    expect(shrunkPermissions.focusedRow).toBe(1)
+
+    const shrunkGlobalMax = hydrateRunnerSetupState({ ...initial, focusedRow: 3 }, refreshedSingle)
+    expect(shrunkGlobalMax.focusedRow).toBe(2)
+
+    // 3. Role row index beyond hydrated length clamps to roles.length - 1, and agentPicker closes if fallback role disappeared
+    const shrunkRoleWithPicker = hydrateRunnerSetupState(
+      {
+        ...initial,
+        focusedRow: 1,
+        focusedCol: 'agent',
+        agentPicker: { boardIndex: 1, roleIndex: 1, selectedIndex: 0, scrollOffset: 0 },
+      },
+      refreshedSingle,
+    )
+    expect(shrunkRoleWithPicker.focusedRow).toBe(0)
+    expect(shrunkRoleWithPicker.agentPicker).toBeNull()
+
+    // 4. When the targeted role still exists at a new index on the hydrated board, agentPicker tracks its new roleIndex
+    const remappedPicker = hydrateRunnerSetupState(
+      {
+        ...initial,
+        focusedRow: 1,
+        focusedCol: 'agent',
+        agentPicker: { boardIndex: 1, roleIndex: 1, selectedIndex: 1, scrollOffset: 0 },
+      },
+      refreshedReordered,
+    )
+    expect(remappedPicker.agentPicker).toEqual({
+      boardIndex: 1,
+      roleIndex: 2,
+      selectedIndex: 1,
+      scrollOffset: 0,
+    })
   })
 })
