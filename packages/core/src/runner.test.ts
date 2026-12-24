@@ -10,7 +10,12 @@ import {
   redactStderrSecrets,
 } from './runner'
 import { FakeBoard } from './testing/fake-board'
-import { createSupersonicHandlers, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
+import {
+  createSupersonicHandlers,
+  createTestServer,
+  DEFAULT_MCP_ENDPOINT,
+  McpJsonRpcBodySchema,
+} from './testing/msw'
 import type { WorktreeProvider } from './worktree'
 
 const server = createTestServer()
@@ -2571,5 +2576,400 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     // Aborted immediately instead of waiting 10s+ retry backoff
     expect(Date.now() - startMs).toBeLessThan(2_000)
     expect(readAttempts).toBe(1)
+  })
+
+  it('prevents zombie task dispatch when waitForIdleOnAbort is false and an in-flight worker finishes after runner stop (ENG-314)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-312',
+          key: 'ENG-312',
+          title: 'In-flight worker when Runner OFF',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-313',
+          key: 'ENG-313',
+          title: 'Queued task that must not dispatch while Runner OFF',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const finishedManifests: Array<{ taskKey: string; status: string; summary: string | null }> = []
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      waitForIdleOnAbort: false,
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+      onRunFinished: (m) =>
+        finishedManifests.push({
+          taskKey: m.taskKey,
+          status: m.status,
+          summary: m.summary ?? null,
+        }),
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await waitFor(() => handles.length === 1)
+    expect(handles[0]!.spec.env['SUPERSONIC_TASK_KEY']).toBe('ENG-312')
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    // Worker claims ENG-312 while runner is active
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim = await workerClient.claimTask(board.projectId, board.boardId, 't-312', runId)
+    expect(claim.outcome).toBe('claimed')
+
+    // Operator stops runner (R:OFF) while ENG-312 is still in flight -> run() returns immediately
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(runner.isStopped()).toBe(true)
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    // Later, ENG-312 hands off to reviewer and exits cleanly while runner is OFF
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-312',
+      lease_id: claim.lease_id!,
+      run_id: runId,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'PR opened and verified',
+    })
+    handles[0]!.exit(0)
+    await runner.waitForIdle()
+
+    // Worktree & slot cleaned up and manifest completed, with ZERO zombie dispatches!
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-312'])
+    expect(finishedManifests).toEqual([
+      { taskKey: 'ENG-312', status: 'completed', summary: 'Handed off (In review)' },
+    ])
+    expect(logs.some((line) => line.includes('Removed clean worktree for ENG-312'))).toBe(true)
+    expect(handles).toHaveLength(1)
+
+    // Subsequent drain / event calls on the stopped runner must also be strict no-ops
+    expect(await runner.drainAllRoles()).toBe(0)
+    expect(await runner.drainRole('developer')).toBe(0)
+    expect(await runner.drainClaimableTasks('reviewer')).toBe(0)
+    expect(await runner.handleWorkspaceEvent(claimableEvent('t-313', 'developer', 'ENG-313'))).toBe(
+      false,
+    )
+    expect(await runner.handleClaimableEvent(claimableEvent('t-312', 'reviewer', 'ENG-312'))).toBe(
+      false,
+    )
+    expect(handles).toHaveLength(1)
+  })
+
+  it('recovers from transient 502, SSE drop, and invalid_cursor via onError/onResync and dispatches newly Ready task without waiting for active worker exit (ENG-314)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-312',
+          key: 'ENG-312',
+          title: 'Long-running worker',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-314',
+          key: 'ENG-314',
+          title: 'Task moved Backlog -> Ready during deploy outage',
+          status: 'Backlog',
+          role: 'developer',
+        },
+      ],
+    })
+
+    const encoder = new TextEncoder()
+    let streamAttempts = 0
+    let closeFirstStream: (() => void) | undefined
+    let promotedDuringOutage = false
+    let fourthStreamOpened = false
+
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.clone().json())
+
+        if (body.method === 'events/stream') {
+          streamAttempts += 1
+          if (streamAttempts === 1) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(ctrl) {
+                closeFirstStream = () => ctrl.close()
+                ctrl.enqueue(encoder.encode('event: open\ndata: {"cursor":"evt-1"}\n\n'))
+              },
+            })
+            return new HttpResponse(stream, {
+              status: 200,
+              headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            })
+          }
+          if (streamAttempts === 2) {
+            // Simulate backend deploy 502 Bad Gateway; promote ENG-314 while stream is down
+            if (!promotedDuringOutage) {
+              promotedDuringOutage = true
+              const task314 = board.getTask('t-314')
+              if (task314) {
+                task314.status = 'Ready'
+              }
+            }
+            return new HttpResponse('<html>502 Bad Gateway</html>', {
+              status: 502,
+              headers: { 'content-type': 'text/html' },
+            })
+          }
+          if (streamAttempts === 3) {
+            // Simulate invalid_cursor after deploy restart
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              error: {
+                code: -32_602,
+                message: 'invalid_cursor',
+                data: { error: 'invalid_cursor' },
+              },
+            })
+          }
+          // 4th attempt: open fresh stream cleanly without replaying the missed Backlog -> Ready transition
+          const stream = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              fourthStreamOpened = true
+              ctrl.enqueue(encoder.encode('event: open\ndata: {"cursor":"evt-fresh"}\n\n'))
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    ctrl.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+
+        return undefined
+      }),
+      ...board.createHandlers(),
+    )
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const logs: string[] = []
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+      },
+      waitForIdleOnAbort: false,
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await waitFor(() => handles.length === 1)
+    expect(handles[0]!.spec.env['SUPERSONIC_TASK_KEY']).toBe('ENG-312')
+
+    // Drop the active SSE stream while ENG-312 remains running (never exits!)
+    closeFirstStream?.()
+
+    // Runner must recover from 502 + invalid_cursor, log via onError, resync via onResync,
+    // and dispatch ENG-314 WITHOUT waiting for ENG-312 to exit!
+    await waitFor(() => handles.length === 2 && fourthStreamOpened, 3_000)
+
+    expect(streamAttempts).toBeGreaterThanOrEqual(4)
+    expect(handles.map((h) => h.spec.env['SUPERSONIC_TASK_KEY'])).toEqual(['ENG-312', 'ENG-314'])
+    expect(runner.isStopped()).toBe(false)
+    expect(logs.some((line) => line.includes('Event stream error') && line.includes('502'))).toBe(
+      true,
+    )
+    expect(
+      logs.some((line) => line.includes('Event stream error') && line.includes('invalid_cursor')),
+    ).toBe(true)
+    expect(logs.some((line) => line.includes('Event stream resynced'))).toBe(true)
+
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+    expect(runner.isStopped()).toBe(true)
+  })
+
+  it('stays alive via onFallbackTick instead of silently stopping when events/* returns -32601 unsupported (ENG-314)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-320',
+          key: 'ENG-320',
+          title: 'Claimable after unsupported fallback tick',
+          status: 'Backlog',
+          role: 'developer',
+        },
+      ],
+    })
+
+    let unsupportedCalls = 0
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.clone().json())
+
+        if (body.method === 'events/stream' || body.method === 'events/poll') {
+          unsupportedCalls += 1
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            error: { code: -32_601, message: 'Method not found' },
+          })
+        }
+        return undefined
+      }),
+      ...board.createHandlers(),
+    )
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const logs: string[] = []
+    const controller = new AbortController()
+    let runExited = false
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+      },
+      waitForIdleOnAbort: false,
+      eventStreamOptions: {
+        fallbackPollMs: 15,
+      },
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+    })
+
+    const runPromise = runner.run(controller.signal).finally(() => {
+      runExited = true
+    })
+
+    await waitFor(() => unsupportedCalls >= 2)
+    // Runner must NOT have silently exited on -32601!
+    expect(runExited).toBe(false)
+    expect(runner.isStopped()).toBe(false)
+    expect(logs.some((line) => line.includes('Event stream error'))).toBe(true)
+
+    // Promote ENG-320 to Ready -> onFallbackTick drains and dispatches it
+    const task320 = board.getTask('t-320')
+    if (task320) {
+      task320.status = 'Ready'
+    }
+    await waitFor(() => handles.length === 1, 2_000)
+    expect(handles[0]!.spec.env['SUPERSONIC_TASK_KEY']).toBe('ENG-320')
+
+    controller.abort()
+    await runPromise
+    expect(runExited).toBe(true)
+  })
+
+  it('aborts in-flight dispatch cleanly without spawning when stopped during ensureWorktree (ENG-314)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-race-stop',
+          key: 'ENG-321',
+          title: 'Stop during worktree prep',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    let releaseWorktree!: () => void
+    let ensureStarted = false
+    const { handles, spawner } = createFakeInteractiveSpawner()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+      },
+      worktreeProvider: {
+        async ensureWorktree(opts) {
+          ensureStarted = true
+          await new Promise<void>((resolve) => {
+            releaseWorktree = resolve
+          })
+          return {
+            path: `/tmp/repo/.supersonic/worktrees/${opts.taskKey}`,
+            inPlace: false,
+            created: true,
+            bootstrapped: false,
+          }
+        },
+        async isClean() {
+          return true
+        },
+        async removeWorktree() {
+          return { removed: true }
+        },
+      },
+      spawner,
+    })
+
+    const drainPromise = runner.drainAllRoles()
+    await waitFor(() => ensureStarted)
+    runner.stop()
+    releaseWorktree()
+
+    expect(await drainPromise).toBe(0)
+    expect(handles).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
   })
 })

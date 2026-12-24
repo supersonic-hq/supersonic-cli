@@ -71,6 +71,7 @@ export interface RunnerFsmConfig {
 }
 
 export interface RunnerState {
+  readonly stopped: boolean
   readonly activeSlots: ReadonlyMap<string, RunnerSlot>
   readonly operatorStoppedTaskIds: ReadonlySet<string>
   readonly drainingRoles: ReadonlySet<string>
@@ -93,6 +94,7 @@ export interface DispatchCandidateInput {
 }
 
 export type DispatchRejectReason =
+  | 'runner_stopped'
   | 'unconfigured_role'
   | 'role_paused'
   | 'at_capacity'
@@ -177,6 +179,7 @@ export function normalizeCursor(cursor: number | string | null | undefined): str
 
 export function createInitialRunnerState(): RunnerState {
   return {
+    stopped: false,
     activeSlots: new Map(),
     operatorStoppedTaskIds: new Set(),
     drainingRoles: new Set(),
@@ -186,6 +189,32 @@ export function createInitialRunnerState(): RunnerState {
     pausedRoles: new Map(),
     circuitBreakers: new Map(),
     lastBoardStatuses: {},
+  }
+}
+
+export function markRunnerStopped(state: RunnerState): RunnerState {
+  if (
+    state.stopped &&
+    state.pendingRedrainRoles.size === 0 &&
+    state.pendingRedrainByTaskId.size === 0
+  ) {
+    return state
+  }
+  return {
+    ...state,
+    stopped: true,
+    pendingRedrainRoles: new Set(),
+    pendingRedrainByTaskId: new Map(),
+  }
+}
+
+export function markRunnerActive(state: RunnerState): RunnerState {
+  if (!state.stopped) {
+    return state
+  }
+  return {
+    ...state,
+    stopped: false,
   }
 }
 
@@ -227,6 +256,9 @@ export function hasRoleCapacity(
   config: RunnerFsmConfig,
   roleFilter?: string,
 ): boolean {
+  if (state.stopped) {
+    return false
+  }
   const rolesToCheck = roleFilter
     ? [roleFilter].filter((role) => Boolean(config.roles[role]))
     : Object.keys(config.roles)
@@ -255,6 +287,9 @@ export function beginRoleDrain(
   role: string,
   config: RunnerFsmConfig,
 ): { state: RunnerState; action: 'start' | 'queued_redrain' | 'skip' } {
+  if (state.stopped) {
+    return { state, action: 'skip' }
+  }
   const roleCfg = config.roles[role]
   if (!roleCfg || state.pausedRoles.has(role)) {
     return { state, action: 'skip' }
@@ -359,6 +394,9 @@ export function tryBeginDispatch(
   config: RunnerFsmConfig,
   now: number,
 ): DispatchDecision {
+  if (state.stopped) {
+    return { accepted: false, state, reason: 'runner_stopped' }
+  }
   const { taskId, role, taskKey, runId, repoRoot, status } = input
   const roleConfig = config.roles[role]
   if (!roleConfig) {
@@ -740,7 +778,9 @@ export function resolveSlotExit(
       state: released.state,
       outcome: 'observation_unavailable',
       removeWorktree: false,
-      rolesToDrain: buildRolesToDrain(config, slot.role, released.deferredRoles),
+      rolesToDrain: released.state.stopped
+        ? []
+        : buildRolesToDrain(config, slot.role, released.deferredRoles),
       warning: `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role and preserved worktree at ${slot.worktreePath}.`,
       statusChange: {
         state: 'idle',
@@ -824,7 +864,9 @@ export function resolveSlotExit(
   const released = releaseSlotFromState(nextState, slot.taskId)
   nextState = released.state
   const deferredRoles = released.deferredRoles
-  const rolesToDrain = buildRolesToDrain(config, slot.role, deferredRoles, handoffTargetRole)
+  const rolesToDrain = nextState.stopped
+    ? []
+    : buildRolesToDrain(config, slot.role, deferredRoles, handoffTargetRole)
 
   if (leasedByOther && !confirmedHandoff) {
     return {

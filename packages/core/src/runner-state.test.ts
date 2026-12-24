@@ -11,6 +11,8 @@ import {
   hasRoleCapacity,
   hasTaskAdvanced,
   isTaskClaimable,
+  markRunnerActive,
+  markRunnerStopped,
   markSlotOperatorStopped,
   normalizeCursor,
   resolveSlotExit,
@@ -815,5 +817,133 @@ describe('runner-state pure FSM', () => {
         statusesWithHuman,
       ),
     ).toBe(false)
+  })
+
+  it('enforces sticky stopped lifecycle: blocks dispatch/drain and emits empty rolesToDrain while cleaning up exiting slots (ENG-314)', () => {
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES)
+
+    const d1 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-312',
+        role: 'developer',
+        taskKey: 'ENG-312',
+        runId: 'run-312',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 10,
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(d1.accepted).toBe(true)
+    if (!d1.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    state = d1.state
+
+    // Cross-role claimable arrives while ENG-312 is still active -> queued in pendingRedrainByTaskId
+    const deferred = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-312',
+        role: 'reviewer',
+        taskKey: 'ENG-312',
+        runId: 'run-rev',
+        repoRoot: '/repo',
+        status: 'In review',
+        cursor: 11,
+      },
+      DEFAULT_CONFIG,
+      2_000,
+    )
+    expect(deferred.accepted).toBe(false)
+    state = deferred.state
+    expect(state.pendingRedrainByTaskId.get('t-312')?.has('reviewer')).toBe(true)
+
+    // Runner stops while ENG-312 is still in flight
+    state = markRunnerStopped(state)
+    expect(state.stopped).toBe(true)
+    expect(state.pendingRedrainByTaskId.size).toBe(0)
+    expect(hasRoleCapacity(state, DEFAULT_CONFIG)).toBe(false)
+    expect(beginRoleDrain(state, 'developer', DEFAULT_CONFIG).action).toBe('skip')
+
+    const blockedDispatch = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-313',
+        role: 'reviewer',
+        taskKey: 'ENG-313',
+        runId: 'run-313',
+        repoRoot: '/repo',
+        status: 'In review',
+        cursor: 12,
+      },
+      DEFAULT_CONFIG,
+      3_000,
+    )
+    expect(blockedDispatch.accepted).toBe(false)
+    if (!blockedDispatch.accepted) {
+      expect(blockedDispatch.reason).toBe('runner_stopped')
+    }
+
+    // In-flight ENG-312 finishes and hands off -> cleans up slot & worktree, returns ZERO rolesToDrain
+    const handoffExit = resolveSlotExit(
+      state,
+      {
+        slot: d1.slot,
+        exitCode: 0,
+        observation: {
+          status: 'In review',
+          role: 'reviewer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 15,
+        },
+      },
+      DEFAULT_CONFIG,
+      4_000,
+    )
+    expect(handoffExit.outcome).toBe('handoff')
+    expect(handoffExit.removeWorktree).toBe(true)
+    expect(handoffExit.state.activeSlots.size).toBe(0)
+    expect(handoffExit.rolesToDrain).toEqual([])
+    expect(handoffExit.state.stopped).toBe(true)
+
+    // Observation unavailable while stopped also returns ZERO rolesToDrain
+    const reActivated = markRunnerActive(handoffExit.state)
+    expect(reActivated.stopped).toBe(false)
+    const d2 = tryBeginDispatch(
+      reActivated,
+      {
+        taskId: 't-314',
+        role: 'developer',
+        taskKey: 'ENG-314',
+        runId: 'run-314',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 20,
+      },
+      DEFAULT_CONFIG,
+      5_000,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    const obsUnavailableExit = resolveSlotExit(
+      markRunnerStopped(d2.state),
+      {
+        slot: d2.slot,
+        exitCode: 0,
+        observation: null,
+      },
+      DEFAULT_CONFIG,
+      6_000,
+    )
+    expect(obsUnavailableExit.outcome).toBe('observation_unavailable')
+    expect(obsUnavailableExit.rolesToDrain).toEqual([])
   })
 })

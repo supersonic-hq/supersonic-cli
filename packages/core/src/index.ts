@@ -282,6 +282,8 @@ export {
   hasRoleCapacity,
   hasTaskAdvanced,
   isTaskClaimable,
+  markRunnerActive,
+  markRunnerStopped,
   markSlotOperatorStopped,
   normalizeCursor,
   resolveSlotExit,
