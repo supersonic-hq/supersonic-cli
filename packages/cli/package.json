@@ -1,6 +1,6 @@
 {
   "name": "@supersonic-hq/cli",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "description": "Supersonic CLI, TUI task cockpit, MCP stdio bridge, autonomous queue runner, and Herdr/Orca/Rex plugin installer",
   "keywords": [
     "agents",
