@@ -9,6 +9,7 @@ import {
   SUPERSONIC_JET_GRID_COMPACT,
   SUPERSONIC_JET_GRID_FULL,
   appendRunnerActivity,
+  collapseRecentWorkers,
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -41,6 +42,33 @@ import {
 } from './tui'
 import type { TuiMouseEvent } from './tui-components'
 import type { WorktreeProvider } from './worktree'
+
+function makeRecentWorkerFixture(
+  taskKey: string,
+  role: string,
+  runId: string,
+  endedAt: number,
+  summary = 'Finished (In review)',
+): CockpitWorkerItem {
+  return {
+    taskId: `t-${taskKey}-${runId}`,
+    taskKey,
+    role,
+    agent: role === 'reviewer' ? 'codex' : 'claude-code',
+    runId,
+    worktreePath: `/repo/.supersonic/worktrees/${taskKey}`,
+    state: 'done',
+    host: 'headless',
+    target: `/repo/.supersonic/runs/${taskKey}-${runId}.log`,
+    logPath: `/repo/.supersonic/runs/${taskKey}-${runId}.log`,
+    exitCode: 0,
+    startedAt: endedAt - 60_000,
+    endedAt,
+    launchMode: 'runner',
+    runStatus: 'completed',
+    summary,
+  }
+}
 
 function makeTestMouseEvent(
   overrides: Partial<TuiMouseEvent> & { type: TuiMouseEvent['type'] },
@@ -5112,5 +5140,309 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const onStop = handleCockpitKey(moved.state, 's')
     expect(onStop.action).toEqual({ type: 'none' })
     expect(onStop.state.statusMessage).toContain('already finished')
+  })
+
+  it('adds vertical section spacing, caps Recently finished, aligns f log hints, and fixes narrow truncation & hit-maps across 46x28, 50x30, 80x28, and 120x34 (ENG-316)', () => {
+    const base = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+
+    const recentWorkers: CockpitWorkerItem[] = [
+      // Consecutive duplicates for ENG-314 (developer) collapse into a single ×4 entry
+      makeRecentWorkerFixture('ENG-314', 'developer', 'r-314-4', 1_700_000_400_000),
+      makeRecentWorkerFixture('ENG-314', 'developer', 'r-314-3', 1_700_000_390_000),
+      makeRecentWorkerFixture('ENG-314', 'developer', 'r-314-2', 1_700_000_380_000),
+      makeRecentWorkerFixture('ENG-314', 'developer', 'r-314-1', 1_700_000_370_000),
+      // Distinct roles for ENG-313 stay separate while consecutive identical runs collapse
+      makeRecentWorkerFixture(
+        'ENG-313',
+        'reviewer',
+        'r-313-3',
+        1_700_000_360_000,
+        'Finished (Done)',
+      ),
+      makeRecentWorkerFixture(
+        'ENG-313',
+        'reviewer',
+        'r-313-2',
+        1_700_000_350_000,
+        'Finished (Done)',
+      ),
+      makeRecentWorkerFixture(
+        'ENG-313',
+        'developer',
+        'r-313-1',
+        1_700_000_340_000,
+        'Finished (In review)',
+      ),
+      // 10 more distinct finished items to ensure overflow & strict cap
+      ...Array.from({ length: 10 }, (_, idx) =>
+        makeRecentWorkerFixture(
+          `ENG-${String(300 + idx)}`,
+          idx % 2 === 0 ? 'developer' : 'reviewer',
+          `r-300-${String(idx)}`,
+          1_700_000_300_000 - idx * 10_000,
+          'Finished (Done)',
+        ),
+      ),
+    ]
+
+    // Verify collapseRecentWorkers deduplicates consecutive identical entries while keeping distinct roles
+    const collapsed = collapseRecentWorkers(recentWorkers)
+    expect(collapsed).toHaveLength(13)
+    expect(collapsed[0]).toMatchObject({ repeatCount: 4 })
+    expect(collapsed[0]!.worker.runId).toBe('r-314-4')
+    expect(collapsed[1]).toMatchObject({ repeatCount: 2 })
+    expect(collapsed[1]!.worker.role).toBe('reviewer')
+    expect(collapsed[2]).toMatchObject({ repeatCount: 1 })
+    expect(collapsed[2]!.worker.taskKey).toBe('ENG-313')
+    expect(collapsed[2]!.worker.role).toBe('developer')
+
+    let state: CockpitState = {
+      ...base,
+      runnerEnabled: true,
+      runnerConfigured: true,
+      roleSlots: [
+        { role: 'developer', agent: 'claude-code', active: 1, max: 1 },
+        { role: 'reviewer', agent: 'codex', active: 0, max: 1 },
+      ],
+      workers: [
+        {
+          taskId: 't-316',
+          taskKey: 'ENG-316',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: 'run-316',
+          worktreePath: '/repo/.supersonic/worktrees/ENG-316',
+          state: 'working',
+          host: 'headless',
+          target: '/repo/.supersonic/runs/ENG-316-run-316.log',
+          logPath: '/repo/.supersonic/runs/ENG-316-run-316.log',
+          startedAt: 1_700_000_500_000,
+        },
+      ],
+      pausedRoles: [
+        {
+          role: 'reviewer',
+          taskId: 't-312',
+          taskKey: 'ENG-312',
+          runId: 'run-312',
+          worktreePath: '/repo/.supersonic/worktrees/ENG-312',
+          reason: 'crash_without_handoff',
+          exitCode: 1,
+        },
+      ],
+      recentWorkers,
+      selectedWorkerIndex: 0,
+    }
+
+    state = appendRunnerActivity(
+      state,
+      'Removed clean worktree for ENG-313 after handoff.',
+      'success',
+      '10:05:40',
+    )
+    state = appendRunnerActivity(
+      state,
+      'Removed clean worktree for ENG-314 after handoff.',
+      'success',
+      '10:07:45',
+    )
+    state = appendRunnerActivity(
+      state,
+      'Finished reconciling remote worktree state for ENG-319 after retry.',
+      'info',
+      '10:08:12',
+    )
+
+    for (const [w, h, color] of [
+      [46, 28, 'truecolor'],
+      [46, 28, 'none'],
+      [50, 30, 'truecolor'],
+      [80, 28, 'truecolor'],
+      [120, 34, 'truecolor'],
+    ] as const) {
+      const frame = renderCockpitFrame(state, { width: w, height: h, color })
+      const plainLines = assertFitsViewport(frame.lines.join('\n'), w, h).map(stripAnsi)
+      const plain = plainLines.join('\n')
+
+      // Consistent `f log` hint (never legacy `Enter/l log`)
+      expect(plain).not.toContain('Enter/l log')
+
+      const activeRuleIdx = plainLines.findIndex((line) => line.includes('Active Workers'))
+      const pausedRuleIdx = plainLines.findIndex((line) => line.includes('Paused Roles'))
+      const recentRuleIdx = plainLines.findIndex((line) => line.includes('Recently finished'))
+      const logRuleIdx = plainLines.findIndex((line) => line.includes('Activity Log'))
+
+      expect(activeRuleIdx).toBeGreaterThan(0)
+      expect(pausedRuleIdx).toBeGreaterThan(activeRuleIdx)
+      expect(recentRuleIdx).toBeGreaterThan(pausedRuleIdx)
+      expect(logRuleIdx).toBeGreaterThan(0)
+
+      // 1. Blank spacer rows exist above each section divider
+      expect(plainLines[activeRuleIdx - 1]!.trim()).toBe('')
+      if (w < 110) {
+        expect(plainLines[pausedRuleIdx - 1]!.trim()).toBe('')
+        expect(plainLines[recentRuleIdx - 1]!.trim()).toBe('')
+        expect(plainLines[logRuleIdx - 1]!.trim()).toBe('')
+      } else {
+        // Wide mode: left column cell before Paused Roles / Recently finished is blank while │ stays aligned
+        const topJunctionCol = plainLines[activeRuleIdx]!.indexOf('┬')
+        expect(topJunctionCol).toBeGreaterThan(0)
+        expect(plainLines[pausedRuleIdx - 1]!.slice(0, topJunctionCol - 1).trim()).toBe('')
+        expect(plainLines[recentRuleIdx - 1]!.slice(0, topJunctionCol - 1).trim()).toBe('')
+        expect(plainLines[pausedRuleIdx]!.indexOf('┤')).toBe(topJunctionCol)
+        expect(plainLines[recentRuleIdx]!.indexOf('┤')).toBe(topJunctionCol)
+      }
+
+      // 2. Section rule headers keep `f log` and visible trailing rules on narrow widths (< 52)
+      expect(plainLines[activeRuleIdx]).toContain('f log')
+      expect(plainLines[recentRuleIdx]).toContain('f log')
+      if (w < 52) {
+        expect(plainLines[activeRuleIdx]!.endsWith('──')).toBe(true)
+        expect(plainLines[recentRuleIdx]!.endsWith('──')).toBe(true)
+        expect(plainLines[pausedRuleIdx]!.endsWith('──')).toBe(true)
+        expect(plainLines[logRuleIdx]!.endsWith('──')).toBe(true)
+      }
+
+      // 3. Hit-map pane rects and workerRows / activity log row y offsets match rendered lines exactly
+      const listPane = frame.hitMap.panes.find((p) => p.kind === 'workers_list')
+      const logPane = frame.hitMap.panes.find((p) => p.kind === 'workers_log')
+      expect(listPane).toBeDefined()
+      expect(logPane).toBeDefined()
+      expect(listPane!.rect.y).toBe(activeRuleIdx)
+      expect(logPane!.rect.y).toBe(logRuleIdx)
+
+      const workerRows = listPane!.workerRows ?? []
+      const activeHit = workerRows.find((r) => r.kind === 'worker')
+      const pausedHit = workerRows.find((r) => r.kind === 'paused')
+      const recentHits = workerRows.filter((r) => r.kind === 'recent')
+
+      expect(activeHit).toBeDefined()
+      expect(plainLines[activeHit!.y]).toContain('ENG-316')
+      expect(pausedHit).toBeDefined()
+      expect(plainLines[pausedHit!.y]).toContain('ENG-312')
+      expect(pausedHit!.resumeRect?.y).toBe(pausedHit!.y)
+
+      // Strict narrow/medium Recently finished cap with scroll indicator
+      if (w < 64) {
+        expect(recentHits.length).toBeLessThanOrEqual(3)
+        expect(recentHits.length).toBeGreaterThan(0)
+        expect(plainLines[recentRuleIdx]).toContain('▼')
+      } else if (w < 110) {
+        expect(recentHits.length).toBeLessThanOrEqual(4)
+        expect(recentHits.length).toBeGreaterThan(0)
+        expect(plainLines[recentRuleIdx]).toContain('▼')
+      }
+
+      for (const hit of recentHits) {
+        const expectedWorker =
+          collapsed[hit.index - state.workers.length - state.pausedRoles.length]
+        expect(expectedWorker).toBeDefined()
+        expect(plainLines[hit.y]).toContain(expectedWorker!.worker.taskKey)
+        // Selected & unselected rows keep aligned 2-col marker prefix (dot/check at col 2)
+        const lineText = plainLines[hit.y]!
+        expect(lineText.slice(0, 2)).toMatch(/^(▸ |> |  )$/)
+      }
+
+      // Blank spacer rows are not registered as clickable worker or log rows
+      if (w < 110) {
+        expect(workerRows.some((r) => r.y === pausedRuleIdx - 1)).toBe(false)
+        expect(workerRows.some((r) => r.y === recentRuleIdx - 1)).toBe(false)
+        expect(logPane!.rows?.some((r) => r.y === logRuleIdx - 1)).toBe(false)
+
+        // Mouse click on blank spacer is unhandled; click on recent row selects it; click on [u] resume resumes
+        const spacerClick = handleCockpitMouse(
+          state,
+          makeTestClickEvent(2, recentRuleIdx - 1),
+          frame.hitMap,
+        )
+        expect(spacerClick.handled).toBe(false)
+
+        const firstRecentHit = recentHits[0]!
+        const recentClick = handleCockpitMouse(
+          state,
+          makeTestClickEvent(2, firstRecentHit.y),
+          frame.hitMap,
+        )
+        expect(recentClick.handled).toBe(true)
+        expect(recentClick.state.selectedWorkerIndex).toBe(firstRecentHit.index)
+
+        const resumeClick = handleCockpitMouse(
+          state,
+          makeTestClickEvent(pausedHit!.resumeRect!.x + 1, pausedHit!.resumeRect!.y),
+          frame.hitMap,
+        )
+        expect(resumeClick.handled).toBe(true)
+        expect(resumeClick.action).toEqual({ type: 'resume_role', role: 'reviewer' })
+      }
+
+      // Activity log hit rows match rendered log lines
+      expect(logPane!.rows).toBeDefined()
+      expect(logPane!.rows!.length).toBeGreaterThan(0)
+      for (const logRow of logPane!.rows!) {
+        expect(logRow.y).toBeGreaterThan(logRuleIdx)
+        expect(plainLines[logRow.y]!.trim().length).toBeGreaterThan(0)
+      }
+
+      // 4. Narrow-width truncation fixes (< 64 cols): no `.supersonic...` on active/recent rows and visible ticket keys in Activity Log
+      if (w < 64) {
+        expect(plainLines[activeHit!.y]).not.toContain('.supersonic')
+        expect(plainLines[activeHit!.y]).toContain('developer')
+        for (const hit of recentHits) {
+          expect(plainLines[hit.y]).not.toContain('.supersonic')
+        }
+        const renderedLogBlock = logPane!.rows!.map((r) => plainLines[r.y]!).join('\n')
+        expect(renderedLogBlock).toContain('ENG-313')
+        expect(renderedLogBlock).toContain('ENG-314')
+        expect(renderedLogBlock).toContain('ENG-319')
+        expect(renderedLogBlock).not.toContain('ENG-31…')
+      }
+    }
+
+    // Verify zero paused roles + 1 active worker + 13 collapsed finished items STILL caps Recently finished on narrow phone
+    const noPausedState: CockpitState = { ...state, pausedRoles: [] }
+    for (const [w, h, cap] of [
+      [46, 28, 3],
+      [50, 30, 3],
+      [80, 28, 4],
+    ] as const) {
+      const frame = renderCockpitFrame(noPausedState, { width: w, height: h, color: 'truecolor' })
+      assertFitsViewport(frame.lines.join('\n'), w, h)
+      const listPane = frame.hitMap.panes.find((p) => p.kind === 'workers_list')!
+      const recentHits = (listPane.workerRows ?? []).filter((r) => r.kind === 'recent')
+      expect(recentHits).toHaveLength(cap)
+    }
+
+    // Verify scrolling down into Recently finished updates ▲/▼ window and `f` opens the collapsed latest run's log
+    const scrolledDownState: CockpitState = {
+      ...noPausedState,
+      selectedWorkerIndex: 1 + 4, // 5th collapsed recent entry (ENG-301)
+    }
+    const scrolledFrame = renderCockpitFrame(scrolledDownState, {
+      width: 46,
+      height: 28,
+      color: 'none',
+    })
+    const scrolledPlain = assertFitsViewport(scrolledFrame.lines.join('\n'), 46, 28).join('\n')
+    expect(scrolledPlain).toContain('▲▼')
+    expect(scrolledPlain).toContain('ENG-301')
+    const onF = handleCockpitKey(scrolledDownState, 'f')
+    expect(onF.action).toEqual({
+      type: 'focus_worker',
+      worker: collapsed[4]!.worker,
+    })
+
+    // Verify expanding a compact narrow Activity Log entry still shows the full original message
+    const expanded = handleCockpitKey(state, 'e', { width: 46 })
+    const expandedPlain = stripAnsi(
+      renderCockpit(expanded.state, { width: 46, height: 28, color: 'none', interactive: true }),
+    ).replace(/\s+/g, ' ')
+    expect(expandedPlain).toContain(
+      'Finished reconciling remote worktree state for ENG-319 after retry.',
+    )
   })
 })
