@@ -3445,11 +3445,11 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('\r')
     await new Promise((r) => setTimeout(r, 40))
     expect(readTaskRequests).toEqual([{ taskId: 't-active-1', cursor: null }])
-    expect(stripAnsi(output.allText())).toContain('History')
 
     // Page down inside task detail to view page 1 history & trigger history page 2
     input.write('\u001b[6~')
     await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(output.allText())).toContain('History')
     input.write('\u001b[6~')
     await new Promise((r) => setTimeout(r, 60))
     expect(readTaskRequests).toEqual([

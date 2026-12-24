@@ -14,6 +14,14 @@ import type {
 } from './mcp-client'
 import { formatOsc8Hyperlink } from './terminal'
 import { getSharedMarkdownScrollPane } from './tui-components'
+import {
+  TUI_CALENDAR_WIDE_INSPECTOR_SPACER_MIN_HEIGHT,
+  TUI_DOCS_READER_META_SPACER_MIN_HEIGHT,
+  TUI_DOCS_SEARCH_SPACER_MIN_BUDGET,
+  TUI_STACKED_SPLIT_SPACER_MIN_BODY_HEIGHT,
+  hasEmptyStateTopInset,
+  resolvePaneInnerInset,
+} from './tui-layout'
 import type { TuiPalette } from './tui-theme'
 import { calendarEventWebUrl, documentWebUrl, taskWebUrl } from './web'
 
@@ -508,9 +516,15 @@ function renderDocsTreePane(params: {
   }
 
   let listBudget = height
+  let emittedSearchSpacer = false
   if (docs.searchActive || docs.searchResults !== null) {
     lines.push(renderDocsSearchInputLine(docs, width, palette, hostFocused))
     listBudget = Math.max(0, height - 1)
+    if (listBudget >= TUI_DOCS_SEARCH_SPACER_MIN_BUDGET) {
+      lines.push(' '.repeat(width))
+      listBudget -= 1
+      emittedSearchSpacer = true
+    }
   }
 
   if (docs.searchResults !== null) {
@@ -571,7 +585,12 @@ function renderDocsTreePane(params: {
   }
 
   if (!docs.loaded && !docs.error) {
-    lines.push(fitLine(`  ${palette.slate('Loading pages…')}`, width))
+    if (!emittedSearchSpacer && hasEmptyStateTopInset(listBudget)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.slate('Loading pages…')}`, width))
+    }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -579,7 +598,12 @@ function renderDocsTreePane(params: {
   }
 
   if (docs.error && docs.pages.length === 0) {
-    lines.push(fitLine(`  ${palette.coral(docs.error)}`, width))
+    if (!emittedSearchSpacer && hasEmptyStateTopInset(listBudget)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.coral(docs.error)}`, width))
+    }
     if (lines.length < height) {
       lines.push(fitLine(`  ${palette.slate('Press r to retry.')}`, width))
     }
@@ -592,7 +616,7 @@ function renderDocsTreePane(params: {
   const nodes = buildDocsTreeNodes(docs.pages, docs.collapsedIds)
   if (nodes.length === 0) {
     const emptyLines = [
-      '',
+      ...(!emittedSearchSpacer && hasEmptyStateTopInset(listBudget) ? [''] : []),
       `  ${palette.boldPaper('No documents yet')}`,
       `  ${palette.slate('Press o to open Docs in web app.')}`,
     ]
@@ -677,7 +701,12 @@ function renderDocsReaderPane(params: {
 
   if ((!docs.loaded && !docs.error) || (docs.documentLoading && !docs.activeDocument)) {
     const loadingLabel = !docs.loaded ? 'Loading pages…' : 'Loading document…'
-    lines.push(fitLine(`  ${palette.slate(loadingLabel)}`, width))
+    if (hasEmptyStateTopInset(height)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.slate(loadingLabel)}`, width))
+    }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -685,7 +714,12 @@ function renderDocsReaderPane(params: {
   }
 
   if (docs.documentError) {
-    lines.push(fitLine(`  ${palette.coral(docs.documentError)}`, width))
+    if (hasEmptyStateTopInset(height)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.coral(docs.documentError)}`, width))
+    }
     if (lines.length < height) {
       lines.push(fitLine(`  ${palette.slate('Press r to retry, or o to open in web.')}`, width))
     }
@@ -697,16 +731,17 @@ function renderDocsReaderPane(params: {
 
   const doc = docs.activeDocument
   if (!doc) {
+    const topInset = hasEmptyStateTopInset(height) ? [''] : []
     const emptyMsg =
       docs.pages.length === 0
         ? [
-            '',
+            ...topInset,
             `  ${palette.boldPaper('No documents in this project yet')}`,
             `  ${palette.slate('Create briefs, specs, or ADRs in the Supersonic web app.')}`,
             `  ${palette.slate('Press o to open Documents in your browser.')}`,
           ]
         : [
-            '',
+            ...topInset,
             `  ${palette.boldPaper('Select a document to read')}`,
             `  ${palette.slate('Use ↑/↓ to navigate the page tree and Enter to open.')}`,
           ]
@@ -721,12 +756,14 @@ function renderDocsReaderPane(params: {
     return { lines, scrollLabel: '', headerTitle: 'Reader', maxScrollOffset: 0 }
   }
 
-  // Comfortable ~72ch max prose measure inside reader pane (Impeccable Read mode)
+  // Comfortable ~72ch max prose measure inside reader pane (Impeccable Read mode),
+  // always keeping >= 1-col horizontal clearance from the divider & edge when pane width >= 28.
+  const minInset = resolvePaneInnerInset(width)
   const leftPad =
     width > DOCS_MAX_PROSE_MEASURE + 4
       ? Math.min(2, Math.floor((width - DOCS_MAX_PROSE_MEASURE) / 2))
-      : 0
-  const proseWidth = Math.max(12, Math.min(DOCS_MAX_PROSE_MEASURE, width - leftPad))
+      : minInset
+  const proseWidth = Math.max(12, Math.min(DOCS_MAX_PROSE_MEASURE, width - leftPad - minInset))
   const padStr = ' '.repeat(leftPad)
 
   // Breadcrumb + rev badge + optional narrow back hint
@@ -753,6 +790,9 @@ function renderDocsReaderPane(params: {
 
   if (height >= 8) {
     lines.push(fitLine(`${padStr}${palette.border('─'.repeat(Math.min(proseWidth, 32)))}`, width))
+    if (height >= TUI_DOCS_READER_META_SPACER_MIN_HEIGHT && lines.length < height - 1) {
+      lines.push(' '.repeat(width))
+    }
   }
 
   const bodyBudget = Math.max(0, height - lines.length)
@@ -789,6 +829,7 @@ export function renderDocsViewWithLayout(params: {
   serverUrl: string
   projectId: string
   width: number
+  viewportWidth?: number
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
@@ -798,13 +839,14 @@ export function renderDocsViewWithLayout(params: {
   const { docs, serverUrl, projectId, width, height, palette, hyperlink } = params
   const originY = params.originY ?? 0
   const hostFocused = params.focused ?? true
+  const layoutWidth = params.viewportWidth ?? width
   const lines: string[] = []
   const panes: WorkspacePaneHitTarget[] = []
   if (height <= 0) {
     return { lines, panes }
   }
 
-  const isWide = width >= 100
+  const isWide = layoutWidth >= 100
   const bodyHeight = Math.max(1, height - 1)
   const contentOriginY = originY + 1
 
@@ -1223,10 +1265,12 @@ export function renderMiniMonthGrid(params: {
   const startDow = firstOfMonth.getDay()
   const daysInMonth = new Date(year, month + 1, 0).getDate()
 
+  const innerPad = width >= 29 ? resolvePaneInnerInset(width) : 0
+  const padStr = ' '.repeat(innerPad)
   const title = `${MONTH_SHORT[month]!} ${String(year)}`
   const lines: string[] = []
-  lines.push(fitLine(palette.boldPaper(title), width))
-  lines.push(fitLine(palette.slate(' Su  Mo  Tu  We  Th  Fr  Sa'), width))
+  lines.push(fitLine(`${padStr}${palette.boldPaper(title)}`, width))
+  lines.push(fitLine(`${padStr}${palette.slate(' Su  Mo  Tu  We  Th  Fr  Sa')}`, width))
 
   let rowCells: string[] = []
   for (let i = 0; i < startDow; i++) {
@@ -1263,7 +1307,7 @@ export function renderMiniMonthGrid(params: {
 
     rowCells.push(cell)
     if (rowCells.length === 7) {
-      lines.push(fitLine(rowCells.join(''), width))
+      lines.push(fitLine(`${padStr}${rowCells.join('')}`, width))
       rowCells = []
     }
   }
@@ -1272,7 +1316,7 @@ export function renderMiniMonthGrid(params: {
     while (rowCells.length < 7) {
       rowCells.push('    ')
     }
-    lines.push(fitLine(rowCells.join(''), width))
+    lines.push(fitLine(`${padStr}${rowCells.join('')}`, width))
   }
 
   return lines
@@ -1365,7 +1409,12 @@ function renderCalendarAgendaPane(params: {
   }
 
   if (calendar.loading && !calendar.loaded) {
-    lines.push(fitLine(`  ${palette.slate('Loading calendar events…')}`, width))
+    if (hasEmptyStateTopInset(height)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.slate('Loading calendar events…')}`, width))
+    }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -1373,7 +1422,12 @@ function renderCalendarAgendaPane(params: {
   }
 
   if (calendar.error && model.items.length === 0) {
-    lines.push(fitLine(`  ${palette.coral(calendar.error)}`, width))
+    if (hasEmptyStateTopInset(height)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      lines.push(fitLine(`  ${palette.coral(calendar.error)}`, width))
+    }
     if (lines.length < height) {
       lines.push(fitLine(`  ${palette.slate('Press r to retry.')}`, width))
     }
@@ -1385,7 +1439,7 @@ function renderCalendarAgendaPane(params: {
 
   if (model.items.length === 0) {
     const emptyRows = [
-      '',
+      ...(hasEmptyStateTopInset(height) ? [''] : []),
       `  ${palette.boldPaper(model.hiddenPastCount > 0 ? 'No upcoming events or deadlines' : 'No scheduled events or deadlines')}`,
       model.hiddenPastCount > 0
         ? `  ${palette.slate(`${String(model.hiddenPastCount)} past ${model.hiddenPastCount === 1 ? 'item' : 'items'} hidden. Press a to show past items.`)}`
@@ -1521,8 +1575,23 @@ function renderCalendarDetailPane(params: {
     return { lines: [], maxScrollOffset: 0, rows }
   }
 
+  const innerPad = resolvePaneInnerInset(width)
+  const contentWidth = Math.max(1, width - innerPad * 2)
+  const padStr = ' '.repeat(innerPad)
+  const fitInset = (text: string): string => {
+    const clipped =
+      visibleWidth(text) > contentWidth ? truncateToWidth(text, contentWidth, '…') : text
+    return fitLine(`${padStr}${clipped}`, width)
+  }
+
   if (!item) {
-    const emptyLines = [fitLine(palette.slate('Select an event or deadline to inspect.'), width)]
+    const emptyLines: string[] = []
+    if (hasEmptyStateTopInset(height)) {
+      emptyLines.push(' '.repeat(width))
+    }
+    if (emptyLines.length < height) {
+      emptyLines.push(fitInset(palette.slate('Select an event or deadline to inspect.')))
+    }
     while (emptyLines.length < height) {
       emptyLines.push(' '.repeat(width))
     }
@@ -1545,58 +1614,54 @@ function renderCalendarDetailPane(params: {
       ? item.event.starts_at
       : `${WEEKDAY_SHORT[start.getDay()]!} ${MONTH_SHORT[start.getMonth()]!} ${String(start.getDate())}, ${formatLocalTime(start)}–${formatLocalTime(end)} (${formatDuration(start, end)})`
 
-    pushRow(fitLine(`${palette.teal('●')} ${palette.boldPaper(item.event.title)}`, width))
-    pushRow(fitLine(`${palette.slate('When: ')}${palette.paper(dateLabel)}`, width))
+    pushRow(fitInset(`${palette.teal('●')} ${palette.boldPaper(item.event.title)}`))
+    pushRow(fitInset(`${palette.slate('When: ')}${palette.paper(dateLabel)}`))
 
     const url = calendarEventWebUrl(serverUrl, projectId, item.event.id)
-    const visibleUrl = truncateToWidth(url, Math.max(8, width - 6), '…')
+    const visibleUrl = truncateToWidth(url, Math.max(8, contentWidth - 6), '…')
     pushRow(
-      fitLine(
+      fitInset(
         `${palette.slate('Web:  ')}${palette.tealHi(hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl)}`,
-        width,
       ),
     )
 
     if (links.length > 0) {
       pushRow(' '.repeat(width))
-      pushRow(fitLine(palette.boldPaper('Linked items (Enter or click):'), width))
+      pushRow(fitInset(palette.boldPaper('Linked items (Enter or click):')))
       for (let i = 0; i < links.length; i++) {
         const link = links[i]!
         const isTarget = i === activeLinkIdx
         const marker = isTarget ? (palette.enabled ? palette.boldOrange('▸ ') : '> ') : '  '
         const badge = link.kind === 'document' ? palette.tealHi('Doc') : palette.amber(link.key)
-        pushRow(fitLine(`${marker}${badge} ${palette.paper(link.title)}`, width), i)
+        pushRow(fitInset(`${marker}${badge} ${palette.paper(link.title)}`), i)
       }
     } else {
       pushRow(' '.repeat(width))
-      pushRow(fitLine(palette.slate('No linked documents or tasks.'), width))
+      pushRow(fitInset(palette.slate('No linked documents or tasks.')))
     }
   } else {
     const task = item.task
     pushRow(
-      fitLine(
+      fitInset(
         `${palette.boldAmber('DUE')} ${palette.boldOrange(task.key)} ${palette.boldPaper(task.title)}`,
-        width,
       ),
       0,
     )
-    pushRow(fitLine(`${palette.slate('Due:   ')}${palette.amber(task.due_date ?? '')}`, width))
+    pushRow(fitInset(`${palette.slate('Due:   ')}${palette.amber(task.due_date ?? '')}`))
     pushRow(
-      fitLine(
+      fitInset(
         `${palette.slate('Stage: ')}${palette.paper(task.status)}${task.role ? palette.slate(` · ${task.role}`) : ''}`,
-        width,
       ),
     )
     const url = taskWebUrl(serverUrl, projectId, task.id)
-    const visibleUrl = truncateToWidth(url, Math.max(8, width - 6), '…')
+    const visibleUrl = truncateToWidth(url, Math.max(8, contentWidth - 7), '…')
     pushRow(
-      fitLine(
+      fitInset(
         `${palette.slate('Web:   ')}${palette.tealHi(hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl)}`,
-        width,
       ),
     )
     pushRow(' '.repeat(width))
-    pushRow(fitLine(palette.slate('Press Enter to open in 1 Board · o to open in web.'), width), 0)
+    pushRow(fitInset(palette.slate('Press Enter to open in 1 Board · o to open in web.')), 0)
   }
 
   const maxScrollOffset = Math.max(0, displayRows.length - height)
@@ -1624,6 +1689,7 @@ export function renderCalendarViewWithLayout(params: {
   serverUrl: string
   projectId: string
   width: number
+  viewportWidth?: number
   height: number
   palette: WorkspacePalette
   hyperlink: boolean
@@ -1633,6 +1699,7 @@ export function renderCalendarViewWithLayout(params: {
     params
   const tasksForCalendar = params.allTasks ?? snapshot.tasks
   const originY = params.originY ?? 0
+  const layoutWidth = params.viewportWidth ?? width
   const lines: string[] = []
   const panes: WorkspacePaneHitTarget[] = []
   if (height <= 0) {
@@ -1650,9 +1717,11 @@ export function renderCalendarViewWithLayout(params: {
   const bodyHeight = Math.max(1, height - 1)
   const contentOriginY = originY + 1
 
-  if (width >= 90) {
-    const rightWidth =
-      width >= 120 ? Math.max(34, Math.min(44, Math.floor(width * 0.34))) : Math.floor(width * 0.4)
+  if (layoutWidth >= 90) {
+    const isExtraWide = layoutWidth >= 120
+    const rightWidth = isExtraWide
+      ? Math.max(34, Math.min(44, Math.floor(width * 0.34)))
+      : Math.floor(width * 0.4)
     const leftWidth = Math.max(24, width - rightWidth - 3)
     const agenda = renderCalendarAgendaPane({
       calendar,
@@ -1664,7 +1733,7 @@ export function renderCalendarViewWithLayout(params: {
     })
 
     const rightLines: string[] = []
-    if (width >= 120 && bodyHeight >= 11) {
+    if (isExtraWide && bodyHeight >= 11) {
       const miniGrid = renderMiniMonthGrid({
         todayKey: model.todayKey,
         ...(selectedItem ? { focusDateKey: selectedItem.dateKey } : {}),
@@ -1673,6 +1742,9 @@ export function renderCalendarViewWithLayout(params: {
         palette,
       })
       rightLines.push(...miniGrid)
+      if (bodyHeight >= TUI_CALENDAR_WIDE_INSPECTOR_SPACER_MIN_HEIGHT) {
+        rightLines.push(' '.repeat(rightWidth))
+      }
       rightLines.push(renderSectionRule(rightWidth, palette, 'Inspector'))
     }
 
@@ -1696,7 +1768,7 @@ export function renderCalendarViewWithLayout(params: {
     const rightRule = renderSectionRule(
       rightWidth + 1,
       palette,
-      width >= 120 ? 'Month & Detail' : 'Inspector',
+      isExtraWide ? 'Month & Detail' : 'Inspector',
     )
     lines.push(`${leftRule}${palette.border('─┬')}${rightRule}`)
     for (let i = 0; i < bodyHeight; i++) {
@@ -1726,8 +1798,10 @@ export function renderCalendarViewWithLayout(params: {
   }
 
   // Narrow (< 90 cols): stacked Agenda + compact Detail inspector
-  const detailHeight = Math.min(5, Math.max(3, Math.floor(bodyHeight * 0.35)))
-  const agendaHeight = Math.max(2, bodyHeight - detailHeight - 1)
+  const hasSplitSpacer = bodyHeight >= TUI_STACKED_SPLIT_SPACER_MIN_BODY_HEIGHT
+  const available = bodyHeight - (hasSplitSpacer ? 1 : 0)
+  const detailHeight = Math.min(5, Math.max(3, Math.floor(available * 0.35)))
+  const agendaHeight = Math.max(2, available - detailHeight - 1)
   const agenda = renderCalendarAgendaPane({
     calendar,
     model,
@@ -1738,6 +1812,9 @@ export function renderCalendarViewWithLayout(params: {
   })
   lines.push(renderSectionRule(width, palette, 'Agenda', agenda.scrollLabel))
   lines.push(...agenda.lines)
+  if (hasSplitSpacer) {
+    lines.push(' '.repeat(width))
+  }
   const detailStartY = originY + lines.length
   lines.push(renderSectionRule(width, palette, 'Inspector'))
   const detail = renderCalendarDetailPane({

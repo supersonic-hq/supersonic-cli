@@ -36,6 +36,7 @@ import {
   updateCockpitSnapshot,
   visibleLength,
   wrapText,
+  type CockpitBoardOption,
   type CockpitState,
   type CockpitWorkerItem,
   type ColorDepth,
@@ -818,9 +819,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(mastheadPlain).toMatch(/[▀▄█]/)
       expect(mastheadPlain).not.toContain('◥◣◢██◤')
       expect(mastheadPlain).not.toContain('\\__//>')
-      expect(top0.startsWith('    ')).toBe(true) // leading transparent space preserved (never trimmed!)
-      expect(top3.startsWith('▀')).toBe(true)
-      expect(rule4).toMatch(/^─+$/)
+      const expectedRuleRe = w >= 100 ? /^ ─+ $/ : /^─+$/
+      expect(top0.startsWith(w >= 100 ? '     ' : '    ')).toBe(true) // leading transparent space preserved (plus 1-col outer margin on >= 100)
+      expect(top3.startsWith(w >= 100 ? ' ▀' : '▀')).toBe(true)
+      expect(rule4).toMatch(expectedRuleRe)
 
       // Vertically centered wordmark + metadata on rows 1 & 2
       expect(top1).toContain(w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC')
@@ -2085,7 +2087,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     assertFitsViewport(scrolledRender, 140, 24)
     const scrolledPlain = stripAnsi(scrolledRender)
     expect(scrolledPlain).toContain('▲')
-    expect(scrolledPlain).toContain('Requirement 14')
+    expect(scrolledPlain).toContain('Requirement 12')
 
     // Scroll up via K, Ctrl+U, PageUp
     state = handleCockpitKey(state, 'K', { pageSize: 10 }).state
@@ -2110,7 +2112,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
 
     // NO_COLOR renders clean Markdown with zero ANSI escapes
     const noColor = renderCockpit(
-      { ...state, selectedColumnIndex: 0, selectedTaskIndex: 0, detailScrollOffset: 1 },
+      { ...state, selectedColumnIndex: 0, selectedTaskIndex: 0, detailScrollOffset: 3 },
       { width: 90, height: 28, color: 'none', hyperlink: false, interactive: true },
     )
     assertFitsViewport(noColor, 90, 28)
@@ -2857,7 +2859,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
           const plainLines = lines.map(stripAnsi)
 
           // Footer rule + status toast + key hints bar are all intact
-          expect(plainLines[h - 3]).toMatch(/^─+$/)
+          expect(plainLines[h - 3]).toMatch(w >= 100 ? /^ ─+ $/ : /^─+$/)
           expect(plainLines[h - 2]).toContain('Board refreshed')
           expect(plainLines[h - 1]).toContain('q quit')
           expect(plainLines[h - 1]).toContain('? help')
@@ -4023,7 +4025,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const helpFrame = stripAnsi(
       renderCockpit({ ...state, showHelp: true }, { width: 120, height: 36, color: 'none' }),
     )
-    expect(helpFrame).toContain('Take over worker interactively')
+    expect(helpFrame).toContain('Take over worker')
     expect(helpFrame).not.toContain('Ctrl+Q')
     expect(helpFrame).not.toContain('Ctrl+]')
     expect(helpFrame).not.toContain('hc ')
@@ -4731,7 +4733,13 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(wideHelp).toContain('a (Board/Cal)')
     expect(wideHelp).toContain('Toggle Workers view')
     expect(wideHelp).toContain('a (Workers)')
-    expect(wideHelp).toContain('Take over worker interactively')
+    expect(wideHelp).toContain('Take over worker')
+    // Centered wide 86-col Help box renders every entry without ellipsis truncation
+    for (const row of wideHelp
+      .split('\n')
+      .filter((line) => line.trimStart().startsWith('│') && line.trimEnd().endsWith('│'))) {
+      expect(row).not.toContain('…')
+    }
 
     // Narrow 42x24 Help (top and scrolled bottom) uses compact keys with zero mid-key truncation
     for (const offset of [0, 99]) {
@@ -4760,7 +4768,6 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(narrowTop).toContain('1-4')
     expect(narrowTop).toContain('←→/hl/Tab')
     expect(narrowTop).toContain('a (B/Cal)')
-    expect(narrowTop).toContain('a (Work)')
 
     const narrowBottom = stripAnsi(
       renderCockpit(
@@ -4768,6 +4775,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         { width: 42, height: 24, color: 'none', interactive: true },
       ),
     )
+    expect(narrowBottom).toContain('a (Work)')
     expect(narrowBottom).toContain('f / s / X')
     expect(narrowBottom).toContain('u/G/[/]')
     expect(narrowBottom).toContain('?/Esc/q')
@@ -5839,5 +5847,389 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(clicked.handled).toBe(true)
       expect(clicked.state.workersBoardFilter).toBe(neighbor!.boardId)
     }
+  })
+
+  it('unifies outer margins, chrome/footer clearance, inner gutters, section spacers, empty insets, and floating dialogs across viewports and hit-maps (ENG-332)', () => {
+    const multiBoards: CockpitBoardOption[] = [
+      {
+        id: 'b-eng',
+        key: 'ENG',
+        name: 'Engineering',
+        runnerWatched: true,
+        claimableCount: 2,
+        activeCount: 3,
+      },
+      {
+        id: 'b-des',
+        key: 'DES',
+        name: 'Design',
+        runnerWatched: true,
+        claimableCount: 1,
+        activeCount: 1,
+      },
+    ]
+    const snapshotWithDone: BoardSnapshot = {
+      board: {
+        ...sampleSnapshot.board,
+        stage_order: [...sampleSnapshot.board.stage_order, 'Done'],
+        statuses: {
+          ...sampleSnapshot.board.statuses,
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        ...sampleSnapshot.tasks,
+        {
+          id: 't-done-1',
+          key: 'ENG-99',
+          title: 'Completed release polish task',
+          status: 'Done',
+          role: 'developer',
+          assignee_kind: 'role',
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+    const fullState: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-eng',
+        boards: multiBoards,
+        snapshot: snapshotWithDone,
+        runnerConfigured: true,
+      }),
+      includeDoneInAll: true,
+      docs: {
+        ...createInitialCockpitState({
+          projectId: 'p-1',
+          boardId: 'b-eng',
+          snapshot: sampleSnapshot,
+        }).docs,
+        loaded: true,
+        pages: [
+          { id: 'doc-1', title: 'Spatial Guide', parent_id: null, position: 0 },
+          { id: 'doc-2', title: 'Architecture', parent_id: null, position: 1 },
+        ],
+        activeDocumentId: 'doc-1',
+        activeDocument: {
+          id: 'doc-1',
+          title: 'Spatial Guide',
+          revision: 3,
+          markdown: '# Heading\n\nBody paragraph for reader inset verification.',
+        },
+      },
+      calendar: {
+        ...createInitialCockpitState({
+          projectId: 'p-1',
+          boardId: 'b-eng',
+          snapshot: sampleSnapshot,
+        }).calendar,
+        loaded: true,
+        nowIso: '2026-12-24T10:00:00Z',
+        events: [
+          {
+            id: 'ev-1',
+            title: 'Release Sync',
+            starts_at: '2026-12-24T14:00:00Z',
+            ends_at: '2026-12-24T15:00:00Z',
+            document_id: 'doc-1',
+            task_ids: ['t-1'],
+          },
+        ],
+      },
+      workers: [
+        {
+          taskId: 't-1',
+          taskKey: 'ENG-1',
+          role: 'developer',
+          agent: 'claude',
+          runId: 'r-1',
+          worktreePath: '/repo/.supersonic/worktrees/ENG-1',
+          state: 'working',
+          host: 'headless',
+          target: '/repo/.supersonic/runs/ENG-1.log',
+          startedAt: Date.now() - 5000,
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+        },
+      ],
+    }
+
+    const viewVariants: Array<{ label: string; state: CockpitState }> = [
+      { label: 'Board', state: { ...fullState, activeView: 'board', showDetail: false } },
+      { label: 'Board+Detail', state: { ...fullState, activeView: 'board', showDetail: true } },
+      { label: 'Docs', state: { ...fullState, activeView: 'docs' } },
+      { label: 'Calendar', state: { ...fullState, activeView: 'calendar' } },
+      { label: 'Workers', state: { ...fullState, activeView: 'workers' } },
+      {
+        label: 'Board Switcher',
+        state: { ...fullState, boardSwitcher: { selectedIndex: 0, scrollOffset: 0 } },
+      },
+      { label: 'Help', state: { ...fullState, showHelp: true } },
+    ]
+
+    // 1. Strict width ceiling across all verification matrix viewports + NO_COLOR
+    const matrix: ReadonlyArray<readonly [number, number, 'truecolor' | 'none']> = [
+      [42, 24, 'truecolor'],
+      [42, 24, 'none'],
+      [80, 24, 'truecolor'],
+      [80, 16, 'none'],
+      [100, 30, 'truecolor'],
+      [120, 34, 'truecolor'],
+      [140, 40, 'truecolor'],
+      [140, 40, 'none'],
+    ]
+    for (const variant of viewVariants) {
+      for (const [w, h, color] of matrix) {
+        const frame = renderCockpitFrame(variant.state, { width: w, height: h, color })
+        assertFitsViewport(frame.lines.join('\n'), w, h)
+        if (w >= 100) {
+          for (const line of frame.lines) {
+            const plain = stripAnsi(line)
+            expect(plain.startsWith(' ')).toBe(true)
+            expect(plain.endsWith(' ')).toBe(true)
+          }
+        }
+      }
+    }
+
+    // 2. Global clearance: Board Human Gate top (>=26) & bottom (>=22) spacers + bottom footer spacer (>=24), collapsing at 80x16
+    const boardTall = renderCockpitFrame(
+      { ...fullState, activeView: 'board', showDetail: false },
+      { width: 140, height: 40, color: 'none' },
+    )
+    const boardTallPlain = boardTall.lines.map(stripAnsi)
+    const gateY = boardTall.hitMap.humanGateBanner!.y
+    expect(boardTallPlain[gateY - 1]?.trim()).toBe('') // >= 26 top spacer above gate banner
+    expect(boardTallPlain[gateY + 1]?.trim()).toBe('') // >= 22 bottom spacer below gate banner
+    expect(boardTallPlain[gateY + 2]).toContain('── All')
+    expect(boardTallPlain[40 - 4]?.trim()).toBe('') // >= 24 bottom footer clearance above rule
+    expect(boardTallPlain[40 - 3]).toMatch(/^ ─+ $/)
+    // Done divider in All has 1 blank row above it when preceded by active tasks
+    const doneDividerIdx = boardTallPlain.findIndex((l) => l.includes('── Done ·'))
+    expect(doneDividerIdx).toBeGreaterThan(gateY + 3)
+    expect(boardTallPlain[doneDividerIdx - 1]?.trim()).toBe('')
+
+    // Short 80x16 collapses top, gate, and bottom spacers cleanly
+    const boardShort = renderCockpitFrame(
+      { ...fullState, activeView: 'board', showDetail: false },
+      { width: 80, height: 16, color: 'none' },
+    )
+    const boardShortPlain = boardShort.lines.map(stripAnsi)
+    const shortGateY = boardShort.hitMap.humanGateBanner!.y
+    expect(boardShortPlain[shortGateY + 1]).toContain('── All')
+
+    // Stacked Board+Detail (< 110) has 1-row blank split spacer between task list and Detail rule
+    const boardStacked = renderCockpitFrame(
+      { ...fullState, activeView: 'board', showDetail: true },
+      { width: 80, height: 24, color: 'none' },
+    )
+    const stackedPlain = boardStacked.lines.map(stripAnsi)
+    const detailPaneStacked = boardStacked.hitMap.panes.find((p) => p.kind === 'board_detail')!
+    expect(stackedPlain[detailPaneStacked.rect.y]).toContain('── Detail ·')
+    expect(stackedPlain[detailPaneStacked.rect.y - 1]?.trim()).toBe('')
+    // Board Detail pane keeps 1-col inner left inset (>= 28 cols)
+    expect(stackedPlain[detailPaneStacked.rect.y + 1]?.startsWith(' ')).toBe(true)
+
+    // Wide Board+Detail (>= 110) has 1-col inner left inset after `│ `
+    const boardWideSplit = renderCockpitFrame(
+      { ...fullState, activeView: 'board', showDetail: true },
+      { width: 120, height: 34, color: 'none' },
+    )
+    const wideDetailPane = boardWideSplit.hitMap.panes.find((p) => p.kind === 'board_detail')!
+    const wideDetailFirstRow = stripAnsi(boardWideSplit.lines[wideDetailPane.rect.y + 1] ?? '')
+    expect(wideDetailFirstRow[wideDetailPane.rect.x]).toBe(' ')
+
+    // Workers has single top spacer (no double blank rows between Runner/Boards strip and Active Workers)
+    const workersTall = renderCockpitFrame(
+      { ...fullState, activeView: 'workers' },
+      { width: 120, height: 34, color: 'none' },
+    )
+    const workersPlain = workersTall.lines.map(stripAnsi)
+    const activeWorkersRow = workersPlain.findIndex((l) => l.includes('Active Workers'))
+    expect(workersPlain[activeWorkersRow - 1]?.trim()).toBe('')
+    expect(workersPlain[activeWorkersRow - 2]?.trim()).not.toBe('')
+
+    // 3. Empty state standardized 1-row top inset + accurate emptyDoneToggleRect.y (and outer margin x shift)
+    const doneOnlySnapshot: BoardSnapshot = {
+      board: snapshotWithDone.board,
+      tasks: snapshotWithDone.tasks.filter((t) => t.status === 'Done'),
+    }
+    const emptyAllState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-eng',
+      snapshot: doneOnlySnapshot,
+    })
+    const emptyFrame120 = renderCockpitFrame(emptyAllState, {
+      width: 120,
+      height: 30,
+      color: 'none',
+    })
+    const listPaneEmpty = emptyFrame120.hitMap.panes.find((p) => p.kind === 'board_list')!
+    const emptyPlain = emptyFrame120.lines.map(stripAnsi)
+    expect(emptyPlain[listPaneEmpty.rect.y + 1]?.trim()).toBe('') // 1-row top inset
+    expect(emptyPlain[listPaneEmpty.rect.y + 2]).toContain('No active tasks.')
+    const emptyToggle = emptyFrame120.hitMap.emptyDoneToggleRect!
+    expect(emptyToggle.y).toBe(listPaneEmpty.rect.y + 3)
+    expect(emptyToggle.x).toBe(3) // 1-col outer margin + 2-col indent
+    expect(
+      emptyPlain[emptyToggle.y]?.slice(emptyToggle.x, emptyToggle.x + emptyToggle.width),
+    ).toContain('[d]')
+    const clickedEmptyToggle = handleCockpitMouse(
+      emptyAllState,
+      makeBoardSwitcherClick(emptyToggle.x + 1, emptyToggle.y, 120, 30),
+      emptyFrame120.hitMap,
+    )
+    expect(clickedEmptyToggle.handled).toBe(true)
+    expect(clickedEmptyToggle.state.includeDoneInAll).toBe(true)
+
+    // 4. Floating dialog geometry: centered Help (<= 86), Board Switcher (<= 82), single-col Help headers
+    const helpWide = renderCockpitFrame(
+      { ...fullState, showHelp: true },
+      { width: 120, height: 34, color: 'none' },
+    )
+    const helpBox = helpWide.hitMap.helpBox!
+    expect(helpBox.width).toBeLessThanOrEqual(86)
+    expect(helpBox.x).toBeGreaterThan(1) // horizontally centered inside outer margin
+    expect(helpWide.lines.map(stripAnsi)[helpBox.y - 1]?.trim()).toBe('')
+    expect(helpWide.lines.map(stripAnsi)[helpBox.y + helpBox.height]?.trim()).toBe('')
+    // Clicking left outer margin outside centered Help closes Help; clicking inside preserves it
+    const clickInsideHelp = handleCockpitMouse(
+      { ...fullState, showHelp: true },
+      makeBoardSwitcherClick(helpBox.x + 2, helpBox.y + 2, 120, 34),
+      helpWide.hitMap,
+    )
+    expect(clickInsideHelp.state.showHelp).toBe(true)
+    const clickOutsideHelp = handleCockpitMouse(
+      { ...fullState, showHelp: true },
+      makeBoardSwitcherClick(helpBox.x - 2, helpBox.y + 2, 120, 34),
+      helpWide.hitMap,
+    )
+    expect(clickOutsideHelp.handled).toBe(true)
+    expect(clickOutsideHelp.state.showHelp).toBe(false)
+
+    // Single-column Help (< 72 innerWidth) restores Navigation and Actions & Session headers + separator
+    const helpNarrowTop = renderCockpitFrame(
+      { ...fullState, showHelp: true, helpScrollOffset: 0 },
+      { width: 42, height: 24, color: 'none' },
+    )
+    const helpNarrowBottom = renderCockpitFrame(
+      { ...fullState, showHelp: true, helpScrollOffset: 99 },
+      { width: 42, height: 24, color: 'none' },
+    )
+    expect(helpNarrowTop.lines.map(stripAnsi).join('\n')).toContain('Navigation')
+    expect(helpNarrowBottom.lines.map(stripAnsi).join('\n')).toContain('Actions & Session')
+
+    // Board Switcher vertically centered + 1-row inner padding + accurate row & outside click hit-map
+    const swWide = renderCockpitFrame(
+      { ...fullState, boardSwitcher: { selectedIndex: 0, scrollOffset: 0 } },
+      { width: 120, height: 34, color: 'none' },
+    )
+    const swBox = swWide.hitMap.boardSwitcherBox!
+    expect(swBox.width).toBeLessThanOrEqual(82)
+    expect(swBox.x).toBeGreaterThan(1)
+    expect(swBox.y).toBeGreaterThan(5) // vertically centered, not pinned to row 0
+    const desRow = swWide.hitMap.boardSwitcherRows![1]!
+    expect(stripAnsi(swWide.lines[desRow.y] ?? '')).toContain('DES')
+    const clickDes = handleCockpitMouse(
+      { ...fullState, boardSwitcher: { selectedIndex: 0, scrollOffset: 0 } },
+      makeBoardSwitcherClick(swBox.x + 4, desRow.y, 120, 34),
+      swWide.hitMap,
+    )
+    expect(clickDes.handled).toBe(true)
+    expect(clickDes.action).toEqual({ type: 'switch_board', boardId: 'b-des' })
+
+    // 5. Pixel-accurate mouse hit-map tests at BOTH 80x24 (< 100 full-bleed) and 140x40 (>= 100 1-col margin)
+    for (const [w, h] of [
+      [80, 24],
+      [140, 40],
+    ] as const) {
+      const margin = w >= 100 ? 1 : 0
+      const boardState: CockpitState = { ...fullState, activeView: 'board', showDetail: false }
+      const f = renderCockpitFrame(boardState, { width: w, height: h, color: 'none' })
+      const plain = f.lines.map(stripAnsi)
+
+      // View tabs shifted accurately
+      expect(f.hitMap.viewTabs[0]!.rect.x).toBe(margin)
+      const docsTab = f.hitMap.viewTabs.find((t) => t.view === 'docs')!
+      expect(
+        plain[docsTab.rect.y]?.slice(docsTab.rect.x, docsTab.rect.x + docsTab.rect.width),
+      ).toContain('Docs')
+      const clickedDocs = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(docsTab.rect.x + 1, docsTab.rect.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedDocs.handled).toBe(true)
+      expect(clickedDocs.state.activeView).toBe('docs')
+
+      // Stage tabs shifted accurately
+      expect(f.hitMap.stageTabs[0]!.rect.x).toBe(margin)
+      const readyStage = f.hitMap.stageTabs[1]!
+      const clickedStage = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(readyStage.rect.x + 1, readyStage.rect.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedStage.handled).toBe(true)
+      expect(clickedStage.state.selectedColumnIndex).toBe(1)
+
+      // Board pill shifted accurately
+      const pill = f.hitMap.boardPillRect!
+      expect(plain[pill.y]?.slice(pill.x, pill.x + pill.width)).toContain('ENG')
+      const clickedPill = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(pill.x + 1, pill.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedPill.handled).toBe(true)
+      expect(clickedPill.state.boardSwitcher).not.toBeNull()
+
+      // Done toggle in header rule shifted accurately
+      const doneToggle = f.hitMap.doneToggleRect!
+      expect(plain[doneToggle.y]?.slice(doneToggle.x, doneToggle.x + doneToggle.width)).toContain(
+        'd hide done',
+      )
+      const clickedDone = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(doneToggle.x + 1, doneToggle.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedDone.handled).toBe(true)
+      expect(clickedDone.state.includeDoneInAll).toBe(false)
+
+      // Human gate banner shifted accurately
+      const gate = f.hitMap.humanGateBanner!
+      expect(gate.x).toBe(margin)
+      expect(gate.width).toBe(w - margin * 2)
+      const clickedGate = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(gate.x + 2, gate.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedGate.handled).toBe(true)
+      expect(clickedGate.action.type).toBe('open_link')
+
+      // Clicking Done task row below the blank spacer selects that exact task
+      const listPane = f.hitMap.panes.find((p) => p.kind === 'board_list')!
+      const lastRow = listPane.rows![listPane.rows!.length - 1]!
+      const clickedLast = handleCockpitMouse(
+        boardState,
+        makeBoardSwitcherClick(listPane.rect.x + 3, lastRow.y, w, h),
+        f.hitMap,
+      )
+      expect(clickedLast.handled).toBe(true)
+      expect(clickedLast.state.selectedTaskIndex).toBe(lastRow.index)
+    }
+
+    // 6. Non-interactive snapshot output remains compact (no outer 1-col margin on 120 cols)
+    const snapshotOut = stripAnsi(
+      renderCockpit(fullState, { width: 120, color: 'none', interactive: false }),
+    )
+    const snapRule = snapshotOut.split('\n').find((line) => /^─+$/.test(line))
+    expect(snapRule).toBeDefined()
+    expect(snapRule!.length).toBe(120)
   })
 })

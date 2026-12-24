@@ -23,6 +23,11 @@ import {
   type SupersonicLocalConfigInput,
 } from './config'
 import type { BoardMetadata, BoardSnapshot } from './mcp-client'
+import {
+  TUI_AGENT_PICKER_DIALOG_MAX_WIDTH,
+  TUI_RUNNER_SETUP_ENABLED_SPACER_MIN_HEIGHT,
+  computeFloatingDialogLayout,
+} from './tui-layout'
 import type { TuiPalette } from './tui-theme'
 import type { CockpitWorkspaceView } from './tui-workspace'
 
@@ -1957,7 +1962,11 @@ function renderHeaderLines(
 
   const detectedLine = formatDetectedAgentsSummary(setup.agents, width, palette)
   lines.push(detectedLine)
-  lines.push(renderHorizontalRule(width, palette))
+  // Omit the full-width bottom header rule while the boxed Agent Picker is open so the
+  // dialog's top border never collides directly beneath a horizontal rule.
+  if (!setup.agentPicker) {
+    lines.push(renderHorizontalRule(width, palette))
+  }
   return { lines, boardTabs }
 }
 
@@ -1967,6 +1976,7 @@ function renderAgentPickerOverlay(
   height: number,
   palette: TuiPalette,
   originY: number,
+  viewportWidth = width,
 ): { lines: string[]; pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> } {
   const picker = setup.agentPicker
   if (!picker || height <= 0) {
@@ -1974,8 +1984,19 @@ function renderAgentPickerOverlay(
   }
 
   const roleName = setup.roles[picker.roleIndex]?.role ?? 'role'
-  const innerWidth = Math.max(16, width - 2)
-  const listBudget = Math.max(1, height - 2)
+  const layout = computeFloatingDialogLayout({
+    containerWidth: width,
+    viewportWidth,
+    containerHeight: height,
+    maxWidth: TUI_AGENT_PICKER_DIALOG_MAX_WIDTH,
+    contentRowCount: Math.max(1, setup.agentChoices.length),
+    originY,
+  })
+  const { innerWidth, leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } =
+    layout
+  const listBudget = Math.max(1, layout.visibleContentRows)
+  const leftPad = ' '.repeat(leftMargin)
+  const rightPad = ' '.repeat(rightMargin)
 
   let start = picker.scrollOffset
   if (picker.selectedIndex < start) {
@@ -1991,11 +2012,15 @@ function renderAgentPickerOverlay(
   const lines: string[] = []
   const pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> = []
 
+  for (let i = 0; i < topMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
+
   if (showHint) {
     const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
     lines.push(
       clampLine(
-        `${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}`,
+        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
         width,
       ),
     )
@@ -2004,16 +2029,21 @@ function renderAgentPickerOverlay(
     const fill = Math.max(0, innerWidth - visibleWidth(clipped) - 3)
     lines.push(
       clampLine(
-        `${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}`,
+        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
         width,
       ),
     )
   }
 
-  for (let i = 0; i < listBudget; i++) {
+  const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
+  }
+
+  for (let i = 0; i < layout.visibleContentRows; i++) {
     const choiceIdx = start + i
     if (choiceIdx >= setup.agentChoices.length) {
-      lines.push(`${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}`)
+      lines.push(innerBlankRow)
       continue
     }
 
@@ -2040,16 +2070,28 @@ function renderAgentPickerOverlay(
     const rowY = originY + lines.length
     pickerRows.push({
       choiceIndex: choiceIdx,
-      rect: { x: 1, y: rowY, width: innerWidth, height: 1 },
+      rect: { x: leftMargin + 1, y: rowY, width: innerWidth, height: 1 },
     })
 
     const fitted = padVisible(rowContent, innerWidth)
     const painted = selected ? palette.paintRowSurface(fitted, innerWidth) : fitted
-    lines.push(`${palette.border('│')}${painted}${palette.border('│')}`)
+    lines.push(`${leftPad}${palette.border('│')}${painted}${palette.border('│')}${rightPad}`)
   }
 
-  if (height >= 2) {
-    lines.push(palette.border(`└${'─'.repeat(innerWidth)}┘`))
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
+  }
+
+  if (boxHeight >= 2) {
+    lines.push(`${leftPad}${palette.border(`└${'─'.repeat(innerWidth)}┘`)}${rightPad}`)
+  }
+
+  for (let i = 0; i < bottomMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
+
+  while (lines.length < height) {
+    lines.push(' '.repeat(width))
   }
 
   return { lines: lines.slice(0, height), pickerRows }
@@ -2261,7 +2303,8 @@ function renderDesktopBody(
     : padVisible(globalRaw, width)
 
   // Window role rows if terminal height is tight
-  const fixedChromeLines = 5 // board enabled + table header + defaults rule + permissions + global concurrency
+  const hasEnabledSpacer = height >= TUI_RUNNER_SETUP_ENABLED_SPACER_MIN_HEIGHT
+  const fixedChromeLines = 5 + (hasEnabledSpacer ? 1 : 0) // board enabled + optional spacer + table header + defaults rule + permissions + global concurrency
   const roleBudget = Math.max(1, height - fixedChromeLines)
   const focusedRoleIdx = Math.min(
     Math.max(0, setup.roles.length - 1),
@@ -2279,6 +2322,10 @@ function renderDesktopBody(
   const boardEnabledY = originY + lines.length
   lines.push(renderBoardEnabledToggleRow(setup, width, palette))
   const boardEnabledRect: RunnerSetupRect = { x: 0, y: boardEnabledY, width, height: 1 }
+
+  if (hasEnabledSpacer && lines.length < height) {
+    lines.push(' '.repeat(width))
+  }
 
   if (lines.length < height) {
     lines.push(headerRow)
@@ -2359,11 +2406,15 @@ function renderNarrowCardBody(
   const allLines: CardLine[] = []
 
   // Per-board Enabled toggle card line
+  const hasSectionSpacer = height >= TUI_RUNNER_SETUP_ENABLED_SPACER_MIN_HEIGHT
   allLines.push({
     text: renderBoardEnabledToggleRow(setup, width, palette),
     isFocusedLine: setup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW,
     kind: 'board_enabled',
   })
+  if (hasSectionSpacer && setup.roles.length > 0) {
+    allLines.push({ text: ' '.repeat(width), isFocusedLine: false })
+  }
 
   for (let idx = 0; idx < setup.roles.length; idx++) {
     const draft = setup.roles[idx]!
@@ -2481,7 +2532,13 @@ function renderNarrowCardBody(
   }
 
   // Runner defaults: Permissions + Global max concurrency
-  allLines.push({ text: renderHorizontalRule(width, palette), isFocusedLine: false })
+  if (hasSectionSpacer && allLines.length > 0) {
+    allLines.push({ text: ' '.repeat(width), isFocusedLine: false })
+  }
+  allLines.push({
+    text: renderHorizontalRule(width, palette, 'Runner defaults'),
+    isFocusedLine: false,
+  })
   const permFocused = setup.focusedRow === getPermissionsRow(setup)
   const permPrefix = permFocused ? palette.boldOrange('▸ ') : '  '
   const pLeft = permFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
@@ -2683,6 +2740,7 @@ export function renderRunnerSetupKeyHints(
 
 export interface RenderRunnerSetupOptions {
   width: number
+  viewportWidth?: number
   height: number
   palette: TuiPalette
   originY?: number
@@ -2693,6 +2751,7 @@ export function renderRunnerSetupViewWithLayout(
   options: RenderRunnerSetupOptions,
 ): { lines: string[]; hitMap: RunnerSetupHitMap } {
   const safeWidth = Math.max(30, Math.floor(options.width))
+  const layoutWidth = Math.max(30, Math.floor(options.viewportWidth ?? safeWidth))
   const safeHeight = Math.max(1, Math.floor(options.height))
   const originY = options.originY ?? 0
   const { palette } = options
@@ -2711,6 +2770,7 @@ export function renderRunnerSetupViewWithLayout(
       contentHeight,
       palette,
       contentOriginY,
+      layoutWidth,
     )
     bodyLines = picker.lines
     hitMap = {
@@ -2718,7 +2778,7 @@ export function renderRunnerSetupViewWithLayout(
       roleRows: [],
       agentPickerRows: picker.pickerRows,
     }
-  } else if (safeWidth >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
+  } else if (layoutWidth >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
     const desktop = renderDesktopBody(setup, safeWidth, contentHeight, palette, contentOriginY)
     bodyLines = desktop.lines
     hitMap = {
