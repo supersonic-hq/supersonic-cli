@@ -15,9 +15,31 @@ export interface McpStdioBridgeOptions {
   endpoint: string
   token: string
   runId?: string
+  protocolVersion?: string
   input: Readable
   output: Writable
   signal?: AbortSignal
+}
+
+const InitializeResultProtocolVersionSchema = z.object({
+  result: z
+    .object({
+      protocolVersion: z.string().min(1),
+    })
+    .passthrough(),
+})
+
+function extractNegotiatedProtocolVersion(bodyText: string): string | null {
+  try {
+    const parsedJson: unknown = JSON.parse(bodyText)
+    const parsed = InitializeResultProtocolVersionSchema.safeParse(parsedJson)
+    if (parsed.success) {
+      return parsed.data.result.protocolVersion.trim() || null
+    }
+  } catch {
+    // Ignore non-JSON or non-initialize payloads
+  }
+  return null
 }
 
 export function injectRunIdIntoMessage(
@@ -76,6 +98,8 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
   }
   options.signal?.addEventListener('abort', onAbort, { once: true })
 
+  let negotiatedProtocolVersion: string | undefined = options.protocolVersion?.trim() || undefined
+
   try {
     for await (const rawLine of rl) {
       const line = rawLine.trim()
@@ -110,6 +134,9 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
         'content-type': 'application/json',
         accept: 'application/json',
         authorization: `Bearer ${options.token}`,
+        ...(negotiatedProtocolVersion && validated.data.method !== 'initialize'
+          ? { 'mcp-protocol-version': negotiatedProtocolVersion }
+          : {}),
       }
 
       try {
@@ -119,6 +146,11 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
           body: JSON.stringify(outbound),
           ...(options.signal ? { signal: options.signal } : {}),
         })
+
+        const responseProtocolHeader = response.headers.get('mcp-protocol-version')?.trim()
+        if (response.ok && validated.data.method === 'initialize' && responseProtocolHeader) {
+          negotiatedProtocolVersion = responseProtocolHeader
+        }
 
         if (response.status === 204 || validated.data.id === undefined) {
           continue
@@ -137,8 +169,15 @@ export async function runMcpStdioBridge(options: McpStdioBridgeOptions): Promise
         }
 
         const bodyText = await response.text()
-        if (bodyText.trim()) {
-          options.output.write(`${bodyText.trim()}\n`)
+        const trimmedBody = bodyText.trim()
+        if (validated.data.method === 'initialize' && trimmedBody) {
+          const fromResult = extractNegotiatedProtocolVersion(trimmedBody)
+          if (fromResult) {
+            negotiatedProtocolVersion = fromResult
+          }
+        }
+        if (trimmedBody) {
+          options.output.write(`${trimmedBody}\n`)
         }
       } catch (err) {
         if (validated.data.id !== undefined) {

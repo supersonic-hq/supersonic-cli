@@ -10,29 +10,36 @@ import {
   PROJECT_CONFIG_FILENAME,
   RestApiError,
   SUPERSONIC_VERSION,
+  SkillsUpdateCommandJsonSchema,
   SupersonicRestClient,
   UpdateCommandJsonSchema,
   acquireUpdateLock,
   buildWebAppUrl,
   calendarEventWebUrl,
+  checkSkillDrift,
   createHeadlessSpawner,
   createInitialCockpitState,
   detectAllMcpClients,
   detectColorDepth,
   detectInstallChannel,
   detectInstalledPlugins,
+  detectInstalledSkills,
   detectTerminalEnvironment,
   discoverLatestVersion,
   documentWebUrl,
   emitOsc7501,
+  executeSkillsUpdate,
   formatCliUpdateNotice,
   formatPluginRefreshReminder,
   formatRunnerUpdateNotice,
+  formatSkillDriftNotice,
   formatSshPortForwardHint,
   formatTerminalLinkLine,
   getHumanGatedTasks,
+  isAutoUpdateDisabledByEnv,
   isHumanGatedTask,
   isNewerVersion,
+  isSkillsCheckDue,
   loadCredential,
   loadCredentialSafe,
   loadUpdateState,
@@ -57,6 +64,7 @@ import {
   runMcpStdioBridge,
   saveUpdateState,
   selfUpdateStandaloneBinary,
+  shortCommitSha,
   taskDeepLinkUrl,
   upgradeViaPackageManager,
   validateCallbackPort,
@@ -68,11 +76,17 @@ import {
   type CockpitWorkspaceView,
   type DocumentSnapshot,
   type FetchLike,
+  type GlobalSkillsRefreshSummary,
   type InstallChannel,
   type PackageManagerCommandRunner,
   type PageRecord,
+  type PassiveSkillDriftNotice,
   type PassiveUpdateNotice,
   type ResolvedWorkspaceConfig,
+  type SkillScope,
+  type SkillsBinaryChecker,
+  type SkillsCommandRunner,
+  type SkillsUpdateCommandJson,
   type StoredCredential,
   type SupersonicProjectConfig,
   type TuiThemePreference,
@@ -253,6 +267,8 @@ export interface CliUpdaterOverrides {
   fetchImpl?: FetchLike
   spawnBackground?: BackgroundUpdateSpawner
   runPackageManagerCommand?: PackageManagerCommandRunner
+  runSkillsCommand?: SkillsCommandRunner
+  isSkillsBinaryInstalled?: SkillsBinaryChecker
   now?: () => number
   isPidAlive?: (pid: number) => boolean
   pid?: number
@@ -260,6 +276,7 @@ export interface CliUpdaterOverrides {
   downloadTimeoutMs?: number
   githubLatestUrl?: string
   downloadBaseUrl?: string
+  skillsUpstreamCommitUrl?: string
 }
 
 export interface CliRuntimeContext {
@@ -300,8 +317,8 @@ Commands:
   open      Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
   setup     Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
   mcp       Fallback local MCP stdio bridge for stdio-only hosts (prefer Remote Streamable HTTP https://gosupersonic.sh/mcp)
-  status    Show authentication, project config, and detected MCP clients
-  update    Check for and install CLI updates (--check, --json)
+  status    Show authentication, project config, detected MCP clients, and agent skills status
+  update    Check for and install CLI or official agent skill updates (--skills, --check, --dry-run, --json)
 
 Options:
   -h, --help     Show help
@@ -359,7 +376,7 @@ const STATUS_HELP_TEXT = `Usage:
 
 Description:
   Show redacted authentication status, resolved .supersonic/config.json project/board
-  context, and detected MCP client configurations.
+  context, detected MCP client configurations, and local Supersonic agent skills drift.
 
 Options:
   --project ID   Override project ID
@@ -387,15 +404,24 @@ const UPDATE_HELP_TEXT = `Usage:
   supersonic update [options]
 
 Description:
-  Check for and install updates to the Supersonic CLI (bypasses the 24h auto-update cache).
+  Check for and install updates to the Supersonic CLI or official agent skills
+  (bypasses the 24h auto-update cache).
   - Standalone compiled binaries download the latest GitHub Release binary, verify SHA-256
     against SHA256SUMS.txt, and atomically replace the binary in place.
   - Global npm/bun/pnpm installs execute the detected package manager upgrade command.
+  - Non-Git-tracked global skills (~/.agents/skills/supersonic*) are refreshed alongside
+    CLI updates when installed (respecting --check, --json, and SUPERSONIC_NO_AUTO_UPDATE).
+  - Git-tracked project skills (.agents/skills/ + skills-lock.json) are never mutated
+    automatically; pass --skills to update them intentionally.
 
 Options:
-  --check     Check for a newer version without installing
-  --json      Output machine-readable JSON result
-  -h, --help  Show help for update
+  --skills        Update or check Supersonic official agent skills (supersonic-hq/supersonic-agent-skills)
+  -p, --project   Target project skills in the current repository (requires --skills)
+  -g, --global    Target global skills in ~/.agents/skills (requires --skills)
+  --check         Check for updates without installing or modifying files
+  --dry-run       Preview planned skills update without modifying files (requires --skills)
+  --json          Output machine-readable JSON result
+  -h, --help      Show help for update
 `
 
 const OPEN_HELP_TEXT = `Usage:
@@ -774,10 +800,12 @@ export async function runCli(
 
     if (command === 'update') {
       return await runUpdateCommand(rest, {
+        cwd,
         cacheDir,
         env,
         platform,
         ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        ...(ctx.isBinaryInstalled ? { isBinaryInstalled: ctx.isBinaryInstalled } : {}),
         ...(ctx.updater ? { updater: ctx.updater } : {}),
       })
     }
@@ -788,6 +816,8 @@ export async function runCli(
       command,
       args: rest,
       cacheDir,
+      cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       env,
       isStdoutTty,
       ...(ctx.updater?.currentVersion !== undefined
@@ -803,14 +833,32 @@ export async function runCli(
     })
 
     const currentVersion = ctx.updater?.currentVersion ?? SUPERSONIC_VERSION
-    const appendPassiveNotice = (res: CliResult): CliResult => {
-      if (!autoUpdate.notice || res.exitCode !== 0) {
+    const appendPassiveNotice = (
+      res: CliResult,
+      extraSkillNotice?: PassiveSkillDriftNotice | null,
+    ): CliResult => {
+      if (res.exitCode !== 0) {
         return res
       }
-      const line = `${formatCliUpdateNotice(autoUpdate.notice, currentVersion)}\n`
+      const noticeLines: string[] = []
+      if (autoUpdate.notice) {
+        noticeLines.push(formatCliUpdateNotice(autoUpdate.notice, currentVersion))
+      }
+      const effectiveSkillNotice =
+        autoUpdate.skillNotice ??
+        (isStdoutTty && !isAutoUpdateDisabledByEnv(env) && !hasFlag(rest, '--json')
+          ? (extraSkillNotice ?? null)
+          : null)
+      if (effectiveSkillNotice) {
+        noticeLines.push(formatSkillDriftNotice(effectiveSkillNotice))
+      }
+      if (noticeLines.length === 0) {
+        return res
+      }
+      const block = `${noticeLines.join('\n')}\n`
       return {
         ...res,
-        stderr: res.stderr ? `${res.stderr}${line}` : line,
+        stderr: res.stderr ? `${res.stderr}${block}` : block,
       }
     }
 
@@ -841,14 +889,15 @@ export async function runCli(
     }
 
     if (command === 'status') {
-      return appendPassiveNotice(
-        await runStatusCommand(rest, {
-          cwd,
-          configDir,
-          env,
-          ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-        }),
-      )
+      const statusOut = await runStatusCommand(rest, {
+        cwd,
+        configDir,
+        cacheDir,
+        env,
+        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+        ...(ctx.updater ? { updater: ctx.updater } : {}),
+      })
+      return appendPassiveNotice(statusOut.result, statusOut.skillNotice)
     }
 
     if (command === 'tui') {
@@ -1391,10 +1440,17 @@ async function runOpenCommand(
 
 async function runStatusCommand(
   args: readonly string[],
-  opts: { cwd: string; configDir: string; env: NodeJS.ProcessEnv; homeDir?: string },
-): Promise<CliResult> {
+  opts: {
+    cwd: string
+    configDir: string
+    cacheDir: string
+    env: NodeJS.ProcessEnv
+    homeDir?: string
+    updater?: CliUpdaterOverrides
+  },
+): Promise<{ result: CliResult; skillNotice: PassiveSkillDriftNotice | null }> {
   if (hasFlag(args, '-h') || hasFlag(args, '--help')) {
-    return { exitCode: 0, stdout: STATUS_HELP_TEXT, stderr: '' }
+    return { result: { exitCode: 0, stdout: STATUS_HELP_TEXT, stderr: '' }, skillNotice: null }
   }
 
   const serverOverride = parseFlagValue(args, '--server')
@@ -1494,7 +1550,100 @@ async function runStatusCommand(
     lines.push(`  - ${client.displayName}: ${statusText}`)
   }
 
-  return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  // Passive skill drift inspection (STRICTLY read-only: never mutates project or global files)
+  const updater = opts.updater ?? {}
+  const nowMs = updater.now ? updater.now() : Date.now()
+  const autoDisabled = isAutoUpdateDisabledByEnv(opts.env)
+  const installedSkills = detectInstalledSkills({
+    cwd: opts.cwd,
+    ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+  })
+  let skillNotice: PassiveSkillDriftNotice | null = null
+
+  if (installedSkills.project.installed || installedSkills.global.installed) {
+    const existingState = loadUpdateState(opts.cacheDir)
+    const hasFreshCachedCommit =
+      !isSkillsCheckDue(existingState, nowMs) && Boolean(existingState.skills_latest_commit)
+
+    const drift = autoDisabled
+      ? await checkSkillDrift({
+          cwd: opts.cwd,
+          ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+          skipNetwork: true,
+        })
+      : await checkSkillDrift({
+          cwd: opts.cwd,
+          ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+          ...(hasFreshCachedCommit && existingState.skills_latest_commit
+            ? { cachedUpstreamCommit: existingState.skills_latest_commit }
+            : {}),
+          ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
+          ...(updater.checkTimeoutMs !== undefined ? { timeoutMs: updater.checkTimeoutMs } : {}),
+          ...(updater.skillsUpstreamCommitUrl
+            ? { upstreamCommitUrl: updater.skillsUpstreamCommitUrl }
+            : {}),
+        })
+
+    if (!autoDisabled && !hasFreshCachedCommit && drift.upstream_commit) {
+      const nextState = {
+        ...existingState,
+        skills_last_checked_at: new Date(nowMs).toISOString(),
+        skills_latest_commit: drift.upstream_commit,
+      }
+      delete nextState.skills_last_error
+      try {
+        saveUpdateState(nextState, opts.cacheDir, updater.pid)
+      } catch {
+        // Best-effort cache write
+      }
+    }
+
+    const formatScopeLine = (
+      label: string,
+      scope: {
+        installed: boolean
+        skills: string[]
+        installed_commit: string | null
+        upstream_commit: string | null
+        outdated: boolean
+      },
+    ): string => {
+      if (!scope.installed) {
+        return `  - ${label}: not installed`
+      }
+      const names = scope.skills.join(', ')
+      if (!scope.installed_commit) {
+        return `  - ${label}: ${names} (untracked)`
+      }
+      const localShort = shortCommitSha(scope.installed_commit)
+      if (!autoDisabled && scope.outdated && scope.upstream_commit) {
+        return `  - ${label}: ${names} (${localShort} — update available -> ${shortCommitSha(scope.upstream_commit)})`
+      }
+      if (!autoDisabled && scope.upstream_commit) {
+        return `  - ${label}: ${names} (${localShort} — up to date)`
+      }
+      return `  - ${label}: ${names} (${localShort})`
+    }
+
+    lines.push('Agent Skills:')
+    lines.push(formatScopeLine('Project', drift.project))
+    lines.push(formatScopeLine('Global', drift.global))
+
+    if (!autoDisabled && drift.any_outdated && drift.upstream_commit) {
+      skillNotice = {
+        projectOutdated: drift.project.outdated,
+        globalOutdated: drift.global.outdated,
+        upstreamCommit: drift.upstream_commit,
+        projectCommit: drift.project.installed_commit,
+        globalCommit: drift.global.installed_commit,
+      }
+    }
+  }
+
+  return {
+    result: { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' },
+    skillNotice,
+  }
 }
 
 async function runMcpCommand(
@@ -2470,13 +2619,183 @@ function formatUpdateJsonResult(payload: UpdateCommandJson, exitCode: number): C
   }
 }
 
+function formatSkillsUpdateJsonResult(
+  payload: SkillsUpdateCommandJson,
+  exitCode: number,
+): CliResult {
+  const validated = SkillsUpdateCommandJsonSchema.parse(payload)
+  return {
+    exitCode,
+    stdout: `${JSON.stringify(validated, null, 2)}\n`,
+    stderr: '',
+  }
+}
+
+function formatSkillsUpdateTextResult(
+  report: SkillsUpdateCommandJson,
+  exitCode: number,
+): CliResult {
+  const scopeLabel = report.scope === 'global' ? 'global' : 'project'
+  const localShort = shortCommitSha(report.installed_commit)
+  const upstreamShort = shortCommitSha(report.upstream_commit)
+
+  if (report.action === 'not_installed') {
+    const lines = [
+      `No Supersonic skills installed in ${scopeLabel} scope.`,
+      ...(report.hint ? [report.hint] : []),
+    ]
+    return { exitCode, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
+  if (report.action === 'up_to_date') {
+    const commitSuffix = report.installed_commit ? ` (${localShort})` : ''
+    return {
+      exitCode,
+      stdout: `Supersonic ${scopeLabel} skills are already up to date${commitSuffix}.\n`,
+      stderr: '',
+    }
+  }
+
+  if (report.action === 'check_only') {
+    const lines = [
+      `Supersonic ${scopeLabel} skills update available: ${localShort} → ${upstreamShort} (${report.skills.join(', ')}).`,
+      ...(report.hint ? [report.hint] : []),
+    ]
+    return { exitCode, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
+  if (report.action === 'dry_run') {
+    const lines = [
+      `Dry run (${scopeLabel} skills: ${report.skills.join(', ')}):`,
+      report.command
+        ? `  Would run: ${report.command.join(' ')}`
+        : `  No skills/bunx/npx binary found on PATH. Fallback: ${report.fallback_command}`,
+    ]
+    if (report.update_available && report.installed_commit && report.upstream_commit) {
+      lines.push(`  Pending update: ${localShort} → ${upstreamShort}`)
+    }
+    return { exitCode, stdout: `${lines.join('\n')}\n`, stderr: '' }
+  }
+
+  if (report.action === 'updated') {
+    const commitSuffix = report.installed_commit ? ` (${localShort})` : ''
+    return {
+      exitCode,
+      stdout: `Updated Supersonic ${scopeLabel} skills${commitSuffix}: ${report.skills.join(', ')}.\n`,
+      stderr: '',
+    }
+  }
+
+  if (report.action === 'manual_required') {
+    const lines = [report.hint ?? `Run manually: ${report.fallback_command}`]
+    return { exitCode, stdout: '', stderr: `${lines.join('\n')}\n` }
+  }
+
+  const errLines = [
+    `Failed to update Supersonic ${scopeLabel} skills${report.error ? `: ${report.error}` : '.'}`,
+    `Run manually: ${report.fallback_command}`,
+  ]
+  return { exitCode, stdout: '', stderr: `${errLines.join('\n')}\n` }
+}
+
+function formatGlobalSkillsLine(summary: GlobalSkillsRefreshSummary): string | null {
+  if (!summary.installed) {
+    return null
+  }
+  if (summary.action === 'updated') {
+    const suffix = summary.installed_commit ? ` (${shortCommitSha(summary.installed_commit)})` : ''
+    return `Updated global Supersonic skills${suffix}: ${summary.skills.join(', ')}.`
+  }
+  if (summary.action === 'check_only' && summary.update_available) {
+    return `Global Supersonic skills update available: ${shortCommitSha(summary.installed_commit)} → ${shortCommitSha(summary.upstream_commit)} — run "supersonic update --skills --global".`
+  }
+  if (summary.action === 'manual_required' && summary.fallback_command) {
+    return `Global Supersonic skills could not be refreshed automatically; run manually: ${summary.fallback_command}`
+  }
+  if (summary.action === 'failed' && summary.fallback_command) {
+    return `Global Supersonic skills refresh failed${summary.error ? ` (${summary.error})` : ''}; run manually: ${summary.fallback_command}`
+  }
+  return null
+}
+
+async function maybeHandleGlobalSkillsAlongsideUpdate(opts: {
+  cwd: string
+  cacheDir: string
+  env: NodeJS.ProcessEnv
+  homeDir?: string
+  checkOnly: boolean
+  nowMs: number
+  isBinaryInstalled?: SkillsBinaryChecker
+  updater: CliUpdaterOverrides
+}): Promise<GlobalSkillsRefreshSummary | undefined> {
+  const installed = detectInstalledSkills({
+    cwd: opts.cwd,
+    ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+  })
+  if (!installed.global.installed) {
+    return undefined
+  }
+
+  // Respect SUPERSONIC_NO_AUTO_UPDATE (and CI) when auto-refreshing global skills during plain `supersonic update`
+  if (!opts.checkOnly && isAutoUpdateDisabledByEnv(opts.env)) {
+    return undefined
+  }
+
+  const binaryChecker = opts.updater.isSkillsBinaryInstalled ?? opts.isBinaryInstalled
+  const outcome = await executeSkillsUpdate({
+    scope: 'global',
+    cwd: opts.cwd,
+    ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+    checkOnly: opts.checkOnly,
+    ...(opts.updater.fetchImpl ? { fetchImpl: opts.updater.fetchImpl } : {}),
+    ...(opts.updater.checkTimeoutMs !== undefined
+      ? { timeoutMs: opts.updater.checkTimeoutMs }
+      : {}),
+    ...(opts.updater.skillsUpstreamCommitUrl
+      ? { upstreamCommitUrl: opts.updater.skillsUpstreamCommitUrl }
+      : {}),
+    ...(binaryChecker ? { isBinaryInstalled: binaryChecker } : {}),
+    ...(opts.updater.runSkillsCommand ? { runCommand: opts.updater.runSkillsCommand } : {}),
+  })
+
+  if (outcome.report.upstream_commit) {
+    const existing = loadUpdateState(opts.cacheDir)
+    const nextState = {
+      ...existing,
+      skills_last_checked_at: new Date(opts.nowMs).toISOString(),
+      skills_latest_commit: outcome.report.upstream_commit,
+    }
+    delete nextState.skills_last_error
+    try {
+      saveUpdateState(nextState, opts.cacheDir, opts.updater.pid)
+    } catch {
+      // Best-effort cache write
+    }
+  }
+
+  return {
+    installed: outcome.report.installed,
+    action: outcome.report.action,
+    updated: outcome.report.updated,
+    update_available: outcome.report.update_available,
+    skills: outcome.report.skills,
+    installed_commit: outcome.report.installed_commit,
+    upstream_commit: outcome.report.upstream_commit,
+    fallback_command: outcome.report.fallback_command,
+    ...(outcome.report.hint !== undefined ? { hint: outcome.report.hint } : {}),
+    ...(outcome.report.error !== undefined ? { error: outcome.report.error } : {}),
+  }
+}
+
 async function runUpdateCommand(
   args: readonly string[],
   opts: {
+    cwd: string
     cacheDir: string
     env: NodeJS.ProcessEnv
     platform: NodeJS.Platform
     homeDir?: string
+    isBinaryInstalled?: SkillsBinaryChecker
     updater?: CliUpdaterOverrides
   },
 ): Promise<CliResult> {
@@ -2484,25 +2803,61 @@ async function runUpdateCommand(
     return { exitCode: 0, stdout: UPDATE_HELP_TEXT, stderr: '' }
   }
 
+  const jsonOutput = hasFlag(args, '--json')
+  const allowedFlags = new Set([
+    '--skills',
+    '--project',
+    '-p',
+    '--global',
+    '-g',
+    '--check',
+    '--dry-run',
+    '--json',
+    '--background',
+  ])
+
   for (const arg of args) {
-    if (arg !== '--check' && arg !== '--json' && arg !== '--background') {
-      return {
-        exitCode: 1,
-        stdout: '',
-        stderr: `Unknown option for update: ${arg}\n${UPDATE_HELP_TEXT}`,
-      }
+    if (!allowedFlags.has(arg)) {
+      const msg = `Unknown option for update: ${arg}`
+      return jsonOutput
+        ? formatCliJsonErrorPayload('unknown_option', msg)
+        : { exitCode: 1, stdout: '', stderr: `${msg}\n${UPDATE_HELP_TEXT}` }
     }
+  }
+
+  const skillsMode = hasFlag(args, '--skills')
+  const projectScopeFlag = hasFlag(args, '--project') || hasFlag(args, '-p')
+  const globalScopeFlag = hasFlag(args, '--global') || hasFlag(args, '-g')
+  const dryRun = hasFlag(args, '--dry-run')
+  const checkOnly = hasFlag(args, '--check')
+  const isBackground = hasFlag(args, '--background')
+
+  if (projectScopeFlag && globalScopeFlag) {
+    const msg =
+      'Cannot combine --project and --global. Choose one scope or omit both to auto-detect.'
+    return jsonOutput
+      ? formatCliJsonErrorPayload('invalid_option', msg)
+      : { exitCode: 1, stdout: '', stderr: `${msg}\n${UPDATE_HELP_TEXT}` }
+  }
+
+  if (!skillsMode && (projectScopeFlag || globalScopeFlag || dryRun)) {
+    const offending = dryRun ? '--dry-run' : projectScopeFlag ? '--project' : '--global'
+    const msg = `Option ${offending} requires --skills.`
+    return jsonOutput
+      ? formatCliJsonErrorPayload('invalid_option', msg)
+      : { exitCode: 1, stdout: '', stderr: `${msg}\n${UPDATE_HELP_TEXT}` }
   }
 
   const updater = opts.updater ?? {}
   const currentVersion = updater.currentVersion ?? SUPERSONIC_VERSION
   const nowMs = updater.now ? updater.now() : Date.now()
-  const isBackground = hasFlag(args, '--background')
 
   if (isBackground) {
     try {
       await runBackgroundUpdateWorker({
         cacheDir: opts.cacheDir,
+        cwd: opts.cwd,
+        ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
         env: opts.env,
         platform: opts.platform,
         ...(updater.arch !== undefined ? { arch: updater.arch } : {}),
@@ -2516,6 +2871,9 @@ async function runUpdateCommand(
         ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
         ...(updater.githubLatestUrl ? { githubLatestUrl: updater.githubLatestUrl } : {}),
         ...(updater.downloadBaseUrl ? { downloadBaseUrl: updater.downloadBaseUrl } : {}),
+        ...(updater.skillsUpstreamCommitUrl
+          ? { skillsUpstreamCommitUrl: updater.skillsUpstreamCommitUrl }
+          : {}),
         ...(updater.checkTimeoutMs !== undefined ? { checkTimeoutMs: updater.checkTimeoutMs } : {}),
         ...(updater.downloadTimeoutMs !== undefined
           ? { downloadTimeoutMs: updater.downloadTimeoutMs }
@@ -2527,8 +2885,56 @@ async function runUpdateCommand(
     return { exitCode: 0, stdout: '', stderr: '' }
   }
 
-  const checkOnly = hasFlag(args, '--check')
-  const jsonOutput = hasFlag(args, '--json')
+  if (skillsMode) {
+    const installed = detectInstalledSkills({
+      cwd: opts.cwd,
+      ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+    })
+    const scope: SkillScope = projectScopeFlag
+      ? 'project'
+      : globalScopeFlag
+        ? 'global'
+        : installed.project.installed
+          ? 'project'
+          : installed.global.installed
+            ? 'global'
+            : 'project'
+
+    const binaryChecker = updater.isSkillsBinaryInstalled ?? opts.isBinaryInstalled
+    const outcome = await executeSkillsUpdate({
+      scope,
+      cwd: opts.cwd,
+      ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+      checkOnly,
+      dryRun,
+      ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
+      ...(updater.checkTimeoutMs !== undefined ? { timeoutMs: updater.checkTimeoutMs } : {}),
+      ...(updater.skillsUpstreamCommitUrl
+        ? { upstreamCommitUrl: updater.skillsUpstreamCommitUrl }
+        : {}),
+      ...(binaryChecker ? { isBinaryInstalled: binaryChecker } : {}),
+      ...(updater.runSkillsCommand ? { runCommand: updater.runSkillsCommand } : {}),
+    })
+
+    if (outcome.report.upstream_commit) {
+      const existing = loadUpdateState(opts.cacheDir)
+      const nextState = {
+        ...existing,
+        skills_last_checked_at: new Date(nowMs).toISOString(),
+        skills_latest_commit: outcome.report.upstream_commit,
+      }
+      delete nextState.skills_last_error
+      try {
+        saveUpdateState(nextState, opts.cacheDir, updater.pid)
+      } catch {
+        // Best-effort cache write
+      }
+    }
+
+    return jsonOutput
+      ? formatSkillsUpdateJsonResult(outcome.report, outcome.exitCode)
+      : formatSkillsUpdateTextResult(outcome.report, outcome.exitCode)
+  }
 
   const channelInfo = detectInstallChannel({
     ...(updater.execPath !== undefined ? { execPath: updater.execPath } : {}),
@@ -2600,7 +3006,20 @@ async function runUpdateCommand(
       ? `Running from an ephemeral npx/bunx cache. Install globally with "npm install -g ${NPM_PACKAGE_NAME}@latest" or run "npx ${NPM_PACKAGE_NAME}@latest".`
       : 'Running from a local development checkout. Pull latest changes ("git pull") and rebuild ("bun run build:cli").'
 
+  const runGlobalSkillsStep = async (): Promise<GlobalSkillsRefreshSummary | undefined> =>
+    await maybeHandleGlobalSkillsAlongsideUpdate({
+      cwd: opts.cwd,
+      cacheDir: opts.cacheDir,
+      env: opts.env,
+      ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+      checkOnly,
+      nowMs,
+      ...(opts.isBinaryInstalled ? { isBinaryInstalled: opts.isBinaryInstalled } : {}),
+      updater,
+    })
+
   if (checkOnly) {
+    const globalSkills = await runGlobalSkillsStep()
     if (jsonOutput) {
       return formatUpdateJsonResult(
         {
@@ -2612,6 +3031,7 @@ async function runUpdateCommand(
           action: updateAvailable ? 'check_only' : 'up_to_date',
           updated: false,
           installed_plugins: installedPlugins,
+          ...(globalSkills ? { global_skills: globalSkills } : {}),
           ...(channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral'
             ? { hint: devHint }
             : {}),
@@ -2620,10 +3040,15 @@ async function runUpdateCommand(
       )
     }
 
+    const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
     if (!updateAvailable) {
+      const lines = [
+        `supersonic v${currentVersion} is already up to date (channel: ${channelInfo.channel}).`,
+        ...(globalLine ? [globalLine] : []),
+      ]
       return {
         exitCode: 0,
-        stdout: `supersonic v${currentVersion} is already up to date (channel: ${channelInfo.channel}).\n`,
+        stdout: `${lines.join('\n')}\n`,
         stderr: '',
       }
     }
@@ -2633,11 +3058,13 @@ async function runUpdateCommand(
       channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral'
         ? devHint
         : 'Run "supersonic update" to upgrade.',
+      ...(globalLine ? [globalLine] : []),
     ]
     return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
   }
 
   if (channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral') {
+    const globalSkills = await runGlobalSkillsStep()
     if (jsonOutput) {
       return formatUpdateJsonResult(
         {
@@ -2649,6 +3076,7 @@ async function runUpdateCommand(
           action: 'dev_skipped',
           updated: false,
           installed_plugins: installedPlugins,
+          ...(globalSkills ? { global_skills: globalSkills } : {}),
           hint: devHint,
         },
         0,
@@ -2657,14 +3085,17 @@ async function runUpdateCommand(
     const statusLine = updateAvailable
       ? `Latest version: v${latestVersion} (current: v${currentVersion}).`
       : `supersonic v${currentVersion} is up to date.`
+    const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
+    const lines = [statusLine, devHint, ...(globalLine ? [globalLine] : [])]
     return {
       exitCode: 0,
-      stdout: `${statusLine}\n${devHint}\n`,
+      stdout: `${lines.join('\n')}\n`,
       stderr: '',
     }
   }
 
   if (!updateAvailable) {
+    const globalSkills = await runGlobalSkillsStep()
     if (jsonOutput) {
       return formatUpdateJsonResult(
         {
@@ -2676,13 +3107,19 @@ async function runUpdateCommand(
           action: 'up_to_date',
           updated: false,
           installed_plugins: installedPlugins,
+          ...(globalSkills ? { global_skills: globalSkills } : {}),
         },
         0,
       )
     }
+    const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
+    const lines = [
+      `supersonic v${currentVersion} is already up to date.`,
+      ...(globalLine ? [globalLine] : []),
+    ]
     return {
       exitCode: 0,
-      stdout: `supersonic v${currentVersion} is already up to date.\n`,
+      stdout: `${lines.join('\n')}\n`,
       stderr: '',
     }
   }
@@ -2756,8 +3193,10 @@ async function runUpdateCommand(
 
       if (swap.status === 'updated') {
         try {
+          const existingState = loadUpdateState(opts.cacheDir)
           saveUpdateState(
             {
+              ...existingState,
               last_checked_at: new Date(nowMs).toISOString(),
               latest_version: latestVersion,
               staged_version: latestVersion,
@@ -2770,6 +3209,7 @@ async function runUpdateCommand(
           // Best-effort cache write
         }
 
+        const globalSkills = await runGlobalSkillsStep()
         if (jsonOutput) {
           return formatUpdateJsonResult(
             {
@@ -2781,6 +3221,7 @@ async function runUpdateCommand(
               action: 'updated',
               updated: true,
               installed_plugins: installedPlugins,
+              ...(globalSkills ? { global_skills: globalSkills } : {}),
               ...(pluginReminder ? { hint: pluginReminder } : {}),
             },
             0,
@@ -2792,6 +3233,10 @@ async function runUpdateCommand(
         ]
         if (pluginReminder) {
           lines.push(pluginReminder)
+        }
+        const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
+        if (globalLine) {
+          lines.push(globalLine)
         }
         return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
       }
@@ -2847,6 +3292,7 @@ async function runUpdateCommand(
   const upgradeResult = await upgradeViaPackageManager(pm, updater.runPackageManagerCommand)
 
   if (upgradeResult.ok) {
+    const globalSkills = await runGlobalSkillsStep()
     if (jsonOutput) {
       return formatUpdateJsonResult(
         {
@@ -2858,6 +3304,7 @@ async function runUpdateCommand(
           action: 'updated',
           updated: true,
           installed_plugins: installedPlugins,
+          ...(globalSkills ? { global_skills: globalSkills } : {}),
           ...(pluginReminder ? { hint: pluginReminder } : {}),
         },
         0,
@@ -2867,6 +3314,10 @@ async function runUpdateCommand(
     const lines = [`Updated supersonic via ${pm}: v${currentVersion} → v${latestVersion}`]
     if (pluginReminder) {
       lines.push(pluginReminder)
+    }
+    const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
+    if (globalLine) {
+      lines.push(globalLine)
     }
     return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
   }

@@ -21,6 +21,13 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { resolveCacheDir, SUPERSONIC_VERSION } from './config'
+import {
+  GlobalSkillsRefreshSummarySchema,
+  detectInstalledSkills,
+  discoverLatestSkillsCommit,
+  resolvePassiveSkillDriftNotice,
+  type PassiveSkillDriftNotice,
+} from './skills-updater'
 
 export const GITHUB_REPO = 'supersonic-hq/supersonic-cli'
 export const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
@@ -53,6 +60,9 @@ export const UpdateStateSchema = z.object({
   staged_version: z.string().optional(),
   channel: InstallChannelSchema.optional(),
   last_error: z.string().optional(),
+  skills_last_checked_at: z.string().optional(),
+  skills_latest_commit: z.string().optional(),
+  skills_last_error: z.string().optional(),
 })
 export type UpdateState = z.infer<typeof UpdateStateSchema>
 
@@ -75,6 +85,7 @@ export const UpdateCommandJsonSchema = z.object({
   action: UpdateCommandActionSchema,
   updated: z.boolean(),
   installed_plugins: z.array(InstalledPluginTargetSchema),
+  global_skills: GlobalSkillsRefreshSummarySchema.optional(),
   hint: z.string().nullable().optional(),
   error: z.string().nullable().optional(),
 })
@@ -450,6 +461,21 @@ export function isUpdateCheckDue(
     return true
   }
   const lastMs = Date.parse(state.last_checked_at)
+  if (!Number.isFinite(lastMs)) {
+    return true
+  }
+  return nowMs - lastMs >= intervalMs
+}
+
+export function isSkillsCheckDue(
+  state: UpdateState,
+  nowMs: number = Date.now(),
+  intervalMs: number = UPDATE_CHECK_INTERVAL_MS,
+): boolean {
+  if (!state.skills_last_checked_at) {
+    return true
+  }
+  const lastMs = Date.parse(state.skills_last_checked_at)
   if (!Number.isFinite(lastMs)) {
     return true
   }
@@ -1196,6 +1222,8 @@ export interface ScheduleAutoUpdateOptions {
   command?: string | undefined
   args?: readonly string[]
   cacheDir: string
+  cwd?: string
+  homeDir?: string
   env?: NodeJS.ProcessEnv
   isStdoutTty?: boolean
   currentVersion?: string
@@ -1210,6 +1238,7 @@ export interface ScheduleAutoUpdateResult {
   allowed: boolean
   channelInfo: InstallChannelInfo
   notice: PassiveUpdateNotice | null
+  skillNotice: PassiveSkillDriftNotice | null
   spawned: boolean
 }
 
@@ -1242,6 +1271,7 @@ export function maybeScheduleAutoUpdate(
       allowed: false,
       channelInfo,
       notice: null,
+      skillNotice: null,
       spawned: false,
     }
   }
@@ -1252,9 +1282,25 @@ export function maybeScheduleAutoUpdate(
     currentVersion,
     channel: channelInfo.channel,
   })
+  const skillNotice = resolvePassiveSkillDriftNotice({
+    upstreamCommit: state.skills_latest_commit ?? null,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+  })
+
+  const hasLockedSkills =
+    options.cwd !== undefined || options.homeDir !== undefined
+      ? (() => {
+          const snap = detectInstalledSkills({
+            cwd: options.cwd ?? process.cwd(),
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          })
+          return snap.project.commits.length > 0 || snap.global.commits.length > 0
+        })()
+      : false
 
   let spawned = false
-  if (isUpdateCheckDue(state, nowMs)) {
+  if (isUpdateCheckDue(state, nowMs) || (hasLockedSkills && isSkillsCheckDue(state, nowMs))) {
     const spawner = options.spawnBackground ?? defaultBackgroundUpdateSpawner
     const childEnv: NodeJS.ProcessEnv = {
       ...env,
@@ -1290,12 +1336,15 @@ export function maybeScheduleAutoUpdate(
     allowed: true,
     channelInfo,
     notice,
+    skillNotice,
     spawned,
   }
 }
 
 export interface RunBackgroundUpdateOptions {
   cacheDir: string
+  cwd?: string
+  homeDir?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   arch?: string
@@ -1309,6 +1358,7 @@ export interface RunBackgroundUpdateOptions {
   fetchImpl?: FetchLike
   githubLatestUrl?: string
   downloadBaseUrl?: string
+  skillsUpstreamCommitUrl?: string
   checkTimeoutMs?: number
   downloadTimeoutMs?: number
 }
@@ -1318,6 +1368,7 @@ export interface RunBackgroundUpdateResult {
   reason?: string
   latestVersion?: string
   stagedVersion?: string
+  skillsLatestCommit?: string
 }
 
 export async function runBackgroundUpdateWorker(
@@ -1353,77 +1404,107 @@ export async function runBackgroundUpdateWorker(
 
   try {
     const existing = loadUpdateState(options.cacheDir)
-    if (!isUpdateCheckDue(existing, nowMs)) {
+    const cliDue = isUpdateCheckDue(existing, nowMs)
+    const hasLockedSkills =
+      options.cwd !== undefined || options.homeDir !== undefined
+        ? (() => {
+            const snap = detectInstalledSkills({
+              cwd: options.cwd ?? process.cwd(),
+              ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+            })
+            return snap.project.commits.length > 0 || snap.global.commits.length > 0
+          })()
+        : false
+    const skillsDue = hasLockedSkills && isSkillsCheckDue(existing, nowMs)
+
+    if (!cliDue && !skillsDue) {
       return { skipped: true, reason: 'cache_fresh' }
     }
 
-    let discovered: DiscoveredRelease
-    try {
-      discovered = await discoverLatestVersion({
-        channel: channelInfo.channel,
-        env,
-        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
-        ...(options.githubLatestUrl ? { githubLatestUrl: options.githubLatestUrl } : {}),
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      saveUpdateState(
-        {
-          ...existing,
-          last_checked_at: new Date(nowMs).toISOString(),
-          channel: channelInfo.channel,
-          last_error: msg,
-        },
-        options.cacheDir,
-        options.pid,
-      )
-      return { skipped: false, reason: 'check_failed' }
-    }
+    const nextState: UpdateState = { ...existing }
+    let cliCheckFailed = false
 
-    const nextState: UpdateState = {
-      ...existing,
-      last_checked_at: new Date(nowMs).toISOString(),
-      latest_version: discovered.version,
-      channel: channelInfo.channel,
-    }
-    delete nextState.last_error
-
-    if (
-      channelInfo.channel === 'standalone' &&
-      channelInfo.binaryPath &&
-      isNewerVersion(discovered.version, currentVersion)
-    ) {
+    if (cliDue) {
       try {
-        const swap = await selfUpdateStandaloneBinary({
-          binaryPath: channelInfo.binaryPath,
-          tag: discovered.tag,
-          ...(options.platform !== undefined ? { platform: options.platform } : {}),
-          ...(options.arch !== undefined ? { arch: options.arch } : {}),
-          ...(options.pid !== undefined ? { pid: options.pid } : {}),
-          nowMs,
-          ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
+        const discovered = await discoverLatestVersion({
+          channel: channelInfo.channel,
+          env,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.downloadBaseUrl ? { downloadBaseUrl: options.downloadBaseUrl } : {}),
-          ...(options.downloadTimeoutMs !== undefined
-            ? { timeoutMs: options.downloadTimeoutMs }
-            : {}),
+          ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
+          ...(options.githubLatestUrl ? { githubLatestUrl: options.githubLatestUrl } : {}),
         })
-        if (swap.status === 'updated') {
-          nextState.staged_version = discovered.version
-        } else if (swap.status === 'unwritable') {
-          delete nextState.staged_version
+
+        nextState.last_checked_at = new Date(nowMs).toISOString()
+        nextState.latest_version = discovered.version
+        nextState.channel = channelInfo.channel
+        delete nextState.last_error
+
+        if (
+          channelInfo.channel === 'standalone' &&
+          channelInfo.binaryPath &&
+          isNewerVersion(discovered.version, currentVersion)
+        ) {
+          try {
+            const swap = await selfUpdateStandaloneBinary({
+              binaryPath: channelInfo.binaryPath,
+              tag: discovered.tag,
+              ...(options.platform !== undefined ? { platform: options.platform } : {}),
+              ...(options.arch !== undefined ? { arch: options.arch } : {}),
+              ...(options.pid !== undefined ? { pid: options.pid } : {}),
+              nowMs,
+              ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
+              ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+              ...(options.downloadBaseUrl ? { downloadBaseUrl: options.downloadBaseUrl } : {}),
+              ...(options.downloadTimeoutMs !== undefined
+                ? { timeoutMs: options.downloadTimeoutMs }
+                : {}),
+            })
+            if (swap.status === 'updated') {
+              nextState.staged_version = discovered.version
+            } else if (swap.status === 'unwritable') {
+              delete nextState.staged_version
+            }
+          } catch (err) {
+            nextState.last_error = err instanceof Error ? err.message : String(err)
+          }
         }
       } catch (err) {
-        nextState.last_error = err instanceof Error ? err.message : String(err)
+        cliCheckFailed = true
+        const msg = err instanceof Error ? err.message : String(err)
+        nextState.last_checked_at = new Date(nowMs).toISOString()
+        nextState.channel = channelInfo.channel
+        nextState.last_error = msg
+      }
+    }
+
+    // Passive skills commit drift check (STRICTLY read-only: never mutates project or global skills)
+    if (skillsDue) {
+      try {
+        const latestCommit = await discoverLatestSkillsCommit({
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
+          ...(options.skillsUpstreamCommitUrl
+            ? { upstreamCommitUrl: options.skillsUpstreamCommitUrl }
+            : {}),
+        })
+        nextState.skills_last_checked_at = new Date(nowMs).toISOString()
+        nextState.skills_latest_commit = latestCommit
+        delete nextState.skills_last_error
+      } catch (err) {
+        nextState.skills_last_checked_at = new Date(nowMs).toISOString()
+        nextState.skills_last_error = err instanceof Error ? err.message : String(err)
       }
     }
 
     saveUpdateState(nextState, options.cacheDir, options.pid)
     return {
       skipped: false,
-      latestVersion: discovered.version,
+      ...(cliCheckFailed ? { reason: 'check_failed' } : {}),
+      ...(nextState.latest_version ? { latestVersion: nextState.latest_version } : {}),
       ...(nextState.staged_version ? { stagedVersion: nextState.staged_version } : {}),
+      ...(nextState.skills_latest_commit
+        ? { skillsLatestCommit: nextState.skills_latest_commit }
+        : {}),
     }
   } finally {
     lock.release()
