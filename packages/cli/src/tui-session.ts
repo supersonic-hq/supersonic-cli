@@ -49,6 +49,7 @@ import {
   renderCockpitFrame,
   resolveBoardRunnerRoles,
   resolveCacheDir,
+  resolveEnabledRunnerBoards,
   resolvePassiveUpdateNotice,
   resolveTuiTheme,
   resolveTuiThemeAsync,
@@ -61,6 +62,7 @@ import {
   type AgentLaunchSpec,
   type AgentSpawner,
   type BinaryInstalledChecker,
+  type BoardListItem,
   type BoardTaskSummary,
   type CockpitAction,
   type CockpitLayoutHitMap,
@@ -80,6 +82,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
   type TuiThemePreference,
+  type WatchedBoardRunnerConfig,
   type WebOpenerCommandRunner,
   type WorkerRunManifest,
   type WorktreeProvider,
@@ -151,6 +154,8 @@ export interface InteractiveTuiSessionOptions {
   token: string
   projectId: string
   boardId: string
+  scopedBoardIds?: readonly string[]
+  watchedBoardMeta?: readonly BoardListItem[]
   cwd: string
   configDir: string
   cacheDir?: string
@@ -413,11 +418,60 @@ export async function runInteractiveTuiSession(
       return {}
     }
   }
+  const resolveWatchedRunnerBoards = (
+    cfg: ResolvedWorkspaceConfig,
+    activeBoard: { id: string; key: string; name: string } = state.snapshot.board,
+  ): WatchedBoardRunnerConfig[] => {
+    const candidateIds = options.scopedBoardIds
+      ? [...new Set(options.scopedBoardIds)]
+      : Object.keys(cfg.runner.boards)
+
+    const allowedBoardIds = options.watchedBoardMeta
+      ? new Set(options.watchedBoardMeta.map((board) => board.id))
+      : null
+    const metaById = new Map<string, { key: string; name: string }>()
+    for (const board of options.watchedBoardMeta ?? []) {
+      metaById.set(board.id, { key: board.key, name: board.name })
+    }
+    if (!metaById.has(activeBoard.id)) {
+      metaById.set(activeBoard.id, {
+        key: activeBoard.key,
+        name: activeBoard.name,
+      })
+    }
+
+    const watchedBoards: WatchedBoardRunnerConfig[] = []
+    for (const candidateId of candidateIds) {
+      if (allowedBoardIds && !allowedBoardIds.has(candidateId)) {
+        continue
+      }
+      let enabledForBoard: ReturnType<typeof resolveEnabledRunnerBoards>
+      try {
+        enabledForBoard = resolveEnabledRunnerBoards(cfg, { boardIds: [candidateId] })
+      } catch {
+        continue
+      }
+      const target = enabledForBoard[candidateId]
+      if (!target) {
+        continue
+      }
+      const meta = metaById.get(target.boardId)
+      watchedBoards.push({
+        boardId: target.boardId,
+        ...(meta?.key ? { boardKey: meta.key } : {}),
+        ...((meta?.name ?? target.name) ? { boardName: meta?.name ?? target.name } : {}),
+        roles: target.roles,
+      })
+    }
+    return watchedBoards
+  }
 
   const initialWorkspaceConfig = loadCurrentWorkspaceConfig()
   let state: CockpitState = {
     ...options.initialState,
-    runnerConfigured: Object.keys(getBoardRoles(initialWorkspaceConfig)).length > 0,
+    runnerConfigured:
+      resolveWatchedRunnerBoards(initialWorkspaceConfig, options.initialState.snapshot.board)
+        .length > 0,
     roleSlots: buildRoleSlots(initialWorkspaceConfig, boardId, options.initialState.workers),
   }
 
@@ -694,7 +748,7 @@ export async function runInteractiveTuiSession(
 
     state = {
       ...state,
-      runnerConfigured: Object.keys(getBoardRoles(cfg)).length > 0,
+      runnerConfigured: resolveWatchedRunnerBoards(cfg).length > 0,
       workers: mergedWorkers,
       recentWorkers: recentWorkersList,
       pausedRoles,
@@ -1682,18 +1736,43 @@ export async function runInteractiveTuiSession(
         retiredRunners.add(activeRunner)
       }
     }
-    const resolvedRoles = resolveBoardRunnerRoles(latestConfig, boardId)
-    const roleNames = Object.keys(resolvedRoles)
+    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    if (watchedBoards.length === 0) {
+      const msg =
+        'No enabled runner boards or roles available to start. Press C to configure runner roles.'
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerConfigured: false,
+          runnerEnabled: false,
+          statusMessage: msg,
+        },
+        msg,
+        'warn',
+      )
+      syncWorkersState(latestConfig)
+      redraw()
+      return
+    }
+
+    const roleNames =
+      watchedBoards.length <= 1
+        ? Object.keys(watchedBoards[0]?.roles ?? {})
+        : watchedBoards.flatMap((b) =>
+            Object.keys(b.roles).map((role) => `${b.boardKey ?? b.boardId.slice(0, 8)} · ${role}`),
+          )
     const runnerAbort = new AbortController()
     activeRunnerAbort = runnerAbort
     const runner = new AutonomousQueueRunner({
       endpoint,
       token,
       projectId,
-      boardId,
+      boards: watchedBoards,
+      ...(latestConfig.runner.max_concurrency !== undefined
+        ? { globalMaxConcurrency: latestConfig.runner.max_concurrency }
+        : {}),
       repoRoot: cwd,
       ...(homeDir ? { homeDir } : {}),
-      roles: resolvedRoles,
       cooldownMs: latestConfig.runner.cooldown_ms,
       permissions: latestConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
@@ -1904,8 +1983,8 @@ export async function runInteractiveTuiSession(
     }
 
     const latestConfig = loadCurrentWorkspaceConfig()
-    const roleNames = Object.keys(getBoardRoles(latestConfig))
-    if (roleNames.length === 0) {
+    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    if (watchedBoards.length === 0) {
       openNativeRunnerSetup()
       return
     }
@@ -2297,8 +2376,15 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'resume_role') {
       const role = action.role
-      const resumedInRunner = activeRunner?.resumeRole(role) ?? false
-      const nextPaused = state.pausedRoles.filter((p) => p.role !== role)
+      const matchedPaused = state.pausedRoles.find((p) => p.role === role)
+      const resumedInRunner = activeRunner?.resumeRole(role, matchedPaused?.boardId) ?? false
+      const nextPaused = state.pausedRoles.filter(
+        (p) =>
+          !(
+            p.role === role &&
+            (!matchedPaused?.boardId || !p.boardId || p.boardId === matchedPaused.boardId)
+          ),
+      )
       const msg = resumedInRunner ? `Resumed role "${role}".` : `Cleared paused role "${role}".`
       state = appendRunnerActivity(
         {

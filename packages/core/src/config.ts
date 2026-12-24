@@ -33,6 +33,7 @@ export type AgentPermissionMode = z.infer<typeof AgentPermissionModeSchema>
 
 export const RoleRunnerConfigSchema = z
   .object({
+    enabled: z.boolean().optional(),
     agent: z.string().min(1).optional(),
     max_concurrency: z.number().int().positive().optional(),
     worktree: z.boolean().optional(),
@@ -50,6 +51,7 @@ export interface ResolvedRoleRunnerConfig {
 export const BoardRunnerConfigSchema = z
   .object({
     name: z.string().min(1).optional(),
+    enabled: z.boolean().optional(),
     roles: z.record(z.string(), RoleRunnerConfigSchema).optional(),
   })
   .strict()
@@ -60,6 +62,7 @@ export const RunnerConfigSchema = z
   .object({
     cooldown_ms: z.number().int().nonnegative().optional(),
     permissions: AgentPermissionModeSchema.optional(),
+    max_concurrency: z.number().int().positive().optional(),
     boards: z.record(z.string(), BoardRunnerConfigSchema).optional(),
   })
   .strict()
@@ -69,6 +72,7 @@ export type RunnerConfig = z.infer<typeof RunnerConfigSchema>
 export const LocalBoardRunnerConfigSchema = z
   .object({
     name: z.string().min(1).optional(),
+    enabled: z.boolean().optional(),
     roles: z.record(z.string(), RoleRunnerConfigSchema.nullable()).optional(),
   })
   .strict()
@@ -79,6 +83,7 @@ export const LocalRunnerConfigSchema = z
   .object({
     cooldown_ms: z.number().int().nonnegative().optional(),
     permissions: AgentPermissionModeSchema.optional(),
+    max_concurrency: z.number().int().positive().nullable().optional(),
     boards: z.record(z.string(), LocalBoardRunnerConfigSchema.nullable()).optional(),
   })
   .strict()
@@ -131,13 +136,36 @@ export type SupersonicLocalConfigInput = z.input<typeof SupersonicLocalConfigSch
 
 export interface ResolvedBoardRunnerConfig {
   name?: string
+  enabled: boolean
   roles: Record<string, RoleRunnerConfig>
 }
 
 export interface ResolvedRunnerConfig {
   cooldown_ms: number
   permissions: AgentPermissionMode
+  max_concurrency?: number
   boards: Record<string, ResolvedBoardRunnerConfig>
+}
+
+export interface ResolvedBoardRunnerTarget {
+  boardId: string
+  name?: string
+  roles: Record<string, ResolvedRoleRunnerConfig>
+}
+
+export interface ResolvedEnabledBoardRoleEntry {
+  boardId: string
+  boardName?: string
+  role: string
+  config: ResolvedRoleRunnerConfig
+}
+
+export interface ResolveBoardRunnerRolesOptions {
+  includeDisabled?: boolean
+}
+
+export interface ResolveEnabledRunnerBoardsOptions {
+  boardIds?: readonly string[]
 }
 
 export interface ResolvedWorkspaceConfig {
@@ -295,6 +323,7 @@ export function mergeWorkspaceConfigs(
     }
     mergedBoards[bId] = {
       ...(boardCfg.name ? { name: boardCfg.name } : {}),
+      enabled: boardCfg.enabled ?? true,
       roles,
     }
   }
@@ -318,17 +347,26 @@ export function mergeWorkspaceConfigs(
       }
     }
     const name = localBoardCfg.name ?? existing?.name
+    const enabled = localBoardCfg.enabled ?? existing?.enabled ?? true
     mergedBoards[bId] = {
       ...(name ? { name } : {}),
+      enabled,
       roles,
     }
   }
+
+  const localMaxConcurrency = local?.runner?.max_concurrency
+  const resolvedMaxConcurrency =
+    localMaxConcurrency === null
+      ? undefined
+      : (localMaxConcurrency ?? shared?.runner?.max_concurrency)
 
   const runner: ResolvedRunnerConfig = {
     cooldown_ms:
       local?.runner?.cooldown_ms ?? shared?.runner?.cooldown_ms ?? DEFAULT_CONFIG_COOLDOWN_MS,
     permissions:
       local?.runner?.permissions ?? shared?.runner?.permissions ?? DEFAULT_CONFIG_PERMISSIONS,
+    ...(resolvedMaxConcurrency !== undefined ? { max_concurrency: resolvedMaxConcurrency } : {}),
     boards: mergedBoards,
   }
 
@@ -346,14 +384,22 @@ export function mergeWorkspaceConfigs(
 export function resolveBoardRunnerRoles(
   config: ResolvedWorkspaceConfig,
   boardId: string,
+  options?: ResolveBoardRunnerRolesOptions,
 ): Record<string, ResolvedRoleRunnerConfig> {
   const boardCfg = config.runner.boards[boardId]
   if (!boardCfg) {
     return {}
   }
+  const includeDisabled = options?.includeDisabled === true
+  if (!includeDisabled && !boardCfg.enabled) {
+    return {}
+  }
 
   const resolved: Record<string, ResolvedRoleRunnerConfig> = {}
   for (const [role, roleCfg] of Object.entries(boardCfg.roles)) {
+    if (!includeDisabled && roleCfg.enabled === false) {
+      continue
+    }
     const agent = roleCfg.agent ?? config.default_agent
     if (!agent) {
       throw new Error(
@@ -367,6 +413,52 @@ export function resolveBoardRunnerRoles(
     }
   }
   return resolved
+}
+
+export function resolveEnabledRunnerBoards(
+  config: ResolvedWorkspaceConfig,
+  options?: ResolveEnabledRunnerBoardsOptions,
+): Record<string, ResolvedBoardRunnerTarget> {
+  const candidateIds = options?.boardIds
+    ? [...new Set(options.boardIds)]
+    : Object.keys(config.runner.boards)
+
+  const resolved: Record<string, ResolvedBoardRunnerTarget> = {}
+  for (const boardId of candidateIds) {
+    const boardCfg = config.runner.boards[boardId]
+    if (!boardCfg || !boardCfg.enabled) {
+      continue
+    }
+    const roles = resolveBoardRunnerRoles(config, boardId)
+    if (Object.keys(roles).length === 0) {
+      continue
+    }
+    resolved[boardId] = {
+      boardId,
+      ...(boardCfg.name ? { name: boardCfg.name } : {}),
+      roles,
+    }
+  }
+  return resolved
+}
+
+export function resolveEnabledBoardRoles(
+  config: ResolvedWorkspaceConfig,
+  options?: ResolveEnabledRunnerBoardsOptions,
+): ResolvedEnabledBoardRoleEntry[] {
+  const boards = resolveEnabledRunnerBoards(config, options)
+  const entries: ResolvedEnabledBoardRoleEntry[] = []
+  for (const board of Object.values(boards)) {
+    for (const [role, roleCfg] of Object.entries(board.roles)) {
+      entries.push({
+        boardId: board.boardId,
+        ...(board.name ? { boardName: board.name } : {}),
+        role,
+        config: roleCfg,
+      })
+    }
+  }
+  return entries
 }
 
 export function loadWorkspaceConfig(startDir: string): LoadedWorkspaceConfig {

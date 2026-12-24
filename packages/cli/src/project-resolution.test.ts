@@ -13,7 +13,11 @@ import {
   type ProjectSummary,
 } from '@supersonic/core'
 import { createMcpHandler, createTestServer } from '@supersonic/core/testing/msw'
-import { resolveProjectAndBoard } from './project-resolution'
+import {
+  matchBoardByIdOrKey,
+  resolveBoardSelectors,
+  resolveProjectAndBoard,
+} from './project-resolution'
 
 const PROJECT_A = '11111111-1111-4111-8111-111111111111'
 const PROJECT_B = '22222222-2222-4222-8222-222222222222'
@@ -505,5 +509,62 @@ describe('resolveProjectAndBoard', () => {
         signal: controller.signal,
       }),
     ).rejects.toThrow(/Cancelled/)
+  })
+
+  it('matches and resolves board selectors by UUID or case-insensitive key, deduplicating and surfacing archived/missing errors', async () => {
+    const activeBoards = [
+      { id: BOARD_ENG, name: 'Engineering', key: 'ENG' },
+      { id: BOARD_PRD, name: 'Product', key: 'PRD' },
+    ]
+    const archivedBoards = [{ id: BOARD_ARCHIVED, name: 'Old', key: 'OLD', archived: true }]
+
+    expect(matchBoardByIdOrKey(activeBoards, 'eng')?.id).toBe(BOARD_ENG)
+    expect(matchBoardByIdOrKey(activeBoards, BOARD_PRD)?.key).toBe('PRD')
+    expect(matchBoardByIdOrKey(activeBoards, 'missing')).toBeUndefined()
+
+    const resolved = resolveBoardSelectors({
+      selectors: ['eng', BOARD_PRD, 'ENG'],
+      activeBoards,
+      archivedBoards,
+      projectId: PROJECT_A,
+    })
+    expect(resolved.map((b) => b.id)).toEqual([BOARD_ENG, BOARD_PRD])
+
+    expect(() =>
+      resolveBoardSelectors({
+        selectors: ['old'],
+        activeBoards,
+        archivedBoards,
+        projectId: PROJECT_A,
+      }),
+    ).toThrow(/is archived/)
+
+    expect(() =>
+      resolveBoardSelectors({
+        selectors: ['NOPE'],
+        activeBoards,
+        archivedBoards,
+        projectId: PROJECT_A,
+      }),
+    ).toThrow(/was not found/)
+
+    // resolveProjectAndBoard also resolves --board by case-insensitive key
+    const cwd = makeTempDir()
+    mockWorkspaceMcp({
+      projects: [{ id: PROJECT_A, name: 'Supersonic' }],
+      boardsByProject: {
+        [PROJECT_A]: { boards: activeBoards, archived_boards: archivedBoards },
+      },
+    })
+    const client = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const res = await resolveProjectAndBoard({
+      client,
+      cwd,
+      boardIdArg: 'prd',
+      interactive: false,
+      jsonMode: false,
+    })
+    expect(res.boardId).toBe(BOARD_PRD)
+    expect(res.boardKey).toBe('PRD')
   })
 })

@@ -1,11 +1,17 @@
 import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 
+export const DEFAULT_BOARD_ID = 'default'
 export const DEFAULT_RUNNER_COOLDOWN_MS = 30_000
 export const DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS = 2
 export const DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES = 3
 export const DEFAULT_CIRCUIT_BREAKER_WINDOW_MS = 5 * 60_000
 export const DEFAULT_CIRCUIT_BREAKER_BACKOFF_MS = 5 * 60_000
+
+export interface BoardRoleTarget {
+  boardId: string
+  role: string
+}
 
 export interface WorkerTargetInfo {
   host: 'headless'
@@ -15,6 +21,8 @@ export interface WorkerTargetInfo {
 }
 
 export interface RunnerSlot {
+  boardId: string
+  boardKey?: string
   role: string
   agent: string
   taskId: string
@@ -31,6 +39,8 @@ export interface RunnerSlot {
 export type RunnerPauseReason = 'blocked' | 'crash_without_handoff' | 'exit_without_handoff'
 
 export interface RunnerPausedRole {
+  boardId: string
+  boardKey?: string
   role: string
   taskId: string
   taskKey: string
@@ -45,6 +55,7 @@ export interface RunnerPausedRole {
 export type CircuitBreakerReason = 'consecutive_no_progress' | 'dispatch_rate_limit'
 
 export interface TaskCircuitBreakerEntry {
+  boardId?: string
   taskId: string
   taskKey: string
   role: string
@@ -62,7 +73,23 @@ export interface RunnerRoleLimitConfig {
 }
 
 export interface RunnerFsmConfig {
-  roles: Record<string, RunnerRoleLimitConfig>
+  /**
+   * Multi-board role limits keyed by boardId.
+   * When omitted, falls back to single-board `roles` under `defaultBoardId ?? DEFAULT_BOARD_ID`.
+   */
+  boards?: Record<string, Record<string, RunnerRoleLimitConfig>>
+  /**
+   * Single-board role limits (legacy shorthand when `boards` is omitted).
+   */
+  roles?: Record<string, RunnerRoleLimitConfig>
+  /**
+   * Default boardId used when legacy `roles` is supplied without `boards`.
+   */
+  defaultBoardId?: string
+  /**
+   * Optional global concurrency cap across all watched boards (positive integer; unset = unlimited).
+   */
+  globalMaxConcurrency?: number
   cooldownMs: number
   circuitBreakerMaxNoProgress?: number
   circuitBreakerMaxDispatchesInWindow?: number
@@ -80,10 +107,14 @@ export interface RunnerState {
   readonly lastLaunchByTaskRole: ReadonlyMap<string, number>
   readonly pausedRoles: ReadonlyMap<string, RunnerPausedRole>
   readonly circuitBreakers: ReadonlyMap<string, TaskCircuitBreakerEntry>
+  readonly lastBoardStatusesByBoard: ReadonlyMap<string, BoardSnapshot['board']['statuses']>
   readonly lastBoardStatuses: BoardSnapshot['board']['statuses']
+  readonly roundRobinCursor: number
 }
 
 export interface DispatchCandidateInput {
+  boardId?: string
+  boardKey?: string
   taskId: string
   role: string
   taskKey: string
@@ -98,6 +129,7 @@ export type DispatchRejectReason =
   | 'unconfigured_role'
   | 'role_paused'
   | 'at_capacity'
+  | 'global_at_capacity'
   | 'slot_active'
   | 'cooldown'
   | 'circuit_breaker_open'
@@ -135,11 +167,13 @@ export interface SlotExitInput {
   signal?: string | null
   lastStderrLine?: string
   observation: SlotExitTaskObservation | null
+  boardDropped?: boolean
 }
 
 export type SlotExitOutcome =
   | 'detached'
   | 'operator_stopped'
+  | 'board_dropped'
   | 'paused'
   | 'observation_unavailable'
   | 'task_locked'
@@ -153,6 +187,8 @@ export interface SlotExitResolution {
   outcome: SlotExitOutcome
   removeWorktree: boolean
   rolesToDrain: string[]
+  targetsToDrain: BoardRoleTarget[]
+  freedGlobalCapacity: boolean
   statusChange?: {
     state: Osc7501State
     meta?: Osc7501Metadata
@@ -163,6 +199,14 @@ export interface SlotExitResolution {
   otherLeaseRun?: string | null
   blockers?: string[]
   taskStatus?: string
+}
+
+export function boardRoleKey(boardId: string, role: string): string {
+  return `${boardId}:${role}`
+}
+
+export function taskBoardRoleKey(boardId: string, taskId: string, role: string): string {
+  return `${boardId}:${taskId}:${role}`
 }
 
 export function taskRoleKey(taskId: string, role: string): string {
@@ -177,6 +221,65 @@ export function normalizeCursor(cursor: number | string | null | undefined): str
   return str.length > 0 ? str : undefined
 }
 
+export function resolveConfigDefaultBoardId(
+  config: RunnerFsmConfig,
+  explicitBoardId?: string,
+): string {
+  if (explicitBoardId) {
+    return explicitBoardId
+  }
+  if (config.defaultBoardId) {
+    return config.defaultBoardId
+  }
+  if (config.boards) {
+    const ids = Object.keys(config.boards)
+    if (ids.length === 1 && ids[0]) {
+      return ids[0]
+    }
+  }
+  return DEFAULT_BOARD_ID
+}
+
+export function getConfigBoardIds(config: RunnerFsmConfig): string[] {
+  if (config.boards) {
+    return Object.keys(config.boards)
+  }
+  if (config.roles && Object.keys(config.roles).length > 0) {
+    return [config.defaultBoardId ?? DEFAULT_BOARD_ID]
+  }
+  return []
+}
+
+export function getBoardRolesMap(
+  config: RunnerFsmConfig,
+  boardId: string,
+): Record<string, RunnerRoleLimitConfig> | undefined {
+  if (config.boards) {
+    return config.boards[boardId]
+  }
+  if (config.roles && boardId === (config.defaultBoardId ?? DEFAULT_BOARD_ID)) {
+    return config.roles
+  }
+  return undefined
+}
+
+export function getBoardRoleConfig(
+  config: RunnerFsmConfig,
+  boardId: string,
+  role: string,
+): RunnerRoleLimitConfig | undefined {
+  return getBoardRolesMap(config, boardId)?.[role]
+}
+
+export function getRoundRobinBoardOrder(boardIds: readonly string[], cursor: number): string[] {
+  const len = boardIds.length
+  if (len <= 1) {
+    return [...boardIds]
+  }
+  const start = ((cursor % len) + len) % len
+  return [...boardIds.slice(start), ...boardIds.slice(0, start)]
+}
+
 export function createInitialRunnerState(): RunnerState {
   return {
     stopped: false,
@@ -188,7 +291,9 @@ export function createInitialRunnerState(): RunnerState {
     lastLaunchByTaskRole: new Map(),
     pausedRoles: new Map(),
     circuitBreakers: new Map(),
+    lastBoardStatusesByBoard: new Map(),
     lastBoardStatuses: {},
+    roundRobinCursor: 0,
   }
 }
 
@@ -241,44 +346,122 @@ export function isTaskClaimable(
   return task.blockers.length === 0
 }
 
-export function countRoleActiveSlots(state: RunnerState, role: string): number {
+export function countTotalActiveSlots(state: RunnerState): number {
+  return state.activeSlots.size
+}
+
+export function countBoardRoleActiveSlots(
+  state: RunnerState,
+  boardId: string,
+  role: string,
+): number {
   let count = 0
   for (const slot of state.activeSlots.values()) {
-    if (slot.role === role) {
+    if (slot.boardId === boardId && slot.role === role) {
       count += 1
     }
   }
   return count
 }
 
+export function countRoleActiveSlots(state: RunnerState, role: string, boardId?: string): number {
+  let count = 0
+  for (const slot of state.activeSlots.values()) {
+    if (slot.role === role && (boardId === undefined || slot.boardId === boardId)) {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function hasGlobalCapacity(state: RunnerState, config: RunnerFsmConfig): boolean {
+  if (state.stopped) {
+    return false
+  }
+  if (config.globalMaxConcurrency === undefined) {
+    return true
+  }
+  return state.activeSlots.size < config.globalMaxConcurrency
+}
+
 export function hasRoleCapacity(
   state: RunnerState,
   config: RunnerFsmConfig,
   roleFilter?: string,
+  boardIdFilter?: string,
 ): boolean {
-  if (state.stopped) {
+  if (!hasGlobalCapacity(state, config)) {
     return false
   }
-  const rolesToCheck = roleFilter
-    ? [roleFilter].filter((role) => Boolean(config.roles[role]))
-    : Object.keys(config.roles)
 
-  return rolesToCheck.some((role) => {
-    const roleCfg = config.roles[role]
-    if (!roleCfg || state.pausedRoles.has(role)) {
-      return false
+  const boardIds = boardIdFilter ? [boardIdFilter] : getConfigBoardIds(config)
+  for (const bId of boardIds) {
+    const rolesMap = getBoardRolesMap(config, bId)
+    if (!rolesMap) {
+      continue
     }
-    return countRoleActiveSlots(state, role) < roleCfg.max_concurrency
-  })
+    const rolesToCheck = roleFilter
+      ? [roleFilter].filter((role) => Boolean(rolesMap[role]))
+      : Object.keys(rolesMap)
+
+    for (const role of rolesToCheck) {
+      const roleCfg = rolesMap[role]
+      if (!roleCfg || state.pausedRoles.has(boardRoleKey(bId, role))) {
+        continue
+      }
+      if (countBoardRoleActiveSlots(state, bId, role) < roleCfg.max_concurrency) {
+        return true
+      }
+    }
+  }
+
+  return false
 }
 
 export function updateBoardStatuses(
   state: RunnerState,
   statuses: BoardSnapshot['board']['statuses'],
+  boardId: string = DEFAULT_BOARD_ID,
 ): RunnerState {
+  const lastBoardStatusesByBoard = new Map(state.lastBoardStatusesByBoard)
+  lastBoardStatusesByBoard.set(boardId, statuses)
   return {
     ...state,
+    lastBoardStatusesByBoard,
     lastBoardStatuses: statuses,
+  }
+}
+
+export function dropBoardFromState(state: RunnerState, boardId: string): RunnerState {
+  const prefix = `${boardId}:`
+  const drainingRoles = new Set([...state.drainingRoles].filter((key) => !key.startsWith(prefix)))
+  const pendingRedrainRoles = new Set(
+    [...state.pendingRedrainRoles].filter((key) => !key.startsWith(prefix)),
+  )
+  const pausedRoles = new Map(state.pausedRoles)
+  for (const [key, entry] of pausedRoles) {
+    if (entry.boardId === boardId || key.startsWith(prefix)) {
+      pausedRoles.delete(key)
+    }
+  }
+  const lastBoardStatusesByBoard = new Map(state.lastBoardStatusesByBoard)
+  lastBoardStatusesByBoard.delete(boardId)
+
+  const pendingRedrainByTaskId = new Map<string, ReadonlySet<string>>()
+  for (const [taskId, deferred] of state.pendingRedrainByTaskId) {
+    const remaining = [...deferred].filter((key) => !key.startsWith(prefix))
+    if (remaining.length > 0) {
+      pendingRedrainByTaskId.set(taskId, new Set(remaining))
+    }
+  }
+
+  return {
+    ...state,
+    drainingRoles,
+    pendingRedrainRoles,
+    pausedRoles,
+    lastBoardStatusesByBoard,
+    pendingRedrainByTaskId,
   }
 }
 
@@ -286,24 +469,27 @@ export function beginRoleDrain(
   state: RunnerState,
   role: string,
   config: RunnerFsmConfig,
+  boardId?: string,
 ): { state: RunnerState; action: 'start' | 'queued_redrain' | 'skip' } {
   if (state.stopped) {
     return { state, action: 'skip' }
   }
-  const roleCfg = config.roles[role]
-  if (!roleCfg || state.pausedRoles.has(role)) {
+  const resolvedBoardId = resolveConfigDefaultBoardId(config, boardId)
+  const roleCfg = getBoardRoleConfig(config, resolvedBoardId, role)
+  const compositeKey = boardRoleKey(resolvedBoardId, role)
+  if (!roleCfg || state.pausedRoles.has(compositeKey)) {
     return { state, action: 'skip' }
   }
-  if (state.drainingRoles.has(role)) {
+  if (state.drainingRoles.has(compositeKey)) {
     const pendingRedrainRoles = new Set(state.pendingRedrainRoles)
-    pendingRedrainRoles.add(role)
+    pendingRedrainRoles.add(compositeKey)
     return {
       state: { ...state, pendingRedrainRoles },
       action: 'queued_redrain',
     }
   }
   const drainingRoles = new Set(state.drainingRoles)
-  drainingRoles.add(role)
+  drainingRoles.add(compositeKey)
   return {
     state: { ...state, drainingRoles },
     action: 'start',
@@ -313,23 +499,30 @@ export function beginRoleDrain(
 export function consumePendingRoleRedrain(
   state: RunnerState,
   role: string,
+  boardId: string = DEFAULT_BOARD_ID,
 ): { state: RunnerState; hadPending: boolean } {
-  if (!state.pendingRedrainRoles.has(role)) {
+  const compositeKey = boardRoleKey(boardId, role)
+  if (!state.pendingRedrainRoles.has(compositeKey)) {
     return { state, hadPending: false }
   }
   const pendingRedrainRoles = new Set(state.pendingRedrainRoles)
-  pendingRedrainRoles.delete(role)
+  pendingRedrainRoles.delete(compositeKey)
   return {
     state: { ...state, pendingRedrainRoles },
     hadPending: true,
   }
 }
 
-export function finishRoleDrain(state: RunnerState, role: string): RunnerState {
+export function finishRoleDrain(
+  state: RunnerState,
+  role: string,
+  boardId: string = DEFAULT_BOARD_ID,
+): RunnerState {
+  const compositeKey = boardRoleKey(boardId, role)
   const drainingRoles = new Set(state.drainingRoles)
-  drainingRoles.delete(role)
+  drainingRoles.delete(compositeKey)
   const pendingRedrainRoles = new Set(state.pendingRedrainRoles)
-  pendingRedrainRoles.delete(role)
+  pendingRedrainRoles.delete(compositeKey)
   return {
     ...state,
     drainingRoles,
@@ -355,21 +548,54 @@ export function markSlotOperatorStopped(
 export function resumePausedRole(
   state: RunnerState,
   role: string,
-): { state: RunnerState; resumed: boolean } {
+  boardId?: string,
+): { state: RunnerState; resumed: boolean; resumedTarget?: BoardRoleTarget } {
   const pausedRoles = new Map(state.pausedRoles)
-  const resumed = pausedRoles.delete(role)
-  if (!resumed) {
+  let targetKey: string | undefined
+  let targetEntry: RunnerPausedRole | undefined
+
+  if (boardId !== undefined) {
+    const key = boardRoleKey(boardId, role)
+    const entry = pausedRoles.get(key)
+    if (entry) {
+      targetKey = key
+      targetEntry = entry
+    }
+  } else {
+    const defaultKey = boardRoleKey(DEFAULT_BOARD_ID, role)
+    const defaultEntry = pausedRoles.get(defaultKey)
+    if (defaultEntry) {
+      targetKey = defaultKey
+      targetEntry = defaultEntry
+    } else {
+      for (const [key, entry] of pausedRoles) {
+        if (entry.role === role) {
+          targetKey = key
+          targetEntry = entry
+          break
+        }
+      }
+    }
+  }
+
+  if (!targetKey || !targetEntry) {
     return { state, resumed: false }
   }
+
+  pausedRoles.delete(targetKey)
   const circuitBreakers = new Map(state.circuitBreakers)
   for (const [key, entry] of circuitBreakers) {
-    if (entry.role === role) {
+    if (
+      entry.role === targetEntry.role &&
+      (!entry.boardId || entry.boardId === targetEntry.boardId)
+    ) {
       circuitBreakers.delete(key)
     }
   }
   return {
     state: { ...state, pausedRoles, circuitBreakers },
     resumed: true,
+    resumedTarget: { boardId: targetEntry.boardId, role: targetEntry.role },
   }
 }
 
@@ -397,13 +623,15 @@ export function tryBeginDispatch(
   if (state.stopped) {
     return { accepted: false, state, reason: 'runner_stopped' }
   }
-  const { taskId, role, taskKey, runId, repoRoot, status } = input
-  const roleConfig = config.roles[role]
+  const boardId = resolveConfigDefaultBoardId(config, input.boardId)
+  const { taskId, role, taskKey, runId, repoRoot, status, boardKey } = input
+  const roleConfig = getBoardRoleConfig(config, boardId, role)
   if (!roleConfig) {
     return { accepted: false, state, reason: 'unconfigured_role' }
   }
 
-  if (state.pausedRoles.has(role)) {
+  const compositeKey = boardRoleKey(boardId, role)
+  if (state.pausedRoles.has(compositeKey)) {
     return {
       accepted: false,
       state,
@@ -412,16 +640,23 @@ export function tryBeginDispatch(
     }
   }
 
-  if (countRoleActiveSlots(state, role) >= roleConfig.max_concurrency) {
+  if (countBoardRoleActiveSlots(state, boardId, role) >= roleConfig.max_concurrency) {
     return { accepted: false, state, reason: 'at_capacity' }
+  }
+
+  if (
+    config.globalMaxConcurrency !== undefined &&
+    state.activeSlots.size >= config.globalMaxConcurrency
+  ) {
+    return { accepted: false, state, reason: 'global_at_capacity' }
   }
 
   const activeSlot = state.activeSlots.get(taskId)
   if (activeSlot) {
-    if (activeSlot.role !== role) {
+    if (activeSlot.role !== role || activeSlot.boardId !== boardId) {
       const pendingRedrainByTaskId = new Map(state.pendingRedrainByTaskId)
       const existing = new Set(pendingRedrainByTaskId.get(taskId) ?? [])
-      existing.add(role)
+      existing.add(compositeKey)
       pendingRedrainByTaskId.set(taskId, existing)
       return {
         accepted: false,
@@ -432,13 +667,14 @@ export function tryBeginDispatch(
     return { accepted: false, state, reason: 'slot_active' }
   }
 
-  const key = taskRoleKey(taskId, role)
+  const breakerKey = taskRoleKey(taskId, role)
+  const cooldownKey = taskBoardRoleKey(boardId, taskId, role)
   const windowMs = config.circuitBreakerWindowMs ?? DEFAULT_CIRCUIT_BREAKER_WINDOW_MS
   const maxDispatches =
     config.circuitBreakerMaxDispatchesInWindow ?? DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES
   const backoffMs = config.circuitBreakerBackoffMs ?? DEFAULT_CIRCUIT_BREAKER_BACKOFF_MS
 
-  const existingBreaker = state.circuitBreakers.get(key)
+  const existingBreaker = state.circuitBreakers.get(breakerKey)
   let circuitBreakers = state.circuitBreakers
   let activeBreaker = existingBreaker
 
@@ -454,6 +690,7 @@ export function tryBeginDispatch(
     }
     // Backoff window expired: reset tripped state and prune old timestamps
     activeBreaker = {
+      boardId,
       taskId,
       taskKey,
       role,
@@ -461,7 +698,7 @@ export function tryBeginDispatch(
       recentDispatches: activeBreaker.recentDispatches.filter((ts) => now - ts < windowMs),
     }
     const nextBreakers = new Map(circuitBreakers)
-    nextBreakers.set(key, activeBreaker)
+    nextBreakers.set(breakerKey, activeBreaker)
     circuitBreakers = nextBreakers
   }
 
@@ -470,6 +707,7 @@ export function tryBeginDispatch(
   )
   if (recentDispatches.length >= maxDispatches) {
     const trippedEntry: TaskCircuitBreakerEntry = {
+      boardId,
       taskId,
       taskKey,
       role,
@@ -480,7 +718,7 @@ export function tryBeginDispatch(
       reason: 'dispatch_rate_limit',
     }
     const nextBreakers = new Map(circuitBreakers)
-    nextBreakers.set(key, trippedEntry)
+    nextBreakers.set(breakerKey, trippedEntry)
     return {
       accepted: false,
       state: { ...state, circuitBreakers: nextBreakers },
@@ -490,7 +728,7 @@ export function tryBeginDispatch(
     }
   }
 
-  const lastLaunch = state.lastLaunchByTaskRole.get(key)
+  const lastLaunch = state.lastLaunchByTaskRole.get(cooldownKey)
   if (lastLaunch !== undefined && now - lastLaunch < config.cooldownMs) {
     return {
       accepted: false,
@@ -502,6 +740,8 @@ export function tryBeginDispatch(
 
   const dispatchedCursor = normalizeCursor(input.cursor)
   const slot: RunnerSlot = {
+    boardId,
+    ...(boardKey ? { boardKey } : {}),
     role,
     agent: roleConfig.agent,
     taskId,
@@ -518,16 +758,22 @@ export function tryBeginDispatch(
   activeSlots.set(taskId, slot)
 
   const lastLaunchByTaskRole = new Map(state.lastLaunchByTaskRole)
-  lastLaunchByTaskRole.set(key, now)
+  lastLaunchByTaskRole.set(cooldownKey, now)
 
   const nextBreakers = new Map(circuitBreakers)
-  nextBreakers.set(key, {
+  nextBreakers.set(breakerKey, {
+    boardId,
     taskId,
     taskKey,
     role,
     consecutiveNoProgress: activeBreaker?.consecutiveNoProgress ?? 0,
     recentDispatches: [...recentDispatches, now],
   })
+
+  const boardIds = getConfigBoardIds(config)
+  const boardIdx = boardIds.indexOf(boardId)
+  const roundRobinCursor =
+    boardIdx >= 0 && boardIds.length > 0 ? (boardIdx + 1) % boardIds.length : state.roundRobinCursor
 
   return {
     accepted: true,
@@ -536,6 +782,7 @@ export function tryBeginDispatch(
       activeSlots,
       lastLaunchByTaskRole,
       circuitBreakers: nextBreakers,
+      roundRobinCursor,
     },
     slot,
   }
@@ -640,39 +887,71 @@ export function hasConfirmedHandoff(
   return false
 }
 
-function buildRolesToDrain(
-  config: RunnerFsmConfig,
-  slotRole: string,
-  deferredRoles: readonly string[],
-  handoffTargetRole?: string,
-): string[] {
-  const ordered = new Set<string>()
-  if (handoffTargetRole && config.roles[handoffTargetRole]) {
-    ordered.add(handoffTargetRole)
-  }
-  for (const deferredRole of deferredRoles) {
-    if (config.roles[deferredRole]) {
-      ordered.add(deferredRole)
+function parseDeferredCompositeRole(deferredKey: string, fallbackBoardId: string): BoardRoleTarget {
+  const sepIdx = deferredKey.indexOf(':')
+  if (sepIdx > 0 && sepIdx < deferredKey.length - 1) {
+    return {
+      boardId: deferredKey.slice(0, sepIdx),
+      role: deferredKey.slice(sepIdx + 1),
     }
   }
-  if (config.roles[slotRole]) {
-    ordered.add(slotRole)
+  return { boardId: fallbackBoardId, role: deferredKey }
+}
+
+function buildTargetsToDrain(
+  config: RunnerFsmConfig,
+  slotBoardId: string,
+  slotRole: string,
+  deferredKeys: readonly string[],
+  handoffTargetRole?: string,
+): { rolesToDrain: string[]; targetsToDrain: BoardRoleTarget[] } {
+  const seenKeys = new Set<string>()
+  const targetsToDrain: BoardRoleTarget[] = []
+  const rolesToDrain: string[] = []
+
+  const addTarget = (boardId: string, role: string) => {
+    if (!getBoardRoleConfig(config, boardId, role)) {
+      return
+    }
+    const key = boardRoleKey(boardId, role)
+    if (seenKeys.has(key)) {
+      return
+    }
+    seenKeys.add(key)
+    targetsToDrain.push({ boardId, role })
+    if (boardId === slotBoardId && !rolesToDrain.includes(role)) {
+      rolesToDrain.push(role)
+    }
   }
-  for (const configuredRole of Object.keys(config.roles)) {
-    ordered.add(configuredRole)
+
+  if (handoffTargetRole) {
+    addTarget(slotBoardId, handoffTargetRole)
   }
-  return [...ordered]
+  for (const deferredKey of deferredKeys) {
+    const parsed = parseDeferredCompositeRole(deferredKey, slotBoardId)
+    addTarget(parsed.boardId, parsed.role)
+  }
+  addTarget(slotBoardId, slotRole)
+
+  const boardRolesMap = getBoardRolesMap(config, slotBoardId)
+  if (boardRolesMap) {
+    for (const configuredRole of Object.keys(boardRolesMap)) {
+      addTarget(slotBoardId, configuredRole)
+    }
+  }
+
+  return { rolesToDrain, targetsToDrain }
 }
 
 function releaseSlotFromState(
   state: RunnerState,
   taskId: string,
-): { state: RunnerState; deferredRoles: string[] } {
+): { state: RunnerState; deferredKeys: string[] } {
   const operatorStoppedTaskIds = new Set(state.operatorStoppedTaskIds)
   operatorStoppedTaskIds.delete(taskId)
 
   const deferredSet = state.pendingRedrainByTaskId.get(taskId)
-  const deferredRoles = deferredSet ? [...deferredSet] : []
+  const deferredKeys = deferredSet ? [...deferredSet] : []
   const pendingRedrainByTaskId = new Map(state.pendingRedrainByTaskId)
   pendingRedrainByTaskId.delete(taskId)
 
@@ -686,7 +965,7 @@ function releaseSlotFromState(
       pendingRedrainByTaskId,
       activeSlots,
     },
-    deferredRoles,
+    deferredKeys,
   }
 }
 
@@ -697,6 +976,9 @@ export function resolveSlotExit(
   now: number,
 ): SlotExitResolution {
   const { slot, exitCode, signal, lastStderrLine, observation } = input
+  const slotBoardId = slot.boardId || resolveConfigDefaultBoardId(config)
+  const slotCompositeKey = boardRoleKey(slotBoardId, slot.role)
+  const hasGlobalCap = config.globalMaxConcurrency !== undefined
 
   if (signal === 'DETACHED') {
     const released = releaseSlotFromState(state, slot.taskId)
@@ -705,6 +987,8 @@ export function resolveSlotExit(
       outcome: 'detached',
       removeWorktree: false,
       rolesToDrain: [],
+      targetsToDrain: [],
+      freedGlobalCapacity: false,
     }
   }
 
@@ -716,6 +1000,8 @@ export function resolveSlotExit(
       outcome: 'operator_stopped',
       removeWorktree: false,
       rolesToDrain: [],
+      targetsToDrain: [],
+      freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
       statusChange: {
         state: 'idle',
         meta: {
@@ -728,12 +1014,40 @@ export function resolveSlotExit(
     }
   }
 
-  let nextState = state
-  if (observation?.boardStatuses) {
-    nextState = updateBoardStatuses(nextState, observation.boardStatuses)
+  if (input.boardDropped) {
+    const released = releaseSlotFromState(state, slot.taskId)
+    const drainTargets = released.state.stopped
+      ? { rolesToDrain: [], targetsToDrain: [] }
+      : buildTargetsToDrain(config, slotBoardId, slot.role, released.deferredKeys)
+
+    return {
+      state: released.state,
+      outcome: 'board_dropped',
+      removeWorktree: false,
+      rolesToDrain: drainTargets.rolesToDrain,
+      targetsToDrain: drainTargets.targetsToDrain,
+      freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
+      statusChange: {
+        state: 'idle',
+        meta: {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: 'board_dropped',
+        },
+      },
+    }
   }
 
-  const boardStatuses = observation?.boardStatuses ?? nextState.lastBoardStatuses
+  let nextState = state
+  if (observation?.boardStatuses) {
+    nextState = updateBoardStatuses(nextState, observation.boardStatuses, slotBoardId)
+  }
+
+  const boardStatuses =
+    observation?.boardStatuses ??
+    nextState.lastBoardStatusesByBoard.get(slotBoardId) ??
+    nextState.lastBoardStatuses
   const taskStatus = observation?.status
   const handoffTargetRole = observation?.role ?? undefined
   const taskBlockers = observation?.blockers ?? []
@@ -743,6 +1057,8 @@ export function resolveSlotExit(
     const released = releaseSlotFromState(nextState, slot.taskId)
     if (crashed) {
       const pausedRole: RunnerPausedRole = {
+        boardId: slotBoardId,
+        ...(slot.boardKey ? { boardKey: slot.boardKey } : {}),
         role: slot.role,
         taskId: slot.taskId,
         taskKey: slot.taskKey,
@@ -754,13 +1070,15 @@ export function resolveSlotExit(
         ...(slot.target ? { target: slot.target } : {}),
       }
       const pausedRoles = new Map(released.state.pausedRoles)
-      pausedRoles.set(slot.role, pausedRole)
+      pausedRoles.set(slotCompositeKey, pausedRole)
 
       return {
         state: { ...released.state, pausedRoles },
         outcome: 'paused',
         removeWorktree: false,
         rolesToDrain: [],
+        targetsToDrain: [],
+        freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
         pausedRole,
         statusChange: {
           state: 'blocked',
@@ -774,13 +1092,17 @@ export function resolveSlotExit(
       }
     }
 
+    const drainTargets = released.state.stopped
+      ? { rolesToDrain: [], targetsToDrain: [] }
+      : buildTargetsToDrain(config, slotBoardId, slot.role, released.deferredKeys)
+
     return {
       state: released.state,
       outcome: 'observation_unavailable',
       removeWorktree: false,
-      rolesToDrain: released.state.stopped
-        ? []
-        : buildRolesToDrain(config, slot.role, released.deferredRoles),
+      rolesToDrain: drainTargets.rolesToDrain,
+      targetsToDrain: drainTargets.targetsToDrain,
+      freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
       warning: `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role and preserved worktree at ${slot.worktreePath}.`,
       statusChange: {
         state: 'idle',
@@ -828,6 +1150,8 @@ export function resolveSlotExit(
         : 'exit_without_handoff'
 
     const pausedRole: RunnerPausedRole = {
+      boardId: slotBoardId,
+      ...(slot.boardKey ? { boardKey: slot.boardKey } : {}),
       role: slot.role,
       taskId: slot.taskId,
       taskKey: slot.taskKey,
@@ -841,13 +1165,15 @@ export function resolveSlotExit(
 
     const released = releaseSlotFromState(nextState, slot.taskId)
     const pausedRoles = new Map(released.state.pausedRoles)
-    pausedRoles.set(slot.role, pausedRole)
+    pausedRoles.set(slotCompositeKey, pausedRole)
 
     return {
       state: { ...released.state, pausedRoles },
       outcome: 'paused',
       removeWorktree: false,
       rolesToDrain: [],
+      targetsToDrain: [],
+      freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
       pausedRole,
       statusChange: {
         state: 'blocked',
@@ -863,17 +1189,19 @@ export function resolveSlotExit(
 
   const released = releaseSlotFromState(nextState, slot.taskId)
   nextState = released.state
-  const deferredRoles = released.deferredRoles
-  const rolesToDrain = nextState.stopped
-    ? []
-    : buildRolesToDrain(config, slot.role, deferredRoles, handoffTargetRole)
+  const deferredKeys = released.deferredKeys
+  const drainTargets = nextState.stopped
+    ? { rolesToDrain: [], targetsToDrain: [] }
+    : buildTargetsToDrain(config, slotBoardId, slot.role, deferredKeys, handoffTargetRole)
 
   if (leasedByOther && !confirmedHandoff) {
     return {
       state: nextState,
       outcome: 'task_locked',
       removeWorktree: true,
-      rolesToDrain,
+      rolesToDrain: drainTargets.rolesToDrain,
+      targetsToDrain: drainTargets.targetsToDrain,
+      freedGlobalCapacity: hasGlobalCap && !nextState.stopped,
       otherLeaseRun,
       statusChange: {
         state: 'idle',
@@ -893,6 +1221,8 @@ export function resolveSlotExit(
       outcome: 'task_blocked',
       removeWorktree: true,
       rolesToDrain: [],
+      targetsToDrain: [],
+      freedGlobalCapacity: hasGlobalCap && !nextState.stopped,
       blockers: taskBlockers,
       ...(taskStatus !== undefined ? { taskStatus } : {}),
       statusChange: {
@@ -909,18 +1239,19 @@ export function resolveSlotExit(
 
   const advanced = hasTaskAdvanced(slot, observation, boardStatuses)
   if (!advanced) {
-    const key = taskRoleKey(slot.taskId, slot.role)
+    const breakerKey = taskRoleKey(slot.taskId, slot.role)
     const windowMs = config.circuitBreakerWindowMs ?? DEFAULT_CIRCUIT_BREAKER_WINDOW_MS
     const maxNoProgress =
       config.circuitBreakerMaxNoProgress ?? DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS
     const backoffMs = config.circuitBreakerBackoffMs ?? DEFAULT_CIRCUIT_BREAKER_BACKOFF_MS
 
-    const prev = nextState.circuitBreakers.get(key)
+    const prev = nextState.circuitBreakers.get(breakerKey)
     const consecutiveNoProgress = (prev?.consecutiveNoProgress ?? 0) + 1
     const recentDispatches = (prev?.recentDispatches ?? []).filter((ts) => now - ts < windowMs)
     const tripped = consecutiveNoProgress >= maxNoProgress
 
     const updatedBreaker: TaskCircuitBreakerEntry = {
+      boardId: slotBoardId,
       taskId: slot.taskId,
       taskKey: slot.taskKey,
       role: slot.role,
@@ -936,13 +1267,15 @@ export function resolveSlotExit(
     }
 
     const circuitBreakers = new Map(nextState.circuitBreakers)
-    circuitBreakers.set(key, updatedBreaker)
+    circuitBreakers.set(breakerKey, updatedBreaker)
 
     return {
       state: { ...nextState, circuitBreakers },
       outcome: tripped ? 'circuit_breaker_tripped' : 'no_progress',
       removeWorktree: true,
       rolesToDrain: [],
+      targetsToDrain: [],
+      freedGlobalCapacity: hasGlobalCap && !nextState.stopped,
       circuitBreaker: updatedBreaker,
       ...(taskStatus !== undefined ? { taskStatus } : {}),
       ...(tripped
@@ -963,11 +1296,12 @@ export function resolveSlotExit(
   }
 
   // Genuine handoff: clear consecutive no-progress counter for (taskId, slot.role)
-  const slotKey = taskRoleKey(slot.taskId, slot.role)
+  const breakerKey = taskRoleKey(slot.taskId, slot.role)
   const circuitBreakers = new Map(nextState.circuitBreakers)
-  const prevBreaker = circuitBreakers.get(slotKey)
+  const prevBreaker = circuitBreakers.get(breakerKey)
   if (prevBreaker) {
-    circuitBreakers.set(slotKey, {
+    circuitBreakers.set(breakerKey, {
+      boardId: slotBoardId,
       taskId: prevBreaker.taskId,
       taskKey: prevBreaker.taskKey,
       role: prevBreaker.role,
@@ -976,14 +1310,15 @@ export function resolveSlotExit(
     })
   }
 
-  // Clear cooldown for cross-role handoff targets & deferred roles so follow-on work dispatches immediately
+  // Clear cooldown for cross-role handoff targets & deferred targets so follow-on work dispatches immediately
   const lastLaunchByTaskRole = new Map(nextState.lastLaunchByTaskRole)
   if (handoffTargetRole && handoffTargetRole !== slot.role) {
-    lastLaunchByTaskRole.delete(taskRoleKey(slot.taskId, handoffTargetRole))
+    lastLaunchByTaskRole.delete(taskBoardRoleKey(slotBoardId, slot.taskId, handoffTargetRole))
   }
-  for (const deferredRole of deferredRoles) {
-    if (deferredRole !== slot.role) {
-      lastLaunchByTaskRole.delete(taskRoleKey(slot.taskId, deferredRole))
+  for (const deferredKey of deferredKeys) {
+    const parsed = parseDeferredCompositeRole(deferredKey, slotBoardId)
+    if (parsed.boardId !== slotBoardId || parsed.role !== slot.role) {
+      lastLaunchByTaskRole.delete(taskBoardRoleKey(parsed.boardId, slot.taskId, parsed.role))
     }
   }
 
@@ -1002,7 +1337,9 @@ export function resolveSlotExit(
     },
     outcome: 'handoff',
     removeWorktree: true,
-    rolesToDrain,
+    rolesToDrain: drainTargets.rolesToDrain,
+    targetsToDrain: drainTargets.targetsToDrain,
+    freedGlobalCapacity: hasGlobalCap && !nextState.stopped,
     ...(taskStatus !== undefined ? { taskStatus } : {}),
     ...(handoffWarning ? { warning: handoffWarning } : {}),
     statusChange: {
