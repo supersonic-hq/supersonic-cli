@@ -17,6 +17,7 @@ import {
   buildDocsTreeNodes,
   buildRunnerSetupLocalConfig,
   buildWorkerLogPath,
+  collapseRecentWorkers,
   createHeadlessSpawner,
   createRunnerSetupState,
   dedupeById,
@@ -2049,7 +2050,9 @@ export async function runInteractiveTuiSession(
 
     syncWorkersState()
     const totalSelectable =
-      state.workers.length + state.pausedRoles.length + (state.recentWorkers?.length ?? 0)
+      state.workers.length +
+      state.pausedRoles.length +
+      collapseRecentWorkers(state.recentWorkers).length
     const restoredIndex =
       totalSelectable === 0
         ? 0

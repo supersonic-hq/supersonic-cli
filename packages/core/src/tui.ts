@@ -235,6 +235,36 @@ export function formatWorkerStateBadge(
   return { label: 'Running', kind: 'running' }
 }
 
+export interface RecentWorkerDisplayEntry {
+  readonly worker: CockpitWorkerItem
+  readonly repeatCount: number
+}
+
+export function collapseRecentWorkers(
+  recentWorkers: readonly CockpitWorkerItem[] | undefined,
+): RecentWorkerDisplayEntry[] {
+  if (!recentWorkers || recentWorkers.length === 0) {
+    return []
+  }
+  const collapsed: Array<{ worker: CockpitWorkerItem; repeatCount: number }> = []
+  for (const item of recentWorkers) {
+    const prev = collapsed[collapsed.length - 1]
+    const prevBadge = prev ? formatWorkerStateBadge(prev.worker).label : null
+    const currBadge = formatWorkerStateBadge(item).label
+    if (
+      prev &&
+      prev.worker.taskKey === item.taskKey &&
+      prev.worker.role === item.role &&
+      prevBadge === currBadge
+    ) {
+      prev.repeatCount += 1
+    } else {
+      collapsed.push({ worker: item, repeatCount: 1 })
+    }
+  }
+  return collapsed
+}
+
 export type CockpitPausedRoleItem = RunnerPausedRole
 
 export interface CockpitRoleConcurrency {
@@ -961,7 +991,7 @@ function clampTaskNavigation(state: CockpitState, nextIdx: number): CockpitState
 }
 
 function clampWorkerSelection(state: CockpitState, nextIdx: number): CockpitState {
-  const recentCount = state.recentWorkers?.length ?? 0
+  const recentCount = collapseRecentWorkers(state.recentWorkers).length
   const totalSelectable = state.workers.length + state.pausedRoles.length + recentCount
   const bounded = Math.max(0, Math.min(Math.max(0, totalSelectable - 1), nextIdx))
   return {
@@ -2357,7 +2387,9 @@ export function handleCockpitKey(
         }
       }
       const total =
-        state.workers.length + state.pausedRoles.length + (state.recentWorkers?.length ?? 0)
+        state.workers.length +
+        state.pausedRoles.length +
+        collapseRecentWorkers(state.recentWorkers).length
       return {
         state: {
           ...clampWorkerSelection(state, Math.max(0, total - 1)),
@@ -2489,7 +2521,7 @@ export function handleCockpitKey(
       }
     }
 
-    const recentWorkers = state.recentWorkers ?? []
+    const recentWorkers = collapseRecentWorkers(state.recentWorkers).map((entry) => entry.worker)
 
     if (key === '\r' || key === '\n') {
       const idx = Math.max(0, state.selectedWorkerIndex)
@@ -5090,9 +5122,12 @@ function renderActiveWorkerRow(params: {
   width: number
   palette: AnsiPalette
   leaseExpiry?: LeaseExpiryInfo | null
+  repeatCount?: number
+  omitLocation?: boolean
 }): string {
-  const { worker, selected, width, palette, leaseExpiry } = params
+  const { worker, selected, width, palette, leaseExpiry, repeatCount = 1 } = params
   const compact = width < 64
+  const omitLocation = params.omitLocation ?? compact
   const leaseExpired = worker.state === 'working' && Boolean(leaseExpiry?.expired)
   const badge = formatWorkerStateBadge(worker, compact, { leaseExpired })
   const markerPlain = selected ? (palette.enabled ? '▸ ' : '> ') : '  '
@@ -5142,30 +5177,49 @@ function renderActiveWorkerRow(params: {
         ? worker.summary
         : undefined
   const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
-  const leftCore = `${markerStyled}${dotStyled} ${keyStyled} ${badgeStyled}`
+  const repeatPlain = repeatCount > 1 ? ` ×${String(repeatCount)}` : ''
+  const repeatStyled = repeatPlain
+    ? badge.kind === 'attention'
+      ? palette.boldAmber(repeatPlain)
+      : palette.slate(repeatPlain)
+    : ''
+  const leftCore = `${dotStyled} ${keyStyled} ${badgeStyled}`
   const reasonStyled = badge.kind === 'attention' ? palette.amber : palette.slate
-  const leftBase = promptReason
+  const bodyBase = promptReason
     ? width >= 84
-      ? `${leftCore} ${palette.slate(roleAgent)} ${reasonStyled(`· ${promptReason}`)}`
-      : `${leftCore} ${reasonStyled(promptReason)}`
+      ? `${leftCore} ${palette.slate(roleAgent)}${repeatStyled} ${reasonStyled(`· ${promptReason}`)}`
+      : !compact
+        ? `${leftCore} ${palette.slate(worker.role)}${repeatStyled} ${reasonStyled(`· ${promptReason}`)}`
+        : badge.kind === 'attention'
+          ? `${leftCore} ${palette.slate(worker.role)}${repeatStyled} ${reasonStyled(`· ${promptReason}`)}`
+          : `${leftCore} ${palette.slate(worker.role)}${repeatStyled}`
     : leaseExpired && leaseExpiry
       ? width >= 84
-        ? `${leftCore} ${palette.slate(roleAgent)} ${palette.coral(`· ${leaseExpiry.relativeText}`)}`
-        : `${leftCore} ${palette.coral(leaseExpiry.relativeText)}`
-      : `${leftCore} ${palette.slate(roleAgent)}`
+        ? `${leftCore} ${palette.slate(roleAgent)}${repeatStyled} ${palette.coral(`· ${leaseExpiry.relativeText}`)}`
+        : `${leftCore} ${palette.coral(leaseExpiry.relativeText)}${repeatStyled}`
+      : `${leftCore} ${palette.slate(roleAgent)}${repeatStyled}`
 
+  const markerWidth = visibleLength(markerPlain)
+  const bodyWidth = Math.max(0, width - markerWidth)
   const location = formatWorkerLocation(worker)
   const rightPad = palette.enabled ? 1 : 0
-  const maxRightBudget = Math.max(0, width - visibleLength(leftBase) - 2 - rightPad)
+  const minLocationBudget = location.startsWith('.supersonic/') ? 22 : 10
+  // On narrow viewports (< 64 cols), omit the redundant .supersonic/... path suffix so task key, status, and role stay legible.
+  const maxRightBudget = omitLocation
+    ? 0
+    : Math.max(0, bodyWidth - visibleLength(bodyBase) - 2 - rightPad)
 
   let line: string
-  if (maxRightBudget >= 10) {
+  if (maxRightBudget >= minLocationBudget) {
     const clippedLoc = truncateText(location, maxRightBudget)
     const locStyled = palette.slate(clippedLoc)
-    const gap = Math.max(1, width - visibleLength(leftBase) - visibleLength(clippedLoc) - rightPad)
-    line = `${leftBase}${' '.repeat(gap)}${locStyled}${' '.repeat(rightPad)}`
+    const gap = Math.max(
+      1,
+      bodyWidth - visibleLength(bodyBase) - visibleLength(clippedLoc) - rightPad,
+    )
+    line = `${markerStyled}${bodyBase}${' '.repeat(gap)}${locStyled}${' '.repeat(rightPad)}`
   } else {
-    line = truncateText(leftBase, width)
+    line = `${markerStyled}${truncateText(bodyBase, bodyWidth)}`
   }
 
   if (selected && palette.enabled) {
@@ -5288,20 +5342,101 @@ function styleActivityCountBadge(
         : palette.slate(countPlain)
 }
 
+const ACTIVITY_TICKET_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/
+
+function formatCompactActivityMessage(message: string, maxWidth: number): string {
+  let concise = message
+  let match: RegExpExecArray | null
+
+  if ((match = /^Removed clean worktree for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))) {
+    concise = `${match[1]!} worktree cleaned`
+  } else if (
+    (match = /^Preserved worktree for ([A-Z][A-Z0-9]{1,9}-\d+)\s*\(([^)]+)\).*$/i.exec(message))
+  ) {
+    concise = `${match[1]!} worktree kept (${match[2]!})`
+  } else if ((match = /^Preserved worktree for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))) {
+    concise = `${match[1]!} worktree kept`
+  } else if ((match = /^Stopped worker for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))) {
+    concise = `${match[1]!} worker stopped`
+  } else if (
+    (match = /^Paused role "([^"]+)" \(([^)]+)\) for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))
+  ) {
+    const detail = match[2]!
+      .replace('crash_without_handoff', 'crash')
+      .replace('exit_without_handoff', 'no handoff')
+    concise = `${match[3]!} paused ${match[1]!} (${detail})`
+  } else if (
+    (match = /^Worker for ([A-Z][A-Z0-9]{1,9}-\d+) exited without claiming \(task blocked.*$/i.exec(
+      message,
+    ))
+  ) {
+    concise = `${match[1]!} blocked`
+  } else if (
+    (match = /^Worker for ([A-Z][A-Z0-9]{1,9}-\d+) exited without claiming or handing off.*$/i.exec(
+      message,
+    ))
+  ) {
+    concise = `${match[1]!} exited unclaimed`
+  } else if (
+    (match = /^Task ([A-Z][A-Z0-9]{1,9}-\d+) already claimed by another worker.*$/i.exec(message))
+  ) {
+    concise = `${match[1]!} already claimed`
+  } else if (
+    (match = /^Warning:\s*circuit breaker tripped for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))
+  ) {
+    concise = `${match[1]!} circuit breaker tripped`
+  } else if (
+    (match =
+      /^Warning:\s*could not verify post-exit task state for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(
+        message,
+      ))
+  ) {
+    concise = `${match[1]!} post-exit check failed`
+  }
+
+  if (visibleLength(concise) <= maxWidth) {
+    return concise
+  }
+
+  const clipped = truncateText(concise, maxWidth)
+  const keyMatch = ACTIVITY_TICKET_KEY_RE.exec(concise)
+  if (keyMatch && !clipped.includes(keyMatch[1]!)) {
+    const key = keyMatch[1]!
+    const rest = concise
+      .replace(new RegExp(`\\s*(?:for|on)\\s+${key}\\b`, 'i'), '')
+      .replace(new RegExp(`\\b${key}\\b`), '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/^\s*[:·-]\s*/, '')
+      .trim()
+    const hoisted = rest.length > 0 ? `${key} · ${rest}` : key
+    return truncateText(hoisted, maxWidth)
+  }
+
+  return clipped
+}
+
 function renderCollapsedActivityLine(
   entry: CockpitRunnerActivityEntry,
   width: number,
   palette: AnsiPalette,
 ): string {
+  const compact = width < 64
   const icon = formatActivityIcon(entry.level, palette)
-  const prefixPlain = `${entry.timestamp}  x `
+  const displayTs =
+    compact && /^\d{2}:\d{2}:\d{2}$/.test(entry.timestamp)
+      ? entry.timestamp.slice(0, 5)
+      : entry.timestamp
+  const tsSep = compact ? ' ' : '  '
+  const prefixPlain = `${displayTs}${tsSep}x `
   const countPlain = (entry.count ?? 1) > 1 ? ` ×${String(entry.count)}` : ''
   const msgBudget = Math.max(1, width - prefixPlain.length - visibleLength(countPlain))
-  const clipped = truncateText(entry.message, msgBudget)
+  const clipped = compact
+    ? formatCompactActivityMessage(entry.message, msgBudget)
+    : truncateText(entry.message, msgBudget)
   const msgStyled = styleActivityText(clipped, entry.level, palette)
   const countStyled = countPlain ? styleActivityCountBadge(countPlain, entry.level, palette) : ''
   return padRightVisible(
-    `${palette.slate(entry.timestamp)}  ${icon} ${msgStyled}${countStyled}`,
+    `${palette.slate(displayTs)}${tsSep}${icon} ${msgStyled}${countStyled}`,
     width,
   )
 }
@@ -5467,7 +5602,7 @@ function renderActivityLogPane(params: {
       lines.push(' '.repeat(width))
     }
     const meta =
-      width >= 44
+      width >= 52
         ? `${String(expandedIdx + 1)}/${String(total)} · J/K · Esc`
         : `${String(expandedIdx + 1)}/${String(total)} · Esc`
     return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll, rows }
@@ -5491,6 +5626,16 @@ function renderActivityLogPane(params: {
   return { title: 'Activity Log', meta, lines, maxScrollOffset: maxScroll, rows }
 }
 
+const WORKERS_STACKED_MAX_RECENT_NARROW = 3
+const WORKERS_STACKED_MAX_RECENT_MEDIUM = 4
+
+function getEmptyActiveWorkersLines(state: CockpitState, width: number): string[] {
+  const emptyMsg = state.runnerConfigured
+    ? 'No active workers. Press R to start runner or x on a task.'
+    : 'No active workers. Press R or C to configure runner roles.'
+  return wrapText(emptyMsg, Math.max(1, width - 2), 2)
+}
+
 function renderWorkersLeftColumn(params: {
   state: CockpitState
   width: number
@@ -5498,12 +5643,24 @@ function renderWorkersLeftColumn(params: {
   palette: AnsiPalette
   originY?: number
   nowMs?: number
+  maxRecentRows?: number
+  sectionSpacing?: boolean
+  omitLocation?: boolean
 }): {
   lines: string[]
   workerRows: CockpitWorkerRowHitTarget[]
   sectionRuleRowIndices: ReadonlySet<number>
 } {
-  const { state, width, height, palette, nowMs } = params
+  const {
+    state,
+    width,
+    height,
+    palette,
+    nowMs,
+    maxRecentRows,
+    sectionSpacing = true,
+    omitLocation,
+  } = params
   const originY = params.originY ?? 0
   const lines: string[] = []
   const workerRows: CockpitWorkerRowHitTarget[] = []
@@ -5514,29 +5671,68 @@ function renderWorkersLeftColumn(params: {
 
   const workers = state.workers
   const paused = state.pausedRoles
-  const recent = state.recentWorkers ?? []
-  const totalSelectable = workers.length + paused.length + recent.length
+  const recentEntries = collapseRecentWorkers(state.recentWorkers)
+  const totalSelectable = workers.length + paused.length + recentEntries.length
   const selectedIdx = Math.max(
     0,
     Math.min(Math.max(0, totalSelectable - 1), state.selectedWorkerIndex),
   )
 
-  const pausedReserve =
-    paused.length > 0 ? Math.min(paused.length + 1, Math.max(2, Math.floor(height / 2))) : 0
+  const emptyActiveLines = workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
+  const desiredActiveBody =
+    workers.length === 0 ? Math.max(1, emptyActiveLines.length) : workers.length
+  const desiredPausedBody = paused.length
+  const desiredRecentBody =
+    maxRecentRows !== undefined
+      ? Math.min(recentEntries.length, maxRecentRows)
+      : recentEntries.length
 
-  let recentReserve = 0
-  if (recent.length > 0) {
-    const minActiveHeight =
-      workers.length === 0
-        ? 2
-        : Math.min(workers.length + 1, Math.max(2, Math.floor((height - pausedReserve) / 2)))
-    const availableForRecent = Math.max(0, height - pausedReserve - minActiveHeight)
-    if (availableForRecent >= 2) {
-      recentReserve = Math.min(recent.length + 1, availableForRecent)
-    }
+  const showPaused = paused.length > 0 && height >= 4
+  const minAfterPaused = 2 + (showPaused ? 2 : 0)
+  const showRecent = recentEntries.length > 0 && height - minAfterPaused >= 2
+
+  const baseMin = 2 + (showPaused ? 2 : 0) + (showRecent ? 2 : 0)
+  let spacerSlack = Math.max(0, height - baseMin)
+  const usePausedSpacer = sectionSpacing && showPaused && spacerSlack >= 1
+  if (usePausedSpacer) {
+    spacerSlack -= 1
+  }
+  const useRecentSpacer = sectionSpacing && showRecent && spacerSlack >= 1
+  if (useRecentSpacer) {
+    spacerSlack -= 1
   }
 
-  const workersAreaHeight = Math.max(1, height - pausedReserve - recentReserve)
+  const totalHeaders = 1 + (showPaused ? 1 : 0) + (showRecent ? 1 : 0)
+  const totalSpacers = (usePausedSpacer ? 1 : 0) + (useRecentSpacer ? 1 : 0)
+  const bodyPool = Math.max(0, height - totalHeaders - totalSpacers)
+
+  let workerRowsBudget = Math.min(bodyPool, 1)
+  let pausedRowsBudget = showPaused ? Math.min(bodyPool - workerRowsBudget, 1) : 0
+  let recentRowsBudget = showRecent
+    ? Math.min(bodyPool - workerRowsBudget - pausedRowsBudget, 1)
+    : 0
+  let pool = Math.max(0, bodyPool - workerRowsBudget - pausedRowsBudget - recentRowsBudget)
+  while (pool > 0) {
+    let progressed = false
+    if (workerRowsBudget < desiredActiveBody && pool > 0) {
+      workerRowsBudget += 1
+      pool -= 1
+      progressed = true
+    }
+    if (showPaused && pausedRowsBudget < desiredPausedBody && pool > 0) {
+      pausedRowsBudget += 1
+      pool -= 1
+      progressed = true
+    }
+    if (showRecent && recentRowsBudget < desiredRecentBody && pool > 0) {
+      recentRowsBudget += 1
+      pool -= 1
+      progressed = true
+    }
+    if (!progressed) {
+      break
+    }
+  }
 
   // Active workers header + rows
   const workerMeta =
@@ -5544,22 +5740,18 @@ function renderWorkersLeftColumn(params: {
       ? `${String(workers.length)}${
           width >= 58
             ? ' · f log · a take over · s stop'
-            : width >= 44
+            : width >= 52
               ? ' · f log · a take over'
-              : width >= 34
-                ? ' · a take over'
+              : width >= 36
+                ? ' · f log'
                 : ''
         }`
       : '0'
   lines.push(renderRule(width, palette, 'Active Workers', workerMeta))
 
-  const workerRowsBudget = Math.max(0, workersAreaHeight - 1)
   if (workerRowsBudget > 0) {
     if (workers.length === 0) {
-      const emptyMsg = state.runnerConfigured
-        ? 'No active workers. Press R to start runner or x on a task.'
-        : 'No active workers. Press R or C to configure runner roles.'
-      const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), workerRowsBudget)
+      const wrapped = emptyActiveLines.slice(0, workerRowsBudget)
       for (const wLine of wrapped) {
         lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
       }
@@ -5592,6 +5784,7 @@ function renderWorkersLeftColumn(params: {
             width,
             palette,
             leaseExpiry,
+            ...(omitLocation !== undefined ? { omitLocation } : {}),
           }),
         )
       }
@@ -5602,8 +5795,10 @@ function renderWorkersLeftColumn(params: {
   }
 
   // Paused roles section (always visible when paused roles exist, vertically windowed around selection)
-  if (pausedReserve > 0 && lines.length < height) {
-    const pausedRowsBudget = Math.max(0, pausedReserve - 1)
+  if (showPaused && lines.length < height) {
+    if (usePausedSpacer && lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
     const selectedPausedOffset =
       selectedIdx >= workers.length && selectedIdx < workers.length + paused.length
         ? selectedIdx - workers.length
@@ -5620,7 +5815,7 @@ function renderWorkersLeftColumn(params: {
     const pausedMeta = `${String(paused.length)} · u resume${pausedScrollArrows ? ` ${pausedScrollArrows}` : ''}`
     sectionRuleRowIndices.add(lines.length)
     lines.push(renderRule(width, palette, 'Paused Roles', pausedMeta))
-    for (let i = pausedStart; i < pausedEnd; i++) {
+    for (let i = pausedStart; i < pausedEnd && lines.length < height; i++) {
       const p = paused[i]!
       const rowY = originY + lines.length
       const rendered = renderPausedRoleRow({
@@ -5642,27 +5837,33 @@ function renderWorkersLeftColumn(params: {
   }
 
   // Recently finished section (persisted runs from .supersonic/runs/)
-  if (recentReserve > 0 && lines.length < height) {
-    const recentRowsBudget = Math.max(0, height - lines.length - 1)
+  if (showRecent && lines.length < height) {
+    if (useRecentSpacer && lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+    const effectiveRecentRowsBudget = Math.min(
+      recentRowsBudget,
+      Math.max(0, height - lines.length - 1),
+    )
     const recentBaseIdx = workers.length + paused.length
     const selectedRecentOffset = selectedIdx >= recentBaseIdx ? selectedIdx - recentBaseIdx : 0
     let recentStart = 0
-    if (recentRowsBudget > 0 && selectedRecentOffset >= recentRowsBudget) {
+    if (effectiveRecentRowsBudget > 0 && selectedRecentOffset >= effectiveRecentRowsBudget) {
       recentStart = Math.min(
-        Math.max(0, recent.length - recentRowsBudget),
-        selectedRecentOffset - recentRowsBudget + 1,
+        Math.max(0, recentEntries.length - effectiveRecentRowsBudget),
+        selectedRecentOffset - effectiveRecentRowsBudget + 1,
       )
     }
-    const recentEnd = Math.min(recent.length, recentStart + recentRowsBudget)
-    const recentScrollArrows = `${recentStart > 0 ? '▲' : ''}${recentEnd < recent.length ? '▼' : ''}`
+    const recentEnd = Math.min(recentEntries.length, recentStart + effectiveRecentRowsBudget)
+    const recentScrollArrows = `${recentStart > 0 ? '▲' : ''}${recentEnd < recentEntries.length ? '▼' : ''}`
     const recentMeta =
-      width >= 44
-        ? `${String(recent.length)} · Enter/l log${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
-        : `${String(recent.length)}${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
+      width >= 38
+        ? `${String(recentEntries.length)} · f log${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
+        : `${String(recentEntries.length)}${recentScrollArrows ? ` ${recentScrollArrows}` : ''}`
     sectionRuleRowIndices.add(lines.length)
     lines.push(renderRule(width, palette, 'Recently finished', recentMeta))
-    for (let i = recentStart; i < recentEnd; i++) {
-      const rw = recent[i]!
+    for (let i = recentStart; i < recentEnd && lines.length < height; i++) {
+      const entry = recentEntries[i]!
       const rowY = originY + lines.length
       workerRows.push({
         y: rowY,
@@ -5671,10 +5872,12 @@ function renderWorkersLeftColumn(params: {
       })
       lines.push(
         renderActiveWorkerRow({
-          worker: rw,
+          worker: entry.worker,
           selected: recentBaseIdx + i === selectedIdx,
           width,
           palette,
+          repeatCount: entry.repeatCount,
+          ...(omitLocation !== undefined ? { omitLocation } : {}),
         }),
       )
     }
@@ -5708,11 +5911,19 @@ function renderWorkersViewWithLayout(params: {
 
   // 1. Runner ON/OFF + per-role concurrency header strip
   lines.push(renderRunnerHeaderStrip(state, width, palette))
-  const remaining = Math.max(1, height - 1)
-  const contentOriginY = originY + 1
+  if (height === 1) {
+    return { lines, panes }
+  }
+  const afterRunner = height - 1
 
-  if (width >= 110 && remaining >= 4) {
-    // Wide layout (e.g. 140x40): side-by-side Active Workers / Paused Roles (left) + Activity / Worker Log (right)
+  if (width >= 110 && afterRunner >= 4) {
+    // Wide layout (e.g. 120x34, 140x40): side-by-side Active Workers / Paused Roles / Recently finished (left) + Activity / Worker Log (right)
+    const hasTopSpacer = afterRunner >= 6
+    if (hasTopSpacer) {
+      lines.push(' '.repeat(width))
+    }
+    const remaining = afterRunner - (hasTopSpacer ? 1 : 0)
+    const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
     const leftWidth = Math.floor(width * 0.54)
     const rightInnerWidth = width - leftWidth - 3
 
@@ -5722,6 +5933,8 @@ function renderWorkersViewWithLayout(params: {
       height: remaining,
       palette,
       originY: contentOriginY,
+      sectionSpacing: true,
+      omitLocation: false,
       ...(nowMs !== undefined ? { nowMs } : {}),
     })
 
@@ -5765,11 +5978,18 @@ function renderWorkersViewWithLayout(params: {
 
   // Phone / narrow layout (< 80 cols): when viewing worker output, take over main viewport (like Docs reader)
   if (width < 80 && state.activeWorkerLog) {
+    const hasTopSpacer = afterRunner >= 5
+    if (hasTopSpacer) {
+      lines.push(' '.repeat(width))
+    }
+    const remaining = Math.max(1, afterRunner - (hasTopSpacer ? 1 : 0))
+    const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
     const logPane = renderActivityLogPane({
       state,
       width,
       height: Math.max(1, remaining - 1),
       palette,
+      originY: contentOriginY + 1,
     })
     lines.push(renderRule(width, palette, logPane.title, logPane.meta))
     lines.push(...logPane.lines)
@@ -5784,24 +6004,39 @@ function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes }
   }
 
-  // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles) on top, Activity / Worker Log below
-  const minLogHeight = remaining >= 6 ? 3 : 2
-  const recentCount = state.recentWorkers?.length ?? 0
-  const topDesired = Math.max(
+  // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles + capped Recently finished) on top, Activity Log below
+  const recentDisplayCount = collapseRecentWorkers(state.recentWorkers).length
+  const stackedMaxRecent =
+    width < 64 ? WORKERS_STACKED_MAX_RECENT_NARROW : WORKERS_STACKED_MAX_RECENT_MEDIUM
+  const minTopCore = 2 + (state.pausedRoles.length > 0 ? 2 : 0) + (recentDisplayCount > 0 ? 2 : 0)
+  const hasLogSpacer = afterRunner >= minTopCore + 2 + 1
+  const hasTopSpacer = afterRunner >= minTopCore + 2 + (hasLogSpacer ? 1 : 0) + 1
+
+  if (hasTopSpacer) {
+    lines.push(' '.repeat(width))
+  }
+  const contentOriginY = originY + 1 + (hasTopSpacer ? 1 : 0)
+  const remainingForPanes = Math.max(
     2,
-    Math.min(
-      remaining - minLogHeight,
-      Math.max(
-        Math.floor(remaining * 0.48),
-        1 +
-          Math.max(1, state.workers.length) +
-          (state.pausedRoles.length > 0 ? 1 + state.pausedRoles.length : 0) +
-          (recentCount > 0 ? 1 + Math.min(recentCount, 4) : 0),
-      ),
-    ),
+    afterRunner - (hasTopSpacer ? 1 : 0) - (hasLogSpacer ? 1 : 0),
   )
-  const topHeight = Math.max(2, Math.min(remaining - 2, topDesired))
-  const bottomHeight = Math.max(2, remaining - topHeight)
+
+  const emptyActiveLines =
+    state.workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
+  const activeNeed =
+    1 + (state.workers.length === 0 ? Math.max(1, emptyActiveLines.length) : state.workers.length)
+  const pausedNeed = state.pausedRoles.length > 0 ? 1 + 1 + state.pausedRoles.length : 0
+  const recentNeed =
+    recentDisplayCount > 0 ? 1 + 1 + Math.min(recentDisplayCount, stackedMaxRecent) : 0
+  const actualTopNeed = activeNeed + pausedNeed + recentNeed
+
+  const minLogHeight = remainingForPanes >= 12 ? 4 : remainingForPanes >= 6 ? 3 : 2
+  const maxTopAllowed = Math.max(2, remainingForPanes - minLogHeight)
+  const topHeight = Math.max(
+    1,
+    Math.min(Math.max(1, remainingForPanes - 1), Math.min(maxTopAllowed, actualTopNeed)),
+  )
+  const bottomHeight = Math.max(1, remainingForPanes - topHeight)
 
   const leftCol = renderWorkersLeftColumn({
     state,
@@ -5809,15 +6044,22 @@ function renderWorkersViewWithLayout(params: {
     height: topHeight,
     palette,
     originY: contentOriginY,
+    maxRecentRows: stackedMaxRecent,
+    sectionSpacing: true,
+    omitLocation: width < 64,
     ...(nowMs !== undefined ? { nowMs } : {}),
   })
   lines.push(...leftCol.lines)
 
-  const logStartY = contentOriginY + topHeight
+  if (hasLogSpacer) {
+    lines.push(' '.repeat(width))
+  }
+
+  const logStartY = contentOriginY + topHeight + (hasLogSpacer ? 1 : 0)
   const logPane = renderActivityLogPane({
     state,
     width,
-    height: Math.max(1, bottomHeight - 1),
+    height: Math.max(0, bottomHeight - 1),
     palette,
     originY: logStartY + 1,
   })
