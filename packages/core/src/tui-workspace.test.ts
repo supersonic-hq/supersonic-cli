@@ -19,8 +19,12 @@ import { createTuiPalette } from './tui-theme'
 import {
   buildCalendarAgenda,
   buildDocsTreeNodes,
+  createInitialCalendarState,
+  createInitialDocsState,
   getCalendarItemLinks,
   getDocsBreadcrumb,
+  renderCalendarViewWithLayout,
+  renderDocsViewWithLayout,
   renderMiniMonthGrid,
 } from './tui-workspace'
 
@@ -700,5 +704,114 @@ describe('Docs & Calendar TUI views (tui-workspace)', () => {
       boardId: 'b-cnt',
       taskKey: 'CNT-7',
     })
+  })
+
+  it('preserves Docs Reader inner gutters, search/metadata spacers, and Calendar Mini-Month/Inspector spacing (ENG-332)', () => {
+    const palette = createTuiPalette('none')
+
+    // 1. Docs split at 100..112 cols keeps >= 1-col leftPad in Reader AND inserts blank row after metadata rule
+    const docsState = createInitialDocsState({
+      loaded: true,
+      pages: [
+        { id: 'doc-1', title: 'Design Brief', parent_id: null, position: 0 },
+        { id: 'doc-2', title: 'Runbook', parent_id: null, position: 1 },
+      ],
+      activeDocumentId: 'doc-1',
+      activeDocument: {
+        id: 'doc-1',
+        title: 'Design Brief',
+        revision: 4,
+        markdown: '# Overview\n\nReader prose keeps consistent inner clearance.',
+      },
+      searchActive: true,
+      searchQuery: 'Design',
+      searchResults: [
+        { kind: 'document', id: 'doc-1', title: 'Design Brief', path: '/docs/doc-1' },
+      ],
+    })
+
+    const docs110 = renderDocsViewWithLayout({
+      docs: docsState,
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      width: 108,
+      viewportWidth: 110,
+      height: 20,
+      palette,
+      hyperlink: false,
+      originY: 0,
+    })
+    const readerPane = docs110.panes.find((p) => p.kind === 'docs_reader')!
+    const treePane = docs110.panes.find((p) => p.kind === 'docs_tree')!
+    // Search input sits on row 1, blank spacer on row 2, first result on row 3
+    expect(docs110.lines[1]?.slice(0, treePane.rect.width)).toContain('/ Design')
+    expect(docs110.lines[2]?.slice(0, treePane.rect.width).trim()).toBe('')
+    expect(docs110.lines[3]?.slice(0, treePane.rect.width)).toContain('Design Brief')
+    expect(treePane.rows?.[0]?.y).toBe(3)
+
+    // Reader keeps >= 1-col left inset away from divider `│ ` even at 110 cols
+    const readerSlice = docs110.lines.map((l) => l.slice(readerPane.rect.x))
+    expect(readerSlice[1]?.startsWith(' ')).toBe(true)
+    expect(readerSlice[1]).toContain('Design Brief')
+    // Metadata divider rule `────` is followed by 1 blank row before Markdown heading
+    const metaRuleIdx = readerSlice.findIndex((l) => l.trim().startsWith('────'))
+    expect(metaRuleIdx).toBeGreaterThan(0)
+    expect(readerSlice[metaRuleIdx + 1]?.trim()).toBe('')
+    expect(readerSlice[metaRuleIdx + 2]).toContain('Overview')
+
+    // 2. Calendar wide (>= 120) has 1-col inner inset on Mini-Month & Inspector + blank row between them
+    const calState = createInitialCalendarState({
+      loaded: true,
+      nowIso: '2026-12-24T10:00:00Z',
+      events: [
+        {
+          id: 'ev-1',
+          title: 'Launch Triage',
+          starts_at: '2026-12-24T14:00:00Z',
+          ends_at: '2026-12-24T15:00:00Z',
+          document_id: 'doc-1',
+          task_ids: [],
+        },
+      ],
+    })
+    const calWide = renderCalendarViewWithLayout({
+      calendar: calState,
+      snapshot: SAMPLE_BOARD,
+      pages: docsState.pages,
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      width: 118,
+      viewportWidth: 120,
+      height: 22,
+      palette,
+      hyperlink: false,
+      originY: 0,
+    })
+    const calDetailPane = calWide.panes.find((p) => p.kind === 'calendar_detail')!
+    const calRight = calWide.lines.map((l) => l.slice(calDetailPane.rect.x))
+    expect(calRight[1]?.startsWith(' Dec 2026')).toBe(true)
+    const inspectorRuleIdx = calRight.findIndex((l) => l.includes('── Inspector'))
+    expect(inspectorRuleIdx).toBeGreaterThan(3)
+    expect(calRight[inspectorRuleIdx - 1]?.trim()).toBe('') // blank spacer between Mini-Month and Inspector
+    expect(calRight[inspectorRuleIdx + 1]?.startsWith(' ')).toBe(true) // Inspector 1-col left inset
+
+    // 3. Calendar stacked (< 90) inserts 1-row spacer between Agenda and Inspector with accurate hit rect
+    const calStacked = renderCalendarViewWithLayout({
+      calendar: calState,
+      snapshot: SAMPLE_BOARD,
+      pages: docsState.pages,
+      serverUrl: 'https://gosupersonic.sh',
+      projectId: 'p-1',
+      width: 80,
+      viewportWidth: 80,
+      height: 16,
+      palette,
+      hyperlink: false,
+      originY: 0,
+    })
+    const stackedDetail = calStacked.panes.find((p) => p.kind === 'calendar_detail')!
+    expect(calStacked.lines[stackedDetail.rect.y]).toContain('── Inspector')
+    expect(calStacked.lines[stackedDetail.rect.y - 1]?.trim()).toBe('')
+    expect(calStacked.lines[stackedDetail.rect.y + 1]?.startsWith(' ')).toBe(true)
   })
 })

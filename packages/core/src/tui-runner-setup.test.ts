@@ -886,4 +886,98 @@ describe('tui-runner-setup', () => {
       scrollOffset: 0,
     })
   })
+
+  it('adds section rhythm in desktop/narrow Runner Setup, eliminates Agent Picker double-border collision, and keeps shifted hit-maps exact (ENG-332)', () => {
+    const emptyConfig = mergeWorkspaceConfigs(undefined, undefined)
+    const setup = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [
+        SAMPLE_BOARD,
+        {
+          id: 'board-cnt',
+          name: 'Content',
+          key: 'CNT',
+          roles: ['writer'],
+          stage_order: ['Ready', 'Done'],
+          statuses: { Ready: { kind: 'claimable', role: 'writer' } },
+        },
+      ],
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: SAMPLE_BOARD.id,
+      snapshot: { board: SAMPLE_BOARD, tasks: [] },
+      runnerSetup: setup,
+    })
+
+    // 1. Desktop (120x30): 1-col outer margin, top clearance below switcher, spacer between [x] Enabled and table header
+    const desktopFrame = renderCockpitFrame(baseState, {
+      width: 120,
+      height: 30,
+      color: 'none',
+    })
+    const desktopPlain = desktopFrame.lines.map(stripAnsi)
+    const rsHit = desktopFrame.hitMap.runnerSetupHitMap!
+    const enabledY = rsHit.boardEnabledRect!.y
+    expect(desktopPlain[enabledY]).toContain('Disabled · Engineering')
+    expect(desktopPlain[enabledY + 1]?.trim()).toBe('') // spacer between Enabled toggle and table header
+    expect(desktopPlain[enabledY + 2]).toContain('Role')
+    expect(rsHit.roleRows[0]!.rowRect.x).toBe(1) // shifted by 1-col outer margin
+
+    // Clicking boardEnabledRect toggles board enabled cleanly
+    const toggledBoard = handleCockpitMouse(
+      baseState,
+      makeMouseClick(rsHit.boardEnabledRect!.x + 3, rsHit.boardEnabledRect!.y),
+      desktopFrame.hitMap,
+    )
+    expect(toggledBoard.handled).toBe(true)
+    expect(toggledBoard.state.runnerSetup?.boards[0]?.enabled).toBe(true)
+
+    // 2. Narrow (42x24): spacer after Enabled toggle + spacer & labeled `Runner defaults` rule before Permissions
+    const narrowFrame = renderCockpitFrame(baseState, {
+      width: 42,
+      height: 24,
+      color: 'none',
+    })
+    const narrowPlain = narrowFrame.lines.map(stripAnsi)
+    const narrowEnabledY = narrowFrame.hitMap.runnerSetupHitMap!.boardEnabledRect!.y
+    expect(narrowPlain[narrowEnabledY + 1]?.trim()).toBe('')
+    const defaultsRuleIdx = narrowPlain.findIndex((l) => l.includes('Runner defaults'))
+    expect(defaultsRuleIdx).toBeGreaterThan(narrowEnabledY + 2)
+    expect(narrowPlain[defaultsRuleIdx - 1]?.trim()).toBe('')
+
+    // 3. Agent Picker: no double-border collision (`────` directly above `┌─ Select Agent ─┐`), centered <= 82 cols, exact click targets
+    const pickerState = {
+      ...baseState,
+      runnerSetup: {
+        ...setup,
+        agentPicker: { boardIndex: 0, roleIndex: 0, selectedIndex: 0, scrollOffset: 0 },
+      },
+    }
+    const pickerFrame = renderCockpitFrame(pickerState, {
+      width: 120,
+      height: 30,
+      color: 'none',
+    })
+    const pickerPlain = pickerFrame.lines.map(stripAnsi)
+    const pickerTopY = pickerPlain.findIndex((l) => l.includes('┌─ Select Agent'))
+    expect(pickerTopY).toBeGreaterThan(5)
+    expect(pickerPlain[pickerTopY - 1]?.trim()).toBe('') // blank breathing row above dialog, never `────────`
+    expect(pickerPlain.slice(4, pickerTopY).some((l) => /^ ─+ $/.test(l))).toBe(false)
+    const topBorderTrimmed = pickerPlain[pickerTopY]!.trim()
+    expect(visibleWidth(topBorderTrimmed)).toBeLessThanOrEqual(82)
+
+    const secondChoice = pickerFrame.hitMap.runnerSetupHitMap!.agentPickerRows![1]!
+    expect(secondChoice.rect.x).toBeGreaterThan(2) // centered + outer margin shifted
+    const picked = handleCockpitMouse(
+      pickerState,
+      makeMouseClick(secondChoice.rect.x + 2, secondChoice.rect.y),
+      pickerFrame.hitMap,
+    )
+    expect(picked.handled).toBe(true)
+    expect(picked.state.runnerSetup?.agentPicker).toBeNull()
+    expect(picked.state.runnerSetup?.roles[0]?.agent).toBe(setup.agentChoices[1])
+  })
 })

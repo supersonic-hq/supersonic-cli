@@ -34,6 +34,22 @@ import {
 import { formatOsc8Hyperlink, type Osc7501Metadata, type Osc7501State } from './terminal'
 import { getSharedMarkdownScrollPane } from './tui-components'
 import {
+  TUI_BOARD_SWITCHER_DIALOG_MAX_WIDTH,
+  TUI_BOTTOM_FOOTER_SPACER_MIN_HEIGHT,
+  TUI_HELP_DIALOG_MAX_WIDTH,
+  TUI_HELP_TWO_COL_MIN_INNER_WIDTH,
+  TUI_HUMAN_GATE_TOP_SPACER_MIN_HEIGHT,
+  TUI_STACKED_SPLIT_SPACER_MIN_BODY_HEIGHT,
+  TUI_TOP_BODY_SPACER_MIN_HEIGHT,
+  applyOuterHorizontalMargin,
+  computeFloatingDialogLayout,
+  hasEmptyStateTopInset,
+  resolveFloatingDialogWidth,
+  resolveOuterMarginX,
+  resolvePaneInnerInset,
+  shiftRectX,
+} from './tui-layout'
+import {
   createTuiPalette,
   detectColorDepth,
   getPixelColorSpec,
@@ -4298,6 +4314,90 @@ function rectContains(rect: CockpitRect, x: number, y: number): boolean {
   return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
+function offsetRunnerSetupHitMapX(hitMap: RunnerSetupHitMap, dx: number): RunnerSetupHitMap {
+  if (dx === 0) {
+    return hitMap
+  }
+  return {
+    boardTabs: hitMap.boardTabs.map((t) => ({ ...t, rect: shiftRectX(t.rect, dx) })),
+    ...(hitMap.boardEnabledRect
+      ? { boardEnabledRect: shiftRectX(hitMap.boardEnabledRect, dx) }
+      : {}),
+    roleRows: hitMap.roleRows.map((row) => ({
+      roleIndex: row.roleIndex,
+      rowRect: shiftRectX(row.rowRect, dx),
+      ...(row.enabledRect ? { enabledRect: shiftRectX(row.enabledRect, dx) } : {}),
+      ...(row.agentRect ? { agentRect: shiftRectX(row.agentRect, dx) } : {}),
+      ...(row.concurrencyRect ? { concurrencyRect: shiftRectX(row.concurrencyRect, dx) } : {}),
+      ...(row.worktreeRect ? { worktreeRect: shiftRectX(row.worktreeRect, dx) } : {}),
+    })),
+    ...(hitMap.permissionsRect ? { permissionsRect: shiftRectX(hitMap.permissionsRect, dx) } : {}),
+    ...(hitMap.globalConcurrencyRect
+      ? { globalConcurrencyRect: shiftRectX(hitMap.globalConcurrencyRect, dx) }
+      : {}),
+    ...(hitMap.agentPickerRows
+      ? {
+          agentPickerRows: hitMap.agentPickerRows.map((row) => ({
+            ...row,
+            rect: shiftRectX(row.rect, dx),
+          })),
+        }
+      : {}),
+  }
+}
+
+function offsetCockpitHitMapX(hitMap: CockpitLayoutHitMap, dx: number): CockpitLayoutHitMap {
+  if (dx === 0) {
+    return hitMap
+  }
+  return {
+    width: hitMap.width,
+    height: hitMap.height,
+    ...(hitMap.boardPillRect ? { boardPillRect: shiftRectX(hitMap.boardPillRect, dx) } : {}),
+    ...(hitMap.boardSwitcherBox
+      ? { boardSwitcherBox: shiftRectX(hitMap.boardSwitcherBox, dx) }
+      : {}),
+    ...(hitMap.boardSwitcherRows ? { boardSwitcherRows: hitMap.boardSwitcherRows } : {}),
+    ...(hitMap.workersBoardFilterTabs
+      ? {
+          workersBoardFilterTabs: hitMap.workersBoardFilterTabs.map((t) => ({
+            ...t,
+            rect: shiftRectX(t.rect, dx),
+          })),
+        }
+      : {}),
+    ...(hitMap.runnerSetupHitMap
+      ? { runnerSetupHitMap: offsetRunnerSetupHitMapX(hitMap.runnerSetupHitMap, dx) }
+      : {}),
+    viewTabs: hitMap.viewTabs.map((t) => ({ ...t, rect: shiftRectX(t.rect, dx) })),
+    stageTabs: hitMap.stageTabs.map((t) => ({ ...t, rect: shiftRectX(t.rect, dx) })),
+    ...(hitMap.doneToggleRect ? { doneToggleRect: shiftRectX(hitMap.doneToggleRect, dx) } : {}),
+    ...(hitMap.emptyDoneToggleRect
+      ? { emptyDoneToggleRect: shiftRectX(hitMap.emptyDoneToggleRect, dx) }
+      : {}),
+    ...(hitMap.humanGateBanner ? { humanGateBanner: shiftRectX(hitMap.humanGateBanner, dx) } : {}),
+    panes: hitMap.panes.map((pane) => ({
+      ...pane,
+      rect: shiftRectX(pane.rect, dx),
+      ...(pane.workerRows
+        ? {
+            workerRows: pane.workerRows.map((wr) =>
+              wr.resumeRect ? { ...wr, resumeRect: shiftRectX(wr.resumeRect, dx) } : wr,
+            ),
+          }
+        : {}),
+    })),
+    ...(hitMap.helpBox ? { helpBox: shiftRectX(hitMap.helpBox, dx) } : {}),
+    ...(hitMap.helpMaxScrollOffset !== undefined
+      ? { helpMaxScrollOffset: hitMap.helpMaxScrollOffset }
+      : {}),
+    ...(hitMap.confirmStopRect ? { confirmStopRect: shiftRectX(hitMap.confirmStopRect, dx) } : {}),
+    ...(hitMap.confirmTakeoverRect
+      ? { confirmTakeoverRect: shiftRectX(hitMap.confirmTakeoverRect, dx) }
+      : {}),
+  }
+}
+
 function renderTabStripWithLayout(
   state: CockpitState,
   width: number,
@@ -4640,6 +4740,7 @@ function renderTaskListLines(params: {
   // subtle muted `Done · N` section dividers (supporting multiple completed stages in stage_order).
   type TaskListDisplayRow =
     | { kind: 'task'; task: BoardTaskSummary; taskIndex: number }
+    | { kind: 'spacer' }
     | { kind: 'divider'; stage: string; count: number | null }
     | { kind: 'status'; text: string; tone: 'slate' | 'coral' }
 
@@ -4666,6 +4767,9 @@ function renderTaskListLines(params: {
       }
       const stagePage = state.stagePagination?.[stage]
       if (stageTasks.length > 0 || stagePage?.loading || stagePage?.error) {
+        if (displayRows.length > 0 && height >= 4) {
+          displayRows.push({ kind: 'spacer' })
+        }
         displayRows.push({
           kind: 'divider',
           stage,
@@ -4690,6 +4794,9 @@ function renderTaskListLines(params: {
           isCompletedStage(state.snapshot, task.status) && !seenCompletedStages.has(task.status),
       )
     if (extraCompleted.length > 0) {
+      if (displayRows.length > 0 && height >= 4) {
+        displayRows.push({ kind: 'spacer' })
+      }
       const extraStage = extraCompleted[0]!.task.status
       displayRows.push({
         kind: 'divider',
@@ -4708,7 +4815,9 @@ function renderTaskListLines(params: {
       const lines: string[] = []
       for (let i = 0; i < Math.min(height, displayRows.length); i++) {
         const row = displayRows[i]!
-        if (row.kind === 'divider') {
+        if (row.kind === 'spacer') {
+          lines.push(' '.repeat(width))
+        } else if (row.kind === 'divider') {
           lines.push(renderMutedSectionDivider(row.stage, row.count, width, palette))
         } else if (row.kind === 'status') {
           const clipped = truncateText(row.text, Math.max(1, width - 2))
@@ -4731,11 +4840,14 @@ function renderTaskListLines(params: {
         (completedTotal === null && completedStages.length > 0)
       if (hasAvailableCompleted) {
         const lines: string[] = []
+        if (hasEmptyStateTopInset(height)) {
+          lines.push(' '.repeat(width))
+        }
         const heading = truncateText('No active tasks.', Math.max(1, width - 2))
         lines.push(padRightVisible(`  ${palette.slate(heading)}`, width))
 
         let emptyDoneToggleRect: CockpitRect | undefined
-        if (height >= 2) {
+        if (lines.length < height) {
           const promptPlain =
             completedTotal !== null
               ? `[d] Show ${String(completedTotal)} done ${completedTotal === 1 ? 'task' : 'tasks'}`
@@ -4745,10 +4857,11 @@ function renderTaskListLines(params: {
             palette.enabled && fittedPlain.startsWith('[d] ')
               ? `${palette.orange('[')}${palette.boldPaper('d')}${palette.orange(']')} ${palette.paper(fittedPlain.slice(4))}`
               : fittedPlain
+          const toggleY = originY + lines.length
           lines.push(padRightVisible(`  ${promptStyled}`, width))
           emptyDoneToggleRect = {
             x: 2,
-            y: originY + 1,
+            y: toggleY,
             width: visibleLength(fittedPlain),
             height: 1,
           }
@@ -4767,20 +4880,32 @@ function renderTaskListLines(params: {
 
     const stageLabel = activeTab?.label ?? 'stage'
     if (pageState?.loading) {
-      const lines = [padRightVisible(`  ${palette.slate(`Loading ${stageLabel} tasks…`)}`, width)]
+      const lines: string[] = []
+      if (hasEmptyStateTopInset(height)) {
+        lines.push(' '.repeat(width))
+      }
+      if (lines.length < height) {
+        lines.push(padRightVisible(`  ${palette.slate(`Loading ${stageLabel} tasks…`)}`, width))
+      }
       while (lines.length < height) {
         lines.push(' '.repeat(width))
       }
       return { lines, scrollLabel: '', rows: [] }
     }
     if (pageState?.error) {
-      const errLines = [
-        padRightVisible(
-          `  ${palette.coral(truncateText(pageState.error, Math.max(1, width - 2)))}`,
-          width,
-        ),
-      ]
-      if (height >= 2) {
+      const errLines: string[] = []
+      if (hasEmptyStateTopInset(height)) {
+        errLines.push(' '.repeat(width))
+      }
+      if (errLines.length < height) {
+        errLines.push(
+          padRightVisible(
+            `  ${palette.coral(truncateText(pageState.error, Math.max(1, width - 2)))}`,
+            width,
+          ),
+        )
+      }
+      if (errLines.length < height) {
         errLines.push(padRightVisible(`  ${palette.slate('Press r to retry.')}`, width))
       }
       while (errLines.length < height) {
@@ -4789,8 +4914,21 @@ function renderTaskListLines(params: {
       return { lines: errLines, scrollLabel: 'err', rows: [] }
     }
     const emptyMsg = `No tasks in ${stageLabel}. Use ←/→ or Tab to switch stages, or "a" for All.`
-    const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
-    const lines = wrapped.map((line) => padRightVisible(`  ${palette.slate(line)}`, width))
+    const topInset = hasEmptyStateTopInset(height)
+    const wrapped = wrapText(
+      emptyMsg,
+      Math.max(1, width - 2),
+      Math.max(1, height - (topInset ? 1 : 0)),
+    )
+    const lines: string[] = []
+    if (topInset) {
+      lines.push(' '.repeat(width))
+    }
+    for (const line of wrapped) {
+      if (lines.length < height) {
+        lines.push(padRightVisible(`  ${palette.slate(line)}`, width))
+      }
+    }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -4848,6 +4986,9 @@ function renderTaskListLines(params: {
 
     const rows: CockpitRowHitTarget[] = []
     const lines = visibleSlice.map((row, offset) => {
+      if (row.kind === 'spacer') {
+        return ' '.repeat(width)
+      }
       if (row.kind === 'divider') {
         return renderMutedSectionDivider(row.stage, row.count, width, palette)
       }
@@ -5011,14 +5152,21 @@ function renderDetailLines(params: {
     return { lines, scrollLabel: '', maxScrollOffset: 0 }
   }
 
+  const innerPad = resolvePaneInnerInset(width)
+  const contentWidth = Math.max(1, width - innerPad * 2)
+  const padStr = ' '.repeat(innerPad)
+  const pushInset = (styled: string): void => {
+    lines.push(padRightVisible(`${padStr}${styled}`, width))
+  }
+
   const task = getSelectedTask(state)
   if (!task) {
-    lines.push(
-      padRightVisible(
-        palette.slate(truncateText('Select a task to inspect details.', width)),
-        width,
-      ),
-    )
+    if (hasEmptyStateTopInset(height)) {
+      lines.push(' '.repeat(width))
+    }
+    if (lines.length < height) {
+      pushInset(palette.slate(truncateText('Select a task to inspect details.', contentWidth)))
+    }
     while (lines.length < height) {
       lines.push(' '.repeat(width))
     }
@@ -5026,19 +5174,14 @@ function renderDetailLines(params: {
   }
 
   // 1. Pinned Title (up to 2 wrapped lines; key highlighted in Signal Orange on line 1)
-  const titleLines = wrapText(`${task.key} — ${task.title}`, width, Math.min(2, height))
+  const titleLines = wrapText(`${task.key} — ${task.title}`, contentWidth, Math.min(2, height))
   for (let idx = 0; idx < titleLines.length; idx++) {
     const tLine = titleLines[idx]!
     if (idx === 0 && palette.enabled && tLine.startsWith(`${task.key} — `)) {
       const rest = tLine.slice(task.key.length + 3)
-      lines.push(
-        padRightVisible(
-          `${palette.boldOrange(task.key)}${palette.slate(' — ')}${palette.boldPaper(rest)}`,
-          width,
-        ),
-      )
+      pushInset(`${palette.boldOrange(task.key)}${palette.slate(' — ')}${palette.boldPaper(rest)}`)
     } else {
-      lines.push(padRightVisible(palette.boldPaper(tLine), width))
+      pushInset(palette.boldPaper(tLine))
     }
   }
 
@@ -5069,15 +5212,15 @@ function renderDetailLines(params: {
           : palette.slate(leasePlain)
 
     const singleLinePlain = `Stage: ${task.status} · Owner: ${assigneePlain} · Lease: ${leasePlain}`
-    if (visibleLength(singleLinePlain) <= width) {
+    if (visibleLength(singleLinePlain) <= contentWidth) {
       const styled = `${palette.slate('Stage: ')}${stageValStyled}${palette.slate(' · Owner: ')}${ownerValStyled}${palette.slate(' · Lease: ')}${leaseValStyled}`
-      lines.push(padRightVisible(styled, width))
+      pushInset(styled)
     } else {
       const rowA = `${palette.slate('Stage: ')}${stageValStyled}${palette.slate(' · Owner: ')}${ownerValStyled}`
-      lines.push(padRightVisible(truncateText(rowA, width), width))
+      pushInset(truncateText(rowA, contentWidth))
       if (lines.length < height) {
         const rowB = `${palette.slate('Lease: ')}${leaseValStyled}`
-        lines.push(padRightVisible(truncateText(rowB, width), width))
+        pushInset(truncateText(rowB, contentWidth))
       }
     }
   }
@@ -5085,38 +5228,34 @@ function renderDetailLines(params: {
   // 2b. Optional Due / Blockers / Prerequisites metadata
   if (task.due_date && lines.length < height) {
     const duePrefix = 'Due: '
-    const dueValue = truncateText(task.due_date, Math.max(1, width - duePrefix.length))
-    lines.push(padRightVisible(`${palette.slate(duePrefix)}${palette.amber(dueValue)}`, width))
+    const dueValue = truncateText(task.due_date, Math.max(1, contentWidth - duePrefix.length))
+    pushInset(`${palette.slate(duePrefix)}${palette.amber(dueValue)}`)
   }
   if (task.blockers.length > 0 && lines.length < height) {
     const blockersPrefix = 'Blockers: '
     const blockersValue = truncateText(
       task.blockers.join(', '),
-      Math.max(1, width - blockersPrefix.length),
+      Math.max(1, contentWidth - blockersPrefix.length),
     )
-    lines.push(
-      padRightVisible(`${palette.slate(blockersPrefix)}${palette.amber(blockersValue)}`, width),
-    )
+    pushInset(`${palette.slate(blockersPrefix)}${palette.amber(blockersValue)}`)
   }
   if (task.prerequisites.length > 0 && lines.length < height) {
     const prereqPrefix = 'Prerequisites: '
     const prereqValue = truncateText(
       task.prerequisites.join(', '),
-      Math.max(1, width - prereqPrefix.length),
+      Math.max(1, contentWidth - prereqPrefix.length),
     )
-    lines.push(
-      padRightVisible(`${palette.slate(prereqPrefix)}${palette.paper(prereqValue)}`, width),
-    )
+    pushInset(`${palette.slate(prereqPrefix)}${palette.paper(prereqValue)}`)
   }
 
   // 3. Pinned Clickable OSC 8 Link
   if (lines.length < height) {
     const url = taskDeepLinkUrl(state.serverUrl, state.projectId, state.boardId, task.id)
     const prefix = 'Link: '
-    const urlBudget = Math.max(4, width - prefix.length)
+    const urlBudget = Math.max(4, contentWidth - prefix.length)
     const visibleUrl = truncateText(url, urlBudget)
     const formattedUrl = hyperlink ? formatOsc8Hyperlink(url, visibleUrl) : visibleUrl
-    lines.push(padRightVisible(`${palette.slate(prefix)}${palette.tealHi(formattedUrl)}`, width))
+    pushInset(`${palette.slate(prefix)}${palette.tealHi(formattedUrl)}`)
   }
 
   // Subtle breathing room between metadata header and Markdown body when vertical space allows
@@ -5137,11 +5276,11 @@ function renderDetailLines(params: {
       palette.theme,
     )
     pane.setContent(markdownSource, palette.depth, hyperlink, palette.theme)
-    const viewport = pane.renderViewport(width, bodyBudget, state.detailScrollOffset)
+    const viewport = pane.renderViewport(contentWidth, bodyBudget, state.detailScrollOffset)
     scrollLabel = viewport.scrollLabel
     maxScrollOffset = viewport.maxOffset
     for (const mdLine of viewport.lines) {
-      lines.push(padRightVisible(mdLine, width))
+      pushInset(mdLine)
     }
   }
 
@@ -5284,20 +5423,22 @@ function renderHelpOverlay(
   height: number,
   palette: AnsiPalette,
   scrollOffset = 0,
-): { lines: string[]; maxScrollOffset: number } {
-  const innerWidth = Math.max(10, width - 2)
-  const lines: string[] = []
+  originY = 0,
+  viewportWidth = width,
+): { lines: string[]; maxScrollOffset: number; box: CockpitRect } {
   if (height <= 0) {
-    return { lines, maxScrollOffset: 0 }
+    return { lines: [], maxScrollOffset: 0, box: { x: 0, y: originY, width, height: 0 } }
   }
 
-  const contentBudget = Math.max(0, height - 2)
-  const useTwoColumns = innerWidth >= 72
+  const { innerWidth } = resolveFloatingDialogWidth(width, TUI_HELP_DIALOG_MAX_WIDTH, viewportWidth)
+  const useTwoColumns = innerWidth >= TUI_HELP_TWO_COL_MIN_INNER_WIDTH
   const contentLines: string[] = []
 
   if (useTwoColumns) {
     const colWidth = Math.floor((innerWidth - 4) / 2)
-    const showGroupHeaders = contentBudget >= HELP_NAV_ENTRIES.length + 2
+    const leftKeyWidth = colWidth >= 40 ? 14 : 11
+    const rightKeyWidth = colWidth >= 40 ? 13 : 11
+    const showGroupHeaders = height >= 10
     if (showGroupHeaders) {
       const leftHead = padRightVisible(palette.boldOrange('Navigation'), colWidth)
       const rightHead = padRightVisible(palette.boldOrange('Actions & Session'), colWidth)
@@ -5311,20 +5452,30 @@ function renderHelpOverlay(
     for (let i = 0; i < rowsCount; i++) {
       const leftEntry = HELP_NAV_ENTRIES[i]
       const rightEntry = HELP_ACTION_ENTRIES[i]
-      const formatEntry = (entry: HelpEntry | undefined): string => {
+      const formatEntry = (entry: HelpEntry | undefined, keyColW: number): string => {
         if (!entry) {
           return ' '.repeat(colWidth)
         }
-        const keyCol = padRightVisible(palette.boldPaper(truncateText(entry.key, 15)), 16)
-        const descCol = palette.slate(truncateText(entry.desc, Math.max(1, colWidth - 16)))
+        const descBudget = Math.max(1, colWidth - keyColW)
+        const chosenKey = visibleLength(entry.key) <= keyColW - 1 ? entry.key : entry.compactKey
+        const chosenDesc =
+          visibleLength(entry.desc) <= descBudget ? entry.desc : (entry.compactDesc ?? entry.desc)
+        const keyCol = padRightVisible(
+          palette.boldPaper(truncateText(chosenKey, keyColW - 1)),
+          keyColW,
+        )
+        const descCol = palette.slate(truncateText(chosenDesc, descBudget))
         return padRightVisible(`${keyCol}${descCol}`, colWidth)
       }
-      contentLines.push(` ${formatEntry(leftEntry)}  ${formatEntry(rightEntry)}`)
+      contentLines.push(
+        ` ${formatEntry(leftEntry, leftKeyWidth)}  ${formatEntry(rightEntry, rightKeyWidth)}`,
+      )
     }
   } else {
     const useCompactKeys = innerWidth < 46
     const keyColWidth = useCompactKeys ? 10 : 15
-    for (const entry of HELP_ENTRIES) {
+    const rulePart = palette.border('─'.repeat(Math.max(4, Math.min(20, innerWidth - 2))))
+    const pushSingleColEntry = (entry: HelpEntry): void => {
       const keyLabel = useCompactKeys ? entry.compactKey : entry.key
       const descLabel = useCompactKeys ? (entry.compactDesc ?? entry.desc) : entry.desc
       const keyPart = padRightVisible(
@@ -5336,7 +5487,32 @@ function renderHelpOverlay(
       )
       contentLines.push(` ${keyPart}${descPart}`)
     }
+
+    contentLines.push(` ${palette.boldOrange('Navigation')}`)
+    contentLines.push(` ${rulePart}`)
+    for (const entry of HELP_NAV_ENTRIES) {
+      pushSingleColEntry(entry)
+    }
+    contentLines.push('')
+    contentLines.push(` ${palette.boldOrange('Actions & Session')}`)
+    contentLines.push(` ${rulePart}`)
+    for (const entry of HELP_ACTION_ENTRIES) {
+      pushSingleColEntry(entry)
+    }
   }
+
+  const layout = computeFloatingDialogLayout({
+    containerWidth: width,
+    viewportWidth,
+    containerHeight: height,
+    maxWidth: TUI_HELP_DIALOG_MAX_WIDTH,
+    contentRowCount: contentLines.length,
+    originY,
+  })
+  const { leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } = layout
+  const contentBudget = layout.visibleContentRows
+  const leftPad = ' '.repeat(leftMargin)
+  const rightPad = ' '.repeat(rightMargin)
 
   const maxScrollOffset = Math.max(0, contentLines.length - contentBudget)
   const clampedOffset = Math.max(0, Math.min(maxScrollOffset, Math.floor(scrollOffset)))
@@ -5344,34 +5520,55 @@ function renderHelpOverlay(
   const hasBelow = clampedOffset + contentBudget < contentLines.length
   const scrollArrows = `${hasAbove ? '▲' : ''}${hasBelow ? '▼' : ''}`
 
+  const lines: string[] = []
+  for (let i = 0; i < topMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
+
   const title = 'Keyboard Shortcuts'
   const dismissHint = scrollArrows ? `${scrollArrows} · ? or Esc to close` : '? or Esc to close'
   const showHint = innerWidth >= title.length + dismissHint.length + 8
   if (showHint) {
     const fill = Math.max(1, innerWidth - title.length - dismissHint.length - 6)
     lines.push(
-      `${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(dismissHint)}${palette.border(' ─┐')}`,
+      `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(dismissHint)}${palette.border(' ─┐')}${rightPad}`,
     )
   } else {
     const shortSuffix = scrollArrows ? `${scrollArrows} ?/Esc` : '? / Esc'
     const clippedTitle = truncateText(`${title} (${shortSuffix})`, Math.max(4, innerWidth - 4))
     const topFill = Math.max(0, innerWidth - visibleLength(clippedTitle) - 3)
     lines.push(
-      `${palette.border('┌─ ')}${palette.boldOrange(clippedTitle)}${palette.border(` ${'─'.repeat(topFill)}┐`)}`,
+      `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clippedTitle)}${palette.border(` ${'─'.repeat(topFill)}┐`)}${rightPad}`,
     )
+  }
+
+  const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
   }
 
   for (let i = 0; i < contentBudget; i++) {
     const row = contentLines[clampedOffset + i] ?? ''
     const fitted = padRightVisible(row, innerWidth)
-    lines.push(`${palette.border('│')}${fitted}${palette.border('│')}`)
+    lines.push(`${leftPad}${palette.border('│')}${fitted}${palette.border('│')}${rightPad}`)
   }
 
-  if (height >= 2) {
-    lines.push(palette.border(`└${'─'.repeat(innerWidth)}┘`))
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
   }
 
-  return { lines: lines.slice(0, height), maxScrollOffset }
+  if (boxHeight >= 2) {
+    lines.push(`${leftPad}${palette.border(`└${'─'.repeat(innerWidth)}┘`)}${rightPad}`)
+  }
+
+  for (let i = 0; i < bottomMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
+  while (lines.length < height) {
+    lines.push(' '.repeat(width))
+  }
+
+  return { lines: lines.slice(0, height), maxScrollOffset, box: layout.box }
 }
 
 function renderConfirmStopBanner(
@@ -6223,12 +6420,24 @@ function renderActivityLogPane(params: {
     const start = Math.max(0, end - height)
     const visible = view.lines.slice(start, end)
 
+    const topInset = hasEmptyStateTopInset(height)
+    const msgMaxLines = Math.max(1, height - (topInset ? 1 : 0))
     if (view.error) {
-      const wrapped = wrapText(`Output unavailable: ${view.error}`, Math.max(1, width - 2), height)
+      if (topInset) {
+        lines.push(' '.repeat(width))
+      }
+      const wrapped = wrapText(
+        `Output unavailable: ${view.error}`,
+        Math.max(1, width - 2),
+        msgMaxLines,
+      )
       for (const wLine of wrapped) {
         lines.push(padRightVisible(`  ${palette.coral(wLine)}`, width))
       }
     } else if (view.loading && visible.length === 0) {
+      if (topInset) {
+        lines.push(' '.repeat(width))
+      }
       lines.push(
         padRightVisible(
           `  ${palette.slate(truncateText('Loading live worker output… (Esc back)', width - 2))}`,
@@ -6236,8 +6445,11 @@ function renderActivityLogPane(params: {
         ),
       )
     } else if (visible.length === 0) {
+      if (topInset) {
+        lines.push(' '.repeat(width))
+      }
       const emptyHint = 'Waiting for worker output… (Esc back)'
-      const wrapped = wrapText(emptyHint, Math.max(1, width - 2), height)
+      const wrapped = wrapText(emptyHint, Math.max(1, width - 2), msgMaxLines)
       for (const wLine of wrapped) {
         lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
       }
@@ -6290,7 +6502,15 @@ function renderActivityLogPane(params: {
         : width >= 48
           ? 'Runner activity (claims, handoffs, blocks, pauses) appears here.'
           : 'No runner activity yet.'
-    const wrapped = wrapText(emptyMsg, Math.max(1, width - 2), height)
+    const topInset = hasEmptyStateTopInset(height)
+    if (topInset) {
+      lines.push(' '.repeat(width))
+    }
+    const wrapped = wrapText(
+      emptyMsg,
+      Math.max(1, width - 2),
+      Math.max(1, height - (topInset ? 1 : 0)),
+    )
     for (const wLine of wrapped) {
       lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
     }
@@ -6415,8 +6635,6 @@ function renderWorkersLeftColumn(params: {
   )
 
   const emptyActiveLines = workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
-  const desiredActiveBody =
-    workers.length === 0 ? Math.max(1, emptyActiveLines.length) : workers.length
   const desiredPausedBody = paused.length
   const desiredRecentBody =
     maxRecentRows !== undefined
@@ -6426,6 +6644,15 @@ function renderWorkersLeftColumn(params: {
   const showPaused = paused.length > 0 && height >= 4
   const minAfterPaused = 2 + (showPaused ? 2 : 0)
   const showRecent = recentEntries.length > 0 && height - minAfterPaused >= 2
+  const emptyActiveTopInset =
+    workers.length === 0 &&
+    !showPaused &&
+    !showRecent &&
+    hasEmptyStateTopInset(Math.max(0, height - 1))
+  const desiredActiveBody =
+    workers.length === 0
+      ? Math.max(1, emptyActiveLines.length + (emptyActiveTopInset ? 1 : 0))
+      : workers.length
 
   const baseMin = 2 + (showPaused ? 2 : 0) + (showRecent ? 2 : 0)
   let spacerSlack = Math.max(0, height - baseMin)
@@ -6487,11 +6714,17 @@ function renderWorkersLeftColumn(params: {
 
   if (workerRowsBudget > 0) {
     if (workers.length === 0) {
-      const wrapped = emptyActiveLines.slice(0, workerRowsBudget)
+      let emitted = 0
+      if (emptyActiveTopInset && workerRowsBudget >= 2) {
+        lines.push(' '.repeat(width))
+        emitted += 1
+      }
+      const wrapped = emptyActiveLines.slice(0, Math.max(0, workerRowsBudget - emitted))
       for (const wLine of wrapped) {
         lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
+        emitted += 1
       }
-      for (let i = wrapped.length; i < workerRowsBudget; i++) {
+      for (let i = emitted; i < workerRowsBudget; i++) {
         lines.push(' '.repeat(width))
       }
     } else {
@@ -6635,10 +6868,12 @@ function renderWorkersLeftColumn(params: {
 function renderWorkersViewWithLayout(params: {
   state: CockpitState
   width: number
+  viewportWidth?: number
   height: number
   palette: AnsiPalette
   originY?: number
   nowMs?: number
+  allowTopSpacer?: boolean
 }): {
   lines: string[]
   panes: CockpitScrollPaneHitTarget[]
@@ -6646,6 +6881,8 @@ function renderWorkersViewWithLayout(params: {
 } {
   const { state, width, height, palette, nowMs } = params
   const originY = params.originY ?? 0
+  const layoutWidth = params.viewportWidth ?? width
+  const allowTopSpacer = params.allowTopSpacer ?? true
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
   let workersBoardFilterTabs: CockpitWorkersBoardFilterHitTarget[] = []
@@ -6680,15 +6917,15 @@ function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
-  if (width >= 110 && afterRunner >= 4) {
+  if (layoutWidth >= 110 && afterRunner >= 4) {
     // Wide layout (e.g. 120x34, 140x40): side-by-side Active Workers / Paused Roles / Recently finished (left) + Activity / Worker Log (right)
-    const hasTopSpacer = afterRunner >= 6
+    const hasTopSpacer = allowTopSpacer && afterRunner >= 6
     if (hasTopSpacer) {
       lines.push(' '.repeat(width))
     }
     const remaining = afterRunner - (hasTopSpacer ? 1 : 0)
     const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
-    const leftWidth = Math.floor(width * 0.54)
+    const leftWidth = Math.min(width - 28, Math.floor(layoutWidth * 0.54))
     const rightInnerWidth = width - leftWidth - 3
 
     const leftCol = renderWorkersLeftColumn({
@@ -6741,8 +6978,8 @@ function renderWorkersViewWithLayout(params: {
   }
 
   // Phone / narrow layout (< 80 cols): when viewing worker output, take over main viewport (like Docs reader)
-  if (width < 80 && state.activeWorkerLog) {
-    const hasTopSpacer = afterRunner >= 5
+  if (layoutWidth < 80 && state.activeWorkerLog) {
+    const hasTopSpacer = allowTopSpacer && afterRunner >= 5
     if (hasTopSpacer) {
       lines.push(' '.repeat(width))
     }
@@ -6771,11 +7008,11 @@ function renderWorkersViewWithLayout(params: {
   // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles + capped Recently finished) on top, Activity Log below
   const recentDisplayCount = filteredFleet.recentEntries.length
   const stackedMaxRecent =
-    width < 64 ? WORKERS_STACKED_MAX_RECENT_NARROW : WORKERS_STACKED_MAX_RECENT_MEDIUM
+    layoutWidth < 64 ? WORKERS_STACKED_MAX_RECENT_NARROW : WORKERS_STACKED_MAX_RECENT_MEDIUM
   const minTopCore =
     2 + (filteredFleet.pausedRoles.length > 0 ? 2 : 0) + (recentDisplayCount > 0 ? 2 : 0)
   const hasLogSpacer = afterRunner >= minTopCore + 2 + 1
-  const hasTopSpacer = afterRunner >= minTopCore + 2 + (hasLogSpacer ? 1 : 0) + 1
+  const hasTopSpacer = allowTopSpacer && afterRunner >= minTopCore + 2 + (hasLogSpacer ? 1 : 0) + 1
 
   if (hasTopSpacer) {
     lines.push(' '.repeat(width))
@@ -6857,6 +7094,7 @@ function renderWorkersViewWithLayout(params: {
 function renderBoardSwitcherOverlay(params: {
   state: CockpitState
   width: number
+  viewportWidth?: number
   height: number
   palette: AnsiPalette
   originY: number
@@ -6866,16 +7104,23 @@ function renderBoardSwitcherOverlay(params: {
   rows: CockpitRowHitTarget[]
 } {
   const { state, width, height, palette, originY } = params
+  const viewportWidth = params.viewportWidth ?? width
   const boards = state.boards ?? []
   const switcher = state.boardSwitcher
   const safeHeight = Math.max(1, height)
-  const boxWidth = Math.min(width, Math.max(36, Math.min(82, width)))
-  const leftMargin = Math.max(0, Math.floor((width - boxWidth) / 2))
+  const layout = computeFloatingDialogLayout({
+    containerWidth: width,
+    viewportWidth,
+    containerHeight: safeHeight,
+    maxWidth: TUI_BOARD_SWITCHER_DIALOG_MAX_WIDTH,
+    contentRowCount: Math.max(1, boards.length),
+    originY,
+  })
+  const { innerWidth, leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } =
+    layout
   const leftPad = ' '.repeat(leftMargin)
-  const rightPad = ' '.repeat(Math.max(0, width - leftMargin - boxWidth))
-  const innerWidth = Math.max(10, boxWidth - 2)
-  const maxListRows = Math.max(1, safeHeight - 2)
-  const visibleRowCount = Math.min(Math.max(1, boards.length), maxListRows)
+  const rightPad = ' '.repeat(rightMargin)
+  const visibleRowCount = layout.visibleContentRows
 
   const selectedIdx = Math.max(
     0,
@@ -6884,7 +7129,7 @@ function renderBoardSwitcherOverlay(params: {
   let start = switcher?.scrollOffset ?? 0
   if (selectedIdx < start) {
     start = selectedIdx
-  } else if (selectedIdx >= start + visibleRowCount) {
+  } else if (visibleRowCount > 0 && selectedIdx >= start + visibleRowCount) {
     start = selectedIdx - visibleRowCount + 1
   }
   start = Math.max(0, Math.min(Math.max(0, boards.length - visibleRowCount), start))
@@ -6894,6 +7139,10 @@ function renderBoardSwitcherOverlay(params: {
   const showHint = innerWidth >= visibleLength(title) + visibleLength(hint) + 8
   const lines: string[] = []
   const rows: CockpitRowHitTarget[] = []
+
+  for (let i = 0; i < topMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
 
   if (showHint) {
     const fill = Math.max(1, innerWidth - visibleLength(title) - visibleLength(hint) - 6)
@@ -6906,6 +7155,11 @@ function renderBoardSwitcherOverlay(params: {
     lines.push(
       `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
     )
+  }
+
+  const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
   }
 
   const keyColW = Math.min(
@@ -6921,9 +7175,7 @@ function renderBoardSwitcherOverlay(params: {
     const boardIdx = start + i
     const board = boards[boardIdx]
     if (!board) {
-      lines.push(
-        `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`,
-      )
+      lines.push(innerBlankRow)
       continue
     }
 
@@ -6988,18 +7240,24 @@ function renderBoardSwitcherOverlay(params: {
     lines.push(`${leftPad}${palette.border('│')}${painted}${palette.border('│')}${rightPad}`)
   }
 
-  if (safeHeight >= 2) {
+  if (innerPadY > 0) {
+    lines.push(innerBlankRow)
+  }
+
+  if (boxHeight >= 2) {
     lines.push(`${leftPad}${palette.border(`└${'─'.repeat(innerWidth)}┘`)}${rightPad}`)
   }
 
-  const boxHeight = lines.length
+  for (let i = 0; i < bottomMargin; i++) {
+    lines.push(' '.repeat(width))
+  }
   while (lines.length < safeHeight) {
     lines.push(' '.repeat(width))
   }
 
   return {
     lines: lines.slice(0, safeHeight),
-    box: { x: leftMargin, y: originY, width: boxWidth, height: boxHeight },
+    box: layout.box,
     rows,
   }
 }
@@ -7330,6 +7588,8 @@ function renderInteractiveCockpitFrame(
 ): CockpitRenderedFrame {
   const safeWidth = Math.max(30, Math.floor(width))
   const safeHeight = Math.max(10, Math.floor(height))
+  const outerMarginX = resolveOuterMarginX(safeWidth)
+  const innerWidth = Math.max(28, safeWidth - outerMarginX * 2)
   const lines: string[] = []
   const panes: CockpitScrollPaneHitTarget[] = []
   let stageTabs: CockpitStageTabHitTarget[] = []
@@ -7346,15 +7606,15 @@ function renderInteractiveCockpitFrame(
 
   // Top chrome: brand masthead + primary workspace switcher (1 Board · 2 Docs · 3 Calendar · 4 Workers) + contextual Board stage sub-bar
   const mastheadLayout = selectMastheadLayout(safeWidth, safeHeight, palette.enabled)
-  const masthead = renderBrandMasthead(state, safeWidth, palette, mastheadLayout)
+  const masthead = renderBrandMasthead(state, innerWidth, palette, mastheadLayout)
   const boardPillRect = masthead.boardPillRect
   lines.push(...masthead.lines)
-  lines.push(renderRule(safeWidth, palette))
+  lines.push(renderRule(innerWidth, palette))
 
   const switcherY = lines.length
   const switcher = renderWorkspaceSwitcherWithLayout({
     activeView: state.activeView,
-    width: safeWidth,
+    width: innerWidth,
     palette,
     y: switcherY,
     counts: {
@@ -7370,13 +7630,19 @@ function renderInteractiveCockpitFrame(
 
   const inRunnerSetup = Boolean(state.runnerSetup) && !state.showHelp
   const inBoardSwitcher = Boolean(state.boardSwitcher) && !state.showHelp && !inRunnerSetup
+  const isFloatingOverlay = state.showHelp || inBoardSwitcher
+  const onWorkersTab = isWorkersTabActive(state)
+  const inWorkersBody = onWorkersTab && !state.showHelp && !inRunnerSetup && !inBoardSwitcher
 
   if (state.activeView === 'board' && !inRunnerSetup && !inBoardSwitcher) {
     const stageY = lines.length
-    const strip = renderTabStripWithLayout(state, safeWidth, palette, stageY)
+    const strip = renderTabStripWithLayout(state, innerWidth, palette, stageY)
     lines.push(strip.line)
     stageTabs = strip.tabs
   }
+
+  const hasTopBodySpacer = safeHeight >= TUI_TOP_BODY_SPACER_MIN_HEIGHT
+  const hasHumanGateTopSpacer = safeHeight >= TUI_HUMAN_GATE_TOP_SPACER_MIN_HEIGHT
 
   // Optional 1-line Attention Amber human-gate callout when on Board and gates exist
   let humanGateBanner: CockpitRect | undefined
@@ -7386,26 +7652,47 @@ function renderInteractiveCockpitFrame(
     !state.showHelp &&
     !inRunnerSetup &&
     !inBoardSwitcher
-      ? renderHumanGateBanner(state, safeWidth, palette)
+      ? renderHumanGateBanner(state, innerWidth, palette)
       : null
   if (gateBanner) {
+    if (hasHumanGateTopSpacer) {
+      lines.push(' '.repeat(innerWidth))
+    }
     const bannerY = lines.length
     lines.push(gateBanner)
-    humanGateBanner = { x: 0, y: bannerY, width: safeWidth, height: 1 }
+    humanGateBanner = { x: 0, y: bannerY, width: innerWidth, height: 1 }
+    if (hasTopBodySpacer) {
+      lines.push(' '.repeat(innerWidth))
+    }
+  } else if (!isFloatingOverlay && !inWorkersBody && hasTopBodySpacer) {
+    // 1-row breathing clearance between top control cluster and workspace body
+    // (Workers renders its own Runner strip + Boards filter + single top spacer inside renderWorkersViewWithLayout;
+    // floating dialogs manage their own outer vertical breathing and centering).
+    lines.push(' '.repeat(innerWidth))
   }
 
-  // Bottom chrome: rule (1) + semantic status toast (1) + keycap legend (1) = 3 lines (or 2 if height < 12)
+  // Bottom chrome: optional 1-row body→footer buffer + rule (1) + semantic status toast (1) + keycap legend (1)
   const showSeparateHints = safeHeight >= 12
   const footerHeight = showSeparateHints ? 3 : 2
+  const hasBottomFooterSpacer =
+    !isFloatingOverlay && safeHeight >= TUI_BOTTOM_FOOTER_SPACER_MIN_HEIGHT
   const bodyStartY = lines.length
-  const bodyHeight = Math.max(1, safeHeight - bodyStartY - footerHeight)
-
-  const onWorkersTab = isWorkersTabActive(state)
+  const bodyHeight = Math.max(
+    1,
+    safeHeight - bodyStartY - footerHeight - (hasBottomFooterSpacer ? 1 : 0),
+  )
 
   if (state.showHelp) {
-    const help = renderHelpOverlay(safeWidth, bodyHeight, palette, state.helpScrollOffset)
+    const help = renderHelpOverlay(
+      innerWidth,
+      bodyHeight,
+      palette,
+      state.helpScrollOffset,
+      bodyStartY,
+      safeWidth,
+    )
     lines.push(...help.lines)
-    helpBox = { x: 0, y: bodyStartY, width: safeWidth, height: help.lines.length }
+    helpBox = help.box
     helpMaxScrollOffset = help.maxScrollOffset
     panes.push({
       kind: 'help_content',
@@ -7414,7 +7701,8 @@ function renderInteractiveCockpitFrame(
     })
   } else if (state.runnerSetup) {
     const setupRendered = renderRunnerSetupViewWithLayout(state.runnerSetup, {
-      width: safeWidth,
+      width: innerWidth,
+      viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
       originY: bodyStartY,
@@ -7424,7 +7712,8 @@ function renderInteractiveCockpitFrame(
   } else if (inBoardSwitcher) {
     const switcherRendered = renderBoardSwitcherOverlay({
       state,
-      width: safeWidth,
+      width: innerWidth,
+      viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
       originY: bodyStartY,
@@ -7437,7 +7726,8 @@ function renderInteractiveCockpitFrame(
       docs: state.docs,
       serverUrl: state.serverUrl,
       projectId: state.projectId,
-      width: safeWidth,
+      width: innerWidth,
+      viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
       hyperlink,
@@ -7454,7 +7744,8 @@ function renderInteractiveCockpitFrame(
       pages: state.docs.pages,
       serverUrl: state.serverUrl,
       projectId: state.projectId,
-      width: safeWidth,
+      width: innerWidth,
+      viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
       hyperlink,
@@ -7465,10 +7756,12 @@ function renderInteractiveCockpitFrame(
   } else if (onWorkersTab) {
     const workersRendered = renderWorkersViewWithLayout({
       state,
-      width: safeWidth,
+      width: innerWidth,
+      viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
       originY: bodyStartY,
+      allowTopSpacer: hasTopBodySpacer,
       ...(nowMs !== undefined ? { nowMs } : {}),
     })
     lines.push(...workersRendered.lines)
@@ -7490,8 +7783,8 @@ function renderInteractiveCockpitFrame(
 
     if (state.showDetail && safeWidth >= 110) {
       // Wide terminal: crisp side-by-side split (left = task list, right = detail inspector)
-      const leftWidth = Math.floor(safeWidth * 0.56)
-      const rightInnerWidth = safeWidth - leftWidth - 3
+      const leftWidth = Math.floor(innerWidth * 0.56)
+      const rightInnerWidth = innerWidth - leftWidth - 3
       const listInnerHeight = Math.max(1, bodyHeight - 1)
       const {
         lines: listLines,
@@ -7565,7 +7858,7 @@ function renderInteractiveCockpitFrame(
           maxScrollOffset: detailMaxScrollOffset,
         } = renderDetailLines({
           state,
-          width: safeWidth,
+          width: innerWidth,
           height: detailAreaHeight,
           palette,
           hyperlink,
@@ -7573,18 +7866,19 @@ function renderInteractiveCockpitFrame(
         })
         const fullBackMeta = detailScrollLabel ? `← Esc · ${detailScrollLabel}` : '← Esc'
         const detailBackMeta =
-          visibleLength(`${detailTitle} · ${fullBackMeta}`) <= Math.max(1, safeWidth - 5)
+          visibleLength(`${detailTitle} · ${fullBackMeta}`) <= Math.max(1, innerWidth - 5)
             ? fullBackMeta
             : '← Esc'
-        lines.push(renderRule(safeWidth, palette, detailTitle, detailBackMeta))
+        lines.push(renderRule(innerWidth, palette, detailTitle, detailBackMeta))
         lines.push(...detailLines)
         panes.push({
           kind: 'board_detail',
-          rect: { x: 0, y: bodyStartY, width: safeWidth, height: bodyHeight },
+          rect: { x: 0, y: bodyStartY, width: innerWidth, height: bodyHeight },
           maxScrollOffset: detailMaxScrollOffset,
         })
       } else {
-        const available = bodyHeight - 2
+        const hasSplitSpacer = bodyHeight >= TUI_STACKED_SPLIT_SPACER_MIN_BODY_HEIGHT
+        const available = bodyHeight - 2 - (hasSplitSpacer ? 1 : 0)
         const listAreaHeight = Math.max(2, Math.min(available - 2, Math.floor(available * 0.45)))
         const detailAreaHeight = available - listAreaHeight
         const {
@@ -7594,14 +7888,14 @@ function renderInteractiveCockpitFrame(
           emptyDoneToggleRect: listEmptyToggleRect,
         } = renderTaskListLines({
           state,
-          width: safeWidth,
+          width: innerWidth,
           height: listAreaHeight,
           palette,
           originY: bodyStartY + 1,
         })
         emptyDoneToggleRect = listEmptyToggleRect
         const headerRule = renderPaneHeaderRule({
-          width: safeWidth,
+          width: innerWidth,
           palette,
           title: tabTitle,
           meta: scrollLabel,
@@ -7610,6 +7904,9 @@ function renderInteractiveCockpitFrame(
         doneToggleRect = headerRule.actionRect
         lines.push(headerRule.line)
         lines.push(...listLines)
+        if (hasSplitSpacer) {
+          lines.push(' '.repeat(innerWidth))
+        }
         const detailStartY = lines.length
         const {
           lines: detailLines,
@@ -7617,23 +7914,23 @@ function renderInteractiveCockpitFrame(
           maxScrollOffset: detailMaxScrollOffset,
         } = renderDetailLines({
           state,
-          width: safeWidth,
+          width: innerWidth,
           height: detailAreaHeight,
           palette,
           hyperlink,
           ...(nowMs !== undefined ? { nowMs } : {}),
         })
-        lines.push(renderRule(safeWidth, palette, detailTitle, detailScrollLabel || undefined))
+        lines.push(renderRule(innerWidth, palette, detailTitle, detailScrollLabel || undefined))
         lines.push(...detailLines)
         panes.push(
           {
             kind: 'board_list',
-            rect: { x: 0, y: bodyStartY, width: safeWidth, height: listAreaHeight + 1 },
+            rect: { x: 0, y: bodyStartY, width: innerWidth, height: listAreaHeight + 1 },
             rows: listRows,
           },
           {
             kind: 'board_detail',
-            rect: { x: 0, y: detailStartY, width: safeWidth, height: detailAreaHeight + 1 },
+            rect: { x: 0, y: detailStartY, width: innerWidth, height: detailAreaHeight + 1 },
             maxScrollOffset: detailMaxScrollOffset,
           },
         )
@@ -7648,14 +7945,14 @@ function renderInteractiveCockpitFrame(
         emptyDoneToggleRect: listEmptyToggleRect,
       } = renderTaskListLines({
         state,
-        width: safeWidth,
+        width: innerWidth,
         height: listInnerHeight,
         palette,
         originY: bodyStartY + 1,
       })
       emptyDoneToggleRect = listEmptyToggleRect
       const headerRule = renderPaneHeaderRule({
-        width: safeWidth,
+        width: innerWidth,
         palette,
         title: tabTitle,
         meta: scrollLabel,
@@ -7666,23 +7963,27 @@ function renderInteractiveCockpitFrame(
       lines.push(...listLines)
       panes.push({
         kind: 'board_list',
-        rect: { x: 0, y: bodyStartY, width: safeWidth, height: bodyHeight },
+        rect: { x: 0, y: bodyStartY, width: innerWidth, height: bodyHeight },
         rows: listRows,
       })
     }
   }
 
+  if (hasBottomFooterSpacer) {
+    lines.push(' '.repeat(innerWidth))
+  }
+
   // Footer
   const footerUpdateNotice =
     !masthead.renderedUpdateBadge && state.updateNotice ? state.updateNotice : null
-  lines.push(renderRule(safeWidth, palette))
+  lines.push(renderRule(innerWidth, palette))
   if (state.runnerSetup && !state.showHelp) {
-    lines.push(renderRunnerSetupStatusLine(state.runnerSetup, safeWidth, palette))
+    lines.push(renderRunnerSetupStatusLine(state.runnerSetup, innerWidth, palette))
   } else if (state.confirmTakeoverWorker) {
     const bannerY = lines.length
     const banner = renderConfirmTakeoverBanner(
       state.confirmTakeoverWorker,
-      safeWidth,
+      innerWidth,
       palette,
       bannerY,
     )
@@ -7690,19 +7991,19 @@ function renderInteractiveCockpitFrame(
     confirmTakeoverRect = banner.confirmRect
   } else if (state.confirmStopWorker) {
     const bannerY = lines.length
-    const banner = renderConfirmStopBanner(state.confirmStopWorker, safeWidth, palette, bannerY)
+    const banner = renderConfirmStopBanner(state.confirmStopWorker, innerWidth, palette, bannerY)
     lines.push(banner.line)
     confirmStopRect = banner.confirmRect
   } else {
-    lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
+    lines.push(renderStatusToast(state, innerWidth, palette, footerUpdateNotice))
   }
   if (showSeparateHints) {
     if (state.runnerSetup && !state.showHelp) {
-      lines.push(renderRunnerSetupKeyHints(state.runnerSetup, safeWidth, palette))
+      lines.push(renderRunnerSetupKeyHints(state.runnerSetup, innerWidth, palette))
     } else {
       lines.push(
         renderKeyHintsBar(
-          safeWidth,
+          innerWidth,
           palette,
           state.activeView,
           state.showDetail,
@@ -7719,27 +8020,29 @@ function renderInteractiveCockpitFrame(
     }
   }
 
+  const rawHitMap: CockpitLayoutHitMap = {
+    width: safeWidth,
+    height: safeHeight,
+    ...(boardPillRect ? { boardPillRect } : {}),
+    ...(boardSwitcherBox ? { boardSwitcherBox } : {}),
+    ...(boardSwitcherRows ? { boardSwitcherRows } : {}),
+    ...(workersBoardFilterTabs ? { workersBoardFilterTabs } : {}),
+    ...(runnerSetupHitMap ? { runnerSetupHitMap } : {}),
+    viewTabs,
+    stageTabs,
+    ...(doneToggleRect ? { doneToggleRect } : {}),
+    ...(emptyDoneToggleRect ? { emptyDoneToggleRect } : {}),
+    ...(humanGateBanner ? { humanGateBanner } : {}),
+    panes,
+    ...(helpBox ? { helpBox } : {}),
+    ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
+    ...(confirmStopRect ? { confirmStopRect } : {}),
+    ...(confirmTakeoverRect ? { confirmTakeoverRect } : {}),
+  }
+
   return {
-    lines: lines.slice(0, safeHeight),
-    hitMap: {
-      width: safeWidth,
-      height: safeHeight,
-      ...(boardPillRect ? { boardPillRect } : {}),
-      ...(boardSwitcherBox ? { boardSwitcherBox } : {}),
-      ...(boardSwitcherRows ? { boardSwitcherRows } : {}),
-      ...(workersBoardFilterTabs ? { workersBoardFilterTabs } : {}),
-      ...(runnerSetupHitMap ? { runnerSetupHitMap } : {}),
-      viewTabs,
-      stageTabs,
-      ...(doneToggleRect ? { doneToggleRect } : {}),
-      ...(emptyDoneToggleRect ? { emptyDoneToggleRect } : {}),
-      ...(humanGateBanner ? { humanGateBanner } : {}),
-      panes,
-      ...(helpBox ? { helpBox } : {}),
-      ...(helpMaxScrollOffset !== undefined ? { helpMaxScrollOffset } : {}),
-      ...(confirmStopRect ? { confirmStopRect } : {}),
-      ...(confirmTakeoverRect ? { confirmTakeoverRect } : {}),
-    },
+    lines: applyOuterHorizontalMargin(lines.slice(0, safeHeight), safeWidth, outerMarginX),
+    hitMap: offsetCockpitHitMapX(rawHitMap, outerMarginX),
   }
 }
 
