@@ -29,7 +29,7 @@ import {
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
-import { FakeBoard } from '@supersonic/core/testing/fake-board'
+import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
   createRestHandlers,
   createTestServer,
@@ -4729,5 +4729,212 @@ sys.stdout.buffer.write(b''.join(chunks))
     input.write('q')
     board.closeStreams()
     await sessionPromise
+  })
+
+  it('starts runner on another enabled board (autoStartRunner and R) when default boardId is disabled and guards empty watchedBoards (ENG-317)', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const projectId = 'p-multi'
+    const engBoardId = 'b-eng'
+    const cntBoardId = 'b-cnt'
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-1',
+          key: 'ENG-1',
+          title: 'Disabled board task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Enabled other board task',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+    })
+    server.use(...project.createHandlers())
+
+    // Default board (ENG) is disabled; another board (CNT) is enabled
+    saveLocalConfig(repoDir, {
+      runner: {
+        cooldown_ms: 1_000,
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: false,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+            },
+          },
+          [cntBoardId]: {
+            name: 'Content',
+            enabled: true,
+            roles: {
+              writer: { agent: 'opencode', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const memoryWt: WorktreeProvider = {
+      async ensureWorktree(opts) {
+        return {
+          path: opts.repoRoot,
+          inPlace: true,
+          created: false,
+          bootstrapped: false,
+        }
+      },
+      async isClean() {
+        return true
+      },
+      async removeWorktree() {
+        return { removed: false, reason: 'in_place' }
+      },
+    }
+
+    const spawnedSpecs: AgentLaunchSpec[] = []
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const signalTarget = new EventEmitter()
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialSnap = engBoard.listTasks({ include_completed: false })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId: engBoardId,
+      snapshot: {
+        board: initialSnap.board,
+        tasks: initialSnap.items,
+        stage_counts: initialSnap.stage_counts,
+      },
+      initialView: 'workers',
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: engBoardId,
+      scopedBoardIds: [engBoardId, cntBoardId],
+      watchedBoardMeta: [
+        { id: engBoardId, key: 'ENG', name: 'Engineering' },
+        { id: cntBoardId, key: 'CNT', name: 'Content' },
+      ],
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      autoStartRunner: true,
+      input,
+      output,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        spawnedSpecs.push(spec)
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget,
+    })
+
+    const deadline = Date.now() + 2_000
+    while (spawnedSpecs.length < 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    // Runner started automatically on CNT without opening Runner Setup, and never dispatched ENG!
+    expect(spawnedSpecs.map((s) => s.env['SUPERSONIC_TASK_ID'])).toEqual(['t-cnt-1'])
+    const plain = stripAnsi(output.allText())
+    expect(plain).toContain('Autonomous queue runner started')
+    expect(plain).not.toContain('Configure runner roles')
+
+    // Toggling R off and back on also restarts runner on CNT rather than opening Runner Setup
+    input.write('R')
+    await new Promise((r) => setTimeout(r, 30))
+    const beforeRestartLen = output.allText().length
+    input.write('R')
+    await new Promise((r) => setTimeout(r, 50))
+    const restartPlain = stripAnsi(output.allText().slice(beforeRestartLen))
+    expect(restartPlain).toContain('Autonomous queue runner started')
+    expect(restartPlain).not.toContain('Configure runner roles')
+
+    input.write('q')
+    project.closeStreams()
+    await sessionPromise
+
+    // Also verify watchedBoardMeta filtering out all enabled boards never throws synchronously
+    // (opens Runner Setup cleanly, and saving & starting with empty watchedBoardMeta hits the guard without throwing)
+    const inputEmpty = new MockTtyInput()
+    const outputEmpty = new MockTtyOutput(120, 32)
+    const emptyPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: engBoardId,
+      watchedBoardMeta: [],
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      autoStartRunner: true,
+      input: inputEmpty,
+      output: outputEmpty,
+      isBinaryInstalled: () => true,
+      worktreeProvider: memoryWt,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget: new EventEmitter(),
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(outputEmpty.allText())).toContain('[Enter] Save & Start')
+    // Press Enter in Runner Setup to invoke saveNativeRunnerSetup(true) -> startRunnerWithConfig([])
+    inputEmpty.write('\r')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(stripAnsi(outputEmpty.allText())).toContain(
+      'No enabled runner boards or roles available to start.',
+    )
+    inputEmpty.write('q')
+    project.closeStreams()
+    await expect(emptyPromise).resolves.toBeUndefined()
   })
 })

@@ -393,12 +393,12 @@ export class AutonomousQueueRunner {
     return cfg?.boardKey ?? cfg?.boardName ?? boardId
   }
 
-  private formatBoardRoleLabel(boardId: string, role: string): string {
+  private formatBoardRoleLabel(boardId: string, role: string, fallbackBoardKey?: string): string {
     if (this.initialBoardCount <= 1 && this.watchedBoards.size <= 1) {
       return role
     }
     const cfg = this.watchedBoards.get(boardId)
-    const prefix = cfg?.boardKey ?? cfg?.boardName ?? boardId.slice(0, 8)
+    const prefix = cfg?.boardKey ?? fallbackBoardKey ?? cfg?.boardName ?? boardId.slice(0, 8)
     return `${prefix} · ${role}`
   }
 
@@ -1276,9 +1276,14 @@ export class AutonomousQueueRunner {
     const currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
 
     let observation: SlotExitTaskObservation | null = null
-    if (signal !== 'DETACHED' && !this.state.operatorStoppedTaskIds.has(slot.taskId)) {
+    if (
+      signal !== 'DETACHED' &&
+      !this.state.operatorStoppedTaskIds.has(slot.taskId) &&
+      !this.droppedBoardIds.has(currentSlot.boardId)
+    ) {
       observation = await this.fetchTaskObservation(currentSlot.boardId, slot.taskId)
     }
+    const boardDropped = this.droppedBoardIds.has(currentSlot.boardId)
 
     const lastStderrLine = extractLastStderrLine(stderr)
     const resolution = resolveSlotExit(
@@ -1289,6 +1294,7 @@ export class AutonomousQueueRunner {
         ...(signal !== undefined ? { signal } : {}),
         ...(lastStderrLine ? { lastStderrLine } : {}),
         observation,
+        ...(boardDropped ? { boardDropped: true } : {}),
       },
       this.fsmConfig,
       this.now(),
@@ -1319,6 +1325,10 @@ export class AutonomousQueueRunner {
         case 'operator_stopped':
           manifestStatus = 'stopped'
           manifestSummary = 'Stopped by operator'
+          break
+        case 'board_dropped':
+          manifestStatus = 'stopped'
+          manifestSummary = 'Board archived or removed while worker was running'
           break
         case 'paused':
           manifestStatus =
@@ -1399,7 +1409,11 @@ export class AutonomousQueueRunner {
       this.notifyStatus(resolution.statusChange.state, resolution.statusChange.meta)
     }
 
-    const roleLabel = this.formatBoardRoleLabel(currentSlot.boardId, currentSlot.role)
+    const roleLabel = this.formatBoardRoleLabel(
+      currentSlot.boardId,
+      currentSlot.role,
+      currentSlot.boardKey,
+    )
 
     switch (resolution.outcome) {
       case 'detached':
@@ -1409,6 +1423,14 @@ export class AutonomousQueueRunner {
           `Stopped worker for ${currentSlot.taskKey} (operator request); preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
+      case 'board_dropped': {
+        const exitDetail =
+          exitCode === null ? `signal ${signal ?? 'unknown'}` : `code ${String(exitCode)}`
+        this.log(
+          `Worker for ${currentSlot.taskKey} (${roleLabel}) exited (${exitDetail}) after board was dropped; released slot without pausing and preserved worktree at ${currentSlot.worktreePath}.`,
+        )
+        break
+      }
       case 'paused': {
         const reason = resolution.pausedRole?.reason ?? 'exit_without_handoff'
         const exitDetail =
@@ -1497,7 +1519,10 @@ export class AutonomousQueueRunner {
     }
 
     if (!this.isStopped()) {
-      const useRoundRobin = resolution.freedGlobalCapacity && this.watchedBoards.size > 1
+      const useRoundRobin =
+        resolution.freedGlobalCapacity &&
+        (this.watchedBoards.size > 1 ||
+          (this.watchedBoards.size === 1 && !this.watchedBoards.has(currentSlot.boardId)))
       if (resolution.outcome === 'observation_unavailable') {
         this.scheduleDeferredDrainTargets(resolution.targetsToDrain, useRoundRobin)
       } else if (useRoundRobin) {

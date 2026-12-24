@@ -1093,18 +1093,17 @@ describe('runCli', () => {
     expect(httpFailRes.stderr).not.toContain('sup_fail_secret_1234')
   })
 
-  it('prints unified tui help documenting --run, --configure-runner, and --once without obsolete --headless', async () => {
+  it('prints unified tui help documenting --run, --headless, --configure-runner, and --once', async () => {
     const topHelp = await runCli(['--help'])
     expect(topHelp.exitCode).toBe(0)
     expect(topHelp.stdout).toContain('--run')
     expect(topHelp.stdout).toContain('--configure-runner')
-    expect(topHelp.stdout).not.toContain('--headless')
 
     const tuiHelp = await runCli(['tui', '--help'])
     expect(tuiHelp.exitCode).toBe(0)
     expect(tuiHelp.stdout).toContain('--run')
+    expect(tuiHelp.stdout).toContain('--headless')
     expect(tuiHelp.stdout).toContain('--configure-runner')
-    expect(tuiHelp.stdout).not.toContain('--headless')
     expect(tuiHelp.stdout).toContain('--once')
     expect(tuiHelp.stdout).toContain('Workers tab')
     expect(tuiHelp.stdout).toContain('takeover')
@@ -3500,5 +3499,81 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(zeroEnabledRes.exitCode).toBe(1)
     expect(zeroEnabledRes.stderr).toContain('No runner roles configured or enabled')
+
+    // 7) tui --help documents --headless
+    const tuiHelpRes = await runCli(['tui', '--help'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(tuiHelpRes.exitCode).toBe(0)
+    expect(tuiHelpRes.stdout).toContain('--headless')
+
+    // 8) An unrelated enabled board with a missing-agent role must NOT break --once, --json,
+    //    --configure-runner, or --run --board <valid-board>
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      runner: {
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: {
+              // Missing agent & no default_agent — intentionally misconfigured!
+              developer: { max_concurrency: 1 },
+            },
+          },
+          [cntBoardId]: {
+            name: 'Content',
+            enabled: true,
+            roles: {
+              writer: { agent: 'opencode', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const projectBrokenOther = makeMultiBoardProject()
+    server.use(...projectBrokenOther.createHandlers())
+
+    const onceJsonRes = await runCli(['tui', '--once', '--json'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(onceJsonRes.exitCode).toBe(0)
+
+    const onceRes = await runCli(['tui', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(onceRes.exitCode).toBe(0)
+
+    const configureNonTtyRes = await runCli(['tui', '--configure-runner'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+    })
+    expect(configureNonTtyRes.exitCode).toBe(1)
+    expect(configureNonTtyRes.stderr).toContain('Interactive TTY is required')
+
+    const launchedScopedValid: string[] = []
+    const scopedValidRunRes = await runCli(
+      ['tui', '--run', '--headless', '--once', '--board', 'cnt'],
+      {
+        configDir,
+        cwd: workspaceDir,
+        homeDir,
+        worktreeProvider: memoryWt,
+        spawner: (spec) => {
+          launchedScopedValid.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+          return { waitForExit: async () => ({ exitCode: 0 }) }
+        },
+      },
+    )
+    expect(scopedValidRunRes.exitCode).toBe(0)
+    expect(launchedScopedValid).toEqual(['t-cnt-1'])
   })
 })

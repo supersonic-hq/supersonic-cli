@@ -418,11 +418,60 @@ export async function runInteractiveTuiSession(
       return {}
     }
   }
+  const resolveWatchedRunnerBoards = (
+    cfg: ResolvedWorkspaceConfig,
+    activeBoard: { id: string; key: string; name: string } = state.snapshot.board,
+  ): WatchedBoardRunnerConfig[] => {
+    const candidateIds = options.scopedBoardIds
+      ? [...new Set(options.scopedBoardIds)]
+      : Object.keys(cfg.runner.boards)
+
+    const allowedBoardIds = options.watchedBoardMeta
+      ? new Set(options.watchedBoardMeta.map((board) => board.id))
+      : null
+    const metaById = new Map<string, { key: string; name: string }>()
+    for (const board of options.watchedBoardMeta ?? []) {
+      metaById.set(board.id, { key: board.key, name: board.name })
+    }
+    if (!metaById.has(activeBoard.id)) {
+      metaById.set(activeBoard.id, {
+        key: activeBoard.key,
+        name: activeBoard.name,
+      })
+    }
+
+    const watchedBoards: WatchedBoardRunnerConfig[] = []
+    for (const candidateId of candidateIds) {
+      if (allowedBoardIds && !allowedBoardIds.has(candidateId)) {
+        continue
+      }
+      let enabledForBoard: ReturnType<typeof resolveEnabledRunnerBoards>
+      try {
+        enabledForBoard = resolveEnabledRunnerBoards(cfg, { boardIds: [candidateId] })
+      } catch {
+        continue
+      }
+      const target = enabledForBoard[candidateId]
+      if (!target) {
+        continue
+      }
+      const meta = metaById.get(target.boardId)
+      watchedBoards.push({
+        boardId: target.boardId,
+        ...(meta?.key ? { boardKey: meta.key } : {}),
+        ...((meta?.name ?? target.name) ? { boardName: meta?.name ?? target.name } : {}),
+        roles: target.roles,
+      })
+    }
+    return watchedBoards
+  }
 
   const initialWorkspaceConfig = loadCurrentWorkspaceConfig()
   let state: CockpitState = {
     ...options.initialState,
-    runnerConfigured: Object.keys(getBoardRoles(initialWorkspaceConfig)).length > 0,
+    runnerConfigured:
+      resolveWatchedRunnerBoards(initialWorkspaceConfig, options.initialState.snapshot.board)
+        .length > 0,
     roleSlots: buildRoleSlots(initialWorkspaceConfig, boardId, options.initialState.workers),
   }
 
@@ -699,7 +748,7 @@ export async function runInteractiveTuiSession(
 
     state = {
       ...state,
-      runnerConfigured: Object.keys(getBoardRoles(cfg)).length > 0,
+      runnerConfigured: resolveWatchedRunnerBoards(cfg).length > 0,
       workers: mergedWorkers,
       recentWorkers: recentWorkersList,
       pausedRoles,
@@ -1687,30 +1736,24 @@ export async function runInteractiveTuiSession(
         retiredRunners.add(activeRunner)
       }
     }
-    const enabledBoards = resolveEnabledRunnerBoards(
-      latestConfig,
-      options.scopedBoardIds ? { boardIds: options.scopedBoardIds } : undefined,
-    )
-    const metaById = new Map<string, { key: string; name: string }>()
-    for (const board of options.watchedBoardMeta ?? []) {
-      metaById.set(board.id, { key: board.key, name: board.name })
+    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    if (watchedBoards.length === 0) {
+      const msg =
+        'No enabled runner boards or roles available to start. Press C to configure runner roles.'
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerConfigured: false,
+          runnerEnabled: false,
+          statusMessage: msg,
+        },
+        msg,
+        'warn',
+      )
+      syncWorkersState(latestConfig)
+      redraw()
+      return
     }
-    metaById.set(state.snapshot.board.id, {
-      key: state.snapshot.board.key,
-      name: state.snapshot.board.name,
-    })
-
-    const watchedBoards: WatchedBoardRunnerConfig[] = Object.values(enabledBoards)
-      .filter((target) => !options.watchedBoardMeta || metaById.has(target.boardId))
-      .map((target) => {
-        const meta = metaById.get(target.boardId)
-        return {
-          boardId: target.boardId,
-          ...(meta?.key ? { boardKey: meta.key } : {}),
-          ...((meta?.name ?? target.name) ? { boardName: meta?.name ?? target.name } : {}),
-          roles: target.roles,
-        }
-      })
 
     const roleNames =
       watchedBoards.length <= 1
@@ -1940,8 +1983,8 @@ export async function runInteractiveTuiSession(
     }
 
     const latestConfig = loadCurrentWorkspaceConfig()
-    const roleNames = Object.keys(getBoardRoles(latestConfig))
-    if (roleNames.length === 0) {
+    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    if (watchedBoards.length === 0) {
       openNativeRunnerSetup()
       return
     }

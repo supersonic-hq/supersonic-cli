@@ -1141,4 +1141,86 @@ describe('runner-state pure FSM', () => {
     expect(state.lastBoardStatusesByBoard.has('b-cnt')).toBe(false)
     expect(state.lastBoardStatusesByBoard.has('b-eng')).toBe(true)
   })
+
+  it('releases in-flight slot cleanly without ghost pausedRole or blocked OSC when boardDropped is true', () => {
+    const configWithGlobalCap: RunnerFsmConfig = {
+      boards: {
+        'b-eng': { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        'b-cnt': { writer: { agent: 'opencode', max_concurrency: 1, worktree: false } },
+      },
+      globalMaxConcurrency: 1,
+      cooldownMs: 1_000,
+    }
+
+    let state = createInitialRunnerState()
+    const dispatched = tryBeginDispatch(
+      state,
+      {
+        boardId: 'b-cnt',
+        boardKey: 'CNT',
+        taskId: 't-cnt-inflight',
+        role: 'writer',
+        taskKey: 'CNT-1',
+        runId: 'run-cnt-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 1,
+      },
+      configWithGlobalCap,
+      1_000,
+    )
+    expect(dispatched.accepted).toBe(true)
+    if (!dispatched.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    state = dispatched.state
+
+    // Drop b-cnt from FSM state & config while slot is still active
+    state = dropBoardFromState(state, 'b-cnt')
+    const survivingConfig: RunnerFsmConfig = {
+      boards: {
+        'b-eng': { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+      },
+      globalMaxConcurrency: 1,
+      cooldownMs: 1_000,
+    }
+
+    // Worker exits non-zero (e.g., 409 board_archived on handoff) with observation: null and boardDropped: true
+    const nonZeroRes = resolveSlotExit(
+      state,
+      {
+        slot: dispatched.slot,
+        exitCode: 1,
+        observation: null,
+        boardDropped: true,
+      },
+      survivingConfig,
+      2_000,
+    )
+    expect(nonZeroRes.outcome).toBe('board_dropped')
+    expect(nonZeroRes.pausedRole).toBeUndefined()
+    expect(nonZeroRes.state.pausedRoles.size).toBe(0)
+    expect(nonZeroRes.state.activeSlots.size).toBe(0)
+    expect(nonZeroRes.removeWorktree).toBe(false)
+    expect(nonZeroRes.freedGlobalCapacity).toBe(true)
+    expect(nonZeroRes.statusChange?.state).toBe('idle')
+    expect(nonZeroRes.warning).toBeUndefined()
+
+    // Also verify exit 0 on a dropped board resolves cleanly without misleading retry warning
+    const zeroRes = resolveSlotExit(
+      state,
+      {
+        slot: dispatched.slot,
+        exitCode: 0,
+        observation: null,
+        boardDropped: true,
+      },
+      survivingConfig,
+      2_000,
+    )
+    expect(zeroRes.outcome).toBe('board_dropped')
+    expect(zeroRes.state.pausedRoles.size).toBe(0)
+    expect(zeroRes.statusChange?.state).toBe('idle')
+    expect(zeroRes.warning).toBeUndefined()
+  })
 })

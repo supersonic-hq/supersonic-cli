@@ -3663,4 +3663,143 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     project.closeStreams()
     await runPromise
   })
+
+  it('releases in-flight worker slot cleanly without ghost paused role or blocked OSC when its board is archived mid-session and drains remaining boards', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-inflight',
+          key: 'CNT-1',
+          title: 'In-flight task on board that gets archived',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-waiting',
+          key: 'ENG-1',
+          title: 'Waiting task blocked by global cap 1',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+
+    const project = new FakeProject({ projectId, boards: [cntBoard, engBoard] })
+    server.use(...project.createHandlers())
+
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const statuses: string[] = []
+    const dropped: Array<{ boardId: string; reason: string }> = []
+    let resolveCntWorker!: (exit: { exitCode: number | null; stderr?: string }) => void
+    const cntWorkerExit = new Promise<{ exitCode: number | null; stderr?: string }>((resolve) => {
+      resolveCntWorker = resolve
+    })
+    const launchedTaskIds: string[] = []
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          boardName: 'Content',
+          roles: { writer: { agent: 'opencode', max_concurrency: 1, worktree: false } },
+        },
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          boardName: 'Engineering',
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        },
+      ],
+      globalMaxConcurrency: 1,
+      repoRoot: '/tmp/repo',
+      cooldownMs: 1_000,
+      observationRetryDelaysMs: [10],
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onStatusChange: (status) => {
+        statuses.push(status)
+      },
+      onBoardDropped: (boardId, reason) => {
+        dropped.push({ boardId, reason })
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        launchedTaskIds.push(taskId)
+        if (taskId === 't-cnt-inflight') {
+          return {
+            waitForExit: async () => {
+              await mcpClient.claimTask(projectId, 'b-cnt', taskId, runId)
+              return await cntWorkerExit
+            },
+          }
+        }
+        return {
+          waitForExit: async () => {
+            const claim = await mcpClient.claimTask(projectId, 'b-eng', taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: 'b-eng',
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Finished after CNT board dropped',
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    // 1) Drain dispatches CNT-1 and fills globalMaxConcurrency: 1; ENG-1 must wait
+    await runner.drainAllRoles()
+    expect(launchedTaskIds).toEqual(['t-cnt-inflight'])
+    expect(runner.getActiveSlots()).toHaveLength(1)
+    await waitFor(() => cntBoard.getTask('t-cnt-inflight')?.lease !== null)
+
+    // 2) Archive b-cnt silently while worker is in-flight (so fetchTaskObservation hits 409 board_archived)
+    project.archiveBoard('b-cnt', { emitEvent: false })
+
+    // 3) Worker exits non-zero (e.g. handoff rejected with 409 board_archived)
+    resolveCntWorker({ exitCode: 1, stderr: 'board_archived' })
+    await runner.waitForIdle()
+
+    // 4) Dropped cleanly: zero ghost paused roles, never emitted OSC 'blocked', no misleading retry warning,
+    //    and freed global capacity automatically drained surviving ENG board!
+    expect(dropped.some((d) => d.boardId === 'b-cnt')).toBe(true)
+    expect(runner.getDroppedBoardIds()).toContain('b-cnt')
+    expect(runner.getWatchedBoards().map((b) => b.boardId)).toEqual(['b-eng'])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(statuses).not.toContain('blocked')
+    expect(logs.some((line) => line.includes('after board was dropped'))).toBe(true)
+    expect(logs.some((line) => line.includes('could not verify post-exit task state'))).toBe(false)
+    expect(launchedTaskIds).toEqual(['t-cnt-inflight', 't-eng-waiting'])
+    expect(engBoard.getTask('t-eng-waiting')?.status).toBe('Done')
+  })
 })

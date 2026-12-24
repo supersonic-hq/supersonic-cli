@@ -72,6 +72,7 @@ import {
   type PackageManagerCommandRunner,
   type PageRecord,
   type PassiveUpdateNotice,
+  type ResolvedWorkspaceConfig,
   type StoredCredential,
   type SupersonicProjectConfig,
   type TuiThemePreference,
@@ -322,6 +323,7 @@ Options:
   --doc ID             Open or fetch a specific document ID (implies --view docs)
   --theme THEME        Color theme: auto (default), dark, or light (or SUPERSONIC_THEME)
   --run                Start with the autonomous queue runner ON immediately
+  --headless           Run the autonomous queue runner without launching the TUI (use with --run)
   --configure-runner   Open the interactive role-mapping setup wizard directly
   --once               Render one snapshot (or run a single poll cycle with --run)
   --json               Output machine-readable JSON snapshot (supports --view board|docs|calendar)
@@ -1738,6 +1740,28 @@ function parseTuiThemeFlag(args: readonly string[]): TuiThemePreference | undefi
   return parsed
 }
 
+function resolveEnabledRunnerBoardsSafe(
+  config: ResolvedWorkspaceConfig,
+  options?: { boardIds?: readonly string[] },
+): ReturnType<typeof resolveEnabledRunnerBoards> {
+  const candidateIds = options?.boardIds
+    ? [...new Set(options.boardIds)]
+    : Object.keys(config.runner.boards)
+  const resolved: ReturnType<typeof resolveEnabledRunnerBoards> = {}
+  for (const candidateId of candidateIds) {
+    try {
+      const single = resolveEnabledRunnerBoards(config, { boardIds: [candidateId] })
+      const target = single[candidateId]
+      if (target) {
+        resolved[candidateId] = target
+      }
+    } catch {
+      // Ignore misconfigured boards in non-runner/interactive metadata checks
+    }
+  }
+  return resolved
+}
+
 async function runTuiCommand(
   args: readonly string[],
   ctx: CliRuntimeContext & {
@@ -1861,13 +1885,15 @@ async function runTuiCommand(
     }
   }
 
-  const enabledRunnerBoards = resolveEnabledRunnerBoards(workspaceConfig)
-  const hasAnyEnabledBoards = Object.keys(enabledRunnerBoards).length > 0
-  if (runWithoutTui && !hasAnyEnabledBoards) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `No runner roles configured or enabled in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
+  let preResolvedEnabledRunnerBoards: ReturnType<typeof resolveEnabledRunnerBoards> | undefined
+  if (runWithoutTui && boardSelectors.length === 0) {
+    preResolvedEnabledRunnerBoards = resolveEnabledRunnerBoards(workspaceConfig)
+    if (Object.keys(preResolvedEnabledRunnerBoards).length === 0) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `No runner roles configured or enabled in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
+      }
     }
   }
 
@@ -1928,8 +1954,10 @@ async function runTuiCommand(
       }
     } else {
       const activeById = new Map(activeBoards.map((b) => [b.id, b]))
+      const enabledBoards =
+        preResolvedEnabledRunnerBoards ?? resolveEnabledRunnerBoards(workspaceConfig)
       watchedBoards = []
-      for (const [bId, target] of Object.entries(enabledRunnerBoards)) {
+      for (const [bId, target] of Object.entries(enabledBoards)) {
         const active = activeById.get(bId)
         if (!active) {
           continue
@@ -2132,10 +2160,18 @@ async function runTuiCommand(
     }
   }
 
-  const scopedEnabledBoards = resolveEnabledRunnerBoards(
-    workspaceConfig,
-    scopedBoardIds ? { boardIds: scopedBoardIds } : undefined,
-  )
+  const scopedEnabledBoards =
+    runRequested &&
+    !configureRequested &&
+    !runOnce &&
+    !jsonRequested &&
+    !openHumanGatesRequested &&
+    scopedBoardIds
+      ? resolveEnabledRunnerBoards(workspaceConfig, { boardIds: scopedBoardIds })
+      : resolveEnabledRunnerBoardsSafe(
+          workspaceConfig,
+          scopedBoardIds ? { boardIds: scopedBoardIds } : undefined,
+        )
   const activeIdSet = activeBoardsMeta ? new Set(activeBoardsMeta.map((b) => b.id)) : null
   const hasRoles = Object.keys(scopedEnabledBoards).some(
     (bId) => !activeIdSet || activeIdSet.has(bId),

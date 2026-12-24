@@ -341,14 +341,21 @@ export class SupersonicRestClient {
 
     if (!response.ok) {
       const record = asRecord(parsedBody)
+      const nestedError = asRecord(record?.['error'])
       const errorCode =
-        typeof record?.['error'] === 'string' ? record['error'] : `http_${String(response.status)}`
+        typeof record?.['error'] === 'string'
+          ? record['error']
+          : typeof nestedError?.['code'] === 'string'
+            ? nestedError['code']
+            : `http_${String(response.status)}`
       const errorMessage =
         typeof record?.['message'] === 'string'
           ? record['message']
-          : typeof record?.['detail'] === 'string'
-            ? record['detail']
-            : `HTTP ${String(response.status)}: ${errorCode}`
+          : typeof nestedError?.['message'] === 'string'
+            ? nestedError['message']
+            : typeof record?.['detail'] === 'string'
+              ? record['detail']
+              : `HTTP ${String(response.status)}: ${errorCode}`
       throw new RestApiError(response.status, errorCode, errorMessage, record)
     }
 

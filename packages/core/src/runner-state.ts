@@ -167,11 +167,13 @@ export interface SlotExitInput {
   signal?: string | null
   lastStderrLine?: string
   observation: SlotExitTaskObservation | null
+  boardDropped?: boolean
 }
 
 export type SlotExitOutcome =
   | 'detached'
   | 'operator_stopped'
+  | 'board_dropped'
   | 'paused'
   | 'observation_unavailable'
   | 'task_locked'
@@ -1007,6 +1009,31 @@ export function resolveSlotExit(
           role: slot.role,
           runId: slot.runId,
           reason: 'operator_stopped',
+        },
+      },
+    }
+  }
+
+  if (input.boardDropped) {
+    const released = releaseSlotFromState(state, slot.taskId)
+    const drainTargets = released.state.stopped
+      ? { rolesToDrain: [], targetsToDrain: [] }
+      : buildTargetsToDrain(config, slotBoardId, slot.role, released.deferredKeys)
+
+    return {
+      state: released.state,
+      outcome: 'board_dropped',
+      removeWorktree: false,
+      rolesToDrain: drainTargets.rolesToDrain,
+      targetsToDrain: drainTargets.targetsToDrain,
+      freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
+      statusChange: {
+        state: 'idle',
+        meta: {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: 'board_dropped',
         },
       },
     }
