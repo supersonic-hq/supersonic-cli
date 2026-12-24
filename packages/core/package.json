@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./testing/msw": "./src/testing/msw.ts"
+    "./testing/msw": "./src/testing/msw.ts",
+    "./testing/fake-board": "./src/testing/fake-board.ts"
   },
   "dependencies": {
     "@earendil-works/pi-tui": "^1.10.0",

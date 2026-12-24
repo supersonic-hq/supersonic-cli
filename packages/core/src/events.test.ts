@@ -916,6 +916,7 @@ describe('SEP-3415 events/stream with deduplication, revocation, and poll fallba
     const ac = new AbortController()
     const received: string[] = []
     const states: SubscribeStateChangeInfo['state'][] = []
+    const resyncs: string[] = []
 
     const res = await subscribeSep3415Events({
       endpoint: DEFAULT_MCP_ENDPOINT,
@@ -929,6 +930,9 @@ describe('SEP-3415 events/stream with deduplication, revocation, and poll fallba
       reconnectJitterRatio: 0,
       onStateChange: (info) => {
         states.push(info.state)
+      },
+      onResync: (reason) => {
+        resyncs.push(reason)
       },
       onEvent: (ev) => {
         received.push(ev.eventId)
@@ -945,6 +949,7 @@ describe('SEP-3415 events/stream with deduplication, revocation, and poll fallba
     expect(states).toContain('reconnecting')
     expect(states).toContain('poll')
     expect(states).toContain('stream')
+    expect(resyncs).toContain('reconnected')
     expect(res.cursor).toBe('cur-stream-upgraded')
   })
 })

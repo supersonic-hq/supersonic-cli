@@ -29,6 +29,7 @@ import {
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
+import { FakeBoard } from '@supersonic/core/testing/fake-board'
 import {
   createRestHandlers,
   createTestServer,
@@ -4544,6 +4545,189 @@ sys.stdout.buffer.write(b''.join(chunks))
     )
 
     input.write('q')
+    await sessionPromise
+  })
+
+  it('keeps Runner OFF (R:OFF) with zero zombie dispatches when an in-flight worker hands off after toggling R off (ENG-314)', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const board = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      roles: ['developer', 'reviewer'],
+      tasks: [
+        {
+          id: 't-312',
+          key: 'ENG-312',
+          title: 'Active task when operator toggles Runner OFF',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-313',
+          key: 'ENG-313',
+          title: 'Queued task that must stay unclaimed while R:OFF',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    saveLocalConfig(repoDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        boards: {
+          'b-1': {
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+              reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+            },
+          },
+        },
+      },
+    })
+
+    const removedWorktrees: string[] = []
+    const worktreeProvider: WorktreeProvider = {
+      async ensureWorktree(opts) {
+        return {
+          path: join(repoDir, '.supersonic', 'worktrees', opts.taskKey),
+          inPlace: false,
+          created: true,
+          bootstrapped: false,
+        }
+      },
+      async isClean() {
+        return true
+      },
+      async removeWorktree(wtPath) {
+        removedWorktrees.push(wtPath)
+        return { removed: true }
+      },
+    }
+
+    const spawned: Array<{
+      spec: AgentLaunchSpec
+      exit: (code: number) => void
+    }> = []
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const signalTarget = new EventEmitter()
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const workerClient = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const initialSnap = board.listTasks({ include_completed: false })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        board: initialSnap.board,
+        tasks: initialSnap.items,
+        stage_counts: initialSnap.stage_counts,
+      },
+      initialView: 'workers',
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      autoStartRunner: true,
+      input,
+      output,
+      worktreeProvider,
+      spawner: (spec) => {
+        let resolveExit!: (res: { exitCode: number | null; signal?: string | null }) => void
+        const waitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>(
+          (res) => {
+            resolveExit = res
+          },
+        )
+        const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'task'
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run'
+        const logPath = buildWorkerLogPath(repoDir, taskKey, runId)
+        spawned.push({
+          spec,
+          exit: (code) => resolveExit({ exitCode: code, signal: null }),
+        })
+        return {
+          pid: 51_000 + spawned.length,
+          target: { host: 'headless', target: logPath, logPath },
+          waitForExit: () => waitPromise,
+        }
+      },
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget,
+    })
+
+    // 1. Wait for runner to dispatch ENG-312 (developer)
+    const waitDeadline = Date.now() + 2_000
+    while (spawned.length < 1 && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]!.spec.env['SUPERSONIC_TASK_KEY']).toBe('ENG-312')
+
+    const runId = spawned[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim = await workerClient.claimTask('p-1', 'b-1', 't-312', runId)
+    expect(claim.outcome).toBe('claimed')
+
+    // 2. Toggle Runner OFF with 'R' while ENG-312 is still running
+    const beforeStopLen = output.allText().length
+    input.write('R')
+    await new Promise((r) => setTimeout(r, 40))
+    const afterStopPlain = stripAnsi(output.allText().slice(beforeStopLen))
+    expect(afterStopPlain).toContain('Autonomous queue runner stopped.')
+    expect(afterStopPlain).toContain('Runner:OFF')
+
+    // 3. In-flight ENG-312 hands off to reviewer and exits cleanly
+    await workerClient.callTool('handoff', {
+      project_id: 'p-1',
+      board_id: 'b-1',
+      task_id: 't-312',
+      lease_id: claim.lease_id!,
+      run_id: runId,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'Ready for review',
+    })
+    const beforeExitLen = output.allText().length
+    spawned[0]!.exit(0)
+
+    const cleanupDeadline = Date.now() + 2_000
+    while (removedWorktrees.length < 1 && Date.now() < cleanupDeadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    // Give any would-be zombie drain time to fire
+    await new Promise((r) => setTimeout(r, 80))
+
+    // Worktree cleaned up, ZERO new workers spawned (neither ENG-313 dev nor ENG-312 reviewer), Runner stays OFF
+    expect(removedWorktrees).toEqual([join(repoDir, '.supersonic', 'worktrees', 'ENG-312')])
+    expect(spawned).toHaveLength(1)
+
+    const afterExitPlain = stripAnsi(output.allText().slice(beforeExitLen))
+    expect(afterExitPlain).toContain('Removed clean worktree for ENG-312 after handoff.')
+    expect(afterExitPlain).not.toContain('Runner:ON')
+    expect(afterExitPlain).not.toContain('Dispatched ENG-313')
+    expect(afterExitPlain).not.toContain('Dispatched ENG-312 (reviewer')
+
+    input.write('q')
+    board.closeStreams()
     await sessionPromise
   })
 })

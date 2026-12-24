@@ -741,6 +741,7 @@ async function runPollLoop(
       pollInErrorState = false
       pollErrorAttempt = 0
       await callbacks.notifyOpen()
+      await callbacks.triggerResync('reconnected')
     } else {
       pollErrorAttempt = 0
     }

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
-import { subscribeSep3415Events, type WorkspaceEvent } from './events'
+import { subscribeSep3415Events, type SubscribeEventsOptions, type WorkspaceEvent } from './events'
 import { buildWorkerLogPath } from './host-spawner'
 import { RestApiError, SupersonicRestClient } from './rest-client'
 import {
@@ -23,6 +23,8 @@ import {
   getTrippedCircuitBreakers,
   hasRoleCapacity,
   isTaskClaimable,
+  markRunnerActive,
+  markRunnerStopped,
   markSlotOperatorStopped,
   resolveSlotExit,
   resumePausedRole,
@@ -208,6 +210,20 @@ export interface QueueRunnerOptions {
   onStateChange?: () => void
   onRunFinished?: (manifest: WorkerRunManifest) => void
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
+  eventStreamOptions?: Partial<
+    Pick<
+      SubscribeEventsOptions,
+      | 'heartbeatMs'
+      | 'readTimeoutMs'
+      | 'reconnectMinMs'
+      | 'reconnectMaxMs'
+      | 'reconnectJitterRatio'
+      | 'maxConsecutiveStreamFailures'
+      | 'streamUpgradeIntervalMs'
+      | 'fallbackPollMs'
+      | 'maxFallbackPolls'
+    >
+  >
 }
 
 export class AutonomousQueueRunner {
@@ -261,6 +277,14 @@ export class AutonomousQueueRunner {
     return getTrippedCircuitBreakers(this.state, this.now())
   }
 
+  isStopped(): boolean {
+    return this.state.stopped || Boolean(this.runSignal?.aborted)
+  }
+
+  stop(): void {
+    this.state = markRunnerStopped(this.state)
+  }
+
   markWorkerStopped(taskId: string): boolean {
     const result = markSlotOperatorStopped(this.state, taskId)
     this.state = result.state
@@ -285,7 +309,7 @@ export class AutonomousQueueRunner {
   }
 
   private scheduleDrainRole(role: string): void {
-    if (!this.options.roles[role] || this.state.pausedRoles.has(role) || this.runSignal?.aborted) {
+    if (!this.options.roles[role] || this.state.pausedRoles.has(role) || this.isStopped()) {
       return
     }
     const task = this.drainRole(role)
@@ -301,7 +325,7 @@ export class AutonomousQueueRunner {
   }
 
   async drainRole(role: string): Promise<number> {
-    if (this.runSignal?.aborted) {
+    if (this.isStopped()) {
       return 0
     }
 
@@ -323,7 +347,7 @@ export class AutonomousQueueRunner {
         if (
           !roleConfig ||
           this.state.pausedRoles.has(role) ||
-          this.runSignal?.aborted ||
+          this.isStopped() ||
           countRoleActiveSlots(this.state, role) >= roleConfig.max_concurrency
         ) {
           break
@@ -334,7 +358,7 @@ export class AutonomousQueueRunner {
         keepDraining =
           this.state.pendingRedrainRoles.has(role) &&
           !this.state.pausedRoles.has(role) &&
-          !this.runSignal?.aborted
+          !this.isStopped()
       }
     } finally {
       this.state = finishRoleDrain(this.state, role)
@@ -344,11 +368,14 @@ export class AutonomousQueueRunner {
   }
 
   async drainAllRoles(): Promise<number> {
+    if (this.isStopped()) {
+      return 0
+    }
     return await this.drainClaimableTasks()
   }
 
   async drainClaimableTasks(roleFilter?: string): Promise<number> {
-    if (this.runSignal?.aborted) {
+    if (this.isStopped()) {
       return 0
     }
 
@@ -367,11 +394,15 @@ export class AutonomousQueueRunner {
       return 0
     }
 
+    if (this.isStopped()) {
+      return 0
+    }
+
     this.state = updateBoardStatuses(this.state, snapshot.board.statuses)
 
     let launchedCount = 0
     for (const task of snapshot.tasks) {
-      if (this.runSignal?.aborted) {
+      if (this.isStopped()) {
         break
       }
       if (!isTaskClaimable(task, snapshot.board.statuses)) {
@@ -409,6 +440,9 @@ export class AutonomousQueueRunner {
   }
 
   async handleWorkspaceEvent(event: WorkspaceEvent): Promise<boolean> {
+    if (this.isStopped()) {
+      return false
+    }
     const payload = event.payload
     const eventBoardId = typeof payload['board_id'] === 'string' ? payload['board_id'] : undefined
     if (eventBoardId && eventBoardId !== this.options.boardId) {
@@ -423,7 +457,7 @@ export class AutonomousQueueRunner {
   }
 
   async handleClaimableEvent(event: WorkspaceEvent): Promise<boolean> {
-    if (event.event !== 'task.claimable') {
+    if (this.isStopped() || event.event !== 'task.claimable') {
       return false
     }
 
@@ -470,6 +504,9 @@ export class AutonomousQueueRunner {
     cursor?: number | string | null
     checkpoint?: string | null
   }): Promise<boolean> {
+    if (this.isStopped()) {
+      return false
+    }
     const { taskId, role, taskKey, taskTitle, status, cursor, checkpoint } = candidate
     const runId = randomUUID()
     const currentTime = this.now()
@@ -519,6 +556,11 @@ export class AutonomousQueueRunner {
       })
       if (worktree.notice) {
         this.log(`${taskKey}: ${worktree.notice}`)
+      }
+      if (this.isStopped()) {
+        this.state = abortDispatch(this.state, taskId)
+        this.notifyStateChange()
+        return false
       }
       this.state = updateSlotDetails(this.state, taskId, {
         worktreePath: worktree.path,
@@ -617,8 +659,17 @@ export class AutonomousQueueRunner {
   }
 
   async run(signal?: AbortSignal, maxFallbackPolls?: number): Promise<void> {
+    if (signal?.aborted) {
+      this.stop()
+      return
+    }
+    this.state = markRunnerActive(this.state)
+    const onSignalAbort = () => {
+      this.stop()
+    }
     if (signal) {
       this.runSignal = signal
+      signal.addEventListener('abort', onSignalAbort, { once: true })
     } else {
       delete this.runSignal
     }
@@ -626,8 +677,11 @@ export class AutonomousQueueRunner {
       this.log(this.options.updateNotice)
     }
     this.notifyStatus('idle')
+    let hasOpened = false
+    let lastOpenMode: 'stream' | 'poll' | null = null
     try {
-      await subscribeSep3415Events({
+      const subResult = await subscribeSep3415Events({
+        ...this.options.eventStreamOptions,
         endpoint: this.options.endpoint,
         token: this.options.token,
         events: ['task.claimable', 'board.updated', 'task.human_gated'],
@@ -637,21 +691,54 @@ export class AutonomousQueueRunner {
         },
         ...(signal ? { signal } : {}),
         ...(maxFallbackPolls !== undefined ? { maxFallbackPolls } : {}),
-        onOpen: async () => {
+        onOpen: async ({ mode }) => {
+          if (this.isStopped()) {
+            return
+          }
+          const shouldDrain = !hasOpened || mode !== lastOpenMode
+          hasOpened = true
+          lastOpenMode = mode
+          if (shouldDrain) {
+            await this.drainAllRoles()
+          }
+        },
+        onResync: async (reason) => {
+          if (this.isStopped()) {
+            return
+          }
+          this.log(`Event stream resynced (${reason}); draining claimable tasks.`)
           await this.drainAllRoles()
+        },
+        onFallbackTick: async () => {
+          if (this.isStopped()) {
+            return
+          }
+          await this.drainAllRoles()
+        },
+        onError: (err) => {
+          if (this.isStopped()) {
+            return
+          }
+          this.log(`Event stream error (retrying): ${err.message}`)
         },
         onEvent: async (ev) => {
           await this.handleWorkspaceEvent(ev)
         },
         onRevoked: (reason) => {
+          this.stop()
           this.notifyStatus('error', { reason })
           this.log(`Runner stopped: ${reason}`)
         },
       })
-      if (this.options.waitForIdleOnAbort !== false || !signal?.aborted) {
+      if (
+        this.options.waitForIdleOnAbort !== false ||
+        (!signal?.aborted && !subResult.revoked && !this.state.stopped)
+      ) {
         await this.waitForIdle()
       }
     } finally {
+      signal?.removeEventListener('abort', onSignalAbort)
+      this.stop()
       delete this.runSignal
     }
   }
@@ -660,7 +747,7 @@ export class AutonomousQueueRunner {
     const eligibleRoles = roles.filter(
       (role) => Boolean(this.options.roles[role]) && !this.state.pausedRoles.has(role),
     )
-    if (eligibleRoles.length === 0 || this.runSignal?.aborted) {
+    if (eligibleRoles.length === 0 || this.isStopped()) {
       return
     }
     const delayMs = this.options.observationRedrainDelayMs ?? DEFAULT_OBSERVATION_REDRAIN_DELAY_MS
@@ -672,7 +759,7 @@ export class AutonomousQueueRunner {
     }
     const deferred = sleepWithAbort(delayMs, this.runSignal)
       .then((completed) => {
-        if (!completed || this.runSignal?.aborted) {
+        if (!completed || this.isStopped()) {
           return
         }
         for (const role of eligibleRoles) {
@@ -687,9 +774,10 @@ export class AutonomousQueueRunner {
 
   private async fetchTaskObservation(taskId: string): Promise<SlotExitTaskObservation | null> {
     const retryDelays = this.options.observationRetryDelaysMs ?? DEFAULT_OBSERVATION_RETRY_DELAYS_MS
+    const observationSignal = this.options.waitForIdleOnAbort === false ? undefined : this.runSignal
 
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-      if (this.runSignal?.aborted) {
+      if (observationSignal?.aborted) {
         return null
       }
       try {
@@ -697,7 +785,7 @@ export class AutonomousQueueRunner {
           this.options.projectId,
           this.options.boardId,
           taskId,
-          this.runSignal ? { signal: this.runSignal } : undefined,
+          observationSignal ? { signal: observationSignal } : undefined,
         )
         const observedCursor = detail.cursor ?? detail.task.cursor
         return {
@@ -711,11 +799,11 @@ export class AutonomousQueueRunner {
           ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
         }
       } catch (err) {
-        if (!isTransientObservationError(err, this.runSignal) || attempt >= retryDelays.length) {
+        if (!isTransientObservationError(err, observationSignal) || attempt >= retryDelays.length) {
           return null
         }
         const delayMs = retryDelays[attempt] ?? 0
-        const slept = await sleepWithAbort(delayMs, this.runSignal)
+        const slept = await sleepWithAbort(delayMs, observationSignal)
         if (!slept) {
           return null
         }
@@ -953,11 +1041,13 @@ export class AutonomousQueueRunner {
       }
     }
 
-    if (resolution.outcome === 'observation_unavailable') {
-      this.scheduleDeferredDrainRoles(resolution.rolesToDrain)
-    } else {
-      for (const role of resolution.rolesToDrain) {
-        this.scheduleDrainRole(role)
+    if (!this.isStopped()) {
+      if (resolution.outcome === 'observation_unavailable') {
+        this.scheduleDeferredDrainRoles(resolution.rolesToDrain)
+      } else {
+        for (const role of resolution.rolesToDrain) {
+          this.scheduleDrainRole(role)
+        }
       }
     }
   }

@@ -434,6 +434,7 @@ export async function runInteractiveTuiSession(
   }
 
   let activeRunner: AutonomousQueueRunner | null = null
+  const retiredRunners = new Set<AutonomousQueueRunner>()
   let activeRunnerAbort: AbortController | null = null
   let activeRunnerTask: Promise<void> | null = null
   const manualWorkers = new Map<string, CockpitWorkerItem>(
@@ -613,26 +614,52 @@ export async function runInteractiveTuiSession(
     },
   })
 
+  const markRunnerWorkerStopped = (taskId: string) => {
+    activeRunner?.markWorkerStopped(taskId)
+    for (const retired of retiredRunners) {
+      retired.markWorkerStopped(taskId)
+    }
+  }
+
   const syncWorkersState = (configOverride?: ResolvedWorkspaceConfig) => {
     const cfg = configOverride ?? loadCurrentWorkspaceConfig()
-    const runnerWorkers: CockpitWorkerItem[] = (activeRunner?.getActiveSlots() ?? []).map(
-      (slot) => ({
-        taskId: slot.taskId,
-        taskKey: slot.taskKey,
-        role: slot.role,
-        agent: slot.agent,
-        runId: slot.runId,
-        worktreePath: slot.worktreePath,
-        state: 'working',
-        host: 'headless',
-        target: slot.target?.target ?? slot.worktreePath,
-        ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
-        ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
-        startedAt: slot.startedAt,
-      }),
-    )
+    const runnerWorkers: CockpitWorkerItem[] = []
+    const seenTaskIds = new Set<string>()
+    const collectRunnerSlots = (runner: AutonomousQueueRunner | null) => {
+      if (!runner) {
+        return
+      }
+      for (const slot of runner.getActiveSlots()) {
+        if (seenTaskIds.has(slot.taskId)) {
+          continue
+        }
+        seenTaskIds.add(slot.taskId)
+        runnerWorkers.push({
+          taskId: slot.taskId,
+          taskKey: slot.taskKey,
+          role: slot.role,
+          agent: slot.agent,
+          runId: slot.runId,
+          worktreePath: slot.worktreePath,
+          state: 'working',
+          host: 'headless',
+          target: slot.target?.target ?? slot.worktreePath,
+          ...(slot.target?.logPath ? { logPath: slot.target.logPath } : {}),
+          ...(slot.target?.pid !== undefined ? { pid: slot.target.pid } : {}),
+          startedAt: slot.startedAt,
+        })
+      }
+    }
+    collectRunnerSlots(activeRunner)
+    for (const retired of retiredRunners) {
+      const slots = retired.getActiveSlots()
+      if (slots.length === 0) {
+        retiredRunners.delete(retired)
+      } else {
+        collectRunnerSlots(retired)
+      }
+    }
 
-    const seenTaskIds = new Set(runnerWorkers.map((w) => w.taskId))
     const mergedWorkers = [...runnerWorkers]
     const pausedRoles = activeRunner?.getPausedRoles() ?? state.pausedRoles
     for (const mw of manualWorkers.values()) {
@@ -890,6 +917,7 @@ export async function runInteractiveTuiSession(
   }
 
   const stopActiveRunner = () => {
+    activeRunner?.stop()
     if (activeRunnerAbort) {
       const abortCtrl = activeRunnerAbort
       activeRunnerAbort = null
@@ -1647,6 +1675,12 @@ export async function runInteractiveTuiSession(
   }
 
   const startRunnerWithConfig = (latestConfig: ResolvedWorkspaceConfig) => {
+    if (activeRunner) {
+      activeRunner.stop()
+      if (activeRunner.getActiveSlots().length > 0) {
+        retiredRunners.add(activeRunner)
+      }
+    }
     const resolvedRoles = resolveBoardRunnerRoles(latestConfig, boardId)
     const roleNames = Object.keys(resolvedRoles)
     const runnerAbort = new AbortController()
@@ -1664,6 +1698,7 @@ export async function runInteractiveTuiSession(
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(worktreeProvider ? { worktreeProvider } : {}),
+      ...(options.eventStreamOptions ? { eventStreamOptions: options.eventStreamOptions } : {}),
       spawner: effectiveSpawner,
       waitForIdleOnAbort: false,
       onLog: (msg) => {
@@ -1888,7 +1923,7 @@ export async function runInteractiveTuiSession(
     stopWorkerOutputPolling()
 
     if (stopRunning) {
-      activeRunner?.markWorkerStopped(worker.taskId)
+      markRunnerWorkerStopped(worker.taskId)
       if (manualWorkers.has(worker.taskId)) {
         operatorStoppedManualTaskIds.add(worker.taskId)
       }
@@ -2200,7 +2235,7 @@ export async function runInteractiveTuiSession(
 
     if (action.type === 'stop_worker') {
       const worker = action.worker
-      activeRunner?.markWorkerStopped(worker.taskId)
+      markRunnerWorkerStopped(worker.taskId)
       if (manualWorkers.has(worker.taskId)) {
         operatorStoppedManualTaskIds.add(worker.taskId)
       }
