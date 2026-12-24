@@ -94,6 +94,7 @@ export const BoardSnapshotSchema = z.object({
     id: z.string(),
     name: z.string(),
     key: z.string(),
+    archived: z.boolean().optional(),
     roles: z.array(z.string()).default([]),
     stage_order: z.array(z.string()).default([]),
     statuses: z

@@ -19,6 +19,8 @@ import {
   resolveBoardRunnerRoles,
   resolveCacheDir,
   resolveConfigDir,
+  resolveEnabledBoardRoles,
+  resolveEnabledRunnerBoards,
   resolveProjectContext,
   resolveWebOpenerFromEnv,
   saveLocalConfig,
@@ -250,6 +252,141 @@ describe('workspace config merge precedence & board_id runner resolution', () =>
     expect(() => resolveBoardRunnerRoles(merged, BOARD_ENG_ID)).toThrow(
       /no "agent" configured and no "default_agent" is set/i,
     )
+  })
+
+  it('preserves board & role settings when enabled: false, supports legacy null opt-outs, global runner.max_concurrency, and multi-board resolution independent of board_id', () => {
+    const BOARD_CNT_ID = 'd9f12c34-5566-4777-8888-fedcba987654'
+
+    const shared = parseSupersonicProjectConfig(
+      JSON.stringify({
+        project_id: PROJECT_ID,
+        board_id: BOARD_ENG_ID, // Default board only — must NEVER restrict runner scope
+        default_agent: 'claude-code',
+        runner: {
+          max_concurrency: 3,
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Engineering',
+              roles: {
+                developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+                reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+              },
+            },
+            [BOARD_CNT_ID]: {
+              name: 'Content',
+              enabled: true,
+              roles: {
+                writer: { agent: 'opencode', max_concurrency: 2, worktree: false },
+                editor: { agent: 'pi', max_concurrency: 1 },
+              },
+            },
+            [BOARD_OPS_ID]: {
+              name: 'Ops',
+              roles: {
+                operator: { agent: 'codex', max_concurrency: 1 },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    // Local config disables ENG's reviewer via enabled:false (preserving agent/max_concurrency/worktree),
+    // disables OPS board via enabled:false (preserving operator settings),
+    // deletes CNT's editor via legacy null, and overrides global max_concurrency to 2.
+    const local = parseSupersonicLocalConfig(
+      JSON.stringify({
+        runner: {
+          max_concurrency: 2,
+          boards: {
+            [BOARD_ENG_ID]: {
+              roles: {
+                reviewer: { enabled: false },
+              },
+            },
+            [BOARD_CNT_ID]: {
+              roles: {
+                editor: null,
+              },
+            },
+            [BOARD_OPS_ID]: {
+              enabled: false,
+            },
+          },
+        },
+      }),
+    )
+
+    const merged = mergeWorkspaceConfigs(shared, local)
+    expect(merged.runner.max_concurrency).toBe(2)
+
+    // Disabled board and disabled role preserve all saved fields in merged config
+    expect(merged.runner.boards[BOARD_OPS_ID]?.enabled).toBe(false)
+    expect(merged.runner.boards[BOARD_OPS_ID]?.roles['operator']).toEqual({
+      agent: 'codex',
+      max_concurrency: 1,
+    })
+    expect(merged.runner.boards[BOARD_ENG_ID]?.roles['reviewer']).toEqual({
+      agent: 'claude-code',
+      max_concurrency: 1,
+      worktree: false,
+      enabled: false,
+    })
+
+    // Default resolveBoardRunnerRoles excludes disabled boards and disabled roles
+    expect(resolveBoardRunnerRoles(merged, BOARD_OPS_ID)).toEqual({})
+    expect(resolveBoardRunnerRoles(merged, BOARD_ENG_ID)).toEqual({
+      developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+    })
+    // includeDisabled: true still returns preserved settings for Runner Setup UI
+    expect(resolveBoardRunnerRoles(merged, BOARD_OPS_ID, { includeDisabled: true })).toEqual({
+      operator: { agent: 'codex', max_concurrency: 1, worktree: true },
+    })
+    expect(resolveBoardRunnerRoles(merged, BOARD_ENG_ID, { includeDisabled: true })).toEqual({
+      developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+      reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+    })
+
+    // Multi-board helper resolves ALL enabled boards/roles across the project regardless of workspace board_id
+    const enabledBoards = resolveEnabledRunnerBoards(merged)
+    expect(Object.keys(enabledBoards)).toEqual([BOARD_ENG_ID, BOARD_CNT_ID])
+    expect(enabledBoards[BOARD_CNT_ID]?.roles).toEqual({
+      writer: { agent: 'opencode', max_concurrency: 2, worktree: false },
+    })
+
+    const flatEnabled = resolveEnabledBoardRoles(merged)
+    expect(flatEnabled.map((e) => `${e.boardId}:${e.role}`)).toEqual([
+      `${BOARD_ENG_ID}:developer`,
+      `${BOARD_CNT_ID}:writer`,
+    ])
+
+    // Explicit boardIds filter strictly scopes resolution
+    expect(Object.keys(resolveEnabledRunnerBoards(merged, { boardIds: [BOARD_CNT_ID] }))).toEqual([
+      BOARD_CNT_ID,
+    ])
+    expect(Object.keys(resolveEnabledRunnerBoards(merged, { boardIds: [BOARD_OPS_ID] }))).toEqual(
+      [],
+    )
+
+    // Local max_concurrency: null resets shared cap back to unlimited (undefined)
+    const unlimitedMerged = mergeWorkspaceConfigs(
+      shared,
+      parseSupersonicLocalConfig(JSON.stringify({ runner: { max_concurrency: null } })),
+    )
+    expect(unlimitedMerged.runner.max_concurrency).toBeUndefined()
+
+    // Non-positive or non-integer runner.max_concurrency is rejected by schema
+    expect(() =>
+      parseSupersonicProjectConfig(
+        JSON.stringify({ project_id: PROJECT_ID, runner: { max_concurrency: 0 } }),
+      ),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicLocalConfig(JSON.stringify({ runner: { max_concurrency: -2 } })),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicLocalConfig(JSON.stringify({ runner: { max_concurrency: 1.5 } })),
+    ).toThrow()
   })
 })
 

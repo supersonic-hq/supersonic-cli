@@ -9,7 +9,7 @@ import {
   extractLastStderrLine,
   redactStderrSecrets,
 } from './runner'
-import { FakeBoard } from './testing/fake-board'
+import { FakeBoard, FakeProject } from './testing/fake-board'
 import {
   createSupersonicHandlers,
   createTestServer,
@@ -2971,5 +2971,835 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     expect(await drainPromise).toBe(0)
     expect(handles).toHaveLength(0)
     expect(runner.getActiveSlots()).toHaveLength(0)
+  })
+})
+
+describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-317)', () => {
+  it('opens a single project-scoped SSE stream omitting board_id when watching >1 board, routes events by payload.board_id, and honors per-role worktree settings', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [
+        { id: 't-eng-1', key: 'ENG-1', title: 'Build runner', status: 'Ready', role: 'developer' },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        { id: 't-cnt-1', key: 'CNT-1', title: 'Draft post', status: 'Ready', role: 'writer' },
+      ],
+    })
+    const unwatchedBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-ops',
+      boardName: 'Ops',
+      boardKey: 'OPS',
+      roles: ['operator'],
+      tasks: [
+        {
+          id: 't-ops-1',
+          key: 'OPS-1',
+          title: 'Ignored ops task',
+          status: 'Ready',
+          role: 'operator',
+        },
+      ],
+    })
+
+    const project = new FakeProject({
+      projectId,
+      boards: [engBoard, cntBoard, unwatchedBoard],
+    })
+    server.use(...project.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const launched: AgentLaunchSpec[] = []
+    const logs: string[] = []
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          boardName: 'Engineering',
+          roles: {
+            developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+            reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+          },
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          boardName: 'Content',
+          roles: {
+            writer: { agent: 'opencode', max_concurrency: 1, worktree: false },
+          },
+        },
+      ],
+      repoRoot: '/tmp/shared-repo',
+      cooldownMs: 1_000,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      spawner: (spec) => {
+        launched.push(spec)
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        const boardId = spec.prompt.includes('b-cnt') ? 'b-cnt' : 'b-eng'
+        return {
+          waitForExit: async () => {
+            const claim = await mcpClient.claimTask(projectId, boardId, taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: boardId,
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: boardId === 'b-cnt' ? 'writer' : 'developer',
+                checkpoint: `Done ${taskId}`,
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+
+    // Initial drain dispatches both ENG-1 (worktree: true) and CNT-1 (worktree: false)
+    await waitFor(() => launched.length >= 2)
+    await waitFor(
+      () =>
+        engBoard.getTask('t-eng-1')?.status === 'Done' &&
+        cntBoard.getTask('t-cnt-1')?.status === 'Done',
+    )
+
+    // Single project-scoped SSE subscription omitting board_id
+    expect(project.streamRequests).toHaveLength(1)
+    expect(project.streamRequests[0]?.arguments).toEqual({ project_id: projectId })
+
+    // Live SSE task.claimable on ENG, CNT, and unwatched OPS + task.human_gated on CNT
+    const eng2 = engBoard.addTask({
+      id: 't-eng-2',
+      key: 'ENG-2',
+      title: 'Live SSE eng task',
+      status: 'Ready',
+      role: 'developer',
+    })
+    const cnt2 = cntBoard.addTask({
+      id: 't-cnt-2',
+      key: 'CNT-2',
+      title: 'Live SSE cnt task',
+      status: 'Ready',
+      role: 'writer',
+    })
+    const cntHuman = cntBoard.addTask({
+      id: 't-cnt-human',
+      key: 'CNT-3',
+      title: 'Human approval required',
+      status: 'Ready',
+      assignee_kind: 'human',
+      role: null,
+    })
+
+    unwatchedBoard.emitTaskClaimable(unwatchedBoard.getTask('t-ops-1')!)
+    cntBoard.emitTaskHumanGated(cntHuman)
+    engBoard.emitTaskClaimable(eng2)
+    cntBoard.emitTaskClaimable(cnt2)
+
+    await waitFor(
+      () =>
+        engBoard.getTask('t-eng-2')?.status === 'Done' &&
+        cntBoard.getTask('t-cnt-2')?.status === 'Done',
+    )
+
+    controller.abort()
+    project.closeStreams()
+    await runPromise
+
+    // Only ENG and CNT tasks launched — never unwatched OPS or human-gated CNT-3
+    const launchedTaskIds = launched.map((s) => s.env['SUPERSONIC_TASK_ID'])
+    expect(launchedTaskIds).toContain('t-eng-1')
+    expect(launchedTaskIds).toContain('t-cnt-1')
+    expect(launchedTaskIds).toContain('t-eng-2')
+    expect(launchedTaskIds).toContain('t-cnt-2')
+    expect(launchedTaskIds).not.toContain('t-ops-1')
+    expect(launchedTaskIds).not.toContain('t-cnt-human')
+
+    // ENG developer used isolated worktree; CNT writer ran in-place in shared repoRoot
+    const engSpec = launched.find((s) => s.env['SUPERSONIC_TASK_ID'] === 't-eng-1')
+    const cntSpec = launched.find((s) => s.env['SUPERSONIC_TASK_ID'] === 't-cnt-1')
+    expect(engSpec?.cwd).toBe('/tmp/shared-repo/.supersonic/worktrees/ENG-1')
+    expect(cntSpec?.cwd).toBe('/tmp/shared-repo')
+    expect(engSpec?.prompt).toContain('b-eng')
+    expect(cntSpec?.prompt).toContain('b-cnt')
+
+    // Human-gated event was logged and never claimed
+    expect(logs.some((line) => line.includes('Human-gated') && line.includes('CNT-3'))).toBe(true)
+    expect(cntBoard.getTask('t-cnt-human')?.lease).toBeNull()
+  })
+
+  it('uses board_id filter when narrowed to 1 board and supports project-scoped events/poll fallback across multiple boards', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        { id: 't-eng-p1', key: 'ENG-10', title: 'Poll ENG', status: 'Ready', role: 'developer' },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        { id: 't-cnt-p1', key: 'CNT-10', title: 'Poll CNT', status: 'Ready', role: 'writer' },
+      ],
+    })
+
+    // 1) Narrowed to 1 board -> passes board_id filter
+    const singleProject = new FakeProject({ projectId, boards: [engBoard, cntBoard] })
+    server.use(...singleProject.createHandlers())
+    const singleAbort = new AbortController()
+    const singleRunner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        },
+      ],
+      repoRoot: '/tmp/repo',
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+    })
+    const singleRun = singleRunner.run(singleAbort.signal)
+    await waitFor(() => singleProject.streamRequests.length === 1)
+    expect(singleProject.streamRequests[0]?.arguments).toEqual({
+      project_id: projectId,
+      board_id: 'b-eng',
+    })
+    singleAbort.abort()
+    singleProject.closeStreams()
+    await singleRun
+
+    // 2) Multi-board with events/stream disabled -> falls back cleanly to project-scoped events/poll
+    const pollProject = new FakeProject({
+      projectId,
+      boards: [
+        new FakeBoard({
+          projectId,
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          roles: ['developer'],
+          tasks: [
+            { id: 't-p-eng', key: 'ENG-11', title: 'Poll ENG', status: 'Ready', role: 'developer' },
+          ],
+        }),
+        new FakeBoard({
+          projectId,
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          roles: ['writer'],
+          tasks: [
+            { id: 't-p-cnt', key: 'CNT-11', title: 'Poll CNT', status: 'Ready', role: 'writer' },
+          ],
+        }),
+      ],
+      disableStream: true,
+    })
+    server.use(...pollProject.createHandlers())
+
+    const pollLaunched: string[] = []
+    const pollRunner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          roles: { writer: { agent: 'opencode', max_concurrency: 1, worktree: false } },
+        },
+      ],
+      repoRoot: '/tmp/repo',
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      eventStreamOptions: { fallbackPollMs: 10 },
+      spawner: (spec) => {
+        pollLaunched.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+
+    await pollRunner.run(undefined, 1)
+    expect(pollProject.pollRequests.length).toBeGreaterThanOrEqual(1)
+    expect(pollProject.pollRequests[0]?.arguments).toEqual({ project_id: projectId })
+    expect(pollLaunched).toContain('t-p-eng')
+    expect(pollLaunched).toContain('t-p-cnt')
+  })
+
+  it('isolates crashes and pauses per (boardId, role) and supports targeted resumeBoardRole without affecting other boards', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [
+        {
+          id: 't-eng-crash',
+          key: 'ENG-1',
+          title: 'Crash ENG dev',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-eng-next',
+          key: 'ENG-2',
+          title: 'Queued ENG dev',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-eng-rev',
+          key: 'ENG-3',
+          title: 'ENG review',
+          status: 'In review',
+          role: 'reviewer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['developer'],
+      tasks: [
+        { id: 't-cnt-1', key: 'CNT-1', title: 'CNT dev ok', status: 'Ready', role: 'developer' },
+      ],
+    })
+
+    const project = new FakeProject({ projectId, boards: [engBoard, cntBoard] })
+    server.use(...project.createHandlers())
+
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const launched: string[] = []
+    let crashCntNext = false
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          roles: {
+            developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+            reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+          },
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          roles: {
+            developer: { agent: 'opencode', max_concurrency: 1, worktree: false },
+          },
+        },
+      ],
+      repoRoot: '/tmp/repo',
+      cooldownMs: 1_000,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        launched.push(taskId)
+        return {
+          waitForExit: async () => {
+            if (taskId === 't-eng-crash') {
+              await mcpClient.claimTask(projectId, 'b-eng', taskId, runId)
+              return { exitCode: 1, stderr: 'ENG dev crashed' }
+            }
+            if (taskId === 't-cnt-crash' && crashCntNext) {
+              await mcpClient.claimTask(projectId, 'b-cnt', taskId, runId)
+              return { exitCode: 1, stderr: 'CNT dev crashed' }
+            }
+            const boardId = taskId.startsWith('t-cnt') ? 'b-cnt' : 'b-eng'
+            const claim = await mcpClient.claimTask(projectId, boardId, taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: boardId,
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: taskId === 't-eng-rev' ? 'reviewer' : 'developer',
+                checkpoint: `Finished ${taskId}`,
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    await runner.drainAllRoles()
+    await runner.waitForIdle()
+
+    // (b-eng, developer) paused, while (b-eng, reviewer) and (b-cnt, developer) completed cleanly!
+    expect(runner.getPausedRoles()).toHaveLength(1)
+    expect(runner.getPausedRoles()[0]).toMatchObject({
+      boardId: 'b-eng',
+      role: 'developer',
+      reason: 'crash_without_handoff',
+    })
+    expect(engBoard.getTask('t-eng-rev')?.status).toBe('Done')
+    expect(cntBoard.getTask('t-cnt-1')?.status).toBe('Done')
+    expect(launched).not.toContain('t-eng-next')
+
+    // Now also crash (b-cnt, developer) so BOTH boards have paused developer roles
+    crashCntNext = true
+    const cntCrash = cntBoard.addTask({
+      id: 't-cnt-crash',
+      key: 'CNT-2',
+      title: 'Crash CNT dev',
+      status: 'Ready',
+      role: 'developer',
+    })
+    await runner.handleClaimableEvent(cntBoard.emitTaskClaimable(cntCrash))
+    await runner.waitForIdle()
+    expect(runner.getPausedRoles()).toHaveLength(2)
+
+    // Add a queued task on CNT too so we prove targeted ENG resume does NOT drain CNT
+    cntBoard.addTask({
+      id: 't-cnt-queued',
+      key: 'CNT-3',
+      title: 'Queued CNT dev',
+      status: 'Ready',
+      role: 'developer',
+    })
+
+    // Resume ONLY (b-eng, developer)
+    expect(runner.resumeBoardRole('b-eng', 'developer')).toBe(true)
+    await runner.waitForIdle()
+
+    // ENG-2 ran and completed; CNT-3 did NOT run because (b-cnt, developer) is still paused
+    expect(engBoard.getTask('t-eng-next')?.status).toBe('Done')
+    expect(cntBoard.getTask('t-cnt-queued')?.status).toBe('Ready')
+    expect(runner.getPausedRoles()).toHaveLength(1)
+    expect(runner.getPausedRoles()[0]?.boardId).toBe('b-cnt')
+
+    // Now resume (b-cnt, developer) -> CNT-3 runs and completes!
+    expect(runner.resumeBoardRole('b-cnt', 'developer')).toBe(true)
+    await runner.waitForIdle()
+    expect(cntBoard.getTask('t-cnt-queued')?.status).toBe('Done')
+    expect(runner.getPausedRoles()).toHaveLength(0)
+  })
+
+  it('enforces global runner.max_concurrency with round-robin fairness across boards and frees capacity on pause', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        { id: 't-eng-1', key: 'ENG-1', title: 'ENG 1', status: 'Ready', role: 'developer' },
+        { id: 't-eng-2', key: 'ENG-2', title: 'ENG 2', status: 'Ready', role: 'developer' },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        { id: 't-cnt-1', key: 'CNT-1', title: 'CNT 1', status: 'Ready', role: 'writer' },
+        { id: 't-cnt-2', key: 'CNT-2', title: 'CNT 2', status: 'Ready', role: 'writer' },
+      ],
+    })
+    const opsBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-ops',
+      boardKey: 'OPS',
+      roles: ['operator'],
+      tasks: [
+        { id: 't-ops-1', key: 'OPS-1', title: 'OPS 1', status: 'Ready', role: 'operator' },
+        { id: 't-ops-2', key: 'OPS-2', title: 'OPS 2', status: 'Ready', role: 'operator' },
+      ],
+    })
+
+    const project = new FakeProject({ projectId, boards: [engBoard, cntBoard, opsBoard] })
+    server.use(...project.createHandlers())
+
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const dispatchOrder: string[] = []
+    let maxConcurrentSeen = 0
+    let activeNow = 0
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          roles: { developer: { agent: 'codex', max_concurrency: 2, worktree: false } },
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          roles: { writer: { agent: 'opencode', max_concurrency: 2, worktree: false } },
+        },
+        {
+          boardId: 'b-ops',
+          boardKey: 'OPS',
+          roles: { operator: { agent: 'pi', max_concurrency: 2, worktree: false } },
+        },
+      ],
+      globalMaxConcurrency: 1,
+      repoRoot: '/tmp/repo',
+      cooldownMs: 1_000,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        const boardId = taskId.startsWith('t-eng')
+          ? 'b-eng'
+          : taskId.startsWith('t-cnt')
+            ? 'b-cnt'
+            : 'b-ops'
+        const role = boardId === 'b-eng' ? 'developer' : boardId === 'b-cnt' ? 'writer' : 'operator'
+        dispatchOrder.push(boardId)
+        activeNow += 1
+        maxConcurrentSeen = Math.max(maxConcurrentSeen, activeNow)
+
+        return {
+          waitForExit: async () => {
+            await new Promise((r) => setTimeout(r, 15))
+            const claim = await mcpClient.claimTask(projectId, boardId, taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: boardId,
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role,
+                checkpoint: `Completed ${taskId}`,
+              })
+            }
+            activeNow -= 1
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    await runner.drainAllRoles()
+    await runner.waitForIdle()
+
+    // Never exceeded global cap of 1, and rotated fairly across all 3 boards!
+    expect(maxConcurrentSeen).toBe(1)
+    expect(dispatchOrder).toEqual(['b-eng', 'b-cnt', 'b-ops', 'b-eng', 'b-cnt', 'b-ops'])
+  })
+
+  it('drops archived or removed boards mid-session (via SSE board.updated and REST 409/404) without disturbing other boards', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [],
+    })
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [],
+    })
+    const opsBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-ops',
+      boardName: 'Ops',
+      boardKey: 'OPS',
+      roles: ['operator'],
+      tasks: [],
+    })
+
+    const project = new FakeProject({ projectId, boards: [engBoard, cntBoard, opsBoard] })
+    server.use(...project.createHandlers())
+
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const dropped: Array<{ boardId: string; reason: string }> = []
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          boardName: 'Engineering',
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        },
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          boardName: 'Content',
+          roles: { writer: { agent: 'opencode', max_concurrency: 1, worktree: false } },
+        },
+        {
+          boardId: 'b-ops',
+          boardKey: 'OPS',
+          boardName: 'Ops',
+          roles: { operator: { agent: 'pi', max_concurrency: 1, worktree: false } },
+        },
+      ],
+      repoRoot: '/tmp/repo',
+      cooldownMs: 1_000,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onBoardDropped: (boardId, reason) => {
+        dropped.push({ boardId, reason })
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          waitForExit: async () => {
+            const claim = await mcpClient.claimTask(projectId, 'b-eng', taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: 'b-eng',
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Completed on surviving board',
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await waitFor(() => project.streamRequests.length === 1)
+
+    // 1) Archive CNT via live board.updated SSE event -> dropped immediately
+    project.archiveBoard('b-cnt', { emitEvent: true })
+    await waitFor(() => dropped.some((d) => d.boardId === 'b-cnt'))
+    expect(runner.getDroppedBoardIds()).toContain('b-cnt')
+    expect(runner.getWatchedBoards().map((b) => b.boardId)).toEqual(['b-eng', 'b-ops'])
+
+    // 2) Silently remove OPS (no SSE event) -> next drain gets 404 board_not_found and drops OPS gracefully
+    project.removeBoard('b-ops', { emitEvent: false })
+    await runner.drainAllRoles()
+    expect(runner.getDroppedBoardIds()).toEqual(['b-cnt', 'b-ops'])
+    expect(runner.getWatchedBoards().map((b) => b.boardId)).toEqual(['b-eng'])
+    expect(logs.some((line) => line.includes('Dropped board CNT'))).toBe(true)
+    expect(logs.some((line) => line.includes('Dropped board OPS'))).toBe(true)
+
+    // 3) Surviving ENG board continues dispatching live claimable tasks cleanly!
+    const engTask = engBoard.addTask({
+      id: 't-eng-survivor',
+      key: 'ENG-99',
+      title: 'Surviving board task',
+      status: 'Ready',
+      role: 'developer',
+    })
+    engBoard.emitTaskClaimable(engTask)
+    await waitFor(() => engBoard.getTask('t-eng-survivor')?.status === 'Done')
+
+    controller.abort()
+    project.closeStreams()
+    await runPromise
+  })
+
+  it('releases in-flight worker slot cleanly without ghost paused role or blocked OSC when its board is archived mid-session and drains remaining boards', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const cntBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-cnt',
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-inflight',
+          key: 'CNT-1',
+          title: 'In-flight task on board that gets archived',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const engBoard = new FakeBoard({
+      projectId,
+      boardId: 'b-eng',
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-waiting',
+          key: 'ENG-1',
+          title: 'Waiting task blocked by global cap 1',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+
+    const project = new FakeProject({ projectId, boards: [cntBoard, engBoard] })
+    server.use(...project.createHandlers())
+
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const statuses: string[] = []
+    const dropped: Array<{ boardId: string; reason: string }> = []
+    let resolveCntWorker!: (exit: { exitCode: number | null; stderr?: string }) => void
+    const cntWorkerExit = new Promise<{ exitCode: number | null; stderr?: string }>((resolve) => {
+      resolveCntWorker = resolve
+    })
+    const launchedTaskIds: string[] = []
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boards: [
+        {
+          boardId: 'b-cnt',
+          boardKey: 'CNT',
+          boardName: 'Content',
+          roles: { writer: { agent: 'opencode', max_concurrency: 1, worktree: false } },
+        },
+        {
+          boardId: 'b-eng',
+          boardKey: 'ENG',
+          boardName: 'Engineering',
+          roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+        },
+      ],
+      globalMaxConcurrency: 1,
+      repoRoot: '/tmp/repo',
+      cooldownMs: 1_000,
+      observationRetryDelaysMs: [10],
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onStatusChange: (status) => {
+        statuses.push(status)
+      },
+      onBoardDropped: (boardId, reason) => {
+        dropped.push({ boardId, reason })
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        launchedTaskIds.push(taskId)
+        if (taskId === 't-cnt-inflight') {
+          return {
+            waitForExit: async () => {
+              await mcpClient.claimTask(projectId, 'b-cnt', taskId, runId)
+              return await cntWorkerExit
+            },
+          }
+        }
+        return {
+          waitForExit: async () => {
+            const claim = await mcpClient.claimTask(projectId, 'b-eng', taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await mcpClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: 'b-eng',
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Finished after CNT board dropped',
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    // 1) Drain dispatches CNT-1 and fills globalMaxConcurrency: 1; ENG-1 must wait
+    await runner.drainAllRoles()
+    expect(launchedTaskIds).toEqual(['t-cnt-inflight'])
+    expect(runner.getActiveSlots()).toHaveLength(1)
+    await waitFor(() => cntBoard.getTask('t-cnt-inflight')?.lease !== null)
+
+    // 2) Archive b-cnt silently while worker is in-flight (so fetchTaskObservation hits 409 board_archived)
+    project.archiveBoard('b-cnt', { emitEvent: false })
+
+    // 3) Worker exits non-zero (e.g. handoff rejected with 409 board_archived)
+    resolveCntWorker({ exitCode: 1, stderr: 'board_archived' })
+    await runner.waitForIdle()
+
+    // 4) Dropped cleanly: zero ghost paused roles, never emitted OSC 'blocked', no misleading retry warning,
+    //    and freed global capacity automatically drained surviving ENG board!
+    expect(dropped.some((d) => d.boardId === 'b-cnt')).toBe(true)
+    expect(runner.getDroppedBoardIds()).toContain('b-cnt')
+    expect(runner.getWatchedBoards().map((b) => b.boardId)).toEqual(['b-eng'])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(statuses).not.toContain('blocked')
+    expect(logs.some((line) => line.includes('after board was dropped'))).toBe(true)
+    expect(logs.some((line) => line.includes('could not verify post-exit task state'))).toBe(false)
+    expect(launchedTaskIds).toEqual(['t-cnt-inflight', 't-eng-waiting'])
+    expect(engBoard.getTask('t-eng-waiting')?.status).toBe('Done')
   })
 })

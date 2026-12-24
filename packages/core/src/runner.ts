@@ -3,8 +3,14 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
-import { subscribeSep3415Events, type SubscribeEventsOptions, type WorkspaceEvent } from './events'
+import {
+  subscribeSep3415Events,
+  type EventFilterArguments,
+  type SubscribeEventsOptions,
+  type WorkspaceEvent,
+} from './events'
 import { buildWorkerLogPath } from './host-spawner'
+import type { BoardSnapshot } from './mcp-client'
 import { RestApiError, SupersonicRestClient } from './rest-client'
 import {
   updateWorkerRunManifest,
@@ -16,11 +22,15 @@ import {
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
   beginRoleDrain,
+  boardRoleKey,
   consumePendingRoleRedrain,
-  countRoleActiveSlots,
+  countBoardRoleActiveSlots,
   createInitialRunnerState,
+  dropBoardFromState,
   finishRoleDrain,
+  getRoundRobinBoardOrder,
   getTrippedCircuitBreakers,
+  hasGlobalCapacity,
   hasRoleCapacity,
   isTaskClaimable,
   markRunnerActive,
@@ -31,6 +41,7 @@ import {
   tryBeginDispatch,
   updateBoardStatuses,
   updateSlotDetails,
+  type BoardRoleTarget,
   type RunnerFsmConfig,
   type RunnerPausedRole,
   type RunnerSlot,
@@ -42,7 +53,13 @@ import {
 import type { Osc7501Metadata, Osc7501State } from './terminal'
 import { GitWorktreeManager, type WorktreeProvider } from './worktree'
 
-export type { RunnerPausedRole, RunnerSlot, TaskCircuitBreakerEntry, WorkerTargetInfo }
+export type {
+  BoardRoleTarget,
+  RunnerPausedRole,
+  RunnerSlot,
+  TaskCircuitBreakerEntry,
+  WorkerTargetInfo,
+}
 
 const MAX_STDERR_TAIL_BYTES = 16_384
 const MAX_STDERR_LINE_LENGTH = 240
@@ -61,6 +78,42 @@ function isTransientObservationError(err: unknown, signal?: AbortSignal): boolea
     return err.status >= 500 || err.status === 429 || err.status === 408
   }
   return true
+}
+
+function isBoardUnavailableError(err: unknown): boolean {
+  if (!(err instanceof RestApiError)) {
+    return false
+  }
+  const code = err.code.toLowerCase()
+  if (code === 'board_archived' || code === 'board_not_found') {
+    return true
+  }
+  if (err.status === 404) {
+    return true
+  }
+  if (err.status === 409 && /board.*archived|archived.*board/i.test(`${err.code} ${err.message}`)) {
+    return true
+  }
+  return false
+}
+
+function isBoardRemovedEvent(event: WorkspaceEvent): boolean {
+  if (event.event !== 'board.updated') {
+    return false
+  }
+  if (event.payload['archived'] === true) {
+    return true
+  }
+  const action =
+    typeof event.payload['action'] === 'string' ? event.payload['action'].trim().toLowerCase() : ''
+  return (
+    action === 'board.archived' ||
+    action === 'board.deleted' ||
+    action === 'board_archived' ||
+    action === 'board_deleted' ||
+    action === 'archived' ||
+    action === 'deleted'
+  )
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -183,14 +236,35 @@ export function defaultAgentSpawner(spec: AgentLaunchSpec): SpawnedAgentHandle {
   }
 }
 
+export interface WatchedBoardRunnerConfig {
+  boardId: string
+  boardKey?: string
+  boardName?: string
+  roles: Record<string, ResolvedRoleRunnerConfig>
+}
+
 export interface QueueRunnerOptions {
   endpoint: string
   token: string
   projectId: string
-  boardId: string
+  /**
+   * Single-board shorthand (backwards-compatible). Ignored when `boards` is provided.
+   */
+  boardId?: string
+  /**
+   * Single-board role map (backwards-compatible). Ignored when `boards` is provided.
+   */
+  roles?: Record<string, ResolvedRoleRunnerConfig>
+  /**
+   * Multi-board watched configurations. Each board entry must have at least one enabled role.
+   */
+  boards?: readonly WatchedBoardRunnerConfig[]
+  /**
+   * Optional global concurrency cap across all watched boards (positive integer; unset = unlimited).
+   */
+  globalMaxConcurrency?: number
   repoRoot: string
   homeDir?: string
-  roles: Record<string, ResolvedRoleRunnerConfig>
   cooldownMs?: number
   permissions?: AgentPermissionMode
   circuitBreakerMaxNoProgress?: number
@@ -209,6 +283,8 @@ export interface QueueRunnerOptions {
   onLog?: (message: string) => void
   onStateChange?: () => void
   onRunFinished?: (manifest: WorkerRunManifest) => void
+  onBoardEvent?: (boardId: string, event: WorkspaceEvent) => void
+  onBoardDropped?: (boardId: string, reason: string) => void
   onStatusChange?: (state: Osc7501State, meta?: Osc7501Metadata) => void
   eventStreamOptions?: Partial<
     Pick<
@@ -232,12 +308,17 @@ export class AutonomousQueueRunner {
   private readonly worktreeProvider: WorktreeProvider
   private readonly spawner: AgentSpawner
   private readonly now: () => number
-  private readonly fsmConfig: RunnerFsmConfig
   private readonly permissions: AgentPermissionMode
+  private readonly watchedBoards = new Map<string, WatchedBoardRunnerConfig>()
+  private readonly droppedBoardIds = new Set<string>()
+  private readonly initialBoardCount: number
 
+  private fsmConfig: RunnerFsmConfig
   private state: RunnerState = createInitialRunnerState()
   private readonly pendingCompletions = new Set<Promise<void>>()
   private readonly emittedMcpHints = new Set<string>()
+  private roundRobinDrainInFlight = false
+  private pendingRoundRobinRedrain = false
   private runSignal?: AbortSignal
 
   constructor(options: QueueRunnerOptions) {
@@ -247,22 +328,103 @@ export class AutonomousQueueRunner {
     this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager({ now: this.now })
     this.spawner = options.spawner ?? defaultAgentSpawner
     this.permissions = options.permissions ?? 'auto'
-    this.fsmConfig = {
-      roles: options.roles,
-      cooldownMs: options.cooldownMs ?? DEFAULT_RUNNER_COOLDOWN_MS,
-      ...(options.circuitBreakerMaxNoProgress !== undefined
-        ? { circuitBreakerMaxNoProgress: options.circuitBreakerMaxNoProgress }
+
+    if (options.boards !== undefined) {
+      for (const board of options.boards) {
+        if (Object.keys(board.roles).length === 0) {
+          continue
+        }
+        this.watchedBoards.set(board.boardId, {
+          boardId: board.boardId,
+          ...(board.boardKey ? { boardKey: board.boardKey } : {}),
+          ...(board.boardName ? { boardName: board.boardName } : {}),
+          roles: { ...board.roles },
+        })
+      }
+    } else if (options.boardId) {
+      this.watchedBoards.set(options.boardId, {
+        boardId: options.boardId,
+        roles: { ...options.roles },
+      })
+    }
+
+    if (this.watchedBoards.size === 0) {
+      throw new Error('AutonomousQueueRunner requires at least one enabled board with roles.')
+    }
+
+    this.initialBoardCount = this.watchedBoards.size
+    this.fsmConfig = this.buildFsmConfig()
+  }
+
+  private buildFsmConfig(): RunnerFsmConfig {
+    const boards: Record<string, Record<string, ResolvedRoleRunnerConfig>> = {}
+    for (const [bId, cfg] of this.watchedBoards) {
+      boards[bId] = cfg.roles
+    }
+    const soleBoardId =
+      this.watchedBoards.size === 1 ? [...this.watchedBoards.keys()][0] : undefined
+    return {
+      boards,
+      ...(soleBoardId ? { defaultBoardId: soleBoardId } : {}),
+      ...(this.options.globalMaxConcurrency !== undefined
+        ? { globalMaxConcurrency: this.options.globalMaxConcurrency }
         : {}),
-      ...(options.circuitBreakerMaxDispatchesInWindow !== undefined
-        ? { circuitBreakerMaxDispatchesInWindow: options.circuitBreakerMaxDispatchesInWindow }
+      cooldownMs: this.options.cooldownMs ?? DEFAULT_RUNNER_COOLDOWN_MS,
+      ...(this.options.circuitBreakerMaxNoProgress !== undefined
+        ? { circuitBreakerMaxNoProgress: this.options.circuitBreakerMaxNoProgress }
         : {}),
-      ...(options.circuitBreakerWindowMs !== undefined
-        ? { circuitBreakerWindowMs: options.circuitBreakerWindowMs }
+      ...(this.options.circuitBreakerMaxDispatchesInWindow !== undefined
+        ? { circuitBreakerMaxDispatchesInWindow: this.options.circuitBreakerMaxDispatchesInWindow }
         : {}),
-      ...(options.circuitBreakerBackoffMs !== undefined
-        ? { circuitBreakerBackoffMs: options.circuitBreakerBackoffMs }
+      ...(this.options.circuitBreakerWindowMs !== undefined
+        ? { circuitBreakerWindowMs: this.options.circuitBreakerWindowMs }
+        : {}),
+      ...(this.options.circuitBreakerBackoffMs !== undefined
+        ? { circuitBreakerBackoffMs: this.options.circuitBreakerBackoffMs }
         : {}),
     }
+  }
+
+  private formatBoardLabel(boardId: string): string {
+    const cfg = this.watchedBoards.get(boardId)
+    if (cfg?.boardKey && cfg.boardName) {
+      return `${cfg.boardKey} (${cfg.boardName})`
+    }
+    return cfg?.boardKey ?? cfg?.boardName ?? boardId
+  }
+
+  private formatBoardRoleLabel(boardId: string, role: string, fallbackBoardKey?: string): string {
+    if (this.initialBoardCount <= 1 && this.watchedBoards.size <= 1) {
+      return role
+    }
+    const cfg = this.watchedBoards.get(boardId)
+    const prefix = cfg?.boardKey ?? fallbackBoardKey ?? cfg?.boardName ?? boardId.slice(0, 8)
+    return `${prefix} · ${role}`
+  }
+
+  private resolveTargetBoardId(explicitBoardId?: string): string | undefined {
+    if (explicitBoardId) {
+      return this.watchedBoards.has(explicitBoardId) ? explicitBoardId : undefined
+    }
+    if (this.watchedBoards.size === 1) {
+      return [...this.watchedBoards.keys()][0]
+    }
+    return undefined
+  }
+
+  getWatchedBoards(): WatchedBoardRunnerConfig[] {
+    return [...this.watchedBoards.values()].map((b) => ({
+      ...b,
+      roles: { ...b.roles },
+    }))
+  }
+
+  getDroppedBoardIds(): string[] {
+    return [...this.droppedBoardIds]
+  }
+
+  getGlobalMaxConcurrency(): number | undefined {
+    return this.options.globalMaxConcurrency
   }
 
   getActiveSlots(): RunnerSlot[] {
@@ -291,13 +453,22 @@ export class AutonomousQueueRunner {
     return result.marked
   }
 
-  resumeRole(role: string): boolean {
-    const result = resumePausedRole(this.state, role)
+  resumeBoardRole(boardId: string, role: string): boolean {
+    return this.resumeRole(role, boardId)
+  }
+
+  resumeRole(role: string, boardId?: string): boolean {
+    const resolvedBoardId =
+      boardId ?? (this.watchedBoards.size === 1 ? [...this.watchedBoards.keys()][0] : undefined)
+    const result = resumePausedRole(this.state, role, resolvedBoardId)
     this.state = result.state
-    if (result.resumed) {
-      this.log(`Resumed role "${role}".`)
+    if (result.resumed && result.resumedTarget) {
+      const target = result.resumedTarget
+      this.log(`Resumed role "${this.formatBoardRoleLabel(target.boardId, target.role)}".`)
       this.notifyStateChange()
-      this.scheduleDrainRole(role)
+      if (this.watchedBoards.has(target.boardId)) {
+        this.scheduleDrainBoardRole(target.boardId, target.role)
+      }
     }
     return result.resumed
   }
@@ -308,15 +479,43 @@ export class AutonomousQueueRunner {
     }
   }
 
-  private scheduleDrainRole(role: string): void {
-    if (!this.options.roles[role] || this.state.pausedRoles.has(role) || this.isStopped()) {
+  private dropWatchedBoard(boardId: string, reason: string): boolean {
+    const existing = this.watchedBoards.get(boardId)
+    if (!existing) {
+      return false
+    }
+    const label = this.formatBoardLabel(boardId)
+    this.watchedBoards.delete(boardId)
+    this.droppedBoardIds.add(boardId)
+    this.fsmConfig = this.buildFsmConfig()
+    this.state = dropBoardFromState(this.state, boardId)
+
+    const remainingNote =
+      this.watchedBoards.size > 0
+        ? `${String(this.watchedBoards.size)} watched ${this.watchedBoards.size === 1 ? 'board remains' : 'boards remain'} active.`
+        : 'no watched boards remaining.'
+    this.log(`Dropped board ${label} from watch set (${reason}); ${remainingNote}`)
+    this.options.onBoardDropped?.(boardId, reason)
+    this.notifyStateChange()
+    return true
+  }
+
+  private scheduleDrainBoardRole(boardId: string, role: string): void {
+    const boardCfg = this.watchedBoards.get(boardId)
+    if (
+      !boardCfg?.roles[role] ||
+      this.state.pausedRoles.has(boardRoleKey(boardId, role)) ||
+      this.isStopped()
+    ) {
       return
     }
-    const task = this.drainRole(role)
+    const task = this.drainRole(role, boardId)
       .then(() => undefined)
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err)
-        this.log(`Queue drain failed for role "${role}": ${msg}`)
+        this.log(
+          `Queue drain failed for role "${this.formatBoardRoleLabel(boardId, role)}": ${msg}`,
+        )
       })
       .finally(() => {
         this.pendingCompletions.delete(task)
@@ -324,85 +523,256 @@ export class AutonomousQueueRunner {
     this.pendingCompletions.add(task)
   }
 
-  async drainRole(role: string): Promise<number> {
+  private scheduleRoundRobinDrain(): void {
+    if (this.isStopped() || this.watchedBoards.size === 0) {
+      return
+    }
+    if (this.roundRobinDrainInFlight) {
+      this.pendingRoundRobinRedrain = true
+      return
+    }
+    const task = this.drainAllRoles()
+      .then(() => undefined)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.log(`Multi-board queue drain failed: ${msg}`)
+      })
+      .finally(() => {
+        this.pendingCompletions.delete(task)
+      })
+    this.pendingCompletions.add(task)
+  }
+
+  async drainRole(role: string, boardId?: string): Promise<number> {
     if (this.isStopped()) {
       return 0
     }
+    const resolvedBoardId = this.resolveTargetBoardId(boardId)
+    if (!resolvedBoardId) {
+      return 0
+    }
 
-    const start = beginRoleDrain(this.state, role, this.fsmConfig)
+    const start = beginRoleDrain(this.state, role, this.fsmConfig, resolvedBoardId)
     this.state = start.state
     if (start.action !== 'start') {
       return 0
     }
 
-    const roleConfig = this.options.roles[role]
+    const compositeKey = boardRoleKey(resolvedBoardId, role)
     let totalLaunched = 0
 
     try {
       let keepDraining = true
       while (keepDraining) {
-        const consumed = consumePendingRoleRedrain(this.state, role)
+        const consumed = consumePendingRoleRedrain(this.state, role, resolvedBoardId)
         this.state = consumed.state
 
+        const roleConfig = this.watchedBoards.get(resolvedBoardId)?.roles[role]
         if (
           !roleConfig ||
-          this.state.pausedRoles.has(role) ||
+          this.state.pausedRoles.has(compositeKey) ||
           this.isStopped() ||
-          countRoleActiveSlots(this.state, role) >= roleConfig.max_concurrency
+          !hasGlobalCapacity(this.state, this.fsmConfig) ||
+          countBoardRoleActiveSlots(this.state, resolvedBoardId, role) >= roleConfig.max_concurrency
         ) {
           break
         }
 
-        totalLaunched += await this.drainClaimableTasks(role)
+        totalLaunched += await this.drainBoardClaimableTasks(resolvedBoardId, role)
 
         keepDraining =
-          this.state.pendingRedrainRoles.has(role) &&
-          !this.state.pausedRoles.has(role) &&
-          !this.isStopped()
+          this.state.pendingRedrainRoles.has(compositeKey) &&
+          !this.state.pausedRoles.has(compositeKey) &&
+          !this.isStopped() &&
+          hasGlobalCapacity(this.state, this.fsmConfig)
       }
     } finally {
-      this.state = finishRoleDrain(this.state, role)
+      this.state = finishRoleDrain(this.state, role, resolvedBoardId)
     }
 
     return totalLaunched
   }
 
   async drainAllRoles(): Promise<number> {
-    if (this.isStopped()) {
+    if (this.isStopped() || this.watchedBoards.size === 0) {
       return 0
     }
-    return await this.drainClaimableTasks()
+    if (this.roundRobinDrainInFlight) {
+      this.pendingRoundRobinRedrain = true
+      return 0
+    }
+
+    this.roundRobinDrainInFlight = true
+    let totalLaunched = 0
+    try {
+      do {
+        this.pendingRoundRobinRedrain = false
+        totalLaunched += await this.drainClaimableTasks()
+      } while (
+        this.pendingRoundRobinRedrain &&
+        !this.isStopped() &&
+        this.watchedBoards.size > 0 &&
+        hasGlobalCapacity(this.state, this.fsmConfig)
+      )
+    } finally {
+      this.roundRobinDrainInFlight = false
+      this.pendingRoundRobinRedrain = false
+    }
+
+    return totalLaunched
   }
 
-  async drainClaimableTasks(roleFilter?: string): Promise<number> {
-    if (this.isStopped()) {
+  async drainClaimableTasks(roleFilter?: string, boardIdFilter?: string): Promise<number> {
+    if (this.isStopped() || this.watchedBoards.size === 0) {
       return 0
+    }
+
+    if (boardIdFilter) {
+      if (!this.watchedBoards.has(boardIdFilter)) {
+        return 0
+      }
+      return await this.drainBoardClaimableTasks(boardIdFilter, roleFilter)
+    }
+
+    if (this.watchedBoards.size === 1) {
+      const soleBoardId = [...this.watchedBoards.keys()][0]!
+      return await this.drainBoardClaimableTasks(soleBoardId, roleFilter)
     }
 
     if (!hasRoleCapacity(this.state, this.fsmConfig, roleFilter)) {
       return 0
     }
 
-    let snapshot
+    // No global concurrency cap: each watched board has independent capacity.
+    // Still iterate in round-robin order for fairness.
+    if (this.fsmConfig.globalMaxConcurrency === undefined) {
+      const order = getRoundRobinBoardOrder(
+        [...this.watchedBoards.keys()],
+        this.state.roundRobinCursor,
+      )
+      let totalLaunched = 0
+      for (const bId of order) {
+        if (this.isStopped()) {
+          break
+        }
+        if (!this.watchedBoards.has(bId)) {
+          continue
+        }
+        totalLaunched += await this.drainBoardClaimableTasks(bId, roleFilter)
+      }
+      return totalLaunched
+    }
+
+    // Global concurrency cap is active: dispatch at most 1 task per board per pass
+    // rotating from roundRobinCursor so no busy board can starve others.
+    const snapshotCache = new Map<string, BoardSnapshot | null>()
+    let totalLaunched = 0
+
+    while (!this.isStopped() && hasGlobalCapacity(this.state, this.fsmConfig)) {
+      let launchedInPass = 0
+      const order = getRoundRobinBoardOrder(
+        [...this.watchedBoards.keys()],
+        this.state.roundRobinCursor,
+      )
+
+      for (const bId of order) {
+        if (this.isStopped() || !hasGlobalCapacity(this.state, this.fsmConfig)) {
+          break
+        }
+        if (!this.watchedBoards.has(bId)) {
+          continue
+        }
+        if (!hasRoleCapacity(this.state, this.fsmConfig, roleFilter, bId)) {
+          continue
+        }
+
+        let snapshot = snapshotCache.get(bId)
+        if (snapshot === undefined) {
+          snapshot = await this.fetchClaimableSnapshotForBoard(bId, roleFilter)
+          snapshotCache.set(bId, snapshot)
+        }
+        if (!snapshot || !this.watchedBoards.has(bId)) {
+          continue
+        }
+
+        const launched = await this.dispatchFromSnapshot(bId, snapshot, roleFilter, 1)
+        if (launched > 0) {
+          launchedInPass += launched
+          totalLaunched += launched
+        }
+      }
+
+      if (launchedInPass === 0) {
+        break
+      }
+    }
+
+    return totalLaunched
+  }
+
+  private async fetchClaimableSnapshotForBoard(
+    boardId: string,
+    roleFilter?: string,
+  ): Promise<BoardSnapshot | null> {
+    if (this.isStopped() || !this.watchedBoards.has(boardId)) {
+      return null
+    }
+    let snapshot: BoardSnapshot
     try {
-      snapshot = await this.client.listTasks(this.options.projectId, this.options.boardId, {
+      snapshot = await this.client.listTasks(this.options.projectId, boardId, {
         claimableOnly: true,
         ...(roleFilter ? { role: roleFilter } : {}),
         ...(this.runSignal ? { signal: this.runSignal } : {}),
       })
-    } catch {
-      return 0
+    } catch (err) {
+      if (isBoardUnavailableError(err)) {
+        const reason = err instanceof RestApiError ? err.code : 'board_unavailable'
+        this.dropWatchedBoard(boardId, reason)
+      }
+      return null
     }
 
     if (this.isStopped()) {
+      return null
+    }
+
+    if (snapshot.board.archived === true) {
+      this.dropWatchedBoard(boardId, 'board_archived')
+      return null
+    }
+
+    const existing = this.watchedBoards.get(boardId)
+    if (existing) {
+      if (!existing.boardKey && snapshot.board.key) {
+        existing.boardKey = snapshot.board.key
+      }
+      if (!existing.boardName && snapshot.board.name) {
+        existing.boardName = snapshot.board.name
+      }
+    }
+
+    this.state = updateBoardStatuses(this.state, snapshot.board.statuses, boardId)
+    return snapshot
+  }
+
+  private async dispatchFromSnapshot(
+    boardId: string,
+    snapshot: BoardSnapshot,
+    roleFilter?: string,
+    maxToLaunch = Number.POSITIVE_INFINITY,
+  ): Promise<number> {
+    const boardCfg = this.watchedBoards.get(boardId)
+    if (!boardCfg) {
       return 0
     }
 
-    this.state = updateBoardStatuses(this.state, snapshot.board.statuses)
-
     let launchedCount = 0
     for (const task of snapshot.tasks) {
-      if (this.isStopped()) {
+      if (
+        this.isStopped() ||
+        launchedCount >= maxToLaunch ||
+        !hasGlobalCapacity(this.state, this.fsmConfig)
+      ) {
         break
       }
       if (!isTaskClaimable(task, snapshot.board.statuses)) {
@@ -413,12 +783,14 @@ export class AutonomousQueueRunner {
       if (!role || (roleFilter && role !== roleFilter)) {
         continue
       }
-      if (!this.options.roles[role]) {
+      if (!boardCfg.roles[role]) {
         continue
       }
 
       try {
         const launched = await this.dispatchClaimableTask({
+          boardId,
+          ...(boardCfg.boardKey ? { boardKey: boardCfg.boardKey } : {}),
           taskId: task.id,
           role,
           taskKey: task.key,
@@ -439,13 +811,57 @@ export class AutonomousQueueRunner {
     return launchedCount
   }
 
+  private async drainBoardClaimableTasks(boardId: string, roleFilter?: string): Promise<number> {
+    if (this.isStopped() || !this.watchedBoards.has(boardId)) {
+      return 0
+    }
+    if (!hasRoleCapacity(this.state, this.fsmConfig, roleFilter, boardId)) {
+      return 0
+    }
+
+    const snapshot = await this.fetchClaimableSnapshotForBoard(boardId, roleFilter)
+    if (!snapshot) {
+      return 0
+    }
+
+    return await this.dispatchFromSnapshot(boardId, snapshot, roleFilter)
+  }
+
   async handleWorkspaceEvent(event: WorkspaceEvent): Promise<boolean> {
     if (this.isStopped()) {
       return false
     }
     const payload = event.payload
     const eventBoardId = typeof payload['board_id'] === 'string' ? payload['board_id'] : undefined
-    if (eventBoardId && eventBoardId !== this.options.boardId) {
+    const targetBoardId = this.resolveTargetBoardId(eventBoardId)
+
+    if (!targetBoardId) {
+      return false
+    }
+
+    if (event.event === 'board.updated') {
+      if (isBoardRemovedEvent(event)) {
+        const action = typeof payload['action'] === 'string' ? payload['action'] : 'board_archived'
+        this.dropWatchedBoard(targetBoardId, action)
+        return false
+      }
+      this.options.onBoardEvent?.(targetBoardId, event)
+      return false
+    }
+
+    if (event.event === 'task.human_gated') {
+      const taskKey =
+        typeof payload['task_key'] === 'string'
+          ? payload['task_key']
+          : typeof payload['task_id'] === 'string'
+            ? payload['task_id'].slice(0, 8)
+            : 'task'
+      const status = typeof payload['status'] === 'string' ? payload['status'] : 'human-gated'
+      const boardCfg = this.watchedBoards.get(targetBoardId)
+      const boardPrefix =
+        this.initialBoardCount > 1 && boardCfg?.boardKey ? `${boardCfg.boardKey} · ` : ''
+      this.log(`Human-gated ${boardPrefix}${taskKey} (${status}); waiting for a human in web app.`)
+      this.options.onBoardEvent?.(targetBoardId, event)
       return false
     }
 
@@ -469,7 +885,14 @@ export class AutonomousQueueRunner {
     if (!taskId || !role) {
       return false
     }
-    if (eventBoardId && eventBoardId !== this.options.boardId) {
+
+    const targetBoardId = this.resolveTargetBoardId(eventBoardId)
+    if (!targetBoardId) {
+      return false
+    }
+
+    const boardCfg = this.watchedBoards.get(targetBoardId)
+    if (!boardCfg) {
       return false
     }
 
@@ -485,6 +908,8 @@ export class AutonomousQueueRunner {
         : undefined
 
     return await this.dispatchClaimableTask({
+      boardId: targetBoardId,
+      ...(boardCfg.boardKey ? { boardKey: boardCfg.boardKey } : {}),
       taskId,
       role,
       taskKey,
@@ -496,6 +921,8 @@ export class AutonomousQueueRunner {
   }
 
   private async dispatchClaimableTask(candidate: {
+    boardId: string
+    boardKey?: string
     taskId: string
     role: string
     taskKey: string
@@ -507,13 +934,16 @@ export class AutonomousQueueRunner {
     if (this.isStopped()) {
       return false
     }
-    const { taskId, role, taskKey, taskTitle, status, cursor, checkpoint } = candidate
+    const { boardId, boardKey, taskId, role, taskKey, taskTitle, status, cursor, checkpoint } =
+      candidate
     const runId = randomUUID()
     const currentTime = this.now()
 
     const decision = tryBeginDispatch(
       this.state,
       {
+        boardId,
+        ...(boardKey ? { boardKey } : {}),
         taskId,
         role,
         taskKey,
@@ -537,7 +967,7 @@ export class AutonomousQueueRunner {
       return false
     }
 
-    const roleConfig = this.options.roles[role]
+    const roleConfig = this.watchedBoards.get(boardId)?.roles[role]
     if (!roleConfig) {
       this.state = abortDispatch(this.state, taskId)
       return false
@@ -577,7 +1007,7 @@ export class AutonomousQueueRunner {
         permissions: this.permissions,
         task: {
           projectId: this.options.projectId,
-          boardId: this.options.boardId,
+          boardId,
           taskId,
           taskKey,
           taskTitle,
@@ -617,8 +1047,9 @@ export class AutonomousQueueRunner {
       ...(target ? { target } : {}),
     }
 
+    const roleLabel = this.formatBoardRoleLabel(boardId, role)
     this.log(
-      `Dispatched ${taskKey} (${role} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
+      `Dispatched ${taskKey} (${roleLabel} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
     if (existsSync(this.options.repoRoot)) {
       try {
@@ -642,7 +1073,7 @@ export class AutonomousQueueRunner {
           launchMode: 'runner',
           summary: null,
           projectId: this.options.projectId,
-          boardId: this.options.boardId,
+          boardId,
           ...(slot.dispatchedStatus ? { preLaunchStatus: slot.dispatchedStatus } : {}),
           preLaunchCheckpoint: checkpoint ?? null,
         })
@@ -679,16 +1110,20 @@ export class AutonomousQueueRunner {
     this.notifyStatus('idle')
     let hasOpened = false
     let lastOpenMode: 'stream' | 'poll' | null = null
+
+    const watchedIds = [...this.watchedBoards.keys()]
+    const eventArguments: EventFilterArguments =
+      watchedIds.length === 1
+        ? { project_id: this.options.projectId, board_id: watchedIds[0]! }
+        : { project_id: this.options.projectId }
+
     try {
       const subResult = await subscribeSep3415Events({
         ...this.options.eventStreamOptions,
         endpoint: this.options.endpoint,
         token: this.options.token,
         events: ['task.claimable', 'board.updated', 'task.human_gated'],
-        arguments: {
-          project_id: this.options.projectId,
-          board_id: this.options.boardId,
-        },
+        arguments: eventArguments,
         ...(signal ? { signal } : {}),
         ...(maxFallbackPolls !== undefined ? { maxFallbackPolls } : {}),
         onOpen: async ({ mode }) => {
@@ -743,18 +1178,30 @@ export class AutonomousQueueRunner {
     }
   }
 
-  private scheduleDeferredDrainRoles(roles: readonly string[]): void {
-    const eligibleRoles = roles.filter(
-      (role) => Boolean(this.options.roles[role]) && !this.state.pausedRoles.has(role),
+  private scheduleDeferredDrainTargets(
+    targets: readonly BoardRoleTarget[],
+    includeRoundRobin: boolean,
+  ): void {
+    const eligibleTargets = targets.filter(
+      (target) =>
+        Boolean(this.watchedBoards.get(target.boardId)?.roles[target.role]) &&
+        !this.state.pausedRoles.has(boardRoleKey(target.boardId, target.role)),
     )
-    if (eligibleRoles.length === 0 || this.isStopped()) {
+    if ((eligibleTargets.length === 0 && !includeRoundRobin) || this.isStopped()) {
       return
     }
     const delayMs = this.options.observationRedrainDelayMs ?? DEFAULT_OBSERVATION_REDRAIN_DELAY_MS
-    if (delayMs <= 0) {
-      for (const role of eligibleRoles) {
-        this.scheduleDrainRole(role)
+    const triggerDrains = () => {
+      if (includeRoundRobin) {
+        this.scheduleRoundRobinDrain()
+        return
       }
+      for (const target of eligibleTargets) {
+        this.scheduleDrainBoardRole(target.boardId, target.role)
+      }
+    }
+    if (delayMs <= 0) {
+      triggerDrains()
       return
     }
     const deferred = sleepWithAbort(delayMs, this.runSignal)
@@ -762,9 +1209,7 @@ export class AutonomousQueueRunner {
         if (!completed || this.isStopped()) {
           return
         }
-        for (const role of eligibleRoles) {
-          this.scheduleDrainRole(role)
-        }
+        triggerDrains()
       })
       .finally(() => {
         this.pendingCompletions.delete(deferred)
@@ -772,7 +1217,10 @@ export class AutonomousQueueRunner {
     this.pendingCompletions.add(deferred)
   }
 
-  private async fetchTaskObservation(taskId: string): Promise<SlotExitTaskObservation | null> {
+  private async fetchTaskObservation(
+    boardId: string,
+    taskId: string,
+  ): Promise<SlotExitTaskObservation | null> {
     const retryDelays = this.options.observationRetryDelaysMs ?? DEFAULT_OBSERVATION_RETRY_DELAYS_MS
     const observationSignal = this.options.waitForIdleOnAbort === false ? undefined : this.runSignal
 
@@ -783,7 +1231,7 @@ export class AutonomousQueueRunner {
       try {
         const detail = await this.client.readTask(
           this.options.projectId,
-          this.options.boardId,
+          boardId,
           taskId,
           observationSignal ? { signal: observationSignal } : undefined,
         )
@@ -799,6 +1247,11 @@ export class AutonomousQueueRunner {
           ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
         }
       } catch (err) {
+        if (isBoardUnavailableError(err)) {
+          const reason = err instanceof RestApiError ? err.code : 'board_unavailable'
+          this.dropWatchedBoard(boardId, reason)
+          return null
+        }
         if (!isTransientObservationError(err, observationSignal) || attempt >= retryDelays.length) {
           return null
         }
@@ -823,9 +1276,14 @@ export class AutonomousQueueRunner {
     const currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
 
     let observation: SlotExitTaskObservation | null = null
-    if (signal !== 'DETACHED' && !this.state.operatorStoppedTaskIds.has(slot.taskId)) {
-      observation = await this.fetchTaskObservation(slot.taskId)
+    if (
+      signal !== 'DETACHED' &&
+      !this.state.operatorStoppedTaskIds.has(slot.taskId) &&
+      !this.droppedBoardIds.has(currentSlot.boardId)
+    ) {
+      observation = await this.fetchTaskObservation(currentSlot.boardId, slot.taskId)
     }
+    const boardDropped = this.droppedBoardIds.has(currentSlot.boardId)
 
     const lastStderrLine = extractLastStderrLine(stderr)
     const resolution = resolveSlotExit(
@@ -836,6 +1294,7 @@ export class AutonomousQueueRunner {
         ...(signal !== undefined ? { signal } : {}),
         ...(lastStderrLine ? { lastStderrLine } : {}),
         observation,
+        ...(boardDropped ? { boardDropped: true } : {}),
       },
       this.fsmConfig,
       this.now(),
@@ -866,6 +1325,10 @@ export class AutonomousQueueRunner {
         case 'operator_stopped':
           manifestStatus = 'stopped'
           manifestSummary = 'Stopped by operator'
+          break
+        case 'board_dropped':
+          manifestStatus = 'stopped'
+          manifestSummary = 'Board archived or removed while worker was running'
           break
         case 'paused':
           manifestStatus =
@@ -934,7 +1397,7 @@ export class AutonomousQueueRunner {
           launchMode: 'runner',
           summary: manifestSummary,
           projectId: this.options.projectId,
-          boardId: this.options.boardId,
+          boardId: currentSlot.boardId,
         }
       }
       this.options.onRunFinished?.(finishedManifest)
@@ -946,6 +1409,12 @@ export class AutonomousQueueRunner {
       this.notifyStatus(resolution.statusChange.state, resolution.statusChange.meta)
     }
 
+    const roleLabel = this.formatBoardRoleLabel(
+      currentSlot.boardId,
+      currentSlot.role,
+      currentSlot.boardKey,
+    )
+
     switch (resolution.outcome) {
       case 'detached':
         break
@@ -954,6 +1423,14 @@ export class AutonomousQueueRunner {
           `Stopped worker for ${currentSlot.taskKey} (operator request); preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
+      case 'board_dropped': {
+        const exitDetail =
+          exitCode === null ? `signal ${signal ?? 'unknown'}` : `code ${String(exitCode)}`
+        this.log(
+          `Worker for ${currentSlot.taskKey} (${roleLabel}) exited (${exitDetail}) after board was dropped; released slot without pausing and preserved worktree at ${currentSlot.worktreePath}.`,
+        )
+        break
+      }
       case 'paused': {
         const reason = resolution.pausedRole?.reason ?? 'exit_without_handoff'
         const exitDetail =
@@ -962,14 +1439,14 @@ export class AutonomousQueueRunner {
             : ''
         const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
         this.log(
-          `Paused role "${currentSlot.role}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved worktree at ${currentSlot.worktreePath}.`,
+          `Paused role "${roleLabel}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       }
       case 'observation_unavailable': {
         this.log(
           resolution.warning ??
-            `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${currentSlot.role}) after retries; released slot without pausing role and preserved worktree at ${currentSlot.worktreePath}.`,
+            `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${roleLabel}) after retries; released slot without pausing role and preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       }
@@ -979,7 +1456,7 @@ export class AutonomousQueueRunner {
           inPlace: currentSlot.inPlace,
         })
         this.log(
-          `Task ${currentSlot.taskKey} already claimed by another worker${resolution.otherLeaseRun ? ` (${resolution.otherLeaseRun})` : ''}; cleaned up slot without pausing "${currentSlot.role}"${removal.removed ? ' and removed clean worktree' : ''}.`,
+          `Task ${currentSlot.taskKey} already claimed by another worker${resolution.otherLeaseRun ? ` (${resolution.otherLeaseRun})` : ''}; cleaned up slot without pausing "${roleLabel}"${removal.removed ? ' and removed clean worktree' : ''}.`,
         )
         break
       }
@@ -1005,7 +1482,7 @@ export class AutonomousQueueRunner {
           ? 'removed clean worktree'
           : `preserved worktree (${removal.reason ?? 'preserved'})`
         this.log(
-          `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${currentSlot.role}"); ${worktreeNote}.`,
+          `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${roleLabel}"); ${worktreeNote}.`,
         )
         break
       }
@@ -1018,7 +1495,7 @@ export class AutonomousQueueRunner {
           ? 'removed clean worktree'
           : `preserved worktree (${removal.reason ?? 'preserved'})`
         this.log(
-          `${resolution.warning ?? `Warning: circuit breaker tripped for ${currentSlot.taskKey} (${currentSlot.role}).`} (${worktreeNote}).`,
+          `${resolution.warning ?? `Warning: circuit breaker tripped for ${currentSlot.taskKey} (${roleLabel}).`} (${worktreeNote}).`,
         )
         break
       }
@@ -1042,11 +1519,17 @@ export class AutonomousQueueRunner {
     }
 
     if (!this.isStopped()) {
+      const useRoundRobin =
+        resolution.freedGlobalCapacity &&
+        (this.watchedBoards.size > 1 ||
+          (this.watchedBoards.size === 1 && !this.watchedBoards.has(currentSlot.boardId)))
       if (resolution.outcome === 'observation_unavailable') {
-        this.scheduleDeferredDrainRoles(resolution.rolesToDrain)
+        this.scheduleDeferredDrainTargets(resolution.targetsToDrain, useRoundRobin)
+      } else if (useRoundRobin) {
+        this.scheduleRoundRobinDrain()
       } else {
-        for (const role of resolution.rolesToDrain) {
-          this.scheduleDrainRole(role)
+        for (const target of resolution.targetsToDrain) {
+          this.scheduleDrainBoardRole(target.boardId, target.role)
         }
       }
     }

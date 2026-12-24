@@ -265,7 +265,10 @@ export function collapseRecentWorkers(
   return collapsed
 }
 
-export type CockpitPausedRoleItem = RunnerPausedRole
+export type CockpitPausedRoleItem = Omit<RunnerPausedRole, 'boardId'> & {
+  boardId?: string
+  boardKey?: string
+}
 
 export interface CockpitRoleConcurrency {
   role: string

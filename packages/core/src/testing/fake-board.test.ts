@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { subscribeSep3415Events, type WorkspaceEvent } from '../events'
 import { McpClient } from '../mcp-client'
-import { FakeBoard } from './fake-board'
+import { FakeBoard, FakeProject } from './fake-board'
 import { createTestServer, DEFAULT_MCP_ENDPOINT } from './msw'
 
 const server = createTestServer()
@@ -140,6 +140,66 @@ describe('FakeBoard MSW harness', () => {
 
     controller.abort()
     board.closeStreams()
+    await subPromise
+  })
+
+  it('supports multi-board FakeProject SSE routing, board_id filtering, and mid-session board archiving', async () => {
+    const eng = new FakeBoard({
+      projectId: 'p-multi',
+      boardId: 'b-eng',
+      boardKey: 'ENG',
+      tasks: [{ id: 't-1', key: 'ENG-1', title: 'ENG', status: 'Ready', role: 'developer' }],
+    })
+    const cnt = new FakeBoard({
+      projectId: 'p-multi',
+      boardId: 'b-cnt',
+      boardKey: 'CNT',
+      tasks: [{ id: 't-2', key: 'CNT-1', title: 'CNT', status: 'Ready', role: 'writer' }],
+    })
+    const project = new FakeProject({ projectId: 'p-multi', boards: [eng, cnt] })
+    server.use(...project.createHandlers())
+
+    const received: WorkspaceEvent[] = []
+    const controller = new AbortController()
+    let resolveOpened!: () => void
+    const opened = new Promise<void>((resolve) => {
+      resolveOpened = resolve
+    })
+    let resolveArchived!: () => void
+    const archived = new Promise<void>((resolve) => {
+      resolveArchived = resolve
+    })
+
+    const subPromise = subscribeSep3415Events({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      events: ['task.claimable', 'board.updated'],
+      arguments: { project_id: 'p-multi' },
+      signal: controller.signal,
+      onOpen: () => {
+        resolveOpened()
+      },
+      onEvent: (ev) => {
+        received.push(ev)
+        if (ev.event === 'board.updated' && ev.payload['action'] === 'board.archived') {
+          resolveArchived()
+        }
+      },
+    })
+
+    await opened
+    eng.emitTaskClaimable(eng.getTask('t-1')!)
+    cnt.emitTaskClaimable(cnt.getTask('t-2')!)
+    project.archiveBoard('b-cnt')
+    await archived
+
+    expect(received.some((e) => e.payload['board_id'] === 'b-eng')).toBe(true)
+    expect(received.some((e) => e.payload['board_id'] === 'b-cnt')).toBe(true)
+    expect(project.streamRequests).toHaveLength(1)
+    expect(project.streamRequests[0]?.arguments).toEqual({ project_id: 'p-multi' })
+
+    controller.abort()
+    project.closeStreams()
     await subPromise
   })
 })

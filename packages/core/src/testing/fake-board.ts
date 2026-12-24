@@ -105,6 +105,7 @@ export class FakeBoard {
   private readonly tasks = new Map<string, FakeBoardTaskRecord>()
   private readonly eventLog: WorkspaceEvent[] = []
   private readonly subscribers = new Set<SseSubscriber>()
+  private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>()
   private readonly encoder = new TextEncoder()
   readonly toolCalls: FakeToolCallRecord[] = []
   private historySeq = 0
@@ -495,6 +496,13 @@ export class FakeBoard {
     return task
   }
 
+  onEvent(listener: (event: WorkspaceEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
   emitBoardUpdated(task: FakeBoardTaskRecord): WorkspaceEvent {
     const seq = ++this.eventSeq
     const cursor = `evt-${String(seq)}`
@@ -504,12 +512,38 @@ export class FakeBoard {
       occurredAt: new Date().toISOString(),
       cursor,
       payload: {
+        project_id: this.projectId,
         task_id: task.id,
         task_key: task.key,
         board_id: this.boardId,
+        action: 'task.updated',
         status: task.status,
         role: task.role,
         task_cursor: task.cursor,
+      },
+    }
+    this.eventLog.push(event)
+    this.broadcastEvent(event)
+    return event
+  }
+
+  emitTaskHumanGated(task: FakeBoardTaskRecord): WorkspaceEvent {
+    const seq = ++this.eventSeq
+    const cursor = `evt-${String(seq)}`
+    const event: WorkspaceEvent = {
+      event: 'task.human_gated',
+      eventId: `ev-human-${String(seq)}-${task.id}`,
+      occurredAt: new Date().toISOString(),
+      cursor,
+      payload: {
+        project_id: this.projectId,
+        board_id: this.boardId,
+        task_id: task.id,
+        task_key: task.key,
+        title: task.title,
+        status: task.status,
+        assignee_kind: 'human',
+        reason: 'handed_off',
       },
     }
     this.eventLog.push(event)
@@ -527,6 +561,7 @@ export class FakeBoard {
       occurredAt: new Date().toISOString(),
       cursor,
       payload: {
+        project_id: this.projectId,
         task_id: task.id,
         task_key: task.key,
         title: task.title,
@@ -572,6 +607,9 @@ export class FakeBoard {
   }
 
   private broadcastEvent(event: WorkspaceEvent): void {
+    for (const listener of this.eventListeners) {
+      listener(event)
+    }
     const frame = `event: message\nid: ${event.cursor ?? event.eventId}\ndata: ${JSON.stringify(event)}\n\n`
     const encoded = this.encoder.encode(frame)
     for (const sub of this.subscribers) {
@@ -594,7 +632,7 @@ export class FakeBoard {
     }
   }
 
-  private handleToolCall(name: string, args: Record<string, unknown>): unknown {
+  handleToolCall(name: string, args: Record<string, unknown>): unknown {
     this.toolCalls.push({ name, args })
     switch (name) {
       case 'list_tasks':
@@ -933,5 +971,471 @@ export class FakeBoard {
         error: { code: -32_601, message: `Method not found: ${body.method}` },
       })
     })
+  }
+}
+
+export interface FakeProjectOptions {
+  endpoint?: string
+  projectId?: string
+  projectName?: string
+  boards: readonly FakeBoard[]
+  disableStream?: boolean
+}
+
+export interface RecordedEventRequest {
+  events?: string[]
+  arguments?: Record<string, unknown>
+  cursor?: string | null
+}
+
+export class FakeProject {
+  readonly endpoint: string
+  readonly projectId: string
+  readonly projectName: string
+  readonly disableStream: boolean
+  readonly streamRequests: RecordedEventRequest[] = []
+  readonly pollRequests: RecordedEventRequest[] = []
+
+  private readonly boardsById = new Map<string, FakeBoard>()
+  private readonly archivedBoardIds = new Set<string>()
+  private readonly removedBoardIds = new Set<string>()
+  private readonly eventLog: WorkspaceEvent[] = []
+  private readonly subscribers = new Set<SseSubscriber>()
+  private readonly encoder = new TextEncoder()
+  private eventSeq = 0
+
+  constructor(options: FakeProjectOptions) {
+    this.endpoint = options.endpoint ?? options.boards[0]?.endpoint ?? DEFAULT_MCP_ENDPOINT
+    this.projectId = options.projectId ?? options.boards[0]?.projectId ?? 'p-1'
+    this.projectName = options.projectName ?? 'Fake Multi-Board Project'
+    this.disableStream = options.disableStream ?? false
+
+    for (const board of options.boards) {
+      this.boardsById.set(board.boardId, board)
+      board.onEvent((boardEvent) => {
+        this.recordAndBroadcast(boardEvent)
+      })
+    }
+  }
+
+  getBoard(boardId: string): FakeBoard | undefined {
+    return this.boardsById.get(boardId)
+  }
+
+  archiveBoard(boardId: string, options?: { emitEvent?: boolean }): WorkspaceEvent | null {
+    if (!this.boardsById.has(boardId)) {
+      return null
+    }
+    this.archivedBoardIds.add(boardId)
+    if (options?.emitEvent === false) {
+      return null
+    }
+    return this.recordAndBroadcast({
+      event: 'board.updated',
+      eventId: `ev-archive-${String(this.eventSeq + 1)}-${boardId}`,
+      occurredAt: new Date().toISOString(),
+      payload: {
+        project_id: this.projectId,
+        board_id: boardId,
+        action: 'board.archived',
+        task_id: null,
+      },
+    })
+  }
+
+  removeBoard(boardId: string, options?: { emitEvent?: boolean }): WorkspaceEvent | null {
+    if (!this.boardsById.has(boardId)) {
+      return null
+    }
+    this.removedBoardIds.add(boardId)
+    if (options?.emitEvent === false) {
+      return null
+    }
+    return this.recordAndBroadcast({
+      event: 'board.updated',
+      eventId: `ev-delete-${String(this.eventSeq + 1)}-${boardId}`,
+      occurredAt: new Date().toISOString(),
+      payload: {
+        project_id: this.projectId,
+        board_id: boardId,
+        action: 'board.deleted',
+        task_id: null,
+      },
+    })
+  }
+
+  private recordAndBroadcast(rawEvent: WorkspaceEvent): WorkspaceEvent {
+    const seq = ++this.eventSeq
+    const cursor = `proj-evt-${String(seq)}`
+    const event: WorkspaceEvent = {
+      ...rawEvent,
+      cursor,
+      eventId: rawEvent.eventId || `proj-ev-${String(seq)}`,
+    }
+    this.eventLog.push(event)
+    const frame = `event: message\nid: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`
+    const encoded = this.encoder.encode(frame)
+
+    for (const sub of this.subscribers) {
+      if (sub.closed) {
+        this.subscribers.delete(sub)
+        continue
+      }
+      if (sub.eventTypes && !sub.eventTypes.has(event.event)) {
+        continue
+      }
+      if (sub.boardId && event.payload['board_id'] && event.payload['board_id'] !== sub.boardId) {
+        continue
+      }
+      try {
+        sub.controller.enqueue(encoded)
+      } catch {
+        sub.closed = true
+        this.subscribers.delete(sub)
+      }
+    }
+    return event
+  }
+
+  closeStreams(): void {
+    for (const sub of this.subscribers) {
+      if (!sub.closed) {
+        sub.closed = true
+        try {
+          sub.controller.close()
+        } catch {
+          // Already closed
+        }
+      }
+    }
+    this.subscribers.clear()
+  }
+
+  private resolveBoardOrError(
+    boardId: string | null | undefined,
+    taskId?: string,
+  ): { ok: true; board: FakeBoard } | { ok: false; status: number; code: string; message: string } {
+    let targetId = boardId ?? undefined
+    if (!targetId && taskId) {
+      for (const [bId, board] of this.boardsById) {
+        if (board.getTask(taskId)) {
+          targetId = bId
+          break
+        }
+      }
+    }
+    if (!targetId) {
+      return { ok: false, status: 400, code: 'board_required', message: 'board_id is required' }
+    }
+    if (this.removedBoardIds.has(targetId) || !this.boardsById.has(targetId)) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'board_not_found',
+        message: `Board ${targetId} not found`,
+      }
+    }
+    if (this.archivedBoardIds.has(targetId)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'board_archived',
+        message: `Board ${targetId} is archived`,
+      }
+    }
+    return { ok: true, board: this.boardsById.get(targetId)! }
+  }
+
+  createHandlers(): RequestHandler[] {
+    const baseUrl = serverUrlFromEndpoint(this.endpoint)
+    return [
+      http.post(this.endpoint, async ({ request }) => {
+        const raw: unknown = await request.json()
+        const body = McpJsonRpcBodySchema.parse(raw)
+
+        if (body.method === 'events/stream') {
+          const params = body.params ?? {}
+          const rawEvents = Array.isArray(params['events'])
+            ? params['events'].filter((item): item is string => typeof item === 'string')
+            : undefined
+          const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
+          const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
+          const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+          this.streamRequests.push({
+            ...(rawEvents ? { events: rawEvents } : {}),
+            ...(filterArgs ? { arguments: filterArgs } : {}),
+            cursor: requestedCursor,
+          })
+
+          if (this.disableStream) {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              error: { code: -32_601, message: 'events/stream unsupported' },
+            })
+          }
+
+          const eventTypes = rawEvents ? new Set(rawEvents) : null
+          const boardId =
+            typeof filterArgs?.['board_id'] === 'string' ? filterArgs['board_id'] : undefined
+          const currentCursor = `proj-evt-${String(this.eventSeq)}`
+          let subscriberRef: SseSubscriber | undefined
+
+          const stream = new ReadableStream<Uint8Array>({
+            start: (controller) => {
+              const sub: SseSubscriber = {
+                controller,
+                eventTypes,
+                ...(boardId ? { boardId } : {}),
+                closed: false,
+              }
+              subscriberRef = sub
+              this.subscribers.add(sub)
+              controller.enqueue(
+                this.encoder.encode(
+                  `event: open\ndata: ${JSON.stringify({ cursor: currentCursor })}\n\n`,
+                ),
+              )
+              if (requestedCursor) {
+                const idx = this.eventLog.findIndex((ev) => ev.cursor === requestedCursor)
+                const replay = idx >= 0 ? this.eventLog.slice(idx + 1) : []
+                for (const ev of replay) {
+                  if (eventTypes && !eventTypes.has(ev.event)) {
+                    continue
+                  }
+                  if (boardId && ev.payload['board_id'] && ev.payload['board_id'] !== boardId) {
+                    continue
+                  }
+                  controller.enqueue(
+                    this.encoder.encode(
+                      `event: message\nid: ${ev.cursor ?? ev.eventId}\ndata: ${JSON.stringify(ev)}\n\n`,
+                    ),
+                  )
+                }
+              }
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  if (!sub.closed) {
+                    sub.closed = true
+                    this.subscribers.delete(sub)
+                    try {
+                      controller.close()
+                    } catch {
+                      // Already closed
+                    }
+                  }
+                },
+                { once: true },
+              )
+            },
+            cancel: () => {
+              if (subscriberRef) {
+                subscriberRef.closed = true
+                this.subscribers.delete(subscriberRef)
+              }
+            },
+          })
+
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream',
+              'cache-control': 'no-cache',
+            },
+          })
+        }
+
+        if (body.method === 'events/poll') {
+          const params = body.params ?? {}
+          const rawEvents = Array.isArray(params['events'])
+            ? params['events'].filter((item): item is string => typeof item === 'string')
+            : undefined
+          const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
+          const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
+          const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+          this.pollRequests.push({
+            ...(rawEvents ? { events: rawEvents } : {}),
+            ...(filterArgs ? { arguments: filterArgs } : {}),
+            cursor: requestedCursor,
+          })
+
+          const eventTypes = rawEvents ? new Set(rawEvents) : null
+          const boardId =
+            typeof filterArgs?.['board_id'] === 'string' ? filterArgs['board_id'] : undefined
+          const idx = requestedCursor
+            ? this.eventLog.findIndex((ev) => ev.cursor === requestedCursor)
+            : -1
+          const slice = idx >= 0 ? this.eventLog.slice(idx + 1) : this.eventLog
+          const events = slice.filter((ev) => {
+            if (eventTypes && !eventTypes.has(ev.event)) {
+              return false
+            }
+            if (boardId && ev.payload['board_id'] && ev.payload['board_id'] !== boardId) {
+              return false
+            }
+            return true
+          })
+
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              events,
+              cursor: `proj-evt-${String(this.eventSeq)}`,
+              hasMore: false,
+              nextPollMs: 30,
+            },
+          })
+        }
+
+        if (body.method === 'initialize') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'supersonic-fake-project', version: '1.0.0' },
+            },
+          })
+        }
+
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          const parsedArgs = z.record(z.string(), z.unknown()).safeParse(body.params?.['arguments'])
+          const args = parsedArgs.success ? parsedArgs.data : {}
+          const boardId = typeof args['board_id'] === 'string' ? args['board_id'] : undefined
+          const taskId = typeof args['task_id'] === 'string' ? args['task_id'] : undefined
+          const resolved = this.resolveBoardOrError(boardId, taskId)
+          if (!resolved.ok) {
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: resolved.message }],
+              },
+            })
+          }
+          try {
+            const result = resolved.board.handleToolCall(name, args)
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(result) }],
+                structuredContent: result,
+              },
+            })
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            return HttpResponse.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: message }],
+              },
+            })
+          }
+        }
+
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32_601, message: `Method not found: ${body.method}` },
+        })
+      }),
+
+      http.get(`${baseUrl}/api/v1/projects`, () => {
+        return HttpResponse.json({
+          projects: [{ id: this.projectId, name: this.projectName }],
+        })
+      }),
+
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards`, () => {
+        const boards = [...this.boardsById.values()]
+          .filter(
+            (b) => !this.archivedBoardIds.has(b.boardId) && !this.removedBoardIds.has(b.boardId),
+          )
+          .map((b) => ({ id: b.boardId, name: b.boardName, key: b.boardKey }))
+        const archivedBoards = [...this.boardsById.values()]
+          .filter(
+            (b) => this.archivedBoardIds.has(b.boardId) && !this.removedBoardIds.has(b.boardId),
+          )
+          .map((b) => ({ id: b.boardId, name: b.boardName, key: b.boardKey, archived: true }))
+        return HttpResponse.json({
+          boards,
+          archived_boards: archivedBoards,
+        })
+      }),
+
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards/:boardId`, ({ params }) => {
+        const resolved = this.resolveBoardOrError(String(params['boardId'] ?? ''))
+        if (!resolved.ok) {
+          return HttpResponse.json(
+            { error: { code: resolved.code, message: resolved.message } },
+            { status: resolved.status },
+          )
+        }
+        return HttpResponse.json(resolved.board.getBoardMetadata())
+      }),
+
+      http.get(`${baseUrl}/api/v1/projects/:projectId/tasks`, ({ request }) => {
+        const url = new URL(request.url)
+        const resolved = this.resolveBoardOrError(url.searchParams.get('board_id'))
+        if (!resolved.ok) {
+          return HttpResponse.json(
+            { error: { code: resolved.code, message: resolved.message } },
+            { status: resolved.status },
+          )
+        }
+        const stage = url.searchParams.get('stage') ?? undefined
+        const role = url.searchParams.get('role') ?? undefined
+        const assigneeKind = url.searchParams.get('assignee_kind') ?? undefined
+        const leasedParam = url.searchParams.get('leased')
+        const claimableOnlyParam = url.searchParams.get('claimable_only')
+        const includeCompletedParam = url.searchParams.get('include_completed')
+        const args: Record<string, unknown> = {
+          ...(stage ? { stage } : {}),
+          ...(role ? { role } : {}),
+          ...(assigneeKind ? { assignee_kind: assigneeKind } : {}),
+          ...(leasedParam !== null ? { leased: leasedParam === 'true' } : {}),
+          ...(claimableOnlyParam !== null ? { claimable_only: claimableOnlyParam === 'true' } : {}),
+          ...(includeCompletedParam !== null
+            ? { include_completed: includeCompletedParam !== 'false' }
+            : {}),
+        }
+        resolved.board.toolCalls.push({ name: 'list_tasks', args })
+        return HttpResponse.json(resolved.board.listTasks(args))
+      }),
+
+      http.get(`${baseUrl}/api/v1/projects/:projectId/tasks/:taskId`, ({ params, request }) => {
+        const url = new URL(request.url)
+        const taskId = String(params['taskId'] ?? '')
+        const resolved = this.resolveBoardOrError(url.searchParams.get('board_id'), taskId)
+        if (!resolved.ok) {
+          return HttpResponse.json(
+            { error: { code: resolved.code, message: resolved.message } },
+            { status: resolved.status },
+          )
+        }
+        resolved.board.toolCalls.push({ name: 'read_task', args: { task_id: taskId } })
+        try {
+          return HttpResponse.json(resolved.board.readTask(taskId))
+        } catch (err) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'not_found',
+                message: err instanceof Error ? err.message : 'not_found',
+              },
+            },
+            { status: 404 },
+          )
+        }
+      }),
+    ]
   }
 }
