@@ -2707,6 +2707,7 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     let streamAttempts = 0
     let closeFirstStream: (() => void) | undefined
     let promotedDuringOutage = false
+    let fourthStreamOpened = false
 
     server.use(
       http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
@@ -2755,6 +2756,7 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
           // 4th attempt: open fresh stream cleanly without replaying the missed Backlog -> Ready transition
           const stream = new ReadableStream<Uint8Array>({
             start(ctrl) {
+              fourthStreamOpened = true
               ctrl.enqueue(encoder.encode('event: open\ndata: {"cursor":"evt-fresh"}\n\n'))
               request.signal.addEventListener(
                 'abort',
@@ -2814,7 +2816,7 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
 
     // Runner must recover from 502 + invalid_cursor, log via onError, resync via onResync,
     // and dispatch ENG-314 WITHOUT waiting for ENG-312 to exit!
-    await waitFor(() => handles.length === 2, 3_000)
+    await waitFor(() => handles.length === 2 && fourthStreamOpened, 3_000)
 
     expect(streamAttempts).toBeGreaterThanOrEqual(4)
     expect(handles.map((h) => h.spec.env['SUPERSONIC_TASK_KEY'])).toEqual(['ENG-312', 'ENG-314'])
