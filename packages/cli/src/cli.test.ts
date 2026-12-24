@@ -3677,6 +3677,89 @@ describe('skill drift detection, supersonic update --skills & MCP skills bridge'
     expect(readFileSync(lockPath, 'utf8')).toBe(originalProjectLock)
   })
 
+  it('treats global skills as global-only (not untracked project skills) when run from $HOME', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const homeDir = makeTempDir()
+    writeGlobalSkillsFixture(homeDir, OLD_SKILL_COMMIT)
+
+    server.use(
+      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: NEW_SKILL_COMMIT })),
+    )
+
+    // 1. supersonic status from $HOME reports Project: not installed and Global drift only
+    const statusRes = await runCli(['status'], {
+      configDir,
+      cacheDir,
+      cwd: homeDir,
+      homeDir,
+      env: {},
+    })
+    expect(statusRes.exitCode).toBe(0)
+    expect(statusRes.stdout).toContain('  - Project: not installed')
+    expect(statusRes.stdout).not.toContain('Project: supersonic (untracked)')
+    expect(statusRes.stdout).toContain(
+      '  - Global: supersonic (618dec4 — update available -> abcdef0)',
+    )
+
+    // 2. supersonic update --skills (auto-scope) from $HOME selects global and runs -g -y
+    const autoCalls: Array<{ bin: string; args: readonly string[] }> = []
+    const autoUpdateRes = await runCli(['update', '--skills', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: homeDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: (bin) => bin === 'skills',
+        runSkillsCommand: async (bin, args) => {
+          autoCalls.push({ bin, args })
+          writeGlobalSkillsFixture(homeDir, NEW_SKILL_COMMIT)
+          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
+        },
+      },
+    })
+    expect(autoUpdateRes.exitCode).toBe(0)
+    const autoJson = SkillsUpdateCommandJsonSchema.parse(JSON.parse(autoUpdateRes.stdout))
+    expect(autoJson).toMatchObject({
+      scope: 'global',
+      action: 'updated',
+      updated: true,
+      installed_commit: NEW_SKILL_COMMIT,
+    })
+    expect(autoCalls).toEqual([
+      {
+        bin: 'skills',
+        args: ['update', '-g', '-y', '--source', OFFICIAL_SKILLS_SOURCE],
+      },
+    ])
+
+    // 3. Re-running auto-scope from $HOME once global skills are current short-circuits as up_to_date
+    const secondCalls: string[] = []
+    const upToDateRes = await runCli(['update', '--skills', '--json'], {
+      configDir,
+      cacheDir,
+      cwd: homeDir,
+      homeDir,
+      env: {},
+      updater: {
+        isSkillsBinaryInstalled: (bin) => bin === 'skills',
+        runSkillsCommand: async (bin) => {
+          secondCalls.push(bin)
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    })
+    expect(upToDateRes.exitCode).toBe(0)
+    const upToDateJson = SkillsUpdateCommandJsonSchema.parse(JSON.parse(upToDateRes.stdout))
+    expect(upToDateJson).toMatchObject({
+      scope: 'global',
+      action: 'up_to_date',
+      updated: false,
+    })
+    expect(secondCalls).toHaveLength(0)
+  })
+
   it('forwards SEP-2640 skills methods and negotiated mcp-protocol-version headers through supersonic mcp', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()

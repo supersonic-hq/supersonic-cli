@@ -332,6 +332,74 @@ describe('discoverLatestSkillsCommit & checkSkillDrift (MSW)', () => {
     expect(offlineReport.project.outdated).toBe(false)
     expect(offlineReport.error).toContain('HTTP 403')
   })
+
+  it('does not misclassify global ~/.agents/skills as untracked project skills when cwd is $HOME', () => {
+    const homeDir = makeTempDir()
+    writeGlobalLock(homeDir, OLD_COMMIT)
+    mkdirSync(join(homeDir, '.agents', 'skills', 'supersonic-worker'), { recursive: true })
+
+    const snapAtHome = detectInstalledSkills({ cwd: homeDir, homeDir })
+    expect(snapAtHome.project.installed).toBe(false)
+    expect(snapAtHome.project.skillsDir).toBeNull()
+    expect(snapAtHome.project.rootDir).toBeNull()
+    expect(snapAtHome.project.untrackedSkills).toEqual([])
+    expect(snapAtHome.global.installed).toBe(true)
+    expect(snapAtHome.global.commits).toEqual([OLD_COMMIT])
+    expect(snapAtHome.global.untrackedSkills).toEqual(['supersonic-worker'])
+
+    // Also verify when findWorkspaceRoot(cwd) resolves to homeDir from a nested subdirectory
+    const nestedDir = join(homeDir, 'workspace', 'scratch')
+    mkdirSync(join(homeDir, '.supersonic'), { recursive: true })
+    writeFileSync(
+      join(homeDir, '.supersonic', 'config.json'),
+      JSON.stringify({ project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7' }),
+      'utf8',
+    )
+    mkdirSync(nestedDir, { recursive: true })
+
+    const snapFromNested = detectInstalledSkills({ cwd: nestedDir, homeDir })
+    expect(snapFromNested.project.installed).toBe(false)
+    expect(snapFromNested.project.skillsDir).toBeNull()
+    expect(snapFromNested.global.installed).toBe(true)
+  })
+
+  it('reports the first drifted skill commit as installed_commit when lockfile has mixed commits', () => {
+    const repoDir = makeTempDir()
+    const homeDir = makeTempDir()
+    writeFileSync(
+      join(repoDir, 'skills-lock.json'),
+      `${JSON.stringify(
+        {
+          version: 2,
+          skills: {
+            supersonic: {
+              commit: NEW_COMMIT,
+              source: OFFICIAL_SKILLS_SOURCE,
+              sourceType: 'github',
+            },
+            'supersonic-worker': {
+              commit: OLD_COMMIT,
+              source: OFFICIAL_SKILLS_SOURCE,
+              sourceType: 'github',
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+
+    const snap = detectInstalledSkills({ cwd: repoDir, homeDir })
+    expect(snap.project.commits).toEqual([NEW_COMMIT, OLD_COMMIT])
+
+    const status = evaluateSkillDriftScope(snap.project, NEW_COMMIT)
+    expect(status.outdated).toBe(true)
+    expect(status.drifted_skills).toEqual(['supersonic-worker'])
+    expect(status.installed_commit).toBe(OLD_COMMIT)
+    expect(status.upstream_commit).toBe(NEW_COMMIT)
+    expect(status.installed_commits).toEqual([NEW_COMMIT, OLD_COMMIT])
+  })
 })
 
 describe('executeSkillsUpdate', () => {

@@ -293,32 +293,6 @@ export function detectInstalledSkills(options: {
   const source = options.source ?? OFFICIAL_SKILLS_SOURCE
   const home = options.homeDir ?? homedir()
 
-  // Project scope (read-only)
-  const projectLockPath = findProjectSkillsLockPath(options.cwd)
-  const projectRoot = projectLockPath ? dirname(projectLockPath) : findWorkspaceRoot(options.cwd)
-  const projectSkillsDirCandidate = join(projectRoot, '.agents', 'skills')
-  const projectSkillsDir = existsSync(projectSkillsDirCandidate) ? projectSkillsDirCandidate : null
-  const projectEntries = projectLockPath
-    ? (() => {
-        try {
-          return parseSkillsLockEntries(readFileSync(projectLockPath, 'utf8'), source)
-        } catch {
-          return []
-        }
-      })()
-    : []
-  const projectLockedNames = new Set(projectEntries.map((entry) => entry.name))
-  const projectUntracked = projectSkillsDir
-    ? listSupersonicSkillDirs(projectSkillsDir).filter((name) => !projectLockedNames.has(name))
-    : []
-  const projectCommits = [
-    ...new Set(
-      projectEntries
-        .map((entry) => entry.commit)
-        .filter((commit): commit is string => commit !== null),
-    ),
-  ]
-
   // Global scope (read-only)
   const globalAgentsDir = join(home, '.agents')
   const globalLockCandidate = join(globalAgentsDir, GLOBAL_SKILLS_LOCK_FILENAME)
@@ -341,6 +315,34 @@ export function detectInstalledSkills(options: {
   const globalCommits = [
     ...new Set(
       globalEntries
+        .map((entry) => entry.commit)
+        .filter((commit): commit is string => commit !== null),
+    ),
+  ]
+
+  // Project scope (read-only)
+  const projectLockPath = findProjectSkillsLockPath(options.cwd)
+  const projectRoot = projectLockPath ? dirname(projectLockPath) : findWorkspaceRoot(options.cwd)
+  const projectSkillsDirCandidate = join(projectRoot, '.agents', 'skills')
+  const isGlobalSkillsDir = resolve(projectSkillsDirCandidate) === resolve(globalSkillsDirCandidate)
+  const projectSkillsDir =
+    !isGlobalSkillsDir && existsSync(projectSkillsDirCandidate) ? projectSkillsDirCandidate : null
+  const projectEntries = projectLockPath
+    ? (() => {
+        try {
+          return parseSkillsLockEntries(readFileSync(projectLockPath, 'utf8'), source)
+        } catch {
+          return []
+        }
+      })()
+    : []
+  const projectLockedNames = new Set(projectEntries.map((entry) => entry.name))
+  const projectUntracked = projectSkillsDir
+    ? listSupersonicSkillDirs(projectSkillsDir).filter((name) => !projectLockedNames.has(name))
+    : []
+  const projectCommits = [
+    ...new Set(
+      projectEntries
         .map((entry) => entry.commit)
         .filter((commit): commit is string => commit !== null),
     ),
@@ -380,10 +382,12 @@ export function evaluateSkillDriftScope(
   ].toSorted((a, b) => a.localeCompare(b))
 
   const driftedSkills: string[] = []
+  let firstDriftedCommit: string | null = null
   if (normalizedUpstream) {
     for (const entry of installation.skills) {
       if (entry.commit && entry.commit !== normalizedUpstream) {
         driftedSkills.push(entry.name)
+        firstDriftedCommit ??= entry.commit
       }
     }
   }
@@ -394,7 +398,7 @@ export function evaluateSkillDriftScope(
     root_dir: installation.rootDir,
     lock_path: installation.lockPath,
     skills: allSkillNames,
-    installed_commit: installation.commits[0] ?? null,
+    installed_commit: firstDriftedCommit ?? installation.commits[0] ?? null,
     installed_commits: [...installation.commits],
     upstream_commit: normalizedUpstream,
     outdated: driftedSkills.length > 0,
