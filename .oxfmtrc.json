@@ -7,6 +7,7 @@
     "coverage/**",
     "node_modules/**",
     "packages/cli/assets/**",
+    "packages/core/schemas/mcp-tools.json",
     "plugins/herdr/types/**",
     "plugins/herdr/mods/**/gpui-kit.d.ts",
     "plugins/orca/types/**"

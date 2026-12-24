@@ -1,0 +1,1411 @@
+{
+  "description": "Canonical non-UI Supersonic MCP tool catalog exported from SupersonicWeb.McpTools.",
+  "schema_version": 1,
+  "server": {
+    "name": "supersonic-tasks",
+    "version": "0.1.0"
+  },
+  "title": "Supersonic MCP Tools",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Archive an unleased, non-human-assigned task with no unfinished dependents.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "archive_task"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Find project items linking to a task, event, or document.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "task",
+              "event",
+              "document"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "name": "backlinks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Sync changes since a read_task(mode=resume) cursor; returns changed passages and deleted ranges.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "catch_up"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Record completed work, saved evidence, and next steps on a leased task.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "checkpoint": {
+            "type": "string"
+          },
+          "lease_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpoint",
+          "lease_id",
+          "run_id",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "checkpoint"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Claim the next eligible task for a role (pass role) or a specific eligible task (pass task_id); retain lease_id. Returns fresh role_guidance.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "name": "claim"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create a blank page (omit parent_id for top level).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "parent_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "create_page"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create a project with roles and ordered stages and initialize its default board.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "workflow": {
+            "additionalProperties": false,
+            "properties": {
+              "roles": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              "stage_order": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              "statuses": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "waiting",
+                        "claimable",
+                        "working",
+                        "completed",
+                        "human"
+                      ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "roles",
+              "statuses",
+              "stage_order"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "name",
+          "workflow"
+        ],
+        "type": "object"
+      },
+      "name": "create_project"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create one or more tasks atomically. Pass tasks (batch array) or flat top-level title + status (single task), with optional due_date, prerequisite_ids, and evidence_id.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee_account_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_handle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_kind": {
+            "enum": [
+              "role",
+              "human"
+            ],
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "due_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prerequisite_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tasks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "assignee_account_id": {
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "assignee_handle": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "assignee_kind": {
+                  "enum": [
+                    "role",
+                    "human"
+                  ],
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "due_date": {
+                  "format": "date",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "evidence_id": {
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "prerequisite_ids": {
+                  "items": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "role": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title",
+                "status"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "create_tasks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read project overview: active boards with stage-kind counts, active members (account_id, handle), active leases, recent documents, and recent activity.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "get_project_context"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Save final checkpoint, route to next role or human and stage, and release the lease.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee_account_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_handle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_kind": {
+            "enum": [
+              "role",
+              "human"
+            ],
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "checkpoint": {
+            "type": "string"
+          },
+          "lease_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpoint",
+          "lease_id",
+          "run_id",
+          "status",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "handoff"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List project pages with IDs, parent IDs, and sibling order.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "include_archived": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_pages"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List active projects accessible with this credential.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_projects"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List non-archived board tasks in queue order (defaults to incomplete tasks in compact format).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee_kind": {
+            "enum": [
+              "role",
+              "human"
+            ],
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "claimable_only": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "compact",
+              "full"
+            ],
+            "type": "string"
+          },
+          "include_completed": {
+            "type": "boolean"
+          },
+          "leased": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_tasks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create a board (action=create: name, optional key/workflow/role_guidance), rename/rekey (action=rename: board_id, name/key), or update workflow/guidance (action=update_workflow: base_revision from open_board, workflow, optional role_guidance/role_replacements/stage_replacements).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "rename",
+              "update_workflow"
+            ],
+            "type": "string"
+          },
+          "base_revision": {
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "key": {
+            "pattern": "^[A-Z][A-Z0-9]{1,7}$",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role_guidance": {
+            "additionalProperties": {
+              "maxLength": 1000,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "role_replacements": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "stage_replacements": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "workflow": {
+            "additionalProperties": false,
+            "properties": {
+              "roles": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              "stage_order": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              "statuses": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "waiting",
+                        "claimable",
+                        "working",
+                        "completed",
+                        "human"
+                      ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "roles",
+              "statuses",
+              "stage_order"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_board"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "List, create (title, starts_at, ends_at), update (event_id, title, starts_at, ends_at, document_id, task_ids), or delete (event_id) project calendar events.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "list",
+              "create",
+              "update",
+              "delete"
+            ],
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "document_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ends_at": {
+            "type": "string"
+          },
+          "event_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string"
+          },
+          "task_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_events"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "List, create (title, status, cadence, time_of_day), update (recurring_task_id), or delete (recurring_task_id) board recurring schedules (times in UTC).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "list",
+              "create",
+              "update",
+              "delete"
+            ],
+            "type": "string"
+          },
+          "assignee_account_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_handle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_kind": {
+            "enum": [
+              "role",
+              "human"
+            ],
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cadence": {
+            "enum": [
+              "daily",
+              "weekly",
+              "monthly"
+            ],
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "day_of_month": {
+            "maximum": 31,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "days_of_week": {
+            "items": {
+              "maximum": 7,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "due_offset_days": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "evidence_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interval": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "recurring_task_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "time_of_day": {
+            "pattern": "^([01]\\d|2[0-3]):([0-5]\\d)$",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_recurring_tasks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read board metadata, workflow (roles, stage_order, statuses), role_guidance, and workflow_revision.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board_id"
+        ],
+        "type": "object"
+      },
+      "name": "open_board"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Replace 1-based inclusive lines from base_revision; re-read on conflict.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base_revision": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "document_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "first": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "last": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_revision",
+          "document_id",
+          "first",
+          "last",
+          "replacement"
+        ],
+        "type": "object"
+      },
+      "name": "patch_passage"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read attachment metadata and download URL (ready images <=4 MB also return an inline image block).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attachment_id"
+        ],
+        "type": "object"
+      },
+      "name": "read_attachment"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read full Markdown and revision, or 1-based inclusive lines when start_line and end_line are set.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "document_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "end_line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "start_line": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "name": "read_document"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read a task. mode=detail (default) returns task, board, prerequisites, and history; mode=resume returns checkpoint, role_guidance, prerequisite handoffs, evidence outline, and catch_up cursor.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "detail",
+              "resume"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "read_task"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Extend a live lease held by this credential and run.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lease_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease_id",
+          "run_id",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "renew"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Search titles, keys, document bodies, task descriptions, and checkpoints by substring.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "all",
+              "document",
+              "task"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_workspace"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Rename (base_title, title), move (base_location, optional parent_id/before_id), archive (optional confirmed subtree IDs), or restore a page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "rename",
+              "move",
+              "archive",
+              "restore"
+            ],
+            "type": "string"
+          },
+          "base_location": {
+            "type": "string"
+          },
+          "base_title": {
+            "type": "string"
+          },
+          "before_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "confirmed": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "document_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "parent_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "name": "update_page"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Update an unleased task: edit fields/routing/stage/due_date, reorder (before_id or null for last), add/remove prerequisites, or link evidence_id.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "add_prerequisite_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "assignee_account_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_handle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee_kind": {
+            "enum": [
+              "role",
+              "human"
+            ],
+            "type": "string"
+          },
+          "before_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "due_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "remove_prerequisite_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "update_task"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Upload an attachment: mode=inline (default, base64 <=2 MB), mode=presign (filename, content_type, byte_size), or mode=complete (attachment_id).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "byte_size": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "data_base64": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "inline",
+              "presign",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "upload_attachment"
+    }
+  ]
+}

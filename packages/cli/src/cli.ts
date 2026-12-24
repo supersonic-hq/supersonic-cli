@@ -6,6 +6,7 @@ import {
   AutonomousQueueRunner,
   DEFAULT_SERVER_URL,
   LOCAL_CONFIG_FILENAME,
+  McpToolError,
   NO_ENABLED_BOARDS_NOTICE,
   NPM_PACKAGE_NAME,
   PROJECT_CONFIG_FILENAME,
@@ -100,9 +101,14 @@ import {
 } from '@supersonic/core'
 import { AGENT_SETUP_HELP_TEXT, runAgentSetupCommand } from './agent-setup'
 import {
+  runAttachmentsCommand,
+  runBacklinksCommand,
   runBoardsCommand,
   runDocsCommand,
+  runEventsCommand,
+  runMembersCommand,
   runProjectsCommand,
+  runRecurringCommand,
   runSearchCommand,
   runTasksCommand,
 } from './crud-commands'
@@ -308,19 +314,24 @@ Usage:
   supersonic [command] [options]
 
 Commands:
-  tui       Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --once, --json, --open-human-gates)
-  projects  List accessible projects (list [--json])
-  boards    Inspect project boards and workflows (list|open [--json])
-  tasks     Scriptable task CRUD & lease lifecycle (list|read|create|update|claim|renew|checkpoint|handoff|archive [--json])
-  docs      Scriptable document & page CRUD (list|read|create|patch|update [--json])
-  search    Search tasks, events, and documents (<query> [--kind all|document|task] [--json])
-  agent     Configure coding agents, Remote HTTP MCP, skills, and .supersonic/config.json (setup [client] [--cli-only] [--dry-run] [--json])
-  login     Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
-  open      Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
-  setup     Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
-  mcp       Fallback local MCP stdio bridge for stdio-only hosts (prefer Remote Streamable HTTP https://gosupersonic.sh/mcp)
-  status    Show authentication, project config, detected MCP clients, and agent skills status
-  update    Check for and install CLI or official agent skill updates (--skills, --check, --dry-run, --json)
+  tui          Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --once, --json, --open-human-gates)
+  projects     List, create, and inspect project context (list|create|context [--json] [--readonly])
+  members      List active project members (list [--json] [--readonly])
+  boards       List, open, create, rename, and update board workflows (list|open|create|rename|update-workflow [--json] [--readonly])
+  tasks        Task CRUD, dependencies, reordering, catch-up, and lease lifecycle (list|read|catch-up|create|update|depend|undepend|reorder|claim|renew|checkpoint|handoff|archive [--json] [--readonly])
+  docs         Document & page CRUD (list|read|create|patch|update [--json] [--readonly])
+  search       Search tasks, events, and documents (<query> [--kind all|document|task] [--json] [--readonly])
+  backlinks    Find items linking to a task, document, or event (<task|document|event> <id> [--json] [--readonly])
+  events       Calendar events CRUD (list|create|update|delete [--json] [--readonly])
+  recurring    Recurring task schedules CRUD (list|create|update|delete [--json] [--readonly])
+  attachments  Read, download, and upload project attachments (read|upload [--json] [--readonly])
+  agent        Configure coding agents, Remote HTTP MCP, skills, and .supersonic/config.json (setup [client] [--cli-only] [--dry-run] [--json])
+  login        Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
+  open         Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
+  setup        Install bundled plugin assets for Herdr, Orca, or Rex (<herdr|orca|rex> [--dry-run] [--force] [--load] [--write-init])
+  mcp          Fallback local MCP stdio bridge for stdio-only hosts (prefer Remote Streamable HTTP https://gosupersonic.sh/mcp)
+  status       Show authentication, project config, detected MCP clients, and agent skills status [--json]
+  update       Check for and install CLI or official agent skill updates (--skills, --check, --dry-run, --json)
 
 Options:
   -h, --help     Show help
@@ -384,6 +395,7 @@ Options:
   --project ID   Override project ID
   --board ID     Override board ID
   --server URL   Override Supersonic server URL
+  --json         Output machine-readable JSON status
   -h, --help     Show help for status
 `
 
@@ -525,10 +537,15 @@ function readStreamText(stream: Readable): Promise<string> {
 const TOP_LEVEL_COMMANDS = new Set([
   'tui',
   'projects',
+  'members',
   'boards',
   'tasks',
   'docs',
   'search',
+  'backlinks',
+  'events',
+  'recurring',
+  'attachments',
   'agent',
   'login',
   'open',
@@ -540,7 +557,7 @@ const TOP_LEVEL_COMMANDS = new Set([
 ])
 
 const GLOBAL_VALUE_FLAGS = new Set(['--server', '--project', '--board'])
-const GLOBAL_BOOL_FLAGS = new Set(['--json'])
+const GLOBAL_BOOL_FLAGS = new Set(['--json', '--readonly'])
 const TUI_SHORTHAND_VALUE_FLAGS = new Set(['--view', '--doc', '--theme'])
 const TUI_SHORTHAND_BOOL_FLAGS = new Set([
   '--run',
@@ -573,6 +590,19 @@ function formatCliError(err: unknown, jsonMode: boolean): CliResult {
       exitCode: 0,
       stdout: '',
       stderr: '',
+    }
+  }
+  if (err instanceof McpToolError) {
+    if (jsonMode) {
+      return formatCliJsonErrorPayload(err.code, err.message, {
+        ...(err.status !== undefined ? { status: err.status } : {}),
+        ...(err.details ? { details: err.details } : {}),
+      })
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Error: ${err.message}\n`,
     }
   }
   if (err instanceof RestApiError) {
@@ -899,6 +929,9 @@ export async function runCli(
         ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
         ...(ctx.updater ? { updater: ctx.updater } : {}),
       })
+      if (hasFlag(rest, '--json')) {
+        return statusOut.result
+      }
       return appendPassiveNotice(statusOut.result, statusOut.skillNotice)
     }
 
@@ -919,6 +952,17 @@ export async function runCli(
 
     if (command === 'projects') {
       return await runProjectsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'members') {
+      return await runMembersCommand(rest, {
         cwd,
         configDir,
         env,
@@ -963,6 +1007,50 @@ export async function runCli(
 
     if (command === 'search') {
       return await runSearchCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'backlinks') {
+      return await runBacklinksCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'events') {
+      return await runEventsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'recurring') {
+      return await runRecurringCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'attachments') {
+      return await runAttachmentsCommand(rest, {
         cwd,
         configDir,
         env,
@@ -1455,6 +1543,7 @@ async function runStatusCommand(
     return { result: { exitCode: 0, stdout: STATUS_HELP_TEXT, stderr: '' }, skillNotice: null }
   }
 
+  const jsonMode = hasFlag(args, '--json')
   const serverOverride = parseFlagValue(args, '--server')
   const serverUrl = resolveServerUrl({
     ...(serverOverride ? { serverUrl: serverOverride } : {}),
@@ -1465,17 +1554,42 @@ async function runStatusCommand(
   const credState = loadCredentialSafe(opts.configDir, serverUrl)
   const lines: string[] = []
 
-  if (credState.status === 'ok') {
-    const safe = redactCredential(credState.credential)
-    lines.push(`Auth: signed in (${safe.kind}, ${safe.server_url}, ${safe.token_preview})`)
-  } else if (credState.status === 'corrupt') {
-    lines.push(
-      `Auth: credentials file ${credState.filePath} is corrupted (${credState.reason}). Run "supersonic login" to re-authenticate.`,
-    )
-  } else {
-    lines.push(`Auth: not signed in for ${serverUrl} (run "supersonic login")`)
-  }
+  const authJson: Record<string, unknown> =
+    credState.status === 'ok'
+      ? (() => {
+          const safe = redactCredential(credState.credential)
+          lines.push(`Auth: signed in (${safe.kind}, ${safe.server_url}, ${safe.token_preview})`)
+          return {
+            status: 'signed_in',
+            signed_in: true,
+            kind: safe.kind,
+            server_url: safe.server_url,
+            token_preview: safe.token_preview,
+          }
+        })()
+      : credState.status === 'corrupt'
+        ? (() => {
+            lines.push(
+              `Auth: credentials file ${credState.filePath} is corrupted (${credState.reason}). Run "supersonic login" to re-authenticate.`,
+            )
+            return {
+              status: 'corrupt',
+              signed_in: false,
+              server_url: serverUrl,
+              file_path: credState.filePath,
+              reason: credState.reason,
+            }
+          })()
+        : (() => {
+            lines.push(`Auth: not signed in for ${serverUrl} (run "supersonic login")`)
+            return {
+              status: 'signed_out',
+              signed_in: false,
+              server_url: serverUrl,
+            }
+          })()
 
+  let projectJson: Record<string, unknown>
   try {
     const projectId = parseFlagValue(args, '--project')
     const boardId = parseFlagValue(args, '--board')
@@ -1487,17 +1601,31 @@ async function runStatusCommand(
     lines.push(
       `Project: ${resolved.config.project_id}${resolved.config.board_id ? ` (board ${resolved.config.board_id})` : ''} [${resolved.source}]`,
     )
+    projectJson = {
+      configured: true,
+      project_id: resolved.config.project_id,
+      board_id: resolved.config.board_id ?? null,
+      source: resolved.source,
+    }
   } catch {
     lines.push(`Project: no ${PROJECT_CONFIG_FILENAME} found`)
+    projectJson = {
+      configured: false,
+      project_id: null,
+      board_id: null,
+      source: null,
+    }
   }
 
   const workspace = loadWorkspaceConfig(opts.cwd)
   const configuredBoards = Object.entries(workspace.config.runner.boards)
+  let enabledBoardCount = 0
+  let totalActiveRoles = 0
+  const runnerBoardsJson: Array<Record<string, unknown>> = []
+
   if (configuredBoards.length === 0) {
     lines.push('Runner: not configured (0 enabled boards, 0 active roles)')
   } else {
-    let enabledBoardCount = 0
-    let totalActiveRoles = 0
     const boardLines: string[] = []
     for (const [bId, boardCfg] of configuredBoards) {
       const roleEntries = Object.entries(boardCfg.roles)
@@ -1511,6 +1639,13 @@ async function runStatusCommand(
         enabledBoardCount += 1
         totalActiveRoles += activeRoleNames.length
       }
+      runnerBoardsJson.push({
+        board_id: bId,
+        name: boardCfg.name ?? null,
+        enabled: boardCfg.enabled,
+        active_roles: activeRoleNames,
+        disabled_role_count: disabledRoleCount,
+      })
       const boardLabel = boardCfg.name ? `${boardCfg.name} (${bId})` : bId
       if (!boardCfg.enabled) {
         boardLines.push(
@@ -1561,6 +1696,24 @@ async function runStatusCommand(
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
   })
   let skillNotice: PassiveSkillDriftNotice | null = null
+  let skillsJson: Record<string, unknown> = {
+    project: {
+      installed: installedSkills.project.installed,
+      skills: installedSkills.project.skills.map((skill) => skill.name),
+      installed_commit: installedSkills.project.commits[0] ?? null,
+      upstream_commit: null,
+      outdated: false,
+    },
+    global: {
+      installed: installedSkills.global.installed,
+      skills: installedSkills.global.skills.map((skill) => skill.name),
+      installed_commit: installedSkills.global.commits[0] ?? null,
+      upstream_commit: null,
+      outdated: false,
+    },
+    any_outdated: false,
+    upstream_commit: null,
+  }
 
   if (installedSkills.project.installed || installedSkills.global.installed) {
     const existingState = loadUpdateState(opts.cacheDir)
@@ -1598,6 +1751,13 @@ async function runStatusCommand(
       } catch {
         // Best-effort cache write
       }
+    }
+
+    skillsJson = {
+      project: drift.project,
+      global: drift.global,
+      any_outdated: drift.any_outdated,
+      upstream_commit: drift.upstream_commit,
     }
 
     const formatScopeLine = (
@@ -1639,6 +1799,34 @@ async function runStatusCommand(
         projectCommit: drift.project.installed_commit,
         globalCommit: drift.global.installed_commit,
       }
+    }
+  }
+
+  if (jsonMode) {
+    const payload = {
+      schema_version: 1,
+      version: updater.currentVersion ?? SUPERSONIC_VERSION,
+      server_url: serverUrl,
+      auth: authJson,
+      project: projectJson,
+      runner: {
+        configured: configuredBoards.length > 0,
+        enabled_boards: enabledBoardCount,
+        active_roles: totalActiveRoles,
+        max_concurrency: workspace.config.runner.max_concurrency ?? null,
+        boards: runnerBoardsJson,
+      },
+      mcp_clients: clients.map((client) => ({
+        client_id: client.clientId,
+        display_name: client.displayName,
+        configured: client.configured,
+        config_path: client.configPath ?? null,
+      })),
+      skills: skillsJson,
+    }
+    return {
+      result: { exitCode: 0, stdout: `${JSON.stringify(payload, null, 2)}\n`, stderr: '' },
+      skillNotice: null,
     }
   }
 

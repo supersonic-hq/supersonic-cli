@@ -31,6 +31,7 @@ jobs:
       - run: bun run lint
       - run: bun run test:lint
       - run: bun run typecheck
+      - run: bun run validate:parity
       - run: bun run test:coverage
       - uses: actions/upload-artifact@v4
         with:

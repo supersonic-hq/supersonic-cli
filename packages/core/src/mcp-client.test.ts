@@ -2,7 +2,13 @@ import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { SUPERSONIC_VERSION } from './config'
-import { BoardMetadataSchema, McpClient, McpRpcError, sendMcpRequest } from './mcp-client'
+import {
+  BoardMetadataSchema,
+  McpClient,
+  McpRpcError,
+  McpToolError,
+  sendMcpRequest,
+} from './mcp-client'
 import { createMcpHandler, createTestServer, DEFAULT_MCP_ENDPOINT } from './testing/msw'
 
 const server = createTestServer()
@@ -879,5 +885,65 @@ describe('McpClient', () => {
     expect(seenArgs?.['name']).toBe('Supersonic CLI')
     expect(seenArgs?.['workflow']).toBeDefined()
     await expect(client.createProject('   ')).rejects.toThrow(/must not be empty/)
+  })
+
+  it('routes readonly clients to /mcp/readonly with X-MCP-Readonly header and extracts rich McpToolError details', async () => {
+    let seenUrl = ''
+    let seenReadonlyHeader: string | null = null
+
+    server.use(
+      createMcpHandler((body, request) => {
+        seenUrl = request.url
+        seenReadonlyHeader = request.headers.get('x-mcp-readonly')
+        if (body.method === 'tools/call' && body.params?.['name'] === 'archive_task') {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'readonly_mode',
+                  message: 'This MCP connection is read-only; write tools are disabled.',
+                }),
+              },
+            ],
+            structuredContent: {
+              error: 'readonly_mode',
+              message: 'This MCP connection is read-only; write tools are disabled.',
+            },
+          }
+        }
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'run_id_required: supply a stable session ID' }],
+        }
+      }, `${DEFAULT_MCP_ENDPOINT}/readonly`),
+    )
+
+    const client = new McpClient({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      readonly: true,
+    })
+    expect(client.endpoint).toBe(`${DEFAULT_MCP_ENDPOINT}/readonly`)
+
+    await expect(client.callTool('archive_task', { task_id: 't-1' })).rejects.toMatchObject({
+      name: 'McpToolError',
+      code: 'readonly_mode',
+      message: 'This MCP connection is read-only; write tools are disabled.',
+    })
+    expect(seenUrl).toBe(`${DEFAULT_MCP_ENDPOINT}/readonly`)
+    expect(seenReadonlyHeader).toBe('true')
+
+    try {
+      await client.callTool('renew', { task_id: 't-1' })
+      expect.unreachable('expected renew to fail')
+    } catch (err) {
+      expect(err).toBeInstanceOf(McpToolError)
+      if (err instanceof McpToolError) {
+        expect(err.code).toBe('run_id_required')
+        expect(err.message).toContain('supply a stable session ID')
+      }
+    }
   })
 })

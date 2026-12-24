@@ -70,6 +70,7 @@ export const BoardMetadataSchema = z.object({
   name: z.string(),
   key: z.string(),
   archived: z.boolean().optional(),
+  workflow_revision: z.string().optional(),
   role_guidance: z.record(z.string(), z.string()).optional(),
   roles: z.array(z.string()).default([]),
   stage_order: z.array(z.string()).default([]),
@@ -308,6 +309,85 @@ export class McpRpcError extends Error {
   }
 }
 
+export class McpToolError extends Error {
+  readonly code: string
+  readonly details?: Record<string, unknown>
+  readonly status?: number
+
+  constructor(
+    code: string,
+    message: string,
+    options?: { details?: Record<string, unknown>; status?: number },
+  ) {
+    super(message)
+    this.name = 'McpToolError'
+    this.code = code
+    if (options?.details !== undefined) {
+      this.details = options.details
+    }
+    if (options?.status !== undefined) {
+      this.status = options.status
+    }
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function extractExtraDetails(obj: Record<string, unknown>): Record<string, unknown> | undefined {
+  const extra: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(obj)) {
+    if (key !== 'error' && key !== 'message') {
+      extra[key] = value
+    }
+  }
+  return Object.keys(extra).length > 0 ? extra : undefined
+}
+
+function buildMcpToolError(structuredContent: unknown, errorText?: string): McpToolError {
+  let obj: Record<string, unknown> | undefined
+  if (isPlainRecord(structuredContent)) {
+    obj = structuredContent
+  } else if (errorText && errorText.trim().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(errorText)
+      if (isPlainRecord(parsed)) {
+        obj = parsed
+      }
+    } catch {
+      // Fall back to plain-text parsing
+    }
+  }
+
+  if (obj) {
+    const code =
+      typeof obj['error'] === 'string' && obj['error'].trim().length > 0
+        ? obj['error'].trim()
+        : 'mcp_tool_error'
+    const message =
+      typeof obj['message'] === 'string' && obj['message'].trim().length > 0
+        ? obj['message']
+        : (errorText ?? code)
+    const details = extractExtraDetails(obj)
+    return new McpToolError(code, message, details ? { details } : undefined)
+  }
+
+  if (errorText) {
+    const trimmed = errorText.trim()
+    if (/^[a-z][a-z0-9_]*$/.test(trimmed)) {
+      return new McpToolError(trimmed, trimmed)
+    }
+    const prefixed = /^([a-z][a-z0-9_]*):\s*(.+)$/s.exec(trimmed)
+    if (prefixed) {
+      return new McpToolError(prefixed[1]!, prefixed[2]!)
+    }
+    return new McpToolError('mcp_tool_error', errorText)
+  }
+
+  return new McpToolError('mcp_tool_error', 'MCP tool returned an error')
+}
+
 export async function sendMcpRequest(options: McpRequestOptions): Promise<unknown> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -332,7 +412,30 @@ export async function sendMcpRequest(options: McpRequestOptions): Promise<unknow
   })
 
   if (!response.ok) {
-    throw new Error(`MCP HTTP ${String(response.status)}`)
+    let code = `http_${String(response.status)}`
+    let bodyMessage: string | undefined
+    let details: Record<string, unknown> | undefined
+    try {
+      const rawBody: unknown = await response.json()
+      if (isPlainRecord(rawBody)) {
+        if (typeof rawBody['error'] === 'string' && rawBody['error'].trim().length > 0) {
+          code = rawBody['error'].trim()
+        }
+        if (typeof rawBody['message'] === 'string' && rawBody['message'].trim().length > 0) {
+          bodyMessage = rawBody['message']
+        }
+        details = extractExtraDetails(rawBody)
+      }
+    } catch {
+      // Ignore non-JSON error responses
+    }
+    const message = bodyMessage
+      ? `MCP HTTP ${String(response.status)}: ${bodyMessage}`
+      : `MCP HTTP ${String(response.status)}`
+    throw new McpToolError(code, message, {
+      status: response.status,
+      ...(details ? { details } : {}),
+    })
   }
 
   const raw: unknown = await response.json()
@@ -353,7 +456,7 @@ function unwrapToolResult(raw: unknown): unknown {
   const { structuredContent, content, isError } = parsed.data
   if (isError) {
     const errorText = content?.find((item) => item.type === 'text' && item.text)?.text
-    throw new Error(errorText ?? 'MCP tool returned an error')
+    throw buildMcpToolError(structuredContent, errorText)
   }
 
   if (structuredContent !== undefined) {
@@ -375,6 +478,7 @@ function unwrapToolResult(raw: unknown): unknown {
 export interface McpClientOptions {
   endpoint: string
   token?: string
+  readonly?: boolean
 }
 
 export interface ListTasksOptions {
@@ -390,10 +494,16 @@ export interface ListTasksOptions {
 export class McpClient {
   readonly endpoint: string
   readonly token: string | undefined
+  readonly readonly: boolean
   private nextId = 1
 
   constructor(options: McpClientOptions) {
-    this.endpoint = options.endpoint
+    this.readonly = options.readonly === true
+    const normalizedEndpoint = options.endpoint.replace(/\/+$/, '')
+    this.endpoint =
+      this.readonly && normalizedEndpoint.endsWith('/mcp')
+        ? `${normalizedEndpoint}/readonly`
+        : options.endpoint
     this.token = options.token
   }
 
@@ -409,6 +519,7 @@ export class McpClient {
       method,
       ...(params ? { params } : {}),
       id,
+      ...(this.readonly ? { extraHeaders: { 'x-mcp-readonly': 'true' } } : {}),
       ...(signal ? { signal } : {}),
     })
   }
