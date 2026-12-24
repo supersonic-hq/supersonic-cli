@@ -15,16 +15,58 @@ import {
 
 const tempDirs: string[] = []
 
-function makeGitRepo(): string {
+function makeGitRepo(defaultBranch?: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-wt-'))
   tempDirs.push(dir)
-  execFileSync('git', ['init'], { cwd: dir })
+  execFileSync('git', defaultBranch ? ['init', '-b', defaultBranch] : ['init'], { cwd: dir })
   execFileSync('git', ['config', 'user.email', 'test@supersonic.local'], { cwd: dir })
   execFileSync('git', ['config', 'user.name', 'Supersonic Test'], { cwd: dir })
   writeFileSync(join(dir, 'README.md'), '# test\n')
   execFileSync('git', ['add', 'README.md'], { cwd: dir })
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir })
   return dir
+}
+
+function makeRemoteBackedRepos(defaultBranch = 'main'): {
+  remoteDir: string
+  localRepo: string
+  peerRepo: string
+} {
+  const remoteDir = mkdtempSync(join(tmpdir(), 'supersonic-wt-remote-'))
+  tempDirs.push(remoteDir)
+  execFileSync('git', ['init', '--bare', '-b', defaultBranch], { cwd: remoteDir })
+
+  const seedDir = makeGitRepo(defaultBranch)
+  execFileSync('git', ['remote', 'add', 'origin', remoteDir], { cwd: seedDir })
+  execFileSync('git', ['push', '-u', 'origin', defaultBranch], { cwd: seedDir })
+  execFileSync('git', ['symbolic-ref', 'HEAD', `refs/heads/${defaultBranch}`], { cwd: remoteDir })
+
+  const localRepo = mkdtempSync(join(tmpdir(), 'supersonic-wt-local-'))
+  tempDirs.push(localRepo)
+  execFileSync('git', ['clone', remoteDir, localRepo], { cwd: tmpdir() })
+  execFileSync('git', ['config', 'user.email', 'test@supersonic.local'], { cwd: localRepo })
+  execFileSync('git', ['config', 'user.name', 'Supersonic Test'], { cwd: localRepo })
+
+  const peerRepo = mkdtempSync(join(tmpdir(), 'supersonic-wt-peer-'))
+  tempDirs.push(peerRepo)
+  execFileSync('git', ['clone', remoteDir, peerRepo], { cwd: tmpdir() })
+  execFileSync('git', ['config', 'user.email', 'test@supersonic.local'], { cwd: peerRepo })
+  execFileSync('git', ['config', 'user.name', 'Supersonic Test'], { cwd: peerRepo })
+
+  return { remoteDir, localRepo, peerRepo }
+}
+
+function commitAndPush(
+  repoDir: string,
+  filename: string,
+  content: string,
+  message: string,
+): string {
+  writeFileSync(join(repoDir, filename), content)
+  execFileSync('git', ['add', filename], { cwd: repoDir })
+  execFileSync('git', ['commit', '-m', message], { cwd: repoDir })
+  execFileSync('git', ['push', 'origin', 'HEAD'], { cwd: repoDir })
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
 }
 
 afterEach(() => {
@@ -245,5 +287,199 @@ describe('GitWorktreeManager', () => {
     expect(reused.notice).toBe(
       `Reused existing branch supersonic/eng-302 (2 ahead, 1 behind ${baseBranch})`,
     )
+  })
+
+  it('fetches origin and bases new and stale worktree branches on origin/<default> even when local HEAD is behind (ENG-310)', async () => {
+    const { localRepo, peerRepo } = makeRemoteBackedRepos('main')
+    const staleLocalHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    // Create a stale task branch at old local HEAD before origin advances
+    execFileSync('git', ['branch', 'supersonic/eng-311'], { cwd: localRepo })
+
+    // Advance origin/main by 2 commits via peer clone while localRepo HEAD stays stale
+    commitAndPush(peerRepo, 'remote1.txt', 'remote 1\n', 'remote commit 1')
+    const latestRemoteSha = commitAndPush(peerRepo, 'remote2.txt', 'remote 2\n', 'remote commit 2')
+    expect(latestRemoteSha).not.toBe(staleLocalHead)
+
+    let nowMs = 1_000
+    const manager = new GitWorktreeManager({ fetchThrottleMs: 30_000, now: () => nowMs })
+
+    // 1) Brand-new branch is based on fetched origin/main (not stale local HEAD)
+    const fresh = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-310' })
+    expect(fresh.created).toBe(true)
+    expect(fresh.branch).toBe('supersonic/eng-310')
+    expect(fresh.branchInfo).toEqual({
+      status: 'created',
+      ahead: 0,
+      behind: 0,
+      baseRef: 'origin/main',
+    })
+    const freshHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: fresh.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(freshHead).toBe(latestRemoteSha)
+    expect(existsSync(join(fresh.path, 'remote2.txt'))).toBe(true)
+
+    // Ensure --no-track kept supersonic/eng-310 from tracking origin/main as upstream
+    let upstream = ''
+    try {
+      upstream = execFileSync(
+        'git',
+        ['rev-parse', '--abbrev-ref', 'supersonic/eng-310@{upstream}'],
+        { cwd: localRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim()
+    } catch {
+      upstream = ''
+    }
+    expect(upstream).toBe('')
+
+    // 2) Existing stale 0-ahead branch refreshes onto origin/main
+    const refreshed = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-311' })
+    expect(refreshed.created).toBe(true)
+    expect(refreshed.branchInfo).toEqual({
+      status: 'refreshed',
+      ahead: 0,
+      behind: 2,
+      baseRef: 'origin/main',
+    })
+    const refreshedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: refreshed.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(refreshedHead).toBe(latestRemoteSha)
+
+    // 3) Throttling: commit pushed within 30s window is NOT re-fetched until throttle expires
+    const thirdRemoteSha = commitAndPush(peerRepo, 'remote3.txt', 'remote 3\n', 'remote commit 3')
+    nowMs += 5_000
+    const throttled = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-312' })
+    const throttledHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: throttled.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(throttledHead).toBe(latestRemoteSha)
+
+    // Once throttle window passes, fetch runs again and picks up thirdRemoteSha
+    nowMs += 31_000
+    const afterThrottle = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-313' })
+    const afterThrottleHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: afterThrottle.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(afterThrottleHead).toBe(thirdRemoteSha)
+
+    // 4) Explicit baseRef bypasses origin/<default> resolution
+    const explicit = await manager.ensureWorktree({
+      repoRoot: localRepo,
+      taskKey: 'ENG-314',
+      baseRef: 'HEAD',
+    })
+    const explicitHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: explicit.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(explicitHead).toBe(staleLocalHead)
+  })
+
+  it('resolves non-main origin/HEAD default branch (e.g. origin/trunk) and preserves unmerged branches against origin default (ENG-310)', async () => {
+    const { localRepo, peerRepo } = makeRemoteBackedRepos('trunk')
+
+    // Create an unmerged task branch off local HEAD with 1 commit ahead
+    execFileSync('git', ['checkout', '-b', 'supersonic/eng-320'], { cwd: localRepo })
+    writeFileSync(join(localRepo, 'wip.txt'), 'unmerged wip\n')
+    execFileSync('git', ['add', 'wip.txt'], { cwd: localRepo })
+    execFileSync('git', ['commit', '-m', 'wip commit'], { cwd: localRepo })
+    const wipSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      encoding: 'utf8',
+    }).trim()
+    execFileSync('git', ['checkout', 'trunk'], { cwd: localRepo })
+
+    // Advance origin/trunk by 1 commit
+    const trunkTip = commitAndPush(peerRepo, 'trunk-new.txt', 'trunk advance\n', 'advance trunk')
+
+    const manager = new GitWorktreeManager()
+
+    // Unmerged task branch is preserved intact and reports ahead/behind against origin/trunk
+    const unmerged = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-320' })
+    expect(unmerged.created).toBe(true)
+    expect(unmerged.branchInfo).toEqual({
+      status: 'reused_unmerged',
+      ahead: 1,
+      behind: 1,
+      baseRef: 'origin/trunk',
+    })
+    expect(unmerged.notice).toBe(
+      'Reused existing branch supersonic/eng-320 (1 ahead, 1 behind origin/trunk)',
+    )
+    const unmergedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: unmerged.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(unmergedHead).toBe(wipSha)
+
+    // Brand-new task branch uses origin/trunk
+    const created = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-321' })
+    expect(created.branchInfo).toEqual({
+      status: 'created',
+      ahead: 0,
+      behind: 0,
+      baseRef: 'origin/trunk',
+    })
+    const createdHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: created.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(createdHead).toBe(trunkTip)
+  })
+
+  it('falls back gracefully to local HEAD when offline / origin unreachable or when no origin remote exists (ENG-310)', async () => {
+    // 1) Repo with an unreachable origin remote and no fetched remote-tracking refs
+    const offlineRepo = makeGitRepo('main')
+    execFileSync('git', ['remote', 'add', 'origin', '/nonexistent/supersonic-offline-remote.git'], {
+      cwd: offlineRepo,
+    })
+    const offlineHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: offlineRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    const manager = new GitWorktreeManager()
+    const handle = await manager.ensureWorktree({ repoRoot: offlineRepo, taskKey: 'ENG-330' })
+    expect(handle.created).toBe(true)
+    expect(handle.branchInfo).toEqual({
+      status: 'created',
+      ahead: 0,
+      behind: 0,
+      baseRef: 'main',
+    })
+    const wtHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: handle.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(wtHead).toBe(offlineHead)
+
+    // 2) Repo whose remote disappears after clone while local HEAD advances offline -> uses fresher local HEAD
+    const { remoteDir, localRepo } = makeRemoteBackedRepos('main')
+    rmSync(remoteDir, { recursive: true, force: true })
+    writeFileSync(join(localRepo, 'offline-local.txt'), 'local commit\n')
+    execFileSync('git', ['add', 'offline-local.txt'], { cwd: localRepo })
+    execFileSync('git', ['commit', '-m', 'offline local commit'], { cwd: localRepo })
+    const localNewSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: localRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    const handle2 = await manager.ensureWorktree({ repoRoot: localRepo, taskKey: 'ENG-331' })
+    expect(handle2.created).toBe(true)
+    const wtHead2 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: handle2.path,
+      encoding: 'utf8',
+    }).trim()
+    expect(wtHead2).toBe(localNewSha)
+    expect(existsSync(join(handle2.path, 'offline-local.txt'))).toBe(true)
   })
 })

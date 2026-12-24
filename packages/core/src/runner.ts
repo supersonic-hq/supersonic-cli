@@ -5,7 +5,7 @@ import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
 import { subscribeSep3415Events, type WorkspaceEvent } from './events'
 import { buildWorkerLogPath } from './host-spawner'
-import { SupersonicRestClient } from './rest-client'
+import { RestApiError, SupersonicRestClient } from './rest-client'
 import {
   updateWorkerRunManifest,
   writeWorkerRunManifest,
@@ -44,6 +44,42 @@ export type { RunnerPausedRole, RunnerSlot, TaskCircuitBreakerEntry, WorkerTarge
 
 const MAX_STDERR_TAIL_BYTES = 16_384
 const MAX_STDERR_LINE_LENGTH = 240
+
+export const DEFAULT_OBSERVATION_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000]
+export const DEFAULT_OBSERVATION_REDRAIN_DELAY_MS = 5_000
+
+function isTransientObservationError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return false
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return false
+  }
+  if (err instanceof RestApiError) {
+    return err.status >= 500 || err.status === 429 || err.status === 408
+  }
+  return true
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false)
+  }
+  if (ms <= 0) {
+    return Promise.resolve(true)
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export function redactStderrSecrets(input: string): string {
   return input
@@ -159,6 +195,8 @@ export interface QueueRunnerOptions {
   circuitBreakerMaxDispatchesInWindow?: number
   circuitBreakerWindowMs?: number
   circuitBreakerBackoffMs?: number
+  observationRetryDelaysMs?: readonly number[]
+  observationRedrainDelayMs?: number
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>
   worktreeProvider?: WorktreeProvider
@@ -189,9 +227,9 @@ export class AutonomousQueueRunner {
   constructor(options: QueueRunnerOptions) {
     this.options = options
     this.client = new SupersonicRestClient({ serverUrl: options.endpoint, token: options.token })
-    this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager()
-    this.spawner = options.spawner ?? defaultAgentSpawner
     this.now = options.now ?? (() => Date.now())
+    this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager({ now: this.now })
+    this.spawner = options.spawner ?? defaultAgentSpawner
     this.permissions = options.permissions ?? 'auto'
     this.fsmConfig = {
       roles: options.roles,
@@ -618,27 +656,73 @@ export class AutonomousQueueRunner {
     }
   }
 
-  private async fetchTaskObservation(taskId: string): Promise<SlotExitTaskObservation | null> {
-    try {
-      const detail = await this.client.readTask(
-        this.options.projectId,
-        this.options.boardId,
-        taskId,
-      )
-      const observedCursor = detail.cursor ?? detail.task.cursor
-      return {
-        status: detail.task.status,
-        role: detail.task.role ?? null,
-        assigneeKind: detail.task.assignee_kind ?? null,
-        blockers: detail.task.blockers,
-        ...(detail.task.leased !== undefined ? { leased: detail.task.leased } : {}),
-        ...(detail.task.lease_run !== undefined ? { leaseRun: detail.task.lease_run } : {}),
-        ...(observedCursor !== undefined ? { cursor: observedCursor } : {}),
-        ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
-      }
-    } catch {
-      return null
+  private scheduleDeferredDrainRoles(roles: readonly string[]): void {
+    const eligibleRoles = roles.filter(
+      (role) => Boolean(this.options.roles[role]) && !this.state.pausedRoles.has(role),
+    )
+    if (eligibleRoles.length === 0 || this.runSignal?.aborted) {
+      return
     }
+    const delayMs = this.options.observationRedrainDelayMs ?? DEFAULT_OBSERVATION_REDRAIN_DELAY_MS
+    if (delayMs <= 0) {
+      for (const role of eligibleRoles) {
+        this.scheduleDrainRole(role)
+      }
+      return
+    }
+    const deferred = sleepWithAbort(delayMs, this.runSignal)
+      .then((completed) => {
+        if (!completed || this.runSignal?.aborted) {
+          return
+        }
+        for (const role of eligibleRoles) {
+          this.scheduleDrainRole(role)
+        }
+      })
+      .finally(() => {
+        this.pendingCompletions.delete(deferred)
+      })
+    this.pendingCompletions.add(deferred)
+  }
+
+  private async fetchTaskObservation(taskId: string): Promise<SlotExitTaskObservation | null> {
+    const retryDelays = this.options.observationRetryDelaysMs ?? DEFAULT_OBSERVATION_RETRY_DELAYS_MS
+
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      if (this.runSignal?.aborted) {
+        return null
+      }
+      try {
+        const detail = await this.client.readTask(
+          this.options.projectId,
+          this.options.boardId,
+          taskId,
+          this.runSignal ? { signal: this.runSignal } : undefined,
+        )
+        const observedCursor = detail.cursor ?? detail.task.cursor
+        return {
+          status: detail.task.status,
+          role: detail.task.role ?? null,
+          assigneeKind: detail.task.assignee_kind ?? null,
+          blockers: detail.task.blockers,
+          ...(detail.task.leased !== undefined ? { leased: detail.task.leased } : {}),
+          ...(detail.task.lease_run !== undefined ? { leaseRun: detail.task.lease_run } : {}),
+          ...(observedCursor !== undefined ? { cursor: observedCursor } : {}),
+          ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
+        }
+      } catch (err) {
+        if (!isTransientObservationError(err, this.runSignal) || attempt >= retryDelays.length) {
+          return null
+        }
+        const delayMs = retryDelays[attempt] ?? 0
+        const slept = await sleepWithAbort(delayMs, this.runSignal)
+        if (!slept) {
+          return null
+        }
+      }
+    }
+
+    return null
   }
 
   private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
@@ -678,7 +762,14 @@ export class AutonomousQueueRunner {
       switch (resolution.outcome) {
         case 'handoff':
           manifestStatus = 'completed'
-          manifestSummary = `Handed off${observation?.status ? ` (${observation.status})` : ''}`
+          manifestSummary =
+            exitCode !== 0
+              ? `Handed off${observation?.status ? ` (${observation.status})` : ''} (exited with ${exitCode === null ? (signal ?? 'unknown') : `code ${String(exitCode)}`})`
+              : `Handed off${observation?.status ? ` (${observation.status})` : ''}`
+          break
+        case 'observation_unavailable':
+          manifestStatus = 'needs_attention'
+          manifestSummary = 'Exited cleanly; post-exit task observation failed after retries'
           break
         case 'task_locked':
           manifestStatus = 'completed'
@@ -787,6 +878,13 @@ export class AutonomousQueueRunner {
         )
         break
       }
+      case 'observation_unavailable': {
+        this.log(
+          resolution.warning ??
+            `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${currentSlot.role}) after retries; released slot without pausing role and preserved worktree at ${currentSlot.worktreePath}.`,
+        )
+        break
+      }
       case 'task_locked': {
         const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
           repoRoot: this.options.repoRoot,
@@ -837,6 +935,9 @@ export class AutonomousQueueRunner {
         break
       }
       case 'handoff': {
+        if (resolution.warning) {
+          this.log(resolution.warning)
+        }
         const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,
@@ -852,8 +953,12 @@ export class AutonomousQueueRunner {
       }
     }
 
-    for (const role of resolution.rolesToDrain) {
-      this.scheduleDrainRole(role)
+    if (resolution.outcome === 'observation_unavailable') {
+      this.scheduleDeferredDrainRoles(resolution.rolesToDrain)
+    } else {
+      for (const role of resolution.rolesToDrain) {
+        this.scheduleDrainRole(role)
+      }
     }
   }
 

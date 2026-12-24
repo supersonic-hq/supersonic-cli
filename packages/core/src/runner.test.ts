@@ -1,3 +1,4 @@
+import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
@@ -53,6 +54,16 @@ function makeMemoryWorktreeProvider(clean: boolean): WorktreeProvider & { remove
       removedPaths.push(wtPath)
       return { removed: true }
     },
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for condition`)
+    }
+    await new Promise((r) => setTimeout(r, 10))
   }
 }
 
@@ -2010,7 +2021,7 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     // Exit-driven FSM: slot remains active until the headless process exits
     expect(runner.getActiveSlots()).toHaveLength(1)
     handles[0]!.exit(0)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => handles.length >= 2)
 
     expect(wt.removedPaths).toEqual(['/tmp/repo/.supersonic/worktrees/ENG-262'])
     expect(runner.getPausedRoles()).toHaveLength(0)
@@ -2175,5 +2186,390 @@ describe('AutonomousQueueRunner interactive PTY lifecycle (stateful FakeBoard + 
     expect(logs).toContain(
       'ENG-310: Reused existing branch supersonic/eng-310 (2 ahead, 1 behind main)',
     )
+  })
+
+  it('retries transient 502/network errors on post-exit readTask and completes handoff without pausing role (ENG-310)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-306',
+          key: 'ENG-306',
+          title: 'Task exiting during deploy 502 window',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-307',
+          key: 'ENG-307',
+          title: 'Next queued developer task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+
+    let readAttempts = 0
+    server.use(
+      http.get('https://gosupersonic.sh/api/v1/projects/:projectId/tasks/:taskId', ({ params }) => {
+        const taskId = String(params['taskId'] ?? '')
+        if (taskId === 't-306') {
+          readAttempts += 1
+          if (readAttempts === 1) {
+            return new HttpResponse('<html>502 Bad Gateway</html>', { status: 502 })
+          }
+          if (readAttempts === 2) {
+            return HttpResponse.error()
+          }
+        }
+        return HttpResponse.json(board.readTask(taskId))
+      }),
+      ...board.createHandlers(),
+    )
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      observationRetryDelaysMs: [5, 10, 15],
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    expect(handles).toHaveLength(1)
+
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim = await workerClient.claimTask(board.projectId, board.boardId, 't-306', runId)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-306',
+      lease_id: claim.lease_id!,
+      run_id: runId,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'Ready for review',
+    })
+
+    // Worker exits during transient 502 + network error window -> retries succeed on 3rd attempt
+    handles[0]!.exit(0)
+    await waitFor(() => handles.length >= 3)
+
+    expect(readAttempts).toBe(3)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(wt.removedPaths).toContain('/tmp/repo/.supersonic/worktrees/ENG-306')
+
+    // Both reviewer (ENG-306) and next developer task (ENG-307) get dispatched without stalling!
+    const dispatchedPairs = handles.map(
+      (h) => `${h.spec.env['SUPERSONIC_TASK_KEY'] ?? ''}:${h.spec.env['SUPERSONIC_ROLE'] ?? ''}`,
+    )
+    expect(dispatchedPairs).toContain('ENG-306:reviewer')
+    expect(dispatchedPairs).toContain('ENG-307:developer')
+
+    // Complete remaining workers cleanly so waitForIdle settles
+    for (const h of handles.slice(1)) {
+      const hTaskId = h.spec.env['SUPERSONIC_TASK_ID']!
+      const hRunId = h.spec.env['SUPERSONIC_RUN_ID']!
+      const hClaim = await workerClient.claimTask(board.projectId, board.boardId, hTaskId, hRunId)
+      await workerClient.callTool('handoff', {
+        project_id: board.projectId,
+        board_id: board.boardId,
+        task_id: hTaskId,
+        lease_id: hClaim.lease_id!,
+        run_id: hRunId,
+        status: 'Done',
+        checkpoint: 'Completed',
+      })
+      h.exit(0)
+    }
+    await runner.waitForIdle()
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+  })
+
+  it('does not permanently pause role when post-exit observation fails across all retries on exitCode 0 and re-drains once recovered (ENG-310)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-outage-1',
+          key: 'ENG-306',
+          title: 'First task',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-outage-2',
+          key: 'ENG-307',
+          title: 'Queued task waiting for developer',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+
+    let outageActive = true
+    let readAttempts = 0
+    server.use(
+      http.get('https://gosupersonic.sh/api/v1/projects/:projectId/tasks/:taskId', ({ params }) => {
+        const taskId = String(params['taskId'] ?? '')
+        if (taskId === 't-outage-1' && outageActive) {
+          readAttempts += 1
+          return new HttpResponse('Bad Gateway', { status: 502 })
+        }
+        return HttpResponse.json(board.readTask(taskId))
+      }),
+      ...board.createHandlers(),
+    )
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const finishedManifests: Array<{ taskKey: string; status: string }> = []
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      observationRetryDelaysMs: [5, 10, 15],
+      observationRedrainDelayMs: 30,
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+      onRunFinished: (m) => finishedManifests.push({ taskKey: m.taskKey, status: m.status }),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    const runId = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim = await workerClient.claimTask(board.projectId, board.boardId, 't-outage-1', runId)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-outage-1',
+      lease_id: claim.lease_id!,
+      run_id: runId,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'Done',
+    })
+
+    // Worker exits cleanly while API stays 502 past all 4 attempts
+    handles[0]!.exit(0)
+    await waitFor(() => handles.length >= 2)
+
+    expect(readAttempts).toBe(4)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual([])
+    expect(
+      logs.some((line) => line.includes('could not verify post-exit task state for ENG-306')),
+    ).toBe(true)
+    expect(finishedManifests[0]).toEqual({ taskKey: 'ENG-306', status: 'needs_attention' })
+
+    // Deferred re-drain picks up ENG-307 automatically because developer was NOT paused!
+    expect(handles).toHaveLength(2)
+    expect(handles[1]!.spec.env['SUPERSONIC_TASK_KEY']).toBe('ENG-307')
+
+    outageActive = false
+    const run2 = handles[1]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim2 = await workerClient.claimTask(board.projectId, board.boardId, 't-outage-2', run2)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-outage-2',
+      lease_id: claim2.lease_id!,
+      run_id: run2,
+      status: 'Done',
+      checkpoint: 'Finished',
+    })
+    handles[1]!.exit(0)
+    await runner.waitForIdle()
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+  })
+
+  it('treats non-zero exit after confirmed handoff as handoff with warning, while non-zero exit without handoff still pauses role (ENG-310)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-nz-ho',
+          key: 'ENG-310',
+          title: 'Exits 1 after handoff',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-nz-crash',
+          key: 'ENG-311',
+          title: 'Crashes without handoff',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const logs: string[] = []
+    const statuses: string[] = []
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      worktreeProvider: wt,
+      spawner,
+      onLog: (msg) => logs.push(msg),
+      onStatusChange: (s) => statuses.push(s),
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    expect(handles).toHaveLength(1)
+    const devRun1 = handles[0]!.spec.env['SUPERSONIC_RUN_ID']!
+    const claim1 = await workerClient.claimTask(board.projectId, board.boardId, 't-nz-ho', devRun1)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-nz-ho',
+      lease_id: claim1.lease_id!,
+      run_id: devRun1,
+      status: 'In review',
+      role: 'reviewer',
+      checkpoint: 'PR opened',
+    })
+
+    // Worker exits non-zero AFTER handoff succeeded -> resolves as handoff with warning, drains reviewer & next dev task
+    handles[0]!.exit(1, 'post-handoff cleanup error')
+    await waitFor(() => handles.length >= 3)
+
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(wt.removedPaths).toContain('/tmp/repo/.supersonic/worktrees/ENG-310')
+    expect(statuses).toContain('done')
+    expect(
+      logs.some(
+        (line) =>
+          line.includes('exited with code 1 after completing handoff') &&
+          line.includes('ENG-310') &&
+          line.includes('post-handoff cleanup error'),
+      ),
+    ).toBe(true)
+
+    const revHandle = handles.find(
+      (h) =>
+        h.spec.env['SUPERSONIC_TASK_KEY'] === 'ENG-310' &&
+        h.spec.env['SUPERSONIC_ROLE'] === 'reviewer',
+    )
+    const dev2Handle = handles.find(
+      (h) =>
+        h.spec.env['SUPERSONIC_TASK_KEY'] === 'ENG-311' &&
+        h.spec.env['SUPERSONIC_ROLE'] === 'developer',
+    )
+    expect(revHandle).toBeDefined()
+    expect(dev2Handle).toBeDefined()
+
+    // Reviewer finishes ENG-310 normally
+    const revRun = revHandle!.spec.env['SUPERSONIC_RUN_ID']!
+    const revClaim = await workerClient.claimTask(board.projectId, board.boardId, 't-nz-ho', revRun)
+    await workerClient.callTool('handoff', {
+      project_id: board.projectId,
+      board_id: board.boardId,
+      task_id: 't-nz-ho',
+      lease_id: revClaim.lease_id!,
+      run_id: revRun,
+      status: 'Done',
+      checkpoint: 'LGTM',
+    })
+    revHandle!.exit(0)
+
+    // Second developer task claims and crashes WITHOUT handing off -> pauses developer as expected
+    const devRun2 = dev2Handle!.spec.env['SUPERSONIC_RUN_ID']!
+    await workerClient.claimTask(board.projectId, board.boardId, 't-nz-crash', devRun2)
+    dev2Handle!.exit(1, 'fatal crash before handoff')
+
+    await runner.waitForIdle()
+
+    const paused = runner.getPausedRoles()
+    expect(paused).toHaveLength(1)
+    expect(paused[0]?.role).toBe('developer')
+    expect(paused[0]?.taskKey).toBe('ENG-311')
+    expect(paused[0]?.reason).toBe('crash_without_handoff')
+    expect(paused[0]?.lastStderrLine).toContain('fatal crash before handoff')
+  })
+
+  it('aborts post-exit observation retries immediately when runSignal aborts (ENG-310)', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-abort',
+          key: 'ENG-315',
+          title: 'Abort during retry backoff',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+
+    let readAttempts = 0
+    server.use(
+      http.get('https://gosupersonic.sh/api/v1/projects/:projectId/tasks/:taskId', () => {
+        readAttempts += 1
+        return new HttpResponse('Service Unavailable', { status: 503 })
+      }),
+      ...board.createHandlers(),
+    )
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const { handles, spawner } = createFakeInteractiveSpawner()
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      observationRetryDelaysMs: [10_000, 20_000],
+      observationRedrainDelayMs: 10_000,
+      worktreeProvider: wt,
+      spawner,
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await waitFor(() => handles.length >= 1)
+    expect(handles).toHaveLength(1)
+
+    const startMs = Date.now()
+    handles[0]!.exit(0)
+    await waitFor(() => readAttempts >= 1)
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    // Aborted immediately instead of waiting 10s+ retry backoff
+    expect(Date.now() - startMs).toBeLessThan(2_000)
+    expect(readAttempts).toBe(1)
   })
 })

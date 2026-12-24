@@ -231,6 +231,7 @@ export {
 export { injectRunIdIntoMessage, runMcpStdioBridge, type McpStdioBridgeOptions } from './mcp-bridge'
 
 export {
+  DEFAULT_WORKTREE_FETCH_THROTTLE_MS,
   GitWorktreeManager,
   isPosixAbsolutePath,
   joinRemotePosixPath,
@@ -239,6 +240,7 @@ export {
   sanitizeTaskKey,
   worktreePathForTask,
   type EnsureWorktreeOptions,
+  type GitWorktreeManagerOptions,
   type RemoveWorktreeResult,
   type WorktreeBranchInfo,
   type WorktreeHandle,
@@ -248,6 +250,8 @@ export {
 
 export {
   AutonomousQueueRunner,
+  DEFAULT_OBSERVATION_REDRAIN_DELAY_MS,
+  DEFAULT_OBSERVATION_RETRY_DELAYS_MS,
   defaultAgentSpawner,
   extractLastStderrLine,
   redactStderrSecrets,
@@ -274,6 +278,7 @@ export {
   createInitialRunnerState,
   finishRoleDrain,
   getTrippedCircuitBreakers,
+  hasConfirmedHandoff,
   hasRoleCapacity,
   hasTaskAdvanced,
   isTaskClaimable,

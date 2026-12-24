@@ -7,6 +7,7 @@ import {
   createInitialRunnerState,
   finishRoleDrain,
   getTrippedCircuitBreakers,
+  hasConfirmedHandoff,
   hasRoleCapacity,
   hasTaskAdvanced,
   isTaskClaimable,
@@ -578,5 +579,241 @@ describe('runner-state pure FSM', () => {
     }
     const aborted = abortDispatch(d4.state, 't-abort')
     expect(aborted.activeSlots.size).toBe(0)
+  })
+
+  it('releases slot without pausing role on observation_unavailable when exitCode is 0, but still pauses on non-zero exit', () => {
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES)
+
+    const d1 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-obs-0',
+        role: 'developer',
+        taskKey: 'ENG-306',
+        runId: 'run-obs-0',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 10,
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(d1.accepted).toBe(true)
+    if (!d1.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    state = d1.state
+
+    // Clean exit (exitCode 0) with null observation -> do NOT pause role, preserve worktree, return roles to drain
+    const obsUnavailable = resolveSlotExit(
+      state,
+      {
+        slot: d1.slot,
+        exitCode: 0,
+        observation: null,
+      },
+      DEFAULT_CONFIG,
+      2_000,
+    )
+    expect(obsUnavailable.outcome).toBe('observation_unavailable')
+    expect(obsUnavailable.removeWorktree).toBe(false)
+    expect(obsUnavailable.state.activeSlots.size).toBe(0)
+    expect(obsUnavailable.state.pausedRoles.size).toBe(0)
+    expect(obsUnavailable.rolesToDrain).toContain('developer')
+    expect(obsUnavailable.rolesToDrain).toContain('reviewer')
+    expect(obsUnavailable.warning).toContain('could not verify post-exit task state')
+    expect(obsUnavailable.statusChange?.meta?.reason).toBe('observation_unavailable')
+
+    // Non-zero exit with null observation -> still pauses role with crash_without_handoff
+    const d2 = tryBeginDispatch(
+      obsUnavailable.state,
+      {
+        taskId: 't-obs-1',
+        role: 'developer',
+        taskKey: 'ENG-307',
+        runId: 'run-obs-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 20,
+      },
+      DEFAULT_CONFIG,
+      40_000,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+
+    const crashNoObs = resolveSlotExit(
+      d2.state,
+      {
+        slot: d2.slot,
+        exitCode: 1,
+        lastStderrLine: 'unexpected EOF',
+        observation: null,
+      },
+      DEFAULT_CONFIG,
+      41_000,
+    )
+    expect(crashNoObs.outcome).toBe('paused')
+    expect(crashNoObs.pausedRole?.reason).toBe('crash_without_handoff')
+    expect(crashNoObs.state.pausedRoles.has('developer')).toBe(true)
+  })
+
+  it('honors confirmed handoffs on non-zero exit with a warning, while still pausing when non-zero exit has no handoff', () => {
+    const statusesWithHuman = {
+      ...BOARD_STATUSES,
+      'Waiting for human': { kind: 'human' as const, role: null },
+    }
+    let state = updateBoardStatuses(createInitialRunnerState(), statusesWithHuman)
+
+    // 1) Non-zero exit AFTER handoff to reviewer in In review -> resolves as handoff with warning
+    const d1 = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-ho-1',
+        role: 'developer',
+        taskKey: 'ENG-310',
+        runId: 'run-ho-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 10,
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(d1.accepted).toBe(true)
+    if (!d1.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+
+    const handoffCrash = resolveSlotExit(
+      d1.state,
+      {
+        slot: d1.slot,
+        exitCode: 1,
+        lastStderrLine: 'telemetry flush error',
+        observation: {
+          status: 'In review',
+          role: 'reviewer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 12,
+        },
+      },
+      DEFAULT_CONFIG,
+      2_000,
+    )
+    expect(handoffCrash.outcome).toBe('handoff')
+    expect(handoffCrash.removeWorktree).toBe(true)
+    expect(handoffCrash.state.pausedRoles.size).toBe(0)
+    expect(handoffCrash.rolesToDrain[0]).toBe('reviewer')
+    expect(handoffCrash.warning).toContain('exited with code 1 after completing handoff')
+    expect(handoffCrash.warning).toContain('telemetry flush error')
+    expect(handoffCrash.statusChange?.state).toBe('done')
+
+    // 2) Non-zero exit AFTER handoff to Done or human -> also resolves as handoff
+    const d2 = tryBeginDispatch(
+      handoffCrash.state,
+      {
+        taskId: 't-ho-2',
+        role: 'developer',
+        taskKey: 'ENG-311',
+        runId: 'run-ho-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 20,
+      },
+      DEFAULT_CONFIG,
+      5_000,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+
+    const humanHandoffCrash = resolveSlotExit(
+      d2.state,
+      {
+        slot: d2.slot,
+        exitCode: null,
+        signal: 'SIGTERM',
+        observation: {
+          status: 'Waiting for human',
+          role: null,
+          assigneeKind: 'human',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 22,
+        },
+      },
+      DEFAULT_CONFIG,
+      6_000,
+    )
+    expect(humanHandoffCrash.outcome).toBe('handoff')
+    expect(humanHandoffCrash.state.pausedRoles.size).toBe(0)
+    expect(humanHandoffCrash.warning).toContain('signal SIGTERM')
+
+    // 3) Non-zero exit WITHOUT handoff (still unclaimed in Ready, same cursor) -> pauses role
+    const d3 = tryBeginDispatch(
+      humanHandoffCrash.state,
+      {
+        taskId: 't-no-ho',
+        role: 'developer',
+        taskKey: 'ENG-312',
+        runId: 'run-no-ho',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 30,
+      },
+      DEFAULT_CONFIG,
+      10_000,
+    )
+    expect(d3.accepted).toBe(true)
+    if (!d3.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+
+    const noHandoffCrash = resolveSlotExit(
+      d3.state,
+      {
+        slot: d3.slot,
+        exitCode: 1,
+        observation: {
+          status: 'Ready',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 30,
+        },
+      },
+      DEFAULT_CONFIG,
+      11_000,
+    )
+    expect(noHandoffCrash.outcome).toBe('paused')
+    expect(noHandoffCrash.pausedRole?.reason).toBe('crash_without_handoff')
+    expect(noHandoffCrash.state.pausedRoles.has('developer')).toBe(true)
+
+    // 4) Non-zero exit while still in working stage (even if lease expired & cursor changed from claim) -> NOT confirmed handoff
+    expect(
+      hasConfirmedHandoff(
+        d3.slot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 31,
+        },
+        statusesWithHuman,
+      ),
+    ).toBe(false)
   })
 })
