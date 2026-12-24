@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_BOARD_ID,
   abortDispatch,
   beginRoleDrain,
+  boardRoleKey,
   consumePendingRoleRedrain,
+  countBoardRoleActiveSlots,
   countRoleActiveSlots,
+  countTotalActiveSlots,
   createInitialRunnerState,
+  dropBoardFromState,
   finishRoleDrain,
+  getRoundRobinBoardOrder,
   getTrippedCircuitBreakers,
   hasConfirmedHandoff,
+  hasGlobalCapacity,
   hasRoleCapacity,
   hasTaskAdvanced,
   isTaskClaimable,
@@ -142,7 +149,7 @@ describe('runner-state pure FSM', () => {
     expect(consumedAgain.hadPending).toBe(false)
 
     state = finishRoleDrain(state, 'developer')
-    expect(state.drainingRoles.has('developer')).toBe(false)
+    expect(state.drainingRoles.has(boardRoleKey(DEFAULT_BOARD_ID, 'developer'))).toBe(false)
 
     const unknown = beginRoleDrain(state, 'unknown', DEFAULT_CONFIG)
     expect(unknown.action).toBe('skip')
@@ -195,7 +202,9 @@ describe('runner-state pure FSM', () => {
     }
     expect(deferredAttempt.reason).toBe('slot_active')
     state = deferredAttempt.state
-    expect(state.pendingRedrainByTaskId.get('t-1')?.has('reviewer')).toBe(true)
+    expect(
+      state.pendingRedrainByTaskId.get('t-1')?.has(boardRoleKey(DEFAULT_BOARD_ID, 'reviewer')),
+    ).toBe(true)
 
     // Developer exits after handoff (cursor advanced 10 -> 12)
     const exitRes = resolveSlotExit(
@@ -226,6 +235,7 @@ describe('runner-state pure FSM', () => {
 
   it('uses cursor-based handoff detection when cursor is present and detects no-op exits accurately', () => {
     const slot = {
+      boardId: DEFAULT_BOARD_ID,
       role: 'developer',
       agent: 'codex',
       taskId: 't-1',
@@ -532,7 +542,7 @@ describe('runner-state pure FSM', () => {
     )
     expect(crashExit.outcome).toBe('paused')
     expect(crashExit.pausedRole?.reason).toBe('crash_without_handoff')
-    expect(crashExit.state.pausedRoles.has('developer')).toBe(true)
+    expect(crashExit.state.pausedRoles.has(boardRoleKey(DEFAULT_BOARD_ID, 'developer'))).toBe(true)
 
     const resumed = resumePausedRole(crashExit.state, 'developer')
     expect(resumed.resumed).toBe(true)
@@ -659,7 +669,7 @@ describe('runner-state pure FSM', () => {
     )
     expect(crashNoObs.outcome).toBe('paused')
     expect(crashNoObs.pausedRole?.reason).toBe('crash_without_handoff')
-    expect(crashNoObs.state.pausedRoles.has('developer')).toBe(true)
+    expect(crashNoObs.state.pausedRoles.has(boardRoleKey(DEFAULT_BOARD_ID, 'developer'))).toBe(true)
   })
 
   it('honors confirmed handoffs on non-zero exit with a warning, while still pausing when non-zero exit has no handoff', () => {
@@ -799,7 +809,9 @@ describe('runner-state pure FSM', () => {
     )
     expect(noHandoffCrash.outcome).toBe('paused')
     expect(noHandoffCrash.pausedRole?.reason).toBe('crash_without_handoff')
-    expect(noHandoffCrash.state.pausedRoles.has('developer')).toBe(true)
+    expect(noHandoffCrash.state.pausedRoles.has(boardRoleKey(DEFAULT_BOARD_ID, 'developer'))).toBe(
+      true,
+    )
 
     // 4) Non-zero exit while still in working stage (even if lease expired & cursor changed from claim) -> NOT confirmed handoff
     expect(
@@ -859,7 +871,9 @@ describe('runner-state pure FSM', () => {
     )
     expect(deferred.accepted).toBe(false)
     state = deferred.state
-    expect(state.pendingRedrainByTaskId.get('t-312')?.has('reviewer')).toBe(true)
+    expect(
+      state.pendingRedrainByTaskId.get('t-312')?.has(boardRoleKey(DEFAULT_BOARD_ID, 'reviewer')),
+    ).toBe(true)
 
     // Runner stops while ENG-312 is still in flight
     state = markRunnerStopped(state)
@@ -945,5 +959,186 @@ describe('runner-state pure FSM', () => {
     )
     expect(obsUnavailableExit.outcome).toBe('observation_unavailable')
     expect(obsUnavailableExit.rolesToDrain).toEqual([])
+  })
+
+  it('isolates active slots, paused roles, draining, cooldowns, and targeted resume by composite (boardId, role) and enforces global concurrency with round-robin cursor rotation', () => {
+    const multiConfig: RunnerFsmConfig = {
+      boards: {
+        'b-eng': {
+          developer: { agent: 'codex', max_concurrency: 2, worktree: true },
+          reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+        },
+        'b-cnt': {
+          developer: { agent: 'opencode', max_concurrency: 2, worktree: false },
+        },
+      },
+      globalMaxConcurrency: 2,
+      cooldownMs: 30_000,
+    }
+
+    let state = updateBoardStatuses(createInitialRunnerState(), BOARD_STATUSES, 'b-eng')
+    state = updateBoardStatuses(state, BOARD_STATUSES, 'b-cnt')
+
+    expect(getRoundRobinBoardOrder(['b-eng', 'b-cnt'], state.roundRobinCursor)).toEqual([
+      'b-eng',
+      'b-cnt',
+    ])
+
+    // Dispatch on (b-eng, developer) -> cursor rotates to b-cnt (index 1)
+    const d1 = tryBeginDispatch(
+      state,
+      {
+        boardId: 'b-eng',
+        boardKey: 'ENG',
+        taskId: 't-eng-1',
+        role: 'developer',
+        taskKey: 'ENG-1',
+        runId: 'run-eng-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 1,
+      },
+      multiConfig,
+      1_000,
+    )
+    expect(d1.accepted).toBe(true)
+    if (!d1.accepted) {
+      throw new Error('expected d1 accepted')
+    }
+    state = d1.state
+    expect(state.roundRobinCursor).toBe(1)
+    expect(getRoundRobinBoardOrder(['b-eng', 'b-cnt'], state.roundRobinCursor)).toEqual([
+      'b-cnt',
+      'b-eng',
+    ])
+    expect(countBoardRoleActiveSlots(state, 'b-eng', 'developer')).toBe(1)
+    expect(countBoardRoleActiveSlots(state, 'b-cnt', 'developer')).toBe(0)
+    expect(countTotalActiveSlots(state)).toBe(1)
+    expect(hasGlobalCapacity(state, multiConfig)).toBe(true)
+
+    // Dispatch on (b-cnt, developer) -> hits global cap (2/2), cursor rotates back to b-eng (index 0)
+    const d2 = tryBeginDispatch(
+      state,
+      {
+        boardId: 'b-cnt',
+        boardKey: 'CNT',
+        taskId: 't-cnt-1',
+        role: 'developer',
+        taskKey: 'CNT-1',
+        runId: 'run-cnt-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 1,
+      },
+      multiConfig,
+      1_100,
+    )
+    expect(d2.accepted).toBe(true)
+    if (!d2.accepted) {
+      throw new Error('expected d2 accepted')
+    }
+    state = d2.state
+    expect(state.roundRobinCursor).toBe(0)
+    expect(countTotalActiveSlots(state)).toBe(2)
+    expect(hasGlobalCapacity(state, multiConfig)).toBe(false)
+    expect(hasRoleCapacity(state, multiConfig)).toBe(false)
+
+    // 3rd dispatch rejected due to global_at_capacity even though per-role limit is 2
+    const d3 = tryBeginDispatch(
+      state,
+      {
+        boardId: 'b-eng',
+        boardKey: 'ENG',
+        taskId: 't-eng-2',
+        role: 'developer',
+        taskKey: 'ENG-2',
+        runId: 'run-eng-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 1,
+      },
+      multiConfig,
+      1_200,
+    )
+    expect(d3.accepted).toBe(false)
+    if (!d3.accepted) {
+      expect(d3.reason).toBe('global_at_capacity')
+    }
+
+    // Crash on (b-eng, developer) pauses ONLY (b-eng, developer) and sets freedGlobalCapacity: true
+    const crashEng = resolveSlotExit(
+      state,
+      {
+        slot: d1.slot,
+        exitCode: 1,
+        lastStderrLine: 'eng failure',
+        observation: null,
+      },
+      multiConfig,
+      2_000,
+    )
+    expect(crashEng.outcome).toBe('paused')
+    expect(crashEng.freedGlobalCapacity).toBe(true)
+    expect(crashEng.pausedRole?.boardId).toBe('b-eng')
+    state = crashEng.state
+    expect(state.pausedRoles.has(boardRoleKey('b-eng', 'developer'))).toBe(true)
+    expect(state.pausedRoles.has(boardRoleKey('b-cnt', 'developer'))).toBe(false)
+    expect(hasRoleCapacity(state, multiConfig, 'developer', 'b-eng')).toBe(false)
+    expect(hasRoleCapacity(state, multiConfig, 'developer', 'b-cnt')).toBe(true)
+    expect(hasRoleCapacity(state, multiConfig, 'reviewer', 'b-eng')).toBe(true)
+
+    // (b-cnt, developer) can still dispatch another task while (b-eng, developer) is paused!
+    const dCnt2 = tryBeginDispatch(
+      state,
+      {
+        boardId: 'b-cnt',
+        boardKey: 'CNT',
+        taskId: 't-cnt-2',
+        role: 'developer',
+        taskKey: 'CNT-2',
+        runId: 'run-cnt-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 1,
+      },
+      multiConfig,
+      2_500,
+    )
+    expect(dCnt2.accepted).toBe(true)
+    if (!dCnt2.accepted) {
+      throw new Error('expected CNT dispatch accepted while ENG paused')
+    }
+    state = dCnt2.state
+
+    // Crash (b-cnt, developer) too so both boards' developer roles are paused
+    const crashCnt = resolveSlotExit(
+      state,
+      {
+        slot: dCnt2.slot,
+        exitCode: 1,
+        observation: null,
+      },
+      multiConfig,
+      3_000,
+    )
+    state = crashCnt.state
+    expect(state.pausedRoles.size).toBe(2)
+
+    // Targeted resume of (b-eng, developer) leaves (b-cnt, developer) paused!
+    const resumedEng = resumePausedRole(state, 'developer', 'b-eng')
+    expect(resumedEng.resumed).toBe(true)
+    expect(resumedEng.resumedTarget).toEqual({ boardId: 'b-eng', role: 'developer' })
+    state = resumedEng.state
+    expect(state.pausedRoles.has(boardRoleKey('b-eng', 'developer'))).toBe(false)
+    expect(state.pausedRoles.has(boardRoleKey('b-cnt', 'developer'))).toBe(true)
+
+    // dropBoardFromState cleans up b-cnt paused/draining/status state without disturbing b-eng
+    const drainEng = beginRoleDrain(state, 'developer', multiConfig, 'b-eng')
+    state = drainEng.state
+    state = dropBoardFromState(state, 'b-cnt')
+    expect(state.pausedRoles.has(boardRoleKey('b-cnt', 'developer'))).toBe(false)
+    expect(state.drainingRoles.has(boardRoleKey('b-eng', 'developer'))).toBe(true)
+    expect(state.lastBoardStatusesByBoard.has('b-cnt')).toBe(false)
+    expect(state.lastBoardStatusesByBoard.has('b-eng')).toBe(true)
   })
 })

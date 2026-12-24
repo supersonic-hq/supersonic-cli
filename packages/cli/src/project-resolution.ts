@@ -127,6 +127,61 @@ function formatAvailableBoardsSection(activeBoards: readonly BoardListItem[]): s
   return `\nActive boards:\n${formatBoardList(activeBoards)}`
 }
 
+export function matchBoardByIdOrKey(
+  boards: readonly BoardListItem[],
+  selector: string,
+): BoardListItem | undefined {
+  const trimmed = selector.trim()
+  if (!trimmed) {
+    return undefined
+  }
+  const byId = boards.find((board) => board.id === trimmed)
+  if (byId) {
+    return byId
+  }
+  const upper = trimmed.toUpperCase()
+  return boards.find((board) => board.key.toUpperCase() === upper)
+}
+
+export function resolveBoardSelectors(params: {
+  selectors: readonly string[]
+  activeBoards: readonly BoardListItem[]
+  archivedBoards: readonly BoardListItem[]
+  projectId: string
+  originLabel?: string
+}): BoardListItem[] {
+  const originLabel = params.originLabel ?? '--board'
+  const resolved: BoardListItem[] = []
+  const seenIds = new Set<string>()
+
+  for (const rawSelector of params.selectors) {
+    const selector = rawSelector.trim()
+    if (!selector) {
+      throw new Error(`Invalid ${originLabel} value: expected a board UUID or key.`)
+    }
+    const matchedActive = matchBoardByIdOrKey(params.activeBoards, selector)
+    if (matchedActive) {
+      if (!seenIds.has(matchedActive.id)) {
+        seenIds.add(matchedActive.id)
+        resolved.push(matchedActive)
+      }
+      continue
+    }
+    const matchedArchived = matchBoardByIdOrKey(params.archivedBoards, selector)
+    const availableSection = formatAvailableBoardsSection(params.activeBoards)
+    if (matchedArchived) {
+      throw new Error(
+        `Board "${selector}" (from ${originLabel}) in project ${params.projectId} is archived.${availableSection}\nPass --board <id-or-key> or update ${PROJECT_CONFIG_FILENAME}.`,
+      )
+    }
+    throw new Error(
+      `Board "${selector}" (from ${originLabel}) was not found in project ${params.projectId}.${availableSection}\nPass --board <id-or-key> or update ${PROJECT_CONFIG_FILENAME}.`,
+    )
+  }
+
+  return resolved
+}
+
 function resolvePromptStyle(options: {
   palette?: TuiPalette
   width?: number
@@ -676,13 +731,13 @@ export async function resolveProjectAndBoard(
   let boardKey: string | undefined
 
   if (requestedBoardId) {
-    const matchedActive = activeBoards.find((board) => board.id === requestedBoardId)
+    const matchedActive = matchBoardByIdOrKey(activeBoards, requestedBoardId)
     if (matchedActive) {
       boardId = matchedActive.id
       boardName = matchedActive.name
       boardKey = matchedActive.key
     } else {
-      const matchedArchived = archivedBoards.find((board) => board.id === requestedBoardId)
+      const matchedArchived = matchBoardByIdOrKey(archivedBoards, requestedBoardId)
       const originLabel = boardOrigin ?? 'selection'
       const availableSection = formatAvailableBoardsSection(activeBoards)
       if (matchedArchived) {

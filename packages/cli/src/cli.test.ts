@@ -29,6 +29,7 @@ import {
   type AgentLaunchSpec,
   type BackgroundUpdateSpawnSpec,
 } from '@supersonic/core'
+import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
   createRestHandlers,
   createSupersonicHandlers,
@@ -3250,5 +3251,254 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(statusRes.stdout).toContain(
       'Antigravity: not configured (run "supersonic agent setup antigravity")',
     )
+  })
+
+  it('watches all enabled boards by default for tui --run / --run --headless, supports repeatable & comma-separated --board scoping (UUID or key), fails fast when zero boards/roles enabled, and summarizes runner boards in status (ENG-317)', async () => {
+    const configDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const cntBoardId = 'd9f12c34-5566-4777-8888-fedcba987654'
+    const opsBoardId = 'b7e34a10-2211-4455-8899-abcdef012345'
+
+    // Workspace board_id points ONLY to ENG — must NEVER restrict no-flag multi-board runner!
+    saveProjectConfig(workspaceDir, { project_id: projectId, board_id: engBoardId })
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_multiboard_cli_tok',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      runner: {
+        cooldown_ms: 1_000,
+        max_concurrency: 2,
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+              reviewer: { agent: 'claude-code', enabled: false },
+            },
+          },
+          [cntBoardId]: {
+            name: 'Content',
+            enabled: true,
+            roles: {
+              writer: { agent: 'opencode', max_concurrency: 1, worktree: false },
+            },
+          },
+          [opsBoardId]: {
+            name: 'Ops',
+            enabled: false,
+            roles: {
+              operator: { agent: 'pi', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    // 1) supersonic status summarizes enabled boards, active role counts, disabled boards/roles, and global cap
+    const statusRes = await runCli(['status'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+    })
+    expect(statusRes.exitCode).toBe(0)
+    expect(statusRes.stdout).toContain(
+      'Runner: 2 enabled boards (2 active roles; global max concurrency: 2)',
+    )
+    expect(statusRes.stdout).toContain('Engineering')
+    expect(statusRes.stdout).toContain('1 active role: developer; 1 disabled')
+    expect(statusRes.stdout).toContain('Content')
+    expect(statusRes.stdout).toContain('Ops')
+    expect(statusRes.stdout).toContain('disabled (1 role preserved)')
+
+    const makeMultiBoardProject = () => {
+      const engBoard = new FakeBoard({
+        endpoint: TEST_MCP,
+        projectId,
+        boardId: engBoardId,
+        boardName: 'Engineering',
+        boardKey: 'ENG',
+        roles: ['developer', 'reviewer'],
+        tasks: [
+          { id: 't-eng-1', key: 'ENG-1', title: 'ENG task', status: 'Ready', role: 'developer' },
+        ],
+      })
+      const cntBoard = new FakeBoard({
+        endpoint: TEST_MCP,
+        projectId,
+        boardId: cntBoardId,
+        boardName: 'Content',
+        boardKey: 'CNT',
+        roles: ['writer'],
+        tasks: [
+          { id: 't-cnt-1', key: 'CNT-1', title: 'CNT task', status: 'Ready', role: 'writer' },
+        ],
+      })
+      const opsBoard = new FakeBoard({
+        endpoint: TEST_MCP,
+        projectId,
+        boardId: opsBoardId,
+        boardName: 'Ops',
+        boardKey: 'OPS',
+        roles: ['operator'],
+        tasks: [
+          { id: 't-ops-1', key: 'OPS-1', title: 'OPS task', status: 'Ready', role: 'operator' },
+        ],
+      })
+      return new FakeProject({
+        endpoint: TEST_MCP,
+        projectId,
+        boards: [engBoard, cntBoard, opsBoard],
+        disableStream: true,
+      })
+    }
+
+    const memoryWt = {
+      ensureWorktree: async ({ repoRoot }: { repoRoot: string }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+
+    // 2) No --board flag: watches ALL enabled boards (ENG + CNT), skips disabled OPS!
+    const projectAll = makeMultiBoardProject()
+    server.use(...projectAll.createHandlers())
+    const launchedAll: string[] = []
+    const noFlagRes = await runCli(['tui', '--run', '--headless', '--once'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      stdin: Object.assign(new PassThrough(), { isTTY: true }),
+      stdout: Object.assign(new PassThrough(), { isTTY: true }),
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        launchedAll.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(noFlagRes.exitCode).toBe(0)
+    expect(launchedAll).toContain('t-eng-1')
+    expect(launchedAll).toContain('t-cnt-1')
+    expect(launchedAll).not.toContain('t-ops-1')
+    // Project-scoped poll (no board_id) because >1 board watched
+    expect(projectAll.pollRequests[0]?.arguments).toEqual({ project_id: projectId })
+
+    // 3) Explicit --board (case-insensitive key) strictly scopes to CNT only!
+    const projectCntOnly = makeMultiBoardProject()
+    server.use(...projectCntOnly.createHandlers())
+    const launchedCnt: string[] = []
+    const singleScopeRes = await runCli(['tui', '--run', '--once', '--board', 'cnt'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        launchedCnt.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(singleScopeRes.exitCode).toBe(0)
+    expect(launchedCnt).toEqual(['t-cnt-1'])
+    // Single-board narrowed scope retains board_id filter!
+    expect(projectCntOnly.pollRequests[0]?.arguments).toEqual({
+      project_id: projectId,
+      board_id: cntBoardId,
+    })
+
+    // 4) Comma-separated --board (mix of UUID and key) watches both scoped boards
+    const projectComma = makeMultiBoardProject()
+    server.use(...projectComma.createHandlers())
+    const launchedComma: string[] = []
+    const commaScopeRes = await runCli(['tui', '--run', '--once', `--board=${engBoardId},cnt`], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        launchedComma.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(commaScopeRes.exitCode).toBe(0)
+    expect(launchedComma).toContain('t-eng-1')
+    expect(launchedComma).toContain('t-cnt-1')
+    expect(launchedComma).not.toContain('t-ops-1')
+
+    // Repeatable --board ENG --board CNT also works
+    const projectRepeat = makeMultiBoardProject()
+    server.use(...projectRepeat.createHandlers())
+    const launchedRepeat: string[] = []
+    const repeatScopeRes = await runCli(
+      ['tui', '--run', '--once', '--board', 'ENG', '--board', 'CNT'],
+      {
+        configDir,
+        cwd: workspaceDir,
+        homeDir,
+        worktreeProvider: memoryWt,
+        spawner: (spec) => {
+          launchedRepeat.push(spec.env['SUPERSONIC_TASK_ID'] ?? '')
+          return { waitForExit: async () => ({ exitCode: 0 }) }
+        },
+      },
+    )
+    expect(repeatScopeRes.exitCode).toBe(0)
+    expect(launchedRepeat).toContain('t-eng-1')
+    expect(launchedRepeat).toContain('t-cnt-1')
+
+    // 5) Scoping explicitly to disabled board OPS fails fast with exit 1 (never falls back to ENG/CNT!)
+    const projectDisabledScope = makeMultiBoardProject()
+    server.use(...projectDisabledScope.createHandlers())
+    const disabledScopeRes = await runCli(['tui', '--run', '--once', '--board', 'ops'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      worktreeProvider: memoryWt,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+    })
+    expect(disabledScopeRes.exitCode).toBe(1)
+    expect(disabledScopeRes.stderr).toContain('No runner roles configured or enabled')
+    expect(disabledScopeRes.stderr).toContain('OPS')
+
+    // 6) Zero enabled boards/roles globally -> headless --run fails fast with exit 1
+    saveLocalConfig(workspaceDir, {
+      server_url: TEST_SERVER,
+      runner: {
+        boards: {
+          [engBoardId]: {
+            enabled: false,
+            roles: { developer: { agent: 'codex' } },
+          },
+          [cntBoardId]: {
+            enabled: true,
+            roles: { writer: { agent: 'opencode', enabled: false } },
+          },
+        },
+      },
+    })
+    const zeroEnabledRes = await runCli(['tui', '--run', '--headless'], {
+      configDir,
+      cwd: workspaceDir,
+      homeDir,
+      stdin: Object.assign(new PassThrough(), { isTTY: true }),
+      stdout: Object.assign(new PassThrough(), { isTTY: true }),
+    })
+    expect(zeroEnabledRes.exitCode).toBe(1)
+    expect(zeroEnabledRes.stderr).toContain('No runner roles configured or enabled')
   })
 })

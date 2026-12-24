@@ -46,9 +46,9 @@ import {
   parseTuiThemePreference,
   redactCredential,
   renderCockpit,
-  resolveBoardRunnerRoles,
   resolveCacheDir,
   resolveConfigDir,
+  resolveEnabledRunnerBoards,
   resolveLoginMethod,
   resolveProjectContext,
   resolveServerUrl,
@@ -62,6 +62,7 @@ import {
   validateCallbackPort,
   type AgentSpawner,
   type BackgroundUpdateSpawner,
+  type BoardListItem,
   type BoardSnapshot,
   type CalendarEvent,
   type CockpitWorkspaceView,
@@ -75,6 +76,7 @@ import {
   type SupersonicProjectConfig,
   type TuiThemePreference,
   type UpdateCommandJson,
+  type WatchedBoardRunnerConfig,
   type WebAppView,
   type WebOpenerCommandRunner,
   type WorktreeProvider,
@@ -88,7 +90,12 @@ import {
   runTasksCommand,
 } from './crud-commands'
 import { runInteractiveSignInStep, runReadyHandoffStep } from './onboarding'
-import { resolveProjectAndBoard, type ProjectResolutionClient } from './project-resolution'
+import {
+  resolveBoardSelectors,
+  resolveProjectAndBoard,
+  resolveProjectOnly,
+  type ProjectResolutionClient,
+} from './project-resolution'
 import {
   PromptCancelledError,
   resolvePromptThemeContext,
@@ -322,7 +329,7 @@ Options:
   --external           Bypass SUPERSONIC_WEB_OPENER and embedded browser when opening links
   --osc-7501           Emit OSC 7501 terminal status sequences
   --project ID         Override project ID
-  --board ID           Override board ID
+  --board ID|KEY       Restrict runner/session to board(s) (repeatable or comma-separated UUID/key)
   --server URL         Override Supersonic server URL
   -h, --help           Show help for tui
 `
@@ -428,6 +435,38 @@ export function parseFlagValue(args: readonly string[], flag: string): string | 
   return undefined
 }
 
+export function parseRepeatableFlagValues(args: readonly string[], flag: string): string[] {
+  const values: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    let raw: string | undefined
+    if (arg === flag) {
+      const next = args[i + 1]
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`Missing value for ${flag}: expected a board UUID or key.`)
+      }
+      raw = next
+      i += 1
+    } else if (arg.startsWith(`${flag}=`)) {
+      raw = arg.slice(flag.length + 1)
+    }
+    if (raw === undefined) {
+      continue
+    }
+    const parts = raw
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+    if (parts.length === 0) {
+      throw new Error(`Invalid ${flag} value "${raw}": expected a board UUID or key.`)
+    }
+    for (const part of parts) {
+      values.push(part)
+    }
+  }
+  return values
+}
+
 export function hasFlag(args: readonly string[], flag: string): boolean {
   return args.includes(flag)
 }
@@ -475,6 +514,7 @@ const GLOBAL_BOOL_FLAGS = new Set(['--json'])
 const TUI_SHORTHAND_VALUE_FLAGS = new Set(['--view', '--doc', '--theme'])
 const TUI_SHORTHAND_BOOL_FLAGS = new Set([
   '--run',
+  '--headless',
   '--configure-runner',
   '--once',
   '--open-human-gates',
@@ -1391,6 +1431,53 @@ async function runStatusCommand(
     lines.push(`Project: no ${PROJECT_CONFIG_FILENAME} found`)
   }
 
+  const workspace = loadWorkspaceConfig(opts.cwd)
+  const configuredBoards = Object.entries(workspace.config.runner.boards)
+  if (configuredBoards.length === 0) {
+    lines.push('Runner: not configured (0 enabled boards, 0 active roles)')
+  } else {
+    let enabledBoardCount = 0
+    let totalActiveRoles = 0
+    const boardLines: string[] = []
+    for (const [bId, boardCfg] of configuredBoards) {
+      const roleEntries = Object.entries(boardCfg.roles)
+      const activeRoleNames = boardCfg.enabled
+        ? roleEntries.filter(([, cfg]) => cfg.enabled !== false).map(([role]) => role)
+        : []
+      const disabledRoleCount = boardCfg.enabled
+        ? roleEntries.filter(([, cfg]) => cfg.enabled === false).length
+        : roleEntries.length
+      if (boardCfg.enabled && activeRoleNames.length > 0) {
+        enabledBoardCount += 1
+        totalActiveRoles += activeRoleNames.length
+      }
+      const boardLabel = boardCfg.name ? `${boardCfg.name} (${bId})` : bId
+      if (!boardCfg.enabled) {
+        boardLines.push(
+          `  - ${boardLabel}: disabled (${String(disabledRoleCount)} ${disabledRoleCount === 1 ? 'role' : 'roles'} preserved)`,
+        )
+      } else if (activeRoleNames.length === 0) {
+        boardLines.push(
+          `  - ${boardLabel}: enabled (0 active roles${disabledRoleCount > 0 ? `; ${String(disabledRoleCount)} disabled` : ''})`,
+        )
+      } else {
+        const disabledSuffix =
+          disabledRoleCount > 0 ? `; ${String(disabledRoleCount)} disabled` : ''
+        boardLines.push(
+          `  - ${boardLabel}: enabled (${String(activeRoleNames.length)} active ${activeRoleNames.length === 1 ? 'role' : 'roles'}: ${activeRoleNames.join(', ')}${disabledSuffix})`,
+        )
+      }
+    }
+    const globalCapSuffix =
+      workspace.config.runner.max_concurrency !== undefined
+        ? `; global max concurrency: ${String(workspace.config.runner.max_concurrency)}`
+        : ''
+    lines.push(
+      `Runner: ${String(enabledBoardCount)} enabled ${enabledBoardCount === 1 ? 'board' : 'boards'} (${String(totalActiveRoles)} active ${totalActiveRoles === 1 ? 'role' : 'roles'}${globalCapSuffix})`,
+    )
+    lines.push(...boardLines)
+  }
+
   const clients = detectAllMcpClients({
     workspaceDir: opts.cwd,
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
@@ -1670,6 +1757,7 @@ async function runTuiCommand(
   }
 
   const runRequested = hasFlag(args, '--run')
+  const headlessRequested = hasFlag(args, '--headless')
   const configureRequested = hasFlag(args, '--configure-runner')
   const runOnce = hasFlag(args, '--once')
   const jsonRequested = hasFlag(args, '--json')
@@ -1677,9 +1765,10 @@ async function runTuiCommand(
   const initialView = parseTuiViewFlag(args, Boolean(docIdFlag))
   const themePreference = parseTuiThemeFlag(args)
   const resolvedTheme = resolveTuiTheme({ theme: themePreference, env: ctx.env })
+  const boardSelectors = parseRepeatableFlagValues(args, '--board')
 
   const loadedWorkspace = loadWorkspaceConfig(ctx.cwd)
-  let workspaceConfig = loadedWorkspace.config
+  const workspaceConfig = loadedWorkspace.config
   const serverOverride = parseFlagValue(args, '--server')
   const serverUrl = resolveServerUrl({
     ...(serverOverride ? { serverUrl: serverOverride } : {}),
@@ -1691,7 +1780,7 @@ async function runTuiCommand(
   const input = (ctx.stdin ?? process.stdin) as TtyReadable
   const output = (ctx.stdout ?? process.stdout) as TtyWritable
   const interactive = isInteractiveTty(input, output)
-  const runWithoutTui = runRequested && (!interactive || runOnce)
+  const runWithoutTui = runRequested && (!interactive || runOnce || headlessRequested)
   const openHumanGatesRequested = hasFlag(args, '--open-human-gates')
   const isInteractiveOnboardingEligible =
     interactive && !jsonRequested && !runOnce && !runWithoutTui && !openHumanGatesRequested
@@ -1772,14 +1861,13 @@ async function runTuiCommand(
     }
   }
 
-  const hasAnyBoardRoles = Object.values(workspaceConfig.runner.boards).some(
-    (b) => Object.keys(b.roles).length > 0,
-  )
-  if ((runWithoutTui || (runRequested && !interactive && !runOnce)) && !hasAnyBoardRoles) {
+  const enabledRunnerBoards = resolveEnabledRunnerBoards(workspaceConfig)
+  const hasAnyEnabledBoards = Object.keys(enabledRunnerBoards).length > 0
+  if (runWithoutTui && !hasAnyEnabledBoards) {
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `No runner roles configured in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards to ${localConfigPath}.\n`,
+      stderr: `No runner roles configured or enabled in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
     }
   }
 
@@ -1787,7 +1875,140 @@ async function runTuiCommand(
   const endpoint = mcpEndpointForServer(serverUrl)
   let client = new SupersonicRestClient({ serverUrl, token: cred.access_token })
   const projectIdArg = parseFlagValue(args, '--project')
-  const boardIdArg = parseFlagValue(args, '--board')
+  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
+
+  // Autonomous queue runner mode without TUI (non-TTY, --headless, or --run --once)
+  if (runWithoutTui) {
+    const resolvedProject = await resolveProjectOnly({
+      client,
+      cwd: ctx.cwd,
+      ...(projectIdArg ? { projectIdArg } : {}),
+      interactive: false,
+      jsonMode: jsonRequested,
+      env: ctx.env,
+      platform: ctx.platform,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      serverUrl,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    })
+    const { projectId, worktreeBootstrap } = resolvedProject
+    const { boards: activeBoards, archivedBoards } = await client.listBoardOptions(
+      projectId,
+      ctx.signal,
+    )
+
+    let watchedBoards: WatchedBoardRunnerConfig[]
+    if (boardSelectors.length > 0) {
+      const scopedBoards = resolveBoardSelectors({
+        selectors: boardSelectors,
+        activeBoards,
+        archivedBoards,
+        projectId,
+        originLabel: '--board',
+      })
+      const scopedEnabled = resolveEnabledRunnerBoards(workspaceConfig, {
+        boardIds: scopedBoards.map((b) => b.id),
+      })
+      watchedBoards = scopedBoards
+        .filter((b) => Boolean(scopedEnabled[b.id]))
+        .map((b) => ({
+          boardId: b.id,
+          boardKey: b.key,
+          boardName: b.name,
+          roles: scopedEnabled[b.id]!.roles,
+        }))
+
+      if (watchedBoards.length === 0) {
+        const scopedLabel = scopedBoards.map((b) => `${b.key} (${b.id})`).join(', ')
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `No runner roles configured or enabled for board ${scopedLabel} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or enable runner.boards in ${localConfigPath}.\n`,
+        }
+      }
+    } else {
+      const activeById = new Map(activeBoards.map((b) => [b.id, b]))
+      watchedBoards = []
+      for (const [bId, target] of Object.entries(enabledRunnerBoards)) {
+        const active = activeById.get(bId)
+        if (!active) {
+          continue
+        }
+        watchedBoards.push({
+          boardId: active.id,
+          boardKey: active.key,
+          boardName: active.name,
+          roles: target.roles,
+        })
+      }
+
+      if (watchedBoards.length === 0) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `No runner roles configured or enabled for active project boards in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
+        }
+      }
+    }
+
+    const logs: string[] = []
+    const streamLogsLive = interactive && !runOnce && !headlessRequested
+    const runnerUpdateNotice = ctx.updateNotice
+      ? formatRunnerUpdateNotice(ctx.updateNotice, ctx.currentVersion ?? SUPERSONIC_VERSION)
+      : undefined
+    const effectiveSpawner =
+      ctx.spawner ??
+      createHeadlessSpawner({
+        repoRoot: ctx.cwd,
+        env: ctx.env,
+      }).spawn
+    const runner = new AutonomousQueueRunner({
+      endpoint,
+      token: cred.access_token,
+      projectId,
+      boards: watchedBoards,
+      ...(workspaceConfig.runner.max_concurrency !== undefined
+        ? { globalMaxConcurrency: workspaceConfig.runner.max_concurrency }
+        : {}),
+      repoRoot: ctx.cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      cooldownMs: workspaceConfig.runner.cooldown_ms,
+      permissions: workspaceConfig.runner.permissions,
+      ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
+      customTemplates: workspaceConfig.custom_templates,
+      ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
+      spawner: effectiveSpawner,
+      ...(runnerUpdateNotice ? { updateNotice: runnerUpdateNotice } : {}),
+      onLog: (msg) => {
+        logs.push(msg)
+        if (streamLogsLive) {
+          output.write(`${msg}\n`)
+        }
+      },
+      ...(emitOscStatus
+        ? {
+            onStatusChange: (status, meta) => {
+              emitOsc7501(output, status, meta)
+            },
+          }
+        : {}),
+    })
+
+    const maxPolls = runOnce ? 1 : undefined
+    await runner.run(ctx.signal, maxPolls)
+
+    if (streamLogsLive) {
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    return {
+      exitCode: 0,
+      stdout: logs.length > 0 ? `${logs.join('\n')}\n` : 'Runner finished.\n',
+      stderr: '',
+    }
+  }
+
+  const boardIdArg = boardSelectors[0]
   const needsWorkspaceLink =
     isInteractiveOnboardingEligible && !loadedWorkspace.shared && !projectIdArg
 
@@ -1853,6 +2074,23 @@ async function runTuiCommand(
     worktreeBootstrap,
   } = resolvedTarget
 
+  let scopedBoardIds: string[] | undefined
+  let activeBoardsMeta: BoardListItem[] | undefined
+  if (boardSelectors.length > 0 || runRequested) {
+    const boardOpts = await client.listBoardOptions(projectId, ctx.signal)
+    activeBoardsMeta = boardOpts.boards
+    if (boardSelectors.length > 0) {
+      const scopedBoards = resolveBoardSelectors({
+        selectors: boardSelectors,
+        activeBoards: boardOpts.boards,
+        archivedBoards: boardOpts.archivedBoards,
+        projectId,
+        originLabel: '--board',
+      })
+      scopedBoardIds = scopedBoards.map((b) => b.id)
+    }
+  }
+
   let onboardingConfigureRunner = false
   if (isInteractiveOnboardingEligible && (didSignInInSession || linkedInSession)) {
     const themeCtx = await ensurePromptTheme()
@@ -1894,83 +2132,14 @@ async function runTuiCommand(
     }
   }
 
-  let resolvedRoles = resolveBoardRunnerRoles(workspaceConfig, boardId)
-  let hasRoles = Object.keys(resolvedRoles).length > 0
-
-  if (runWithoutTui && !hasRoles) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `No runner roles configured for board ${boardId} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards["${boardId}"] to ${localConfigPath}.\n`,
-    }
-  }
-
-  if (runRequested && !hasRoles && !interactive && !runOnce) {
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `No runner roles configured for board ${boardId} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add runner.boards["${boardId}"] to ${localConfigPath}.\n`,
-    }
-  }
-
-  const emitOscStatus = environment.isSsh || hasFlag(args, '--osc-7501')
-
-  // Autonomous queue runner mode without TUI (non-TTY or --run --once)
-  if (runWithoutTui) {
-    const logs: string[] = []
-    const streamLogsLive = interactive && !runOnce
-    const runnerUpdateNotice = ctx.updateNotice
-      ? formatRunnerUpdateNotice(ctx.updateNotice, ctx.currentVersion ?? SUPERSONIC_VERSION)
-      : undefined
-    const effectiveSpawner =
-      ctx.spawner ??
-      createHeadlessSpawner({
-        repoRoot: ctx.cwd,
-        env: ctx.env,
-      }).spawn
-    const runner = new AutonomousQueueRunner({
-      endpoint,
-      token: cred.access_token,
-      projectId,
-      boardId,
-      repoRoot: ctx.cwd,
-      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      roles: resolvedRoles,
-      cooldownMs: workspaceConfig.runner.cooldown_ms,
-      permissions: workspaceConfig.runner.permissions,
-      ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
-      customTemplates: workspaceConfig.custom_templates,
-      ...(ctx.worktreeProvider ? { worktreeProvider: ctx.worktreeProvider } : {}),
-      spawner: effectiveSpawner,
-      ...(runnerUpdateNotice ? { updateNotice: runnerUpdateNotice } : {}),
-      onLog: (msg) => {
-        logs.push(msg)
-        if (streamLogsLive) {
-          output.write(`${msg}\n`)
-        }
-      },
-      ...(emitOscStatus
-        ? {
-            onStatusChange: (status, meta) => {
-              emitOsc7501(output, status, meta)
-            },
-          }
-        : {}),
-    })
-
-    const maxPolls = runOnce ? 1 : undefined
-    await runner.run(ctx.signal, maxPolls)
-
-    if (streamLogsLive) {
-      return { exitCode: 0, stdout: '', stderr: '' }
-    }
-
-    return {
-      exitCode: 0,
-      stdout: logs.length > 0 ? `${logs.join('\n')}\n` : 'Runner finished.\n',
-      stderr: '',
-    }
-  }
+  const scopedEnabledBoards = resolveEnabledRunnerBoards(
+    workspaceConfig,
+    scopedBoardIds ? { boardIds: scopedBoardIds } : undefined,
+  )
+  const activeIdSet = activeBoardsMeta ? new Set(activeBoardsMeta.map((b) => b.id)) : null
+  const hasRoles = Object.keys(scopedEnabledBoards).some(
+    (bId) => !activeIdSet || activeIdSet.has(bId),
+  )
 
   const isInteractiveLiveTui = !runOnce && !jsonRequested && !openHumanGatesRequested
 
@@ -2162,6 +2331,8 @@ async function runTuiCommand(
     token: cred.access_token,
     projectId,
     boardId,
+    ...(scopedBoardIds ? { scopedBoardIds } : {}),
+    ...(activeBoardsMeta ? { watchedBoardMeta: activeBoardsMeta } : {}),
     cwd: ctx.cwd,
     configDir: ctx.configDir,
     cacheDir: ctx.cacheDir,
