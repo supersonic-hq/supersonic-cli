@@ -5726,4 +5726,118 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(resetAll.handled).toBe(true)
     expect(resetAll.state.workersBoardFilter).toBeNull()
   })
+
+  it('windows the 4 Workers board filter strip around the active pill on 42–52 col terminals with many watched boards', () => {
+    const manyBoards = [
+      { id: 'b-eng', key: 'ENG', name: 'Engineering', runnerWatched: true },
+      { id: 'b-cnt', key: 'CNT', name: 'Content', runnerWatched: true },
+      { id: 'b-ops', key: 'OPS', name: 'Operations', runnerWatched: true },
+      { id: 'b-mkt', key: 'MKT', name: 'Marketing', runnerWatched: true },
+      { id: 'b-sec', key: 'SEC', name: 'Security', runnerWatched: true },
+      { id: 'b-inf', key: 'INF', name: 'Infrastructure', runnerWatched: true },
+      { id: 'b-dat', key: 'DAT', name: 'Data', runnerWatched: true },
+      { id: 'b-mob', key: 'MOB', name: 'Mobile', runnerWatched: true },
+    ]
+
+    let state: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-eng',
+        boards: manyBoards,
+        snapshot: sampleSnapshot,
+        initialView: 'workers',
+        runnerConfigured: true,
+        globalMaxConcurrency: 6,
+      }),
+      runnerEnabled: true,
+      roleSlots: manyBoards.map((b) => ({
+        boardId: b.id,
+        boardKey: b.key,
+        role: 'developer',
+        agent: 'codex',
+        active: b.id === 'b-mob' ? 1 : 0,
+        max: 1,
+      })),
+      workers: [
+        {
+          taskId: 't-mob-1',
+          taskKey: 'MOB-9',
+          boardId: 'b-mob',
+          boardKey: 'MOB',
+          role: 'developer',
+          agent: 'codex',
+          state: 'working',
+          startedAt: 1_700_000_000_000,
+          target: '/repo/.supersonic/worktrees/MOB-9',
+          worktreePath: '/repo/.supersonic/worktrees/MOB-9',
+          host: 'headless',
+          runId: 'run-mob-1',
+        },
+      ],
+    }
+
+    for (const width of [42, 46, 52]) {
+      // Cycle 'b' across every single board all the way to the last board ('MOB')
+      let cursor = state
+      for (const board of manyBoards) {
+        cursor = handleCockpitKey(cursor, 'b').state
+        expect(cursor.workersBoardFilter).toBe(board.id)
+
+        const plainFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'none' })
+        assertFitsViewport(plainFrame.lines.join('\n'), width, 24)
+        const filterLinePlain =
+          plainFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+        const expectedPill = board.id === 'b-mob' ? `[${board.key} 1]` : `[${board.key}]`
+        expect(filterLinePlain).toContain('Boards:')
+        expect(filterLinePlain).toContain(expectedPill)
+
+        const colorFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'truecolor' })
+        assertFitsViewport(colorFrame.lines.join('\n'), width, 24)
+        const filterLineColor =
+          colorFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+        expect(filterLineColor).toContain(`▸ ${board.key}`)
+        // Active pill must always have a clickable hit target aligned with its rendered columns
+        const activeTarget = colorFrame.hitMap.workersBoardFilterTabs?.find(
+          (t) => t.boardId === board.id,
+        )
+        expect(activeTarget).toBeDefined()
+        expect(activeTarget!.rect.x + activeTarget!.rect.width).toBeLessThanOrEqual(width)
+        expect(
+          filterLineColor.slice(
+            activeTarget!.rect.x,
+            activeTarget!.rect.x + activeTarget!.rect.width,
+          ),
+        ).toContain(board.key)
+      }
+
+      // On the last board ('MOB'), left scroll indicator is shown and clicking a visible neighbor selects it
+      const lastFrame = renderCockpitFrame(cursor, { width, height: 24, color: 'none' })
+      const lastFilterLine =
+        lastFrame.lines.map(stripAnsi).find((line) => line.startsWith('Boards:')) ?? ''
+      expect(lastFilterLine).toContain('‹ ')
+      expect(lastFilterLine).toContain('[MOB 1]')
+      const visibleTabs = lastFrame.hitMap.workersBoardFilterTabs ?? []
+      const neighbor = visibleTabs.find((t) => t.boardId !== 'b-mob')
+      expect(neighbor).toBeDefined()
+      const clicked = handleCockpitMouse(
+        cursor,
+        {
+          type: 'click',
+          button: 'left',
+          x: neighbor!.rect.x,
+          y: neighbor!.rect.y,
+          screenX: neighbor!.rect.x,
+          screenY: neighbor!.rect.y,
+          width,
+          height: 24,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        },
+        lastFrame.hitMap,
+      )
+      expect(clicked.handled).toBe(true)
+      expect(clicked.state.workersBoardFilter).toBe(neighbor!.boardId)
+    }
+  })
 })

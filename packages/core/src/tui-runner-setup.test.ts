@@ -21,6 +21,7 @@ import {
   createRunnerSetupState,
   handleRunnerSetupKey,
   handleRunnerSetupMouse,
+  hydrateRunnerSetupState,
   orderAgentsForSelector,
   renderRunnerSetupKeyHints,
   renderRunnerSetupStatusLine,
@@ -758,5 +759,131 @@ describe('tui-runner-setup', () => {
     expect(cancelled.action).toEqual({ type: 'runner_setup_cancel' })
     expect(cancelled.state.runnerSetup).toBeNull()
     expect(cancelled.state.activeView).toBe('workers')
+  })
+
+  it('hydrateRunnerSetupState preserves defaults-row focus offsets and clamps role focus and agentPicker indices', () => {
+    const emptyConfig = mergeWorkspaceConfigs(undefined, undefined)
+    const unhydratedCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: [],
+      stage_order: [],
+      statuses: {},
+    }
+    const hydratedManyCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer', 'editor', 'designer', 'publisher'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const hydratedSingleCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const hydratedReorderedCnt: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['writer', 'editor', 'reviewer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+
+    const initial = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, unhydratedCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    expect(initial.usedFallbackRoles).toBe(true)
+    expect(initial.roles.map((r) => r.role)).toEqual(['developer', 'reviewer'])
+
+    const refreshedMany = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedManyCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    const refreshedSingle = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedSingleCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    const refreshedReordered = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, hydratedReorderedCnt],
+      initialBoardId: 'board-cnt',
+      workspaceConfig: emptyConfig,
+      agents: SAMPLE_AGENTS,
+    })
+
+    // 1. Permissions row (offset +0) and Global max concurrency row (offset +1) stay anchored when roles grow (2 -> 4)
+    const onPermissions = hydrateRunnerSetupState({ ...initial, focusedRow: 2 }, refreshedMany)
+    expect(onPermissions.roles.length).toBe(4)
+    expect(onPermissions.focusedRow).toBe(4)
+
+    const onGlobalMax = hydrateRunnerSetupState({ ...initial, focusedRow: 3 }, refreshedMany)
+    expect(onGlobalMax.focusedRow).toBe(5)
+
+    // 2. Defaults rows also stay anchored when roles shrink (2 -> 1)
+    const shrunkPermissions = hydrateRunnerSetupState(
+      { ...initial, focusedRow: 2 },
+      refreshedSingle,
+    )
+    expect(shrunkPermissions.roles.length).toBe(1)
+    expect(shrunkPermissions.focusedRow).toBe(1)
+
+    const shrunkGlobalMax = hydrateRunnerSetupState({ ...initial, focusedRow: 3 }, refreshedSingle)
+    expect(shrunkGlobalMax.focusedRow).toBe(2)
+
+    // 3. Role row index beyond hydrated length clamps to roles.length - 1, and agentPicker closes if fallback role disappeared
+    const shrunkRoleWithPicker = hydrateRunnerSetupState(
+      {
+        ...initial,
+        focusedRow: 1,
+        focusedCol: 'agent',
+        agentPicker: { boardIndex: 1, roleIndex: 1, selectedIndex: 0, scrollOffset: 0 },
+      },
+      refreshedSingle,
+    )
+    expect(shrunkRoleWithPicker.focusedRow).toBe(0)
+    expect(shrunkRoleWithPicker.agentPicker).toBeNull()
+
+    // 4. When the targeted role still exists at a new index on the hydrated board, agentPicker tracks its new roleIndex
+    const remappedPicker = hydrateRunnerSetupState(
+      {
+        ...initial,
+        focusedRow: 1,
+        focusedCol: 'agent',
+        agentPicker: { boardIndex: 1, roleIndex: 1, selectedIndex: 1, scrollOffset: 0 },
+      },
+      refreshedReordered,
+    )
+    expect(remappedPicker.agentPicker).toEqual({
+      boardIndex: 1,
+      roleIndex: 2,
+      selectedIndex: 1,
+      scrollOffset: 0,
+    })
   })
 })

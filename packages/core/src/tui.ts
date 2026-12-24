@@ -5687,20 +5687,15 @@ function renderWorkersBoardFilterStrip(params: {
   ]
 
   const prefixPlain = 'Boards: '
+  const prefixW = visibleLength(prefixPlain)
   const prefixStyled = palette.slate(prefixPlain)
   const rightHintPlain = width >= 62 ? '[b] filter' : ''
   const rightHintStyled = rightHintPlain ? palette.slate(rightHintPlain) : ''
   const rightReserved = rightHintPlain ? visibleLength(rightHintPlain) + 2 : 0
   const maxLeftWidth = Math.max(12, width - rightReserved)
+  const pillsBudget = Math.max(4, maxLeftWidth - prefixW)
 
-  const tabs: CockpitWorkersBoardFilterHitTarget[] = []
-  const renderedParts: string[] = []
-  let cursorX = visibleLength(prefixPlain)
-  const sep = '  '
-  const sepW = 2
-
-  for (let i = 0; i < pills.length; i++) {
-    const pill = pills[i]!
+  const formattedPills = pills.map((pill) => {
     const isActive = filtered.activeFilterId === pill.boardId
     const countSuffix = pill.count > 0 ? ` ${String(pill.count)}` : ''
     const plain = !palette.enabled
@@ -5710,33 +5705,111 @@ function renderWorkersBoardFilterStrip(params: {
       : isActive
         ? `▸ ${pill.label}${countSuffix}`
         : `${pill.label}${countSuffix}`
-    const pillW = visibleLength(plain)
-    const addedW = (renderedParts.length > 0 ? sepW : 0) + pillW
-    if (cursorX + addedW > maxLeftWidth && renderedParts.length > 0) {
-      break
-    }
-    if (renderedParts.length > 0) {
-      cursorX += sepW
-    }
     const styled = !palette.enabled
       ? plain
       : isActive
         ? `${palette.boldOrange('▸')} ${palette.underline(palette.boldPaper(pill.label))}${countSuffix ? palette.boldTeal(countSuffix) : ''}`
         : `${palette.slate(pill.label)}${countSuffix ? palette.teal(countSuffix) : ''}`
-    tabs.push({
+    return {
       boardId: pill.boardId,
-      rect: { x: cursorX, y, width: pillW, height: 1 },
-    })
-    renderedParts.push(styled)
-    cursorX += pillW
+      isActive,
+      styled,
+      width: visibleLength(plain),
+    }
+  })
+
+  const sep = '  '
+  const sepW = 2
+  const totalPillsWidth =
+    formattedPills.reduce((sum, p) => sum + p.width, 0) +
+    Math.max(0, formattedPills.length - 1) * sepW
+
+  const tabs: CockpitWorkersBoardFilterHitTarget[] = []
+  let pillsPart: string
+
+  if (totalPillsWidth <= pillsBudget) {
+    let cursorX = prefixW
+    for (const pill of formattedPills) {
+      tabs.push({
+        boardId: pill.boardId,
+        rect: { x: cursorX, y, width: pill.width, height: 1 },
+      })
+      cursorX += pill.width + sepW
+    }
+    pillsPart = formattedPills.map((p) => p.styled).join(sep)
+  } else {
+    // Horizontally scrollable window anchored around the active filter pill (matching renderBoardTabStrip)
+    const activeIdx = Math.max(
+      0,
+      formattedPills.findIndex((p) => p.isActive),
+    )
+    let start = activeIdx
+    let end = activeIdx
+    const activePill = formattedPills[activeIdx]!
+    const indW = 2 // "‹ " or " ›"
+    let used = activePill.width
+
+    const canExpand = (candIdx: number): boolean => {
+      const cand = formattedPills[candIdx]
+      if (!cand) {
+        return false
+      }
+      const nextStart = Math.min(start, candIdx)
+      const nextEnd = Math.max(end, candIdx)
+      const leftInd = nextStart > 0 ? indW : 0
+      const rightInd = nextEnd < formattedPills.length - 1 ? indW : 0
+      return used + sepW + cand.width + leftInd + rightInd <= pillsBudget
+    }
+
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      if (end + 1 < formattedPills.length && canExpand(end + 1)) {
+        end += 1
+        used += sepW + formattedPills[end]!.width
+        progressed = true
+      }
+      if (start - 1 >= 0 && canExpand(start - 1)) {
+        start -= 1
+        used += sepW + formattedPills[start]!.width
+        progressed = true
+      }
+    }
+
+    const leftMark = start > 0 ? palette.slate('‹ ') : ''
+    const rightMark = end < formattedPills.length - 1 ? palette.slate(' ›') : ''
+    const maxX = Math.min(width, maxLeftWidth)
+    let cursorX = prefixW + (start > 0 ? indW : 0)
+    for (let i = start; i <= end; i++) {
+      const pill = formattedPills[i]!
+      if (cursorX >= maxX) {
+        break
+      }
+      const clampedW = Math.max(1, Math.min(pill.width, maxX - cursorX))
+      tabs.push({
+        boardId: pill.boardId,
+        rect: { x: cursorX, y, width: clampedW, height: 1 },
+      })
+      cursorX += pill.width + sepW
+    }
+    const rawWindow = `${leftMark}${formattedPills
+      .slice(start, end + 1)
+      .map((p) => p.styled)
+      .join(sep)}${rightMark}`
+    pillsPart =
+      visibleLength(rawWindow) > pillsBudget
+        ? truncateToWidth(rawWindow, pillsBudget, '…')
+        : rawWindow
   }
 
-  const leftLine = `${prefixStyled}${renderedParts.join(sep)}`
+  const leftLine = `${prefixStyled}${pillsPart}`
   if (rightHintStyled && visibleLength(leftLine) + 2 + visibleLength(rightHintPlain) <= width) {
     const gap = width - visibleLength(leftLine) - visibleLength(rightHintPlain)
     return { line: `${leftLine}${' '.repeat(gap)}${rightHintStyled}`, tabs }
   }
-  return { line: padRightVisible(truncateText(leftLine, width), width), tabs }
+  const clampedLeft =
+    visibleLength(leftLine) > width ? truncateToWidth(leftLine, width, '…') : leftLine
+  return { line: padRightVisible(clampedLeft, width), tabs }
 }
 
 function renderActiveWorkerRow(params: {

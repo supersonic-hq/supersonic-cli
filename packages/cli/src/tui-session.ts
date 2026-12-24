@@ -37,6 +37,7 @@ import {
   getSelectedTask,
   handleCockpitKey,
   handleCockpitMouse,
+  hydrateRunnerSetupState,
   inferExitedManifestOutcome,
   isCompletedStage,
   isManualExitUnclaimedNoOp,
@@ -2410,33 +2411,10 @@ export async function runInteractiveTuiSession(
             : {}),
         })
         // Preserve any edits the user already made while merging discovered roles for untouched boards
-        const mergedBoards = refreshed.boards.map((freshBoard) => {
-          const prev = currentSetup.boards.find((b) => b.boardId === freshBoard.boardId)
-          if (!prev) {
-            return freshBoard
-          }
-          if (!prev.usedFallbackRoles || freshBoard.usedFallbackRoles) {
-            return prev
-          }
-          return {
-            ...freshBoard,
-            enabled: prev.enabled,
-          }
-        })
-        const activeIdx = Math.max(
-          0,
-          mergedBoards.findIndex((b) => b.boardId === currentSetup.boardId),
-        )
-        const activeBoard = mergedBoards[activeIdx]!
+        // and keeping defaults-row focus / role focus / agentPicker indices aligned with hydrated roles.
         state = {
           ...state,
-          runnerSetup: {
-            ...currentSetup,
-            boards: mergedBoards,
-            activeBoardIndex: activeIdx,
-            roles: activeBoard.roles,
-            usedFallbackRoles: activeBoard.usedFallbackRoles,
-          },
+          runnerSetup: hydrateRunnerSetupState(currentSetup, refreshed),
         }
         redraw()
       })

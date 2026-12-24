@@ -519,6 +519,7 @@ export {
   discoverBoardRoles,
   handleRunnerSetupKey,
   handleRunnerSetupMouse,
+  hydrateRunnerSetupState,
   isBinaryOnPath,
   orderAgentsForSelector,
   pickDefaultAgentForRole,

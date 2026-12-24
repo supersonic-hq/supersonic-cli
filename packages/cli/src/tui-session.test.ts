@@ -5090,7 +5090,7 @@ sys.stdout.buffer.write(b''.join(chunks))
           next: null,
         })
       }),
-      http.get(`${TEST_SERVER}/api/v1/projects/:projectId/documents`, () => {
+      http.get(`${TEST_SERVER}/api/v1/projects/:projectId/pages`, () => {
         return HttpResponse.json({ items: [], next: null })
       }),
     )
@@ -5551,6 +5551,171 @@ sys.stdout.buffer.write(b''.join(chunks))
 
     releaseCntWorker()
     await new Promise((r) => setTimeout(r, 25))
+    input.write('q')
+    project.closeStreams()
+    await sessionPromise
+  })
+
+  it('preserves Global max concurrency focus when Runner Setup asynchronously hydrates a board with more roles', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const engBoardId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const cntBoardId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+
+    saveProjectConfig(repoDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    saveLocalConfig(repoDir, {
+      runner: {
+        boards: {
+          [engBoardId]: {
+            enabled: true,
+            roles: {
+              developer: { enabled: true, agent: 'codex', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      stageOrder: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'developer' },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      tasks: [],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer', 'editor', 'designer', 'publisher'],
+      stageOrder: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: 'writer' },
+        'In progress': { kind: 'working', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      tasks: [],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+    })
+
+    let releaseCntBoardMeta!: () => void
+    const cntBoardMetaGate = new Promise<void>((resolveGate) => {
+      releaseCntBoardMeta = resolveGate
+    })
+
+    server.use(
+      http.get(`${TEST_SERVER}/api/v1/projects/${projectId}/boards/${cntBoardId}`, async () => {
+        await cntBoardMetaGate
+        return HttpResponse.json({
+          id: cntBoardId,
+          name: 'Content',
+          key: 'CNT',
+          roles: ['writer', 'editor', 'designer', 'publisher'],
+          stage_order: ['Ready', 'In progress', 'Done'],
+          statuses: {
+            Ready: { kind: 'claimable', role: 'writer' },
+            'In progress': { kind: 'working', role: null },
+            Done: { kind: 'completed', role: null },
+          },
+        })
+      }),
+      ...project.createHandlers(),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialSnapshot = await client.listTasks(projectId, engBoardId, {
+      includeCompleted: false,
+    })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId: engBoardId,
+      snapshot: initialSnapshot,
+      runnerConfigured: false,
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: engBoardId,
+      watchedBoardMeta: [
+        { id: engBoardId, key: 'ENG', name: 'Engineering' },
+        { id: cntBoardId, key: 'CNT', name: 'Content' },
+      ],
+      cwd: repoDir,
+      configDir,
+      cacheDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      isBinaryInstalled: (bin) => bin === 'codex',
+      eventStreamOptions: {
+        reconnectMinMs: 10,
+        reconnectMaxMs: 25,
+        reconnectJitterRatio: 0,
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+
+    // Open Runner Setup while CNT board metadata is still pending (shows 2 fallback roles)
+    input.write('C')
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Switch to CNT tab and navigate down to Global max concurrency:
+    // ENG starts enabled (focusedRow 0) -> switch to CNT keeps focusedRow 0 ->
+    // reviewer (1) -> Permissions (2) -> Global max concurrency (3)
+    input.write(']')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('j') // 1 (reviewer)
+    input.write('j') // 2 (Permissions)
+    input.write('j') // 3 (Global max concurrency)
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Now release CNT board metadata with 4 real roles (['writer', 'editor', 'designer', 'publisher'])
+    releaseCntBoardMeta()
+    for (let i = 0; i < 30 && !stripAnsi(output.allText()).includes('publisher'); i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(stripAnsi(output.allText())).toContain('publisher')
+
+    // Pressing '+' MUST still adjust Global max concurrency (now at row 5), NOT mutate a role row!
+    input.write('+') // unlimited -> 1
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('s') // Save only
+    await new Promise((r) => setTimeout(r, 50))
+
+    const savedCfg = loadWorkspaceConfig(repoDir).config
+    expect(savedCfg.runner.max_concurrency).toBe(1)
+
     input.write('q')
     project.closeStreams()
     await sessionPromise

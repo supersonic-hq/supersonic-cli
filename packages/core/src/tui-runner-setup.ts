@@ -567,6 +567,132 @@ export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): 
   })
 }
 
+/**
+ * Merges asynchronously fetched board metadata (`refreshed`) into an open Runner Setup
+ * state (`currentSetup`), preserving user edits on already-known boards while keeping
+ * `focusedRow` (including Permissions / Global max concurrency offsets), `focusedCol`,
+ * `scrollOffset`, and `agentPicker` valid when fallback roles are replaced.
+ */
+export function hydrateRunnerSetupState(
+  currentSetup: RunnerSetupState,
+  refreshed: RunnerSetupState,
+): RunnerSetupState {
+  const mergedBoards = refreshed.boards.map((freshBoard) => {
+    const prev = currentSetup.boards.find((b) => b.boardId === freshBoard.boardId)
+    if (!prev) {
+      return freshBoard
+    }
+    if (!prev.usedFallbackRoles || freshBoard.usedFallbackRoles) {
+      return prev
+    }
+    return {
+      ...freshBoard,
+      enabled: prev.enabled,
+    }
+  })
+
+  if (mergedBoards.length === 0) {
+    return currentSetup
+  }
+
+  const activeIdx = Math.max(
+    0,
+    mergedBoards.findIndex((b) => b.boardId === currentSetup.boardId),
+  )
+  const prevActiveBoard = currentSetup.boards.find((b) => b.boardId === currentSetup.boardId)
+  const activeBoard = mergedBoards[activeIdx]!
+  const prevRolesLen = currentSetup.roles.length
+  const nextRolesLen = activeBoard.roles.length
+  const activeBoardHydratedFromFallback =
+    Boolean(prevActiveBoard?.usedFallbackRoles) && !activeBoard.usedFallbackRoles
+
+  let nextFocusedRow: number
+  if (currentSetup.focusedRow === RUNNER_SETUP_BOARD_TABS_ROW) {
+    nextFocusedRow =
+      mergedBoards.length > 1 ? RUNNER_SETUP_BOARD_TABS_ROW : RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else if (currentSetup.focusedRow === RUNNER_SETUP_BOARD_ENABLED_ROW) {
+    nextFocusedRow = RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else if (currentSetup.focusedRow >= prevRolesLen) {
+    const defaultsOffset = currentSetup.focusedRow - prevRolesLen
+    nextFocusedRow = Math.min(nextRolesLen + 1, nextRolesLen + defaultsOffset)
+  } else if (nextRolesLen === 0) {
+    nextFocusedRow = RUNNER_SETUP_BOARD_ENABLED_ROW
+  } else {
+    nextFocusedRow = Math.min(nextRolesLen - 1, Math.max(0, currentSetup.focusedRow))
+  }
+
+  const targetRole =
+    nextFocusedRow >= 0 && nextFocusedRow < nextRolesLen
+      ? activeBoard.roles[nextFocusedRow]
+      : undefined
+  const nextFocusedCol: RunnerSetupColumn =
+    nextFocusedRow < 0 || nextFocusedRow >= nextRolesLen
+      ? 'enabled'
+      : targetRole && targetRole.agent === null && currentSetup.focusedCol !== 'enabled'
+        ? 'agent'
+        : currentSetup.focusedCol
+
+  const nextAgentChoices = [...currentSetup.agentChoices]
+  for (const choice of refreshed.agentChoices) {
+    if (!nextAgentChoices.includes(choice)) {
+      nextAgentChoices.push(choice)
+    }
+  }
+
+  let nextAgentPicker: RunnerSetupAgentPickerState | null = null
+  if (currentSetup.agentPicker && nextRolesLen > 0 && nextAgentChoices.length > 0) {
+    const picker = currentSetup.agentPicker
+    const clampedSelected = Math.min(nextAgentChoices.length - 1, Math.max(0, picker.selectedIndex))
+    const clampedScroll = Math.min(
+      Math.max(0, nextAgentChoices.length - 1),
+      Math.max(0, picker.scrollOffset),
+    )
+    if (activeBoardHydratedFromFallback) {
+      const prevRoleName = currentSetup.roles[picker.roleIndex]?.role
+      const matchedRoleIdx = prevRoleName
+        ? activeBoard.roles.findIndex((r) => r.role === prevRoleName)
+        : -1
+      if (matchedRoleIdx >= 0) {
+        nextAgentPicker = {
+          ...picker,
+          boardIndex: activeIdx,
+          roleIndex: matchedRoleIdx,
+          selectedIndex: clampedSelected,
+          scrollOffset: clampedScroll,
+        }
+      } else {
+        nextAgentPicker = null
+      }
+    } else {
+      nextAgentPicker = {
+        ...picker,
+        boardIndex: activeIdx,
+        roleIndex: Math.min(nextRolesLen - 1, Math.max(0, picker.roleIndex)),
+        selectedIndex: clampedSelected,
+        scrollOffset: clampedScroll,
+      }
+    }
+  }
+
+  const nextScrollOffset =
+    nextRolesLen === 0
+      ? 0
+      : Math.min(Math.max(0, nextRolesLen - 1), Math.max(0, currentSetup.scrollOffset))
+
+  return syncActiveBoardFields({
+    ...currentSetup,
+    boards: mergedBoards,
+    activeBoardIndex: activeIdx,
+    agentChoices: nextAgentChoices,
+    roles: activeBoard.roles,
+    usedFallbackRoles: activeBoard.usedFallbackRoles,
+    focusedRow: nextFocusedRow,
+    focusedCol: nextFocusedCol,
+    scrollOffset: nextScrollOffset,
+    agentPicker: nextAgentPicker,
+  })
+}
+
 export interface BuildRunnerSetupConfigResult {
   localConfig: SupersonicLocalConfig
   resolvedConfig: ResolvedWorkspaceConfig

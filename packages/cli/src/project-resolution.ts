@@ -791,7 +791,11 @@ export async function resolveProjectAndBoard(
     boardId = activeBoards[0]!.id
     boardName = activeBoards[0]!.name
     boardKey = activeBoards[0]!.key
-  } else if (options.autoSelectBoardWhenLinked && !prompted) {
+  } else if (
+    options.autoSelectBoardWhenLinked &&
+    (Boolean(fileConfig) || Boolean(options.projectIdArg)) &&
+    !prompted
+  ) {
     const enabledRunnerMatch = (options.enabledRunnerBoardIds ?? [])
       .map((id) => activeBoards.find((b) => b.id === id))
       .find((b): b is BoardListItem => Boolean(b))
