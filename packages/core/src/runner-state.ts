@@ -4,6 +4,7 @@ import type { Osc7501Metadata, Osc7501State } from './terminal'
 export const DEFAULT_BOARD_ID = 'default'
 export const DEFAULT_RUNNER_COOLDOWN_MS = 30_000
 export const DEFAULT_POST_HANDOFF_GRACE_MS = 20_000
+export const DEFAULT_LEASE_EXPIRED_GRACE_MS = 1_000
 export const DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS = 2
 export const DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES = 3
 export const DEFAULT_CIRCUIT_BREAKER_WINDOW_MS = 5 * 60_000
@@ -57,7 +58,10 @@ export interface RunnerPausedRole {
   target?: WorkerTargetInfo
 }
 
-export type CircuitBreakerReason = 'consecutive_no_progress' | 'dispatch_rate_limit'
+export type CircuitBreakerReason =
+  | 'consecutive_no_progress'
+  | 'consecutive_lease_expired'
+  | 'dispatch_rate_limit'
 
 export interface TaskCircuitBreakerEntry {
   boardId?: string
@@ -174,6 +178,14 @@ export interface SlotExitInput {
   observation: SlotExitTaskObservation | null
   boardDropped?: boolean
   reapedPostHandoff?: boolean
+  reapedLeaseExpired?: boolean
+  observedOwnLease?: boolean
+}
+
+export type ActiveSlotObservationKind = 'active' | 'confirmed_handoff' | 'lease_expired'
+
+export interface ActiveSlotObservationOptions {
+  observedOwnLease?: boolean
 }
 
 export type SlotExitOutcome =
@@ -185,6 +197,7 @@ export type SlotExitOutcome =
   | 'task_locked'
   | 'task_blocked'
   | 'no_progress'
+  | 'lease_expired'
   | 'circuit_breaker_tripped'
   | 'handoff'
 
@@ -859,6 +872,33 @@ function isWorkingStage(
   return status.trim().toLowerCase() === 'in progress'
 }
 
+function isSameClaimableStageForSlot(
+  slot: RunnerSlot,
+  observation: SlotExitTaskObservation,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+): boolean {
+  const statusMeta = observation.status ? boardStatuses[observation.status] : undefined
+  const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
+  const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
+  if (isHumanAssigned || effectiveRole !== slot.role) {
+    return false
+  }
+  if (
+    isWorkingStage(observation.status, boardStatuses) ||
+    statusMeta?.kind === 'completed' ||
+    observation.status?.toLowerCase() === 'blocked'
+  ) {
+    return false
+  }
+  if (slot.dispatchedStatus !== undefined) {
+    return (
+      observation.status === slot.dispatchedStatus &&
+      (statusMeta === undefined || statusMeta.kind === 'claimable')
+    )
+  }
+  return statusMeta?.kind === 'claimable'
+}
+
 export function hasConfirmedHandoff(
   slot: RunnerSlot,
   observation: SlotExitTaskObservation,
@@ -881,13 +921,16 @@ export function hasConfirmedHandoff(
     return true
   }
 
-  const observedCursor = normalizeCursor(observation.cursor)
-  if (slot.dispatchedCursor !== undefined && observedCursor !== undefined) {
-    return observedCursor !== slot.dispatchedCursor
+  if (isSameClaimableStageForSlot(slot, observation, boardStatuses)) {
+    return false
   }
 
   if (slot.dispatchedStatus !== undefined && observation.status !== undefined) {
     return observation.status !== slot.dispatchedStatus
+  }
+
+  if (slot.dispatchedStatus === undefined && statusMeta !== undefined) {
+    return statusMeta.kind !== 'claimable'
   }
 
   return false
@@ -896,7 +939,8 @@ export function hasConfirmedHandoff(
 /**
  * Returns true only when `observation` proves the task has genuinely transitioned away
  * from `slot`'s pre-launch claimable state AND no longer holds `slot.runId`'s lease
- * (and is not blocked or still being worked by the same role).
+ * (and is not blocked, lease-expired back to the same claimable stage for `slot.role`,
+ * or still being worked by the same role).
  *
  * Safety invariant: returns false for a freshly spawned worker that has not yet called
  * `claim` (where status/role/cursor still match the pre-launch state) as well as for any
@@ -931,6 +975,80 @@ export function isConfirmedSlotPostHandoff(
   }
 
   return hasConfirmedHandoff(slot, observation, boardStatuses)
+}
+
+/**
+ * Returns true when an active worker has demonstrably lost its lease while hung:
+ * - Either `observedOwnLease` was previously observed for `slot.runId`, OR `slot.dispatchedCursor`
+ *   advanced since dispatch,
+ * - AND the task is no longer leased by `slot.runId`, is not blocked, and did NOT transition to a
+ *   confirmed handoff target (it is back in the same claimable stage for `slot.role`—unleased or
+ *   leased by another run—or still in a working stage for `slot.role` after we observed our own
+ *   lease).
+ *
+ * Safety invariant: returns false for a freshly spawned worker that has not yet called `claim`
+ * (`!observedOwnLease` AND cursor/stage/role still match the pre-launch state).
+ */
+export function isConfirmedSlotLeaseExpired(
+  slot: RunnerSlot,
+  observation: SlotExitTaskObservation,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+  options?: ActiveSlotObservationOptions,
+): boolean {
+  return (
+    classifyActiveSlotObservation(slot, observation, boardStatuses, options) === 'lease_expired'
+  )
+}
+
+export function classifyActiveSlotObservation(
+  slot: RunnerSlot,
+  observation: SlotExitTaskObservation,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+  options?: ActiveSlotObservationOptions,
+): ActiveSlotObservationKind {
+  if (observation.leaseRun === slot.runId) {
+    return 'active'
+  }
+
+  const taskStatus = observation.status
+  const isBlocked = taskStatus?.toLowerCase() === 'blocked'
+  const hasBlockers = observation.blockers.length > 0
+  if (isBlocked || hasBlockers) {
+    return 'active'
+  }
+
+  if (isConfirmedSlotPostHandoff(slot, observation, boardStatuses)) {
+    return 'confirmed_handoff'
+  }
+
+  const observedOwnLease = Boolean(options?.observedOwnLease)
+  const observedCursor = normalizeCursor(observation.cursor)
+  const cursorAdvanced =
+    slot.dispatchedCursor !== undefined &&
+    observedCursor !== undefined &&
+    observedCursor !== slot.dispatchedCursor
+
+  if (
+    (observedOwnLease || cursorAdvanced) &&
+    isSameClaimableStageForSlot(slot, observation, boardStatuses)
+  ) {
+    return 'lease_expired'
+  }
+
+  if (observedOwnLease) {
+    const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
+    const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
+    const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
+    if (
+      !isHumanAssigned &&
+      effectiveRole === slot.role &&
+      isWorkingStage(taskStatus, boardStatuses)
+    ) {
+      return 'lease_expired'
+    }
+  }
+
+  return 'active'
 }
 
 function parseDeferredCompositeRole(deferredKey: string, fallbackBoardId: string): BoardRoleTarget {
@@ -1183,7 +1301,95 @@ export function resolveSlotExit(
 
   const isBlocked = taskStatus?.toLowerCase() === 'blocked'
   const hasBlockers = taskBlockers.length > 0
-  const confirmedHandoff = isConfirmedSlotPostHandoff(slot, observation, boardStatuses)
+  const slotClassification = classifyActiveSlotObservation(
+    slot,
+    observation,
+    boardStatuses,
+    input.observedOwnLease ? { observedOwnLease: true } : undefined,
+  )
+  const confirmedHandoff = slotClassification === 'confirmed_handoff'
+  const confirmedLeaseExpired =
+    Boolean(input.reapedLeaseExpired) || slotClassification === 'lease_expired'
+
+  if (
+    confirmedLeaseExpired &&
+    !isBlocked &&
+    !hasBlockers &&
+    !stillLeasedByUs &&
+    !confirmedHandoff
+  ) {
+    const released = releaseSlotFromState(nextState, slot.taskId)
+    nextState = released.state
+    const deferredKeys = released.deferredKeys
+    const drainTargets = nextState.stopped
+      ? { rolesToDrain: [], targetsToDrain: [] }
+      : buildTargetsToDrain(config, slotBoardId, slot.role, deferredKeys)
+
+    const breakerKey = taskRoleKey(slot.taskId, slot.role)
+    const windowMs = config.circuitBreakerWindowMs ?? DEFAULT_CIRCUIT_BREAKER_WINDOW_MS
+    const maxNoProgress =
+      config.circuitBreakerMaxNoProgress ?? DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS
+    const backoffMs = config.circuitBreakerBackoffMs ?? DEFAULT_CIRCUIT_BREAKER_BACKOFF_MS
+
+    const prev = nextState.circuitBreakers.get(breakerKey)
+    const consecutiveNoProgress = (prev?.consecutiveNoProgress ?? 0) + 1
+    const recentDispatches = (prev?.recentDispatches ?? []).filter((ts) => now - ts < windowMs)
+    const tripped = consecutiveNoProgress >= maxNoProgress
+
+    const updatedBreaker: TaskCircuitBreakerEntry = {
+      boardId: slotBoardId,
+      taskId: slot.taskId,
+      taskKey: slot.taskKey,
+      role: slot.role,
+      consecutiveNoProgress,
+      recentDispatches,
+      ...(tripped
+        ? {
+            trippedAt: now,
+            backoffUntil: now + backoffMs,
+            reason: 'consecutive_lease_expired' as const,
+          }
+        : {}),
+    }
+
+    const circuitBreakers = new Map(nextState.circuitBreakers)
+    circuitBreakers.set(breakerKey, updatedBreaker)
+
+    const lastLaunchByTaskRole = new Map(nextState.lastLaunchByTaskRole)
+    if (!tripped) {
+      lastLaunchByTaskRole.delete(taskBoardRoleKey(slotBoardId, slot.taskId, slot.role))
+    }
+
+    return {
+      state: {
+        ...nextState,
+        circuitBreakers,
+        lastLaunchByTaskRole,
+      },
+      outcome: 'lease_expired',
+      removeWorktree: true,
+      rolesToDrain: drainTargets.rolesToDrain,
+      targetsToDrain: drainTargets.targetsToDrain,
+      freedGlobalCapacity: hasGlobalCap && !nextState.stopped,
+      circuitBreaker: updatedBreaker,
+      ...(taskStatus !== undefined ? { taskStatus } : {}),
+      ...(otherLeaseRun !== null ? { otherLeaseRun } : {}),
+      ...(tripped
+        ? {
+            warning: `Warning: circuit breaker tripped for ${slot.taskKey} (${slot.role}) after ${String(consecutiveNoProgress)} consecutive lease-expired hangs; backing off for ${String(Math.round(backoffMs / 1000))}s.`,
+          }
+        : {}),
+      statusChange: {
+        state: 'idle',
+        meta: {
+          taskKey: slot.taskKey,
+          role: slot.role,
+          runId: slot.runId,
+          reason: tripped ? 'circuit_breaker' : 'lease_expired',
+        },
+      },
+    }
+  }
 
   if (isBlocked || stillLeasedByUs || (crashed && !confirmedHandoff)) {
     const reason: RunnerPausedRole['reason'] = isBlocked

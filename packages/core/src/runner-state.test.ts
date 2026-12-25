@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_BOARD_ID,
+  DEFAULT_LEASE_EXPIRED_GRACE_MS,
   DEFAULT_POST_HANDOFF_GRACE_MS,
   abortDispatch,
   beginRoleDrain,
   boardRoleKey,
+  classifyActiveSlotObservation,
   consumePendingRoleRedrain,
   countBoardRoleActiveSlots,
   countRoleActiveSlots,
@@ -18,6 +20,7 @@ import {
   hasGlobalCapacity,
   hasRoleCapacity,
   hasTaskAdvanced,
+  isConfirmedSlotLeaseExpired,
   isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
@@ -1421,5 +1424,404 @@ describe('runner-state pure FSM', () => {
     expect(resolved.state.pausedRoles.size).toBe(0)
     expect(resolved.warning).toBeUndefined()
     expect(resolved.rolesToDrain[0]).toBe('reviewer')
+  })
+
+  it('distinguishes lease_expired from confirmed_handoff with and without dispatchedCursor and tracks circuit breaker across repeated hangs (ENG-357)', () => {
+    expect(DEFAULT_LEASE_EXPIRED_GRACE_MS).toBe(1_000)
+
+    const statusesWithHuman = {
+      ...BOARD_STATUSES,
+      'Waiting for human': { kind: 'human' as const, role: null },
+    }
+    const cfg: RunnerFsmConfig = {
+      ...DEFAULT_CONFIG,
+      cooldownMs: 30_000,
+      circuitBreakerMaxNoProgress: 2,
+      circuitBreakerBackoffMs: 60_000,
+    }
+    let state = updateBoardStatuses(createInitialRunnerState(), statusesWithHuman)
+
+    // --- Part A: Dispatch WITHOUT dispatchedCursor ---
+    const noCursorDispatch = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-no-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357A',
+        runId: 'run-nc-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+      },
+      cfg,
+      1_000,
+    )
+    expect(noCursorDispatch.accepted).toBe(true)
+    if (!noCursorDispatch.accepted) {
+      throw new Error('expected noCursorDispatch accepted')
+    }
+    const ncSlot = noCursorDispatch.slot
+    expect(ncSlot.dispatchedCursor).toBeUndefined()
+
+    const backInReadyUnleased = {
+      status: 'Ready',
+      role: 'developer',
+      assigneeKind: 'role',
+      blockers: [],
+      leased: false,
+      leaseRun: null,
+      cursor: 50,
+    }
+
+    // Safety invariant: freshly launched worker (!observedOwnLease, no dispatchedCursor) -> active (NEVER reaped)
+    expect(
+      classifyActiveSlotObservation(ncSlot, backInReadyUnleased, statusesWithHuman, {
+        observedOwnLease: false,
+      }),
+    ).toBe('active')
+    expect(
+      isConfirmedSlotLeaseExpired(ncSlot, backInReadyUnleased, statusesWithHuman, {
+        observedOwnLease: false,
+      }),
+    ).toBe(false)
+    expect(isConfirmedSlotPostHandoff(ncSlot, backInReadyUnleased, statusesWithHuman)).toBe(false)
+
+    // Actively holding own lease -> active (NEVER reaped)
+    expect(
+      classifyActiveSlotObservation(
+        ncSlot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: true,
+          leaseRun: 'run-nc-1',
+          cursor: 51,
+        },
+        statusesWithHuman,
+        { observedOwnLease: true },
+      ),
+    ).toBe('active')
+
+    // After observing own lease, task returns to Ready for same role -> lease_expired (NOT confirmed_handoff!)
+    expect(
+      classifyActiveSlotObservation(ncSlot, backInReadyUnleased, statusesWithHuman, {
+        observedOwnLease: true,
+      }),
+    ).toBe('lease_expired')
+    expect(
+      isConfirmedSlotLeaseExpired(ncSlot, backInReadyUnleased, statusesWithHuman, {
+        observedOwnLease: true,
+      }),
+    ).toBe(true)
+    expect(isConfirmedSlotPostHandoff(ncSlot, backInReadyUnleased, statusesWithHuman)).toBe(false)
+
+    // If lease expired AND another run immediately grabbed it in working stage after we observed own lease -> lease_expired
+    expect(
+      classifyActiveSlotObservation(
+        ncSlot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: true,
+          leaseRun: 'run-other',
+          cursor: 52,
+        },
+        statusesWithHuman,
+        { observedOwnLease: true },
+      ),
+    ).toBe('lease_expired')
+
+    // Contrast: if we NEVER observed our own lease and another run claimed first -> active (let worker exit task_locked)
+    expect(
+      classifyActiveSlotObservation(
+        ncSlot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: true,
+          leaseRun: 'run-other',
+          cursor: 52,
+        },
+        statusesWithHuman,
+        { observedOwnLease: false },
+      ),
+    ).toBe('active')
+
+    // First lease_expired exit (no cursor, observedOwnLease: true) increments circuit breaker to 1,
+    // does NOT trip yet, clears cooldown so first retry can immediately re-dispatch, does NOT pause role
+    const ncExit1 = resolveSlotExit(
+      noCursorDispatch.state,
+      {
+        slot: ncSlot,
+        exitCode: null,
+        signal: 'SIGTERM',
+        reapedLeaseExpired: true,
+        observedOwnLease: true,
+        observation: backInReadyUnleased,
+      },
+      cfg,
+      2_000,
+    )
+    expect(ncExit1.outcome).toBe('lease_expired')
+    expect(ncExit1.removeWorktree).toBe(true)
+    expect(ncExit1.pausedRole).toBeUndefined()
+    expect(ncExit1.state.pausedRoles.size).toBe(0)
+    expect(ncExit1.circuitBreaker?.consecutiveNoProgress).toBe(1)
+    expect(ncExit1.circuitBreaker?.trippedAt).toBeUndefined()
+    expect(ncExit1.warning).toBeUndefined()
+    expect(ncExit1.rolesToDrain).toContain('developer')
+    expect(ncExit1.statusChange?.meta?.reason).toBe('lease_expired')
+
+    // Immediate first retry within cooldownMs is ACCEPTED because lease_expired cleared cooldown
+    const ncRetry1 = tryBeginDispatch(
+      ncExit1.state,
+      {
+        taskId: 't-no-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357A',
+        runId: 'run-nc-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+      },
+      cfg,
+      2_500,
+    )
+    expect(ncRetry1.accepted).toBe(true)
+    if (!ncRetry1.accepted) {
+      throw new Error('expected immediate first retry accepted')
+    }
+    state = abortDispatch(ncRetry1.state, 't-no-cursor')
+
+    // --- Part B: Dispatch WITH dispatchedCursor ---
+    const withCursorDispatch = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-with-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357B',
+        runId: 'run-wc-1',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      cfg,
+      10_000,
+    )
+    expect(withCursorDispatch.accepted).toBe(true)
+    if (!withCursorDispatch.accepted) {
+      throw new Error('expected withCursorDispatch accepted')
+    }
+    const wcSlot1 = withCursorDispatch.slot
+
+    // Unchanged cursor + !observedOwnLease -> active (never reaped!)
+    expect(
+      classifyActiveSlotObservation(
+        wcSlot1,
+        {
+          status: 'Ready',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 100,
+        },
+        statusesWithHuman,
+        { observedOwnLease: false },
+      ),
+    ).toBe('active')
+
+    // Cursor advanced (100 -> 102) AND task back in Ready for developer -> lease_expired, NEVER confirmed_handoff!
+    const cursorExpiredObs = {
+      status: 'Ready',
+      role: 'developer',
+      assigneeKind: 'role',
+      blockers: [],
+      leased: false,
+      leaseRun: null,
+      cursor: 102,
+    }
+    expect(hasConfirmedHandoff(wcSlot1, cursorExpiredObs, statusesWithHuman)).toBe(false)
+    expect(isConfirmedSlotPostHandoff(wcSlot1, cursorExpiredObs, statusesWithHuman)).toBe(false)
+    expect(
+      classifyActiveSlotObservation(wcSlot1, cursorExpiredObs, statusesWithHuman, {
+        observedOwnLease: false,
+      }),
+    ).toBe('lease_expired')
+
+    // Genuine handoffs with cursor advanced STILL classify as confirmed_handoff:
+    // (a) Different role (reviewer in In review), (b) Human review, (c) Done, (d) Different non-working stage (Backlog)
+    for (const genuineObs of [
+      {
+        status: 'In review',
+        role: 'reviewer',
+        assigneeKind: 'role',
+        blockers: [],
+        leased: false,
+        leaseRun: null,
+        cursor: 102,
+      },
+      {
+        status: 'Waiting for human',
+        role: null,
+        assigneeKind: 'human',
+        blockers: [],
+        leased: false,
+        leaseRun: null,
+        cursor: 102,
+      },
+      {
+        status: 'Done',
+        role: 'developer',
+        assigneeKind: 'role',
+        blockers: [],
+        leased: false,
+        leaseRun: null,
+        cursor: 102,
+      },
+      {
+        status: 'Backlog',
+        role: 'developer',
+        assigneeKind: 'role',
+        blockers: [],
+        leased: false,
+        leaseRun: null,
+        cursor: 102,
+      },
+    ]) {
+      expect(classifyActiveSlotObservation(wcSlot1, genuineObs, statusesWithHuman)).toBe(
+        'confirmed_handoff',
+      )
+      expect(isConfirmedSlotPostHandoff(wcSlot1, genuineObs, statusesWithHuman)).toBe(true)
+    }
+
+    // 1st lease-expired hang with cursor -> outcome: lease_expired, consecutiveNoProgress: 1
+    const wcExit1 = resolveSlotExit(
+      withCursorDispatch.state,
+      {
+        slot: wcSlot1,
+        exitCode: null,
+        signal: 'SIGTERM',
+        reapedLeaseExpired: true,
+        observation: cursorExpiredObs,
+      },
+      cfg,
+      11_000,
+    )
+    expect(wcExit1.outcome).toBe('lease_expired')
+    expect(wcExit1.circuitBreaker?.consecutiveNoProgress).toBe(1)
+    expect(wcExit1.circuitBreaker?.trippedAt).toBeUndefined()
+
+    // 2nd dispatch (immediate retry) -> hangs and expires lease again -> trips circuit breaker!
+    const wcDispatch2 = tryBeginDispatch(
+      wcExit1.state,
+      {
+        taskId: 't-with-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357B',
+        runId: 'run-wc-2',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 102,
+      },
+      cfg,
+      11_500,
+    )
+    expect(wcDispatch2.accepted).toBe(true)
+    if (!wcDispatch2.accepted) {
+      throw new Error('expected wcDispatch2 accepted')
+    }
+
+    const wcExit2 = resolveSlotExit(
+      wcDispatch2.state,
+      {
+        slot: wcDispatch2.slot,
+        exitCode: null,
+        signal: 'SIGTERM',
+        reapedLeaseExpired: true,
+        observedOwnLease: true,
+        observation: { ...cursorExpiredObs, cursor: 104 },
+      },
+      cfg,
+      12_000,
+    )
+    expect(wcExit2.outcome).toBe('lease_expired')
+    expect(wcExit2.circuitBreaker?.consecutiveNoProgress).toBe(2)
+    expect(wcExit2.circuitBreaker?.trippedAt).toBe(12_000)
+    expect(wcExit2.circuitBreaker?.backoffUntil).toBe(72_000)
+    expect(wcExit2.circuitBreaker?.reason).toBe('consecutive_lease_expired')
+    expect(wcExit2.warning).toContain('consecutive lease-expired hangs')
+    expect(wcExit2.statusChange?.meta?.reason).toBe('circuit_breaker')
+    expect(getTrippedCircuitBreakers(wcExit2.state, 20_000)).toHaveLength(1)
+
+    // 3rd dispatch while breaker is open -> rejected with circuit_breaker_open!
+    const wcDispatch3 = tryBeginDispatch(
+      wcExit2.state,
+      {
+        taskId: 't-with-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357B',
+        runId: 'run-wc-3',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 104,
+      },
+      cfg,
+      20_000,
+    )
+    expect(wcDispatch3.accepted).toBe(false)
+    if (wcDispatch3.accepted) {
+      throw new Error('expected circuit_breaker_open')
+    }
+    expect(wcDispatch3.reason).toBe('circuit_breaker_open')
+
+    // After backoff expires, a genuine handoff clears consecutiveNoProgress without tripping breaker
+    const wcDispatch4 = tryBeginDispatch(
+      wcExit2.state,
+      {
+        taskId: 't-with-cursor',
+        role: 'developer',
+        taskKey: 'ENG-357B',
+        runId: 'run-wc-4',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 104,
+      },
+      cfg,
+      80_000,
+    )
+    expect(wcDispatch4.accepted).toBe(true)
+    if (!wcDispatch4.accepted) {
+      throw new Error('expected dispatch accepted after backoff')
+    }
+    const genuineHandoffExit = resolveSlotExit(
+      wcDispatch4.state,
+      {
+        slot: wcDispatch4.slot,
+        exitCode: 0,
+        observation: {
+          status: 'In review',
+          role: 'reviewer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 106,
+        },
+      },
+      cfg,
+      81_000,
+    )
+    expect(genuineHandoffExit.outcome).toBe('handoff')
+    expect(getTrippedCircuitBreakers(genuineHandoffExit.state, 82_000)).toHaveLength(0)
+    expect(
+      genuineHandoffExit.state.circuitBreakers.get('t-with-cursor:developer')
+        ?.consecutiveNoProgress,
+    ).toBe(0)
   })
 })
