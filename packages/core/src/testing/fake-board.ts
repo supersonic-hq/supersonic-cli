@@ -29,11 +29,12 @@ export interface FakeTaskLease {
   leaseId: string
   runId: string
   expiresAt: string
+  returnStatus?: string
 }
 
 export interface FakeTaskHistoryEntry {
   cursor: number
-  action: 'created' | 'claimed' | 'renewed' | 'checkpointed' | 'handed_off'
+  action: 'created' | 'claimed' | 'renewed' | 'checkpointed' | 'handed_off' | 'lease_expired'
   status: string
   role: string | null
   assignee_kind: 'role' | 'human'
@@ -356,10 +357,11 @@ export class FakeBoard {
     }
 
     const role = this.effectiveRoleFor(task) ?? 'developer'
+    const returnStatus = task.status
     const leaseId = randomUUID()
     const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString()
     task.status = this.findWorkingStage(role)
-    task.lease = { leaseId, runId, expiresAt }
+    task.lease = { leaseId, runId, expiresAt, returnStatus }
     task.cursor = ++this.historySeq
     task.history.push({
       cursor: task.cursor,
@@ -492,9 +494,25 @@ export class FakeBoard {
     if (!task) {
       throw new Error(`Task ${taskId} not found`)
     }
+    const returnStatus = task.lease?.returnStatus
+    if (returnStatus && this.statuses[returnStatus]) {
+      task.status = returnStatus
+    }
     task.lease = null
     task.cursor = ++this.historySeq
+    task.history.push({
+      cursor: task.cursor,
+      action: 'lease_expired',
+      status: task.status,
+      role: task.role,
+      assignee_kind: task.assignee_kind,
+      run_id: null,
+      checkpoint: task.checkpoint,
+    })
     this.emitBoardUpdated(task)
+    if (this.isClaimable(task.id)) {
+      this.emitTaskClaimable(task)
+    }
     return task
   }
 

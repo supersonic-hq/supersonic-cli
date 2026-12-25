@@ -19,11 +19,13 @@ import {
   type WorkerRunStatus,
 } from './run-manifests'
 import {
+  DEFAULT_LEASE_EXPIRED_GRACE_MS,
   DEFAULT_POST_HANDOFF_GRACE_MS,
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
   beginRoleDrain,
   boardRoleKey,
+  classifyActiveSlotObservation,
   consumePendingRoleRedrain,
   countBoardRoleActiveSlots,
   createInitialRunnerState,
@@ -33,7 +35,6 @@ import {
   getTrippedCircuitBreakers,
   hasGlobalCapacity,
   hasRoleCapacity,
-  isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
   markRunnerStopped,
@@ -43,6 +44,7 @@ import {
   tryBeginDispatch,
   updateBoardStatuses,
   updateSlotDetails,
+  type ActiveSlotObservationKind,
   type BoardRoleTarget,
   type RunnerFsmConfig,
   type RunnerPausedRole,
@@ -81,7 +83,9 @@ interface ActiveSlotMonitor {
   reaped: boolean
   checkInFlight: boolean
   pendingRecheck: boolean
+  observedOwnLease: boolean
   reapGraceTimer?: ReturnType<typeof setTimeout>
+  pendingReapKind?: Exclude<ActiveSlotObservationKind, 'active'>
   confirmedObservation?: SlotExitTaskObservation
 }
 
@@ -292,6 +296,7 @@ export interface QueueRunnerOptions {
   homeDir?: string
   cooldownMs?: number
   postHandoffGraceMs?: number
+  leaseExpiredGraceMs?: number
   postHandoffPollMs?: number
   permissions?: AgentPermissionMode
   circuitBreakerMaxNoProgress?: number
@@ -1487,6 +1492,9 @@ export class AutonomousQueueRunner {
     }
 
     if (observation) {
+      if (observation.leaseRun === currentSlot.runId) {
+        monitor.observedOwnLease = true
+      }
       if (observation.boardStatuses) {
         this.state = updateBoardStatuses(this.state, observation.boardStatuses, currentSlot.boardId)
       }
@@ -1495,10 +1503,17 @@ export class AutonomousQueueRunner {
         this.state.lastBoardStatusesByBoard.get(currentSlot.boardId) ??
         this.state.lastBoardStatuses
 
-      if (isConfirmedSlotPostHandoff(currentSlot, observation, boardStatuses)) {
+      const classification = classifyActiveSlotObservation(
+        currentSlot,
+        observation,
+        boardStatuses,
+        { observedOwnLease: monitor.observedOwnLease },
+      )
+      if (classification === 'confirmed_handoff' || classification === 'lease_expired') {
         monitor.pendingRecheck = false
         monitor.confirmedObservation = observation
-        this.armPostHandoffReapTimer(monitor)
+        monitor.pendingReapKind = classification
+        this.armPostHandoffReapTimer(monitor, classification)
         return
       }
     }
@@ -1509,17 +1524,33 @@ export class AutonomousQueueRunner {
     }
   }
 
-  private armPostHandoffReapTimer(monitor: ActiveSlotMonitor): void {
+  private armPostHandoffReapTimer(
+    monitor: ActiveSlotMonitor,
+    reapKind: Exclude<ActiveSlotObservationKind, 'active'>,
+  ): void {
     if (monitor.settled || monitor.reaped || monitor.reapGraceTimer || this.isStopped()) {
       return
     }
-    const graceMs = Math.max(0, this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS)
+    const postHandoffGraceMs = Math.max(
+      0,
+      this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS,
+    )
+    const graceMs =
+      reapKind === 'lease_expired'
+        ? Math.max(
+            0,
+            this.options.leaseExpiredGraceMs ??
+              Math.min(postHandoffGraceMs, DEFAULT_LEASE_EXPIRED_GRACE_MS),
+          )
+        : postHandoffGraceMs
     const timer = setTimeout(() => {
       delete monitor.reapGraceTimer
-      const reapTask = this.reapLingeringPostHandoffSlot(monitor)
+      const reapTask = this.reapLingeringPostHandoffSlot(monitor, reapKind)
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err)
-          this.log(`Post-handoff reap failed for ${monitor.taskId}: ${msg}`)
+          this.log(
+            `${reapKind === 'lease_expired' ? 'Lease-expired' : 'Post-handoff'} reap failed for ${monitor.taskId}: ${msg}`,
+          )
         })
         .finally(() => {
           this.pendingCompletions.delete(reapTask)
@@ -1532,7 +1563,10 @@ export class AutonomousQueueRunner {
     monitor.reapGraceTimer = timer
   }
 
-  private async reapLingeringPostHandoffSlot(monitor: ActiveSlotMonitor): Promise<void> {
+  private async reapLingeringPostHandoffSlot(
+    monitor: ActiveSlotMonitor,
+    expectedKind: Exclude<ActiveSlotObservationKind, 'active'>,
+  ): Promise<void> {
     if (monitor.settled || monitor.reaped || this.isStopped()) {
       return
     }
@@ -1565,7 +1599,11 @@ export class AutonomousQueueRunner {
     }
 
     let effectiveObs: SlotExitTaskObservation | undefined
+    let effectiveKind: Exclude<ActiveSlotObservationKind, 'active'> = expectedKind
     if (freshObs) {
+      if (freshObs.leaseRun === currentSlot.runId) {
+        monitor.observedOwnLease = true
+      }
       if (freshObs.boardStatuses) {
         this.state = updateBoardStatuses(this.state, freshObs.boardStatuses, currentSlot.boardId)
       }
@@ -1573,15 +1611,21 @@ export class AutonomousQueueRunner {
         freshObs.boardStatuses ??
         this.state.lastBoardStatusesByBoard.get(currentSlot.boardId) ??
         this.state.lastBoardStatuses
-      if (!isConfirmedSlotPostHandoff(currentSlot, freshObs, boardStatuses)) {
+      const freshKind = classifyActiveSlotObservation(currentSlot, freshObs, boardStatuses, {
+        observedOwnLease: monitor.observedOwnLease,
+      })
+      if (freshKind === 'active') {
+        delete monitor.pendingReapKind
         return
       }
+      effectiveKind = freshKind
       effectiveObs = freshObs
     } else {
       effectiveObs = monitor.confirmedObservation
     }
 
     if (!effectiveObs) {
+      delete monitor.pendingReapKind
       return
     }
 
@@ -1604,9 +1648,15 @@ export class AutonomousQueueRunner {
         currentSlot.role,
         currentSlot.boardKey,
       )
-      this.log(
-        `Reaped lingering post-handoff worker for ${currentSlot.taskKey} (${roleLabel}); freeing slot.`,
-      )
+      if (effectiveKind === 'lease_expired') {
+        this.log(
+          `Reaped hung lease-expired worker for ${currentSlot.taskKey} (${roleLabel}); freeing slot.`,
+        )
+      } else {
+        this.log(
+          `Reaped lingering post-handoff worker for ${currentSlot.taskKey} (${roleLabel}); freeing slot.`,
+        )
+      }
 
       if (typeof monitor.handle.kill === 'function') {
         try {
@@ -1618,8 +1668,19 @@ export class AutonomousQueueRunner {
         stopWorkerTarget(currentSlot.target)
       }
 
-      const graceMs = Math.max(0, this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS)
-      const briefExitWaitMs = Math.min(50, graceMs)
+      const postHandoffGraceMs = Math.max(
+        0,
+        this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS,
+      )
+      const effectiveGraceMs =
+        effectiveKind === 'lease_expired'
+          ? Math.max(
+              0,
+              this.options.leaseExpiredGraceMs ??
+                Math.min(postHandoffGraceMs, DEFAULT_LEASE_EXPIRED_GRACE_MS),
+            )
+          : postHandoffGraceMs
+      const briefExitWaitMs = Math.min(50, effectiveGraceMs)
       let exit: SpawnedAgentExit = { exitCode: null, signal: 'SIGTERM' }
       if (briefExitWaitMs > 0) {
         const maybeExited = await Promise.race<SpawnedAgentExit | null>([
@@ -1633,7 +1694,9 @@ export class AutonomousQueueRunner {
 
       await this.finalizeSlotExit(currentSlot, exit, {
         preObserved: effectiveObs,
-        reapedPostHandoff: true,
+        ...(effectiveKind === 'confirmed_handoff' ? { reapedPostHandoff: true } : {}),
+        ...(effectiveKind === 'lease_expired' ? { reapedLeaseExpired: true } : {}),
+        ...(monitor.observedOwnLease ? { observedOwnLease: true } : {}),
       })
     } finally {
       monitor.resolveReaped()
@@ -1656,6 +1719,7 @@ export class AutonomousQueueRunner {
       reaped: false,
       checkInFlight: false,
       pendingRecheck: false,
+      observedOwnLease: false,
     }
     this.slotMonitors.set(slot.taskId, monitor)
     this.ensurePostHandoffPollTimer()
@@ -1684,7 +1748,11 @@ export class AutonomousQueueRunner {
     }
 
     monitor.settled = true
-    await this.finalizeSlotExit(slot, raceResult.exit)
+    await this.finalizeSlotExit(
+      slot,
+      raceResult.exit,
+      monitor.observedOwnLease ? { observedOwnLease: true } : undefined,
+    )
   }
 
   private async finalizeSlotExit(
@@ -1693,6 +1761,8 @@ export class AutonomousQueueRunner {
     options?: {
       preObserved?: SlotExitTaskObservation
       reapedPostHandoff?: boolean
+      reapedLeaseExpired?: boolean
+      observedOwnLease?: boolean
     },
   ): Promise<void> {
     const { exitCode, signal, stderr } = exit
@@ -1720,6 +1790,8 @@ export class AutonomousQueueRunner {
         observation,
         ...(boardDropped ? { boardDropped: true } : {}),
         ...(options?.reapedPostHandoff ? { reapedPostHandoff: true } : {}),
+        ...(options?.reapedLeaseExpired ? { reapedLeaseExpired: true } : {}),
+        ...(options?.observedOwnLease ? { observedOwnLease: true } : {}),
       },
       this.fsmConfig,
       this.now(),
@@ -1773,6 +1845,12 @@ export class AutonomousQueueRunner {
         case 'no_progress':
           manifestStatus = 'needs_attention'
           manifestSummary = `Exited without claiming (${resolution.taskStatus ?? 'claimable'})`
+          break
+        case 'lease_expired':
+          manifestStatus = 'needs_attention'
+          manifestSummary = options?.reapedLeaseExpired
+            ? 'Lease expired while worker hung; reaped process group'
+            : 'Lease expired before handoff'
           break
         case 'circuit_breaker_tripped':
           manifestStatus = 'needs_attention'
@@ -1921,6 +1999,23 @@ export class AutonomousQueueRunner {
             : `; ${removal.removed ? 'removed clean worktree' : `preserved worktree (${removal.reason ?? 'preserved'})`}`
         this.log(
           `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${roleLabel}")${worktreeSuffix}.`,
+        )
+        break
+      }
+      case 'lease_expired': {
+        if (resolution.warning) {
+          this.log(resolution.warning)
+        }
+        const removal = await this.worktreeProvider.removeWorktree(currentSlot.worktreePath, {
+          repoRoot: this.options.repoRoot,
+          inPlace: currentSlot.inPlace,
+        })
+        const worktreeSuffix =
+          currentSlot.inPlace || removal.reason === 'in_place'
+            ? ''
+            : `; ${removal.removed ? 'removed clean worktree' : `preserved worktree (${removal.reason ?? 'preserved'})`}`
+        this.log(
+          `Lease expired for ${currentSlot.taskKey} (${roleLabel})${resolution.circuitBreaker?.trippedAt ? ' (circuit breaker tripped)' : ''}${worktreeSuffix}.`,
         )
         break
       }

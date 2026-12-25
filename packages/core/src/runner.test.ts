@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,6 +6,7 @@ import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
+import { createHeadlessSpawner } from './host-spawner'
 import { McpClient } from './mcp-client'
 import { listWorkerRunManifests, type WorkerRunManifest } from './run-manifests'
 import {
@@ -4658,5 +4660,542 @@ describe('AutonomousQueueRunner post-handoff zombie worker reaper (ENG-354)', ()
     expect(devKillCount).toBe(0)
     expect(logs.some((line) => line.includes('Reaped lingering post-handoff worker'))).toBe(false)
     expect(board.getTask('t-natural')?.status).toBe('Done')
+  })
+})
+
+describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit breaker (ENG-357)', () => {
+  it('reaps hung lease-expired worker via process-group kill without dispatchedCursor, preserves dirty worktree, marks needs_attention, and re-dispatches first retry', async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-eng357-nocursor-'))
+    try {
+      const board = new FakeBoard({
+        tasks: [
+          {
+            id: 't-hang-nocursor',
+            key: 'ENG-357',
+            title: 'Stuck Playwright script without dispatchedCursor',
+            status: 'Ready',
+            role: 'developer',
+          },
+        ],
+      })
+      server.use(...board.createHandlers())
+
+      // Dirty worktree provider: uncommitted changes must NEVER be deleted
+      const wt = makeMemoryWorktreeProvider(false)
+      const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+      const killCalls: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []
+      const finishedManifests: WorkerRunManifest[] = []
+      const logs: string[] = []
+      let spawnCount = 0
+      let firstRunId = ''
+      let resolveFirstClaimed!: () => void
+      const firstClaimed = new Promise<void>((resolve) => {
+        resolveFirstClaimed = resolve
+      })
+      let resolveRetryCompleted!: () => void
+      const retryCompleted = new Promise<void>((resolve) => {
+        resolveRetryCompleted = resolve
+      })
+
+      const headlessSpawner = createHeadlessSpawner({
+        repoRoot,
+        platform: 'linux',
+        killGraceMs: 25,
+        killProcess: (pid, sig) => {
+          killCalls.push({ pid, signal: sig })
+        },
+        spawnHeadless: (_cmd, _args, opts) => {
+          spawnCount += 1
+          const attempt = spawnCount
+          const pid = 51_000 + attempt
+          const taskId = opts.env['SUPERSONIC_TASK_ID'] ?? ''
+          const runId = opts.env['SUPERSONIC_RUN_ID'] ?? ''
+          const child = Object.assign(new EventEmitter(), { pid })
+
+          if (attempt === 1) {
+            firstRunId = runId
+            // Worker 1 claims the task and hangs forever (ignoring SIGTERM, requiring process-group teardown)
+            void (async () => {
+              const claimed = await workerClient.claimTask(
+                board.projectId,
+                board.boardId,
+                taskId,
+                runId,
+              )
+              expect(claimed.outcome).toBe('claimed')
+              resolveFirstClaimed()
+            })()
+          } else {
+            // Retry 1 runs on the preserved worktree, claims, hands off to Done, and exits 0 cleanly
+            void (async () => {
+              const claimed = await workerClient.claimTask(
+                board.projectId,
+                board.boardId,
+                taskId,
+                runId,
+              )
+              expect(claimed.outcome).toBe('claimed')
+              await workerClient.callTool('handoff', {
+                project_id: board.projectId,
+                board_id: board.boardId,
+                task_id: taskId,
+                lease_id: claimed.lease_id!,
+                run_id: runId,
+                status: 'Done',
+                role: 'developer',
+                checkpoint: 'Recovered on preserved worktree',
+              })
+              child.emit('exit', 0, null)
+              resolveRetryCompleted()
+            })()
+          }
+
+          return child
+        },
+      })
+
+      const runner = new AutonomousQueueRunner({
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok',
+        projectId: board.projectId,
+        boardId: board.boardId,
+        repoRoot,
+        roles: {
+          developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        },
+        cooldownMs: 30_000,
+        postHandoffGraceMs: 30,
+        leaseExpiredGraceMs: 25,
+        postHandoffPollMs: 15,
+        worktreeProvider: wt,
+        spawner: headlessSpawner.spawn,
+        onLog: (msg) => {
+          logs.push(msg)
+        },
+        onRunFinished: (manifest) => {
+          finishedManifests.push(manifest)
+        },
+      })
+
+      // Dispatch via task.claimable WITHOUT task_cursor -> slot.dispatchedCursor is absent!
+      const dispatched = await runner.handleWorkspaceEvent({
+        event: 'task.claimable',
+        eventId: 'ev-nocursor-1',
+        occurredAt: new Date().toISOString(),
+        payload: {
+          project_id: board.projectId,
+          board_id: board.boardId,
+          task_id: 't-hang-nocursor',
+          task_key: 'ENG-357',
+          title: 'Stuck Playwright script without dispatchedCursor',
+          status: 'Ready',
+          role: 'developer',
+        },
+      })
+      expect(dispatched).toBe(true)
+      expect(runner.getActiveSlots()[0]?.dispatchedCursor).toBeUndefined()
+
+      await firstClaimed
+      // Wait for at least one active-slot poll to observe our own lease (observedOwnLease = true)
+      await waitFor(() =>
+        board.toolCalls.some(
+          (call) => call.name === 'read_task' && call.args['task_id'] === 't-hang-nocursor',
+        ),
+      )
+      await new Promise((r) => setTimeout(r, 30))
+      expect(killCalls).toHaveLength(0)
+
+      // Now expire the lease on the server (returns task to Ready for developer, unleased)
+      board.expireLease('t-hang-nocursor')
+      expect(board.getTask('t-hang-nocursor')?.status).toBe('Ready')
+      expect(board.getTask('t-hang-nocursor')?.lease).toBeNull()
+
+      // First worker must be reaped via full process-group teardown (-pid), dirty worktree preserved,
+      // manifest marked needs_attention, and first retry immediately re-dispatched and completed!
+      await retryCompleted
+      await runner.waitForIdle()
+      // Give SIGKILL escalation timer (25ms) a moment to confirm full process-group escalation
+      await new Promise((r) => setTimeout(r, 40))
+
+      expect(spawnCount).toBe(2)
+      expect(killCalls.some((c) => c.pid === -51_001 && c.signal === 'SIGTERM')).toBe(true)
+      expect(killCalls.some((c) => c.pid === -51_001 && c.signal === 'SIGKILL')).toBe(true)
+      expect(wt.removedPaths).toEqual([])
+      expect(runner.getPausedRoles()).toHaveLength(0)
+      expect(runner.getActiveSlots()).toHaveLength(0)
+      expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+
+      const firstManifest = finishedManifests.find((m) => m.runId === firstRunId)
+      expect(firstManifest).toMatchObject({
+        taskKey: 'ENG-357',
+        status: 'needs_attention',
+        summary: 'Lease expired while worker hung; reaped process group',
+      })
+      expect(finishedManifests[1]).toMatchObject({
+        taskKey: 'ENG-357',
+        status: 'completed',
+      })
+      expect(
+        logs.some((line) =>
+          line.includes('Reaped hung lease-expired worker for ENG-357 (developer); freeing slot.'),
+        ),
+      ).toBe(true)
+      expect(logs.some((line) => line.includes('preserved worktree (dirty)'))).toBe(true)
+      expect(board.getTask('t-hang-nocursor')?.status).toBe('Done')
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('classifies lease expiry WITH dispatchedCursor as lease_expired / needs_attention (never handoff) and trips circuit breaker backoff after repeated consecutive hangs', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-hang-cursor',
+          key: 'ENG-358',
+          title: 'Deterministic hang with dispatchedCursor',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(false)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const killedPids: number[] = []
+    const finishedManifests: WorkerRunManifest[] = []
+    const logs: string[] = []
+    let spawnCount = 0
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-hang-cursor',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      postHandoffGraceMs: 25,
+      leaseExpiredGraceMs: 20,
+      postHandoffPollMs: 0,
+      circuitBreakerMaxNoProgress: 2,
+      circuitBreakerBackoffMs: 60_000,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onRunFinished: (manifest) => {
+        finishedManifests.push(manifest)
+      },
+      spawner: (spec) => {
+        spawnCount += 1
+        const pid = 52_000 + spawnCount
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+
+        // Every attempt claims, hangs, and has its lease expired back to Ready
+        void (async () => {
+          const claimed = await workerClient.claimTask(
+            board.projectId,
+            board.boardId,
+            taskId,
+            runId,
+          )
+          expect(claimed.outcome).toBe('claimed')
+          await new Promise((r) => setTimeout(r, 20))
+          board.expireLease(taskId)
+        })()
+
+        return {
+          pid,
+          kill: () => {
+            killedPids.push(pid)
+          },
+          waitForExit: () => new Promise(() => {}),
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+
+    // Wait for 2 consecutive lease-expired hangs to be reaped and trip the circuit breaker
+    await waitFor(
+      () => finishedManifests.length >= 2 && runner.getTrippedCircuitBreakers().length === 1,
+    )
+    // Wait briefly to confirm no 3rd dispatch happens while breaker is open
+    await new Promise((r) => setTimeout(r, 80))
+
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(spawnCount).toBe(2)
+    expect(killedPids).toEqual([52_001, 52_002])
+    expect(wt.removedPaths).toEqual([])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+
+    expect(finishedManifests).toHaveLength(2)
+    for (const manifest of finishedManifests) {
+      expect(manifest.status).toBe('needs_attention')
+      expect(manifest.summary).toBe('Lease expired while worker hung; reaped process group')
+      expect(manifest.summary).not.toContain('Handed off')
+    }
+
+    const tripped = runner.getTrippedCircuitBreakers()
+    expect(tripped).toHaveLength(1)
+    expect(tripped[0]).toMatchObject({
+      taskId: 't-hang-cursor',
+      taskKey: 'ENG-358',
+      role: 'developer',
+      consecutiveNoProgress: 2,
+      reason: 'consecutive_lease_expired',
+    })
+    expect(
+      logs.some((line) =>
+        line.includes(
+          'Warning: circuit breaker tripped for ENG-358 (developer) after 2 consecutive lease-expired hangs',
+        ),
+      ),
+    ).toBe(true)
+    expect(logs.some((line) => line.includes('Circuit breaker open for ENG-358 (developer)'))).toBe(
+      true,
+    )
+  })
+
+  it('never reaps a freshly launched worker without dispatchedCursor that has not yet claimed when duplicate task.claimable or board.updated events arrive', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-fresh-nocursor',
+          key: 'ENG-359',
+          title: 'Slow startup worker without dispatchedCursor',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    let killCount = 0
+    let allowClaim!: () => void
+    const claimGate = new Promise<void>((resolve) => {
+      allowClaim = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-fresh-nocursor',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      postHandoffGraceMs: 20,
+      leaseExpiredGraceMs: 15,
+      postHandoffPollMs: 15,
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          pid: 53_001,
+          kill: () => {
+            killCount += 1
+          },
+          waitForExit: async () => {
+            await claimGate
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'developer',
+              checkpoint: 'Completed after slow start',
+            })
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const dispatched = await runner.handleWorkspaceEvent({
+      event: 'task.claimable',
+      eventId: 'ev-fresh-nc-1',
+      occurredAt: new Date().toISOString(),
+      payload: {
+        project_id: board.projectId,
+        board_id: board.boardId,
+        task_id: 't-fresh-nocursor',
+        task_key: 'ENG-359',
+        title: 'Slow startup worker without dispatchedCursor',
+        status: 'Ready',
+        role: 'developer',
+      },
+    })
+    expect(dispatched).toBe(true)
+
+    const task = board.getTask('t-fresh-nocursor')!
+    await runner.handleWorkspaceEvent(board.emitTaskClaimable(task))
+    await runner.handleWorkspaceEvent(board.emitBoardUpdated(task))
+
+    // Wait across several poll + grace cycles: worker has NOT claimed yet -> MUST NOT be reaped!
+    await new Promise((r) => setTimeout(r, 90))
+    expect(killCount).toBe(0)
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    allowClaim()
+    await runner.waitForIdle()
+    expect(killCount).toBe(0)
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+    expect(board.getTask('t-fresh-nocursor')?.status).toBe('Done')
+  })
+
+  it('keeps genuine post-handoff to another role, Human review, or Done finalized as completed without incrementing the circuit breaker', async () => {
+    const board = new FakeBoard({
+      statuses: {
+        Backlog: { kind: 'waiting', role: null },
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        'In review': { kind: 'claimable', role: null },
+        'Waiting for human': { kind: 'human', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      stageOrder: ['Backlog', 'Ready', 'In progress', 'In review', 'Waiting for human', 'Done'],
+      tasks: [
+        {
+          id: 't-gen-rev',
+          key: 'ENG-361',
+          title: 'Genuine handoff to reviewer then Done',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-gen-human',
+          key: 'ENG-362',
+          title: 'Genuine handoff to human review',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const finishedManifests: WorkerRunManifest[] = []
+    const controller = new AbortController()
+    let resolveAllDone!: () => void
+    const allDone = new Promise<void>((resolve) => {
+      resolveAllDone = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-genuine-handoffs',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      postHandoffGraceMs: 25,
+      leaseExpiredGraceMs: 20,
+      postHandoffPollMs: 15,
+      circuitBreakerMaxNoProgress: 2,
+      worktreeProvider: wt,
+      onRunFinished: (manifest) => {
+        finishedManifests.push(manifest)
+        if (finishedManifests.length >= 3) {
+          resolveAllDone()
+        }
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const role = spec.prompt.match(/- role:\s*(\S+)/)?.[1] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        // Every worker claims, hands off cleanly, and lingers so the post-handoff reaper finalizes it
+        void (async () => {
+          const claimed = await workerClient.claimTask(
+            board.projectId,
+            board.boardId,
+            taskId,
+            runId,
+          )
+          expect(claimed.outcome).toBe('claimed')
+          if (taskId === 't-gen-rev' && role === 'developer') {
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'In review',
+              role: 'reviewer',
+              checkpoint: 'Ready for review',
+            })
+          } else if (taskId === 't-gen-rev' && role === 'reviewer') {
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'reviewer',
+              checkpoint: 'Approved',
+            })
+          } else {
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Waiting for human',
+              assignee_kind: 'human',
+              checkpoint: 'Waiting for human sign-off',
+            })
+          }
+        })()
+        return {
+          pid: 54_000 + finishedManifests.length,
+          kill: () => {},
+          waitForExit: () => new Promise(() => {}),
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await allDone
+    await runner.waitForIdle()
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(finishedManifests).toHaveLength(3)
+    for (const m of finishedManifests) {
+      expect(m.status).toBe('completed')
+      expect(m.summary).toContain('Handed off')
+    }
+    expect(runner.getTrippedCircuitBreakers()).toHaveLength(0)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(board.getTask('t-gen-rev')?.status).toBe('Done')
+    expect(board.getTask('t-gen-human')?.status).toBe('Waiting for human')
   })
 })
