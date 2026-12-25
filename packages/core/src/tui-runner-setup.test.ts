@@ -17,6 +17,7 @@ import {
 import {
   NO_ENABLED_BOARDS_NOTICE,
   RUNNER_SETUP_BOARD_ENABLED_ROW,
+  RUNNER_SETUP_DESKTOP_MIN_WIDTH,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   handleRunnerSetupKey,
@@ -979,5 +980,196 @@ describe('tui-runner-setup', () => {
     expect(picked.handled).toBe(true)
     expect(picked.state.runnerSetup?.agentPicker).toBeNull()
     expect(picked.state.runnerSetup?.roles[0]?.agent).toBe(setup.agentChoices[1])
+  })
+
+  it('preserves configured per-role model across Runner Setup edits and config.local.json saves', () => {
+    const shared = {
+      project_id: 'proj-1',
+      runner: {
+        boards: {
+          'board-cnt': {
+            name: 'Content',
+            enabled: true,
+            roles: {
+              writer: { agent: 'claude-code', model: 'opus', max_concurrency: 1, worktree: false },
+              editor: {
+                agent: 'antigravity',
+                model: 'gemini-neon',
+                max_concurrency: 1,
+                worktree: false,
+              },
+            },
+          },
+        },
+      },
+    }
+    const local = {
+      runner: {
+        boards: {
+          'board-cnt': {
+            enabled: true,
+            roles: {
+              // Local override of shared model + local-only model on a third role
+              editor: { model: 'gemini-pro' },
+              researcher: { agent: 'pi', model: 'grok-4', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    }
+    const loaded: LoadedWorkspaceConfig = {
+      rootDir: '/tmp/repo',
+      shared,
+      local,
+      config: mergeWorkspaceConfigs(shared, local),
+    }
+
+    const contentBoard: BoardSnapshot['board'] = {
+      ...SAMPLE_CONTENT_BOARD,
+      roles: ['writer', 'editor', 'researcher'],
+    }
+
+    let setup = createRunnerSetupState({
+      board: contentBoard,
+      workspaceConfig: loaded.config,
+      agents: SAMPLE_AGENTS,
+    })
+
+    // Drafts carry configured models from shared + local overrides
+    expect(setup.roles.map((r) => ({ role: r.role, model: r.model }))).toEqual([
+      { role: 'writer', model: 'opus' },
+      { role: 'editor', model: 'gemini-pro' },
+      { role: 'researcher', model: 'grok-4' },
+    ])
+
+    // Edit writer concurrency (+) and disable researcher ([Space] on enabled col) — model must stay intact!
+    setup = handleRunnerSetupKey(setup, '+', { width: 100 }).state // writer concurrency 1 -> 2
+    setup = handleRunnerSetupKey(setup, 'j', { width: 100 }).state // editor
+    setup = handleRunnerSetupKey(setup, 'j', { width: 100 }).state // researcher
+    setup = handleRunnerSetupKey(setup, ' ', { width: 100 }).state // disable researcher
+
+    expect(setup.roles[0]?.model).toBe('opus')
+    expect(setup.roles[1]?.model).toBe('gemini-pro')
+    expect(setup.roles[2]?.enabled).toBe(false)
+    expect(setup.roles[2]?.model).toBe('grok-4')
+
+    const { localConfig, resolvedConfig } = buildRunnerSetupLocalConfig(setup, loaded)
+
+    // Shared-only model (`writer: opus`) stays inherited without redundant duplication in local,
+    // while local override (`editor: gemini-pro`) and local-only (`researcher: grok-4`, even disabled) are preserved!
+    expect(localConfig.runner?.boards?.['board-cnt']?.roles?.['writer']?.model).toBeUndefined()
+    expect(localConfig.runner?.boards?.['board-cnt']?.roles?.['editor']?.model).toBe('gemini-pro')
+    expect(localConfig.runner?.boards?.['board-cnt']?.roles?.['researcher']?.model).toBe('grok-4')
+    expect(localConfig.runner?.boards?.['board-cnt']?.roles?.['researcher']?.enabled).toBe(false)
+
+    // Resolved config preserves all configured models cleanly
+    const resolvedAll = resolveBoardRunnerRoles(resolvedConfig, 'board-cnt', {
+      includeDisabled: true,
+    })
+    expect(resolvedAll['writer']?.model).toBe('opus')
+    expect(resolvedAll['editor']?.model).toBe('gemini-pro')
+    expect(resolvedAll['researcher']?.model).toBe('grok-4')
+  })
+
+  it('displays configured model as a subtle inline suffix (e.g. pi · grok-4) with clean truncation and column alignment at 60, 90, and 140 cols + NO_COLOR', () => {
+    const contentBoard: BoardSnapshot['board'] = {
+      id: 'board-cnt',
+      name: 'Content',
+      key: 'CNT',
+      roles: ['researcher', 'writer', 'editor'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const workspaceConfig = mergeWorkspaceConfigs(undefined, {
+      runner: {
+        boards: {
+          'board-cnt': {
+            enabled: true,
+            roles: {
+              researcher: { agent: 'pi', model: 'grok-4', max_concurrency: 1, worktree: false },
+              writer: {
+                agent: 'claude-code',
+                model: 'anthropic/claude-sonnet-4-5-20250929-extended',
+                max_concurrency: 2,
+                worktree: true,
+              },
+              editor: { agent: 'codex', max_concurrency: 1, worktree: true },
+            },
+          },
+        },
+      },
+    })
+
+    const setup = createRunnerSetupState({
+      board: contentBoard,
+      workspaceConfig,
+      agents: SAMPLE_AGENTS,
+    })
+
+    const palettes: Array<{ depth: ColorDepth; theme: TuiTheme }> = [
+      { depth: 'truecolor', theme: 'dark' },
+      { depth: 'truecolor', theme: 'light' },
+      { depth: 'none', theme: 'dark' },
+    ]
+
+    for (const width of [60, 90, 140] as const) {
+      for (const palSpec of palettes) {
+        const palette = createTuiPalette(palSpec.depth, palSpec.theme)
+        const lines = renderRunnerSetupView(setup, {
+          width,
+          height: 24,
+          palette,
+        })
+
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (palSpec.depth === 'none') {
+            expect(line).toBe(stripAnsi(line))
+          }
+        }
+
+        const plainLines = lines.map(stripAnsi)
+        const plain = plainLines.join('\n')
+
+        // Short model displays verbatim next to agent name across all widths
+        expect(plain).toContain('pi · grok-4')
+        // Unset model does not render a stray middot suffix
+        expect(plain).toContain('◀ codex ▶')
+        expect(plain).not.toContain('codex ·')
+
+        if (width >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
+          const headerIdx = plainLines.findIndex(
+            (l) => l.includes('Role') && l.includes('Concurrency') && l.includes('Worktree'),
+          )
+          expect(headerIdx).toBeGreaterThanOrEqual(0)
+          const concColPos = plainLines[headerIdx]!.indexOf('Concurrency')
+          const wtColPos = plainLines[headerIdx]!.indexOf('Worktree')
+
+          const researcherRow = plainLines.find((l) => l.includes('researcher'))!
+          const writerRow = plainLines.find((l) => l.includes('writer'))!
+          const editorRow = plainLines.find((l) => l.includes('editor'))!
+
+          // Long model truncates cleanly inside `◀ ... ▶` without clipping closing `▶` or shifting columns
+          expect(writerRow).toContain('◀ claude-code ·')
+          expect(writerRow).toContain('▶')
+          expect(researcherRow.slice(concColPos)).toMatch(/^◀ 1 ▶/)
+          expect(writerRow.slice(concColPos)).toMatch(/^◀ 2 ▶/)
+          expect(editorRow.slice(concColPos)).toMatch(/^◀ 1 ▶/)
+          expect(researcherRow.slice(wtColPos)).toMatch(/^\[ \] Shared/)
+          expect(writerRow.slice(wtColPos)).toMatch(/^\[✓\] Isolated/)
+          expect(editorRow.slice(wtColPos)).toMatch(/^\[✓\] Isolated/)
+        } else {
+          // Narrow (60 cols): card layout keeps `Agent: ◀ ... ▶` intact even for long models
+          const writerAgentLine = plainLines.find(
+            (l) => l.includes('Agent:') && l.includes('claude-code'),
+          )!
+          expect(writerAgentLine).toContain('◀ claude-code ·')
+          expect(writerAgentLine).toContain('▶')
+        }
+      }
+    }
   })
 })

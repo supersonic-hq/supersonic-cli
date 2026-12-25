@@ -1405,6 +1405,33 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(headlessSpec?.permissions).toBe('prompt')
     expect(headlessSpec?.args).toContain('--print')
     expect(headlessSpec?.args).not.toContain('--dangerously-skip-permissions')
+    expect(headlessSpec?.args).not.toContain('--model')
+
+    // Forwarding per-role model through launchTaskFromCockpit
+    let modelSpec: { command: string; model?: string; args: string[] } | undefined
+    await launchTaskFromCockpit({
+      client,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      task: sampleSnapshot.tasks[0]!,
+      agent: 'pi',
+      model: 'grok-4',
+      permissions: 'auto',
+      repoRoot: '/tmp/repo',
+      homeDir: '/tmp/no-home',
+      worktreeProvider: wtProvider,
+      spawner: (spec) => {
+        modelSpec = {
+          command: spec.command,
+          ...(spec.model ? { model: spec.model } : {}),
+          args: spec.args,
+        }
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+    expect(modelSpec?.command).toBe('pi')
+    expect(modelSpec?.model).toBe('grok-4')
+    expect(modelSpec?.args.slice(0, 5)).toEqual(['--approve', '--model', 'grok-4', '-p', '--'])
   })
 
   it('renders passive update badges without line overflow across 60/90/140 cols and NO_COLOR', () => {

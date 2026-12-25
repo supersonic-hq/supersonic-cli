@@ -8906,6 +8906,7 @@ export interface LaunchTaskFromCockpitOptions {
   boardId: string
   task: BoardTaskSummary
   agent: string
+  model?: string
   permissions?: AgentPermissionMode
   repoRoot: string
   homeDir?: string
@@ -8937,6 +8938,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
 
   const spec = buildAgentLaunchSpec({
     agent: options.agent,
+    ...(options.model ? { model: options.model } : {}),
     ...(options.permissions ? { permissions: options.permissions } : {}),
     task: {
       projectId: options.projectId,

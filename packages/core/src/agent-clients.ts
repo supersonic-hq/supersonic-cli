@@ -77,6 +77,8 @@ export interface DeclarativeAgentPreset {
   readonly command: string
   readonly run: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly resume: Readonly<Record<AgentPermissionMode, readonly string[]>>
+  readonly modelArgFlag?: string
+  readonly modelArgInsertBefore?: string
   readonly env?: Readonly<Partial<Record<AgentPermissionMode, Readonly<Record<string, string>>>>>
 }
 
@@ -95,6 +97,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         auto: ['--dangerously-skip-permissions', '--continue'],
         prompt: ['--continue'],
       },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '--print',
     },
     codex: {
       id: 'codex',
@@ -107,6 +111,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         auto: ['resume', '--last'],
         prompt: ['resume', '--last'],
       },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '{{prompt}}',
     },
     antigravity: {
       id: 'antigravity',
@@ -119,6 +125,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--continue'],
         prompt: ['--continue'],
       },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '--print',
     },
     pi: {
       id: 'pi',
@@ -131,6 +139,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         auto: ['--approve', '--continue'],
         prompt: ['--continue'],
       },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '-p',
     },
     opencode: {
       id: 'opencode',
@@ -143,6 +153,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         auto: ['--continue'],
         prompt: ['--continue'],
       },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '{{prompt}}',
       env: {
         auto: {
           OPENCODE_PERMISSION: OPENCODE_ALLOW_ALL_PERMISSION_JSON,
@@ -359,6 +371,7 @@ export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
 
 export interface BuildLaunchSpecOptions {
   agent: string
+  model?: string
   task: TaskPromptInput
   permissions?: AgentPermissionMode
   homeDir?: string
@@ -368,6 +381,7 @@ export interface BuildLaunchSpecOptions {
 
 export interface AgentLaunchSpec {
   agent: string
+  model?: string
   permissions: AgentPermissionMode
   command: string
   args: string[]
@@ -425,8 +439,30 @@ function resolveDefaultShell(
   return platform === 'win32' ? env['COMSPEC']?.trim() || 'cmd' : '/bin/sh'
 }
 
+function buildOfficialRunArgs(
+  preset: DeclarativeAgentPreset,
+  permissions: AgentPermissionMode,
+  templateVars: Record<string, string>,
+  model?: string,
+): string[] {
+  const rawArgs = preset.run[permissions]
+  const expanded = rawArgs.map((arg) => expandTemplate(arg, templateVars))
+  if (model && preset.modelArgFlag) {
+    const insertIdx = preset.modelArgInsertBefore
+      ? rawArgs.indexOf(preset.modelArgInsertBefore)
+      : -1
+    if (insertIdx >= 0) {
+      expanded.splice(insertIdx, 0, preset.modelArgFlag, model)
+    } else {
+      expanded.push(preset.modelArgFlag, model)
+    }
+  }
+  return expanded
+}
+
 export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaunchSpec {
   const permissions: AgentPermissionMode = options.permissions ?? 'auto'
+  const normalizedModel = options.model?.trim() || undefined
   const prompt = buildTaskLaunchPrompt(options.task)
   const baseEnv: Record<string, string> = {
     SUPERSONIC_RUN_ID: options.task.runId,
@@ -446,6 +482,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     board_id: options.task.boardId,
     run_id: options.task.runId,
     role: options.task.role ?? '',
+    model: normalizedModel ?? '',
   }
 
   if (isOfficialClient(options.agent)) {
@@ -461,9 +498,10 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 
     return {
       agent: options.agent,
+      ...(normalizedModel ? { model: normalizedModel } : {}),
       permissions,
       command: preset.command,
-      args: preset.run[permissions].map((arg) => expandTemplate(arg, templateVars)),
+      args: buildOfficialRunArgs(preset, permissions, templateVars, normalizedModel),
       cwd: options.task.worktreePath,
       env: {
         ...baseEnv,
@@ -485,6 +523,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 
   return {
     agent: options.agent,
+    ...(normalizedModel ? { model: normalizedModel } : {}),
     permissions,
     command: expandTemplate(custom.command, templateVars),
     args: custom.args.map((arg) => expandTemplate(arg, templateVars)),

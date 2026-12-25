@@ -513,4 +513,107 @@ describe('server URL, env dirs, gitignore, and directory walking', () => {
       /No \.supersonic\/config\.json/,
     )
   })
+
+  it('validates, trims, merges, and resolves per-role model config across config.json and config.local.json', () => {
+    // Trims valid non-empty models and rejects empty/whitespace-only model strings
+    const parsedShared = parseSupersonicProjectConfig(
+      JSON.stringify({
+        project_id: PROJECT_ID,
+        default_agent: 'claude-code',
+        runner: {
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Content / CNT',
+              roles: {
+                writer: { agent: 'claude-code', model: '  opus  ' },
+                editor: { agent: 'antigravity', model: 'gemini-neon' },
+                researcher: { agent: 'pi' },
+              },
+            },
+          },
+        },
+      }),
+    )
+    expect(parsedShared.runner?.boards?.[BOARD_ENG_ID]?.roles?.['writer']?.model).toBe('opus')
+
+    expect(() =>
+      parseSupersonicProjectConfig(
+        JSON.stringify({
+          project_id: PROJECT_ID,
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: {
+                roles: { writer: { agent: 'claude-code', model: '' } },
+              },
+            },
+          },
+        }),
+      ),
+    ).toThrow()
+
+    expect(() =>
+      parseSupersonicLocalConfig(
+        JSON.stringify({
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: {
+                roles: { writer: { model: '   ' } },
+              },
+            },
+          },
+        }),
+      ),
+    ).toThrow()
+
+    // Local config overrides one role's model, sets a model on a shared role without one,
+    // and overrides max_concurrency without clobbering shared model
+    const parsedLocal = parseSupersonicLocalConfig(
+      JSON.stringify({
+        runner: {
+          boards: {
+            [BOARD_ENG_ID]: {
+              roles: {
+                writer: { max_concurrency: 2 },
+                editor: { model: 'gemini-pro' },
+                researcher: { model: 'grok-4' },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const merged = mergeWorkspaceConfigs(parsedShared, parsedLocal)
+    const roles = resolveBoardRunnerRoles(merged, BOARD_ENG_ID)
+    expect(roles).toEqual({
+      writer: {
+        agent: 'claude-code',
+        model: 'opus',
+        max_concurrency: 2,
+        worktree: true,
+      },
+      editor: {
+        agent: 'antigravity',
+        model: 'gemini-pro',
+        max_concurrency: 1,
+        worktree: true,
+      },
+      researcher: {
+        agent: 'pi',
+        model: 'grok-4',
+        max_concurrency: 1,
+        worktree: true,
+      },
+    })
+
+    // Omitting model leaves the key undefined/absent
+    const sharedOnly = mergeWorkspaceConfigs(parsedShared, undefined)
+    const sharedRoles = resolveBoardRunnerRoles(sharedOnly, BOARD_ENG_ID)
+    expect(sharedRoles['researcher']).toEqual({
+      agent: 'pi',
+      max_concurrency: 1,
+      worktree: true,
+    })
+    expect('model' in (sharedRoles['researcher'] ?? {})).toBe(false)
+  })
 })

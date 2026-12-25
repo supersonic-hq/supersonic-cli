@@ -35,6 +35,7 @@ export const RoleRunnerConfigSchema = z
   .object({
     enabled: z.boolean().optional(),
     agent: z.string().min(1).optional(),
+    model: z.string().trim().min(1).optional(),
     max_concurrency: z.number().int().positive().optional(),
     worktree: z.boolean().optional(),
   })
@@ -44,6 +45,7 @@ export type RoleRunnerConfig = z.infer<typeof RoleRunnerConfigSchema>
 
 export interface ResolvedRoleRunnerConfig {
   agent: string
+  model?: string
   max_concurrency: number
   worktree: boolean
 }
@@ -415,8 +417,10 @@ export function resolveBoardRunnerRoles(
         `Runner role "${role}" on board ${boardId} has no "agent" configured and no "default_agent" is set in ${PROJECT_CONFIG_FILENAME} or ${LOCAL_CONFIG_FILENAME}.`,
       )
     }
+    const normalizedModel = roleCfg.model?.trim()
     resolved[role] = {
       agent,
+      ...(normalizedModel ? { model: normalizedModel } : {}),
       max_concurrency: roleCfg.max_concurrency ?? 1,
       worktree: roleCfg.worktree ?? true,
     }
