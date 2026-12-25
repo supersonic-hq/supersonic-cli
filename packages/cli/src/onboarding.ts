@@ -473,12 +473,12 @@ export function renderReadyCardLines(options: ReadyCardRenderOptions): string[] 
   if (agents.length === 0) {
     lines.push(
       clampLine(
-        `${palette.boldPaper('Coding agents:')} ${palette.slate('none detected on PATH yet')}`,
+        `${palette.boldPaper('Agents:')} ${palette.slate('none detected on PATH yet')}`,
         width,
       ),
     )
   } else {
-    lines.push(clampLine(palette.boldPaper('Detected coding agents:'), width))
+    lines.push(clampLine(palette.boldPaper('Detected agents:'), width))
     for (const agent of agents) {
       const badgeText =
         agent.tone === 'teal' ? palette.teal(agent.badge) : palette.amber(agent.badge)

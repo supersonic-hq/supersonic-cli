@@ -1172,4 +1172,188 @@ describe('tui-runner-setup', () => {
       }
     }
   })
+
+  it('disables worktree toggles with clear non-git indicators across 60/90/140 cols and NO_COLOR, and preserves board-level worktree in sparse saves', () => {
+    // 1. Non-git workspace: worktree defaults OFF, focus/keys/mouse cannot toggle it ON, renders cleanly at 60/90/140 + NO_COLOR
+    const nonGitSetup = createRunnerSetupState({
+      board: SAMPLE_CONTENT_BOARD,
+      workspaceConfig: EMPTY_WORKSPACE_CONFIG,
+      agents: SAMPLE_AGENTS,
+      isGitRepo: false,
+    })
+    expect(nonGitSetup.isGitRepo).toBe(false)
+    expect(nonGitSetup.roles.every((r) => !r.worktree)).toBe(true)
+
+    // Enable board and writer role, then Tab through all columns on row 0 — must skip 'worktree'
+    let s = handleRunnerSetupKey(nonGitSetup, ' ').state
+    s = handleRunnerSetupKey(s, 'j').state // row 0, enabled
+    s = handleRunnerSetupKey(s, ' ').state // enable writer
+    expect(s.focusedRow).toBe(0)
+    expect(s.focusedCol).toBe('enabled')
+    s = handleRunnerSetupKey(s, '\t').state
+    expect(s.focusedCol).toBe('agent')
+    s = handleRunnerSetupKey(s, '\t').state
+    expect(s.focusedCol).toBe('concurrency')
+    s = handleRunnerSetupKey(s, '\t').state
+    // Skipped worktree -> moved straight to row 1 ('editor'), 'enabled'
+    expect(s.focusedRow).toBe(1)
+    expect(s.focusedCol).toBe('enabled')
+
+    // Even if focusedCol is forced to 'worktree', Space / Left / Right cannot toggle worktree ON
+    const forcedWorktreeFocus = { ...s, focusedRow: 0, focusedCol: 'worktree' as const }
+    expect(handleRunnerSetupKey(forcedWorktreeFocus, ' ').state.roles[0]?.worktree).toBe(false)
+    expect(handleRunnerSetupKey(forcedWorktreeFocus, '\u001b[C').state.roles[0]?.worktree).toBe(
+      false,
+    )
+
+    // Render across 60, 90, and 140 columns + truecolor/ansi256/none (NO_COLOR)
+    for (const width of [60, 90, 140]) {
+      for (const depth of [
+        'truecolor',
+        'ansi256',
+        'none',
+      ] as const satisfies readonly ColorDepth[]) {
+        const palette = createTuiPalette(depth, 'dark')
+        const { lines, hitMap } = renderRunnerSetupViewWithLayout(s, {
+          width,
+          height: 24,
+          palette,
+        })
+        const statusLine = renderRunnerSetupStatusLine(s, width, palette)
+        const plain = lines.map(stripAnsi).join('\n')
+        const statusPlain = stripAnsi(statusLine)
+
+        expect(plain).toContain('[ ] Off (no git)')
+        expect(plain).not.toContain('[✓] Isolated')
+        expect(statusPlain).toContain('Non-git')
+        expect(visibleWidth(statusLine)).toBeLessThanOrEqual(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        if (depth === 'none') {
+          expect(lines.join('\n')).not.toContain('\u001b')
+          expect(statusLine).not.toContain('\u001b')
+        }
+        // Worktree hit targets are omitted so mouse clicks cannot enable worktree
+        for (const rowHit of hitMap.roleRows) {
+          expect(rowHit.worktreeRect).toBeUndefined()
+        }
+      }
+    }
+
+    // Saving in a non-git workspace keeps config sparse (omits redundant worktree: false when unset in shared)
+    const emptyLoaded: LoadedWorkspaceConfig = {
+      rootDir: '/tmp/non-git-content',
+      config: EMPTY_WORKSPACE_CONFIG,
+    }
+    const nonGitSaved = buildRunnerSetupLocalConfig(s, emptyLoaded)
+    expect(nonGitSaved.localConfig.runner?.boards?.['board-cnt']?.roles?.['writer']).toEqual({})
+    expect(
+      resolveBoardRunnerRoles(nonGitSaved.resolvedConfig, 'board-cnt', { isGitRepo: false }),
+    ).toEqual({
+      writer: { agent: 'antigravity', max_concurrency: 1, worktree: false },
+    })
+
+    // Saving in a non-git workspace overrides shared worktree: true cleanly with worktree: false
+    const sharedExplicitWtLoaded: LoadedWorkspaceConfig = {
+      rootDir: '/tmp/non-git-content',
+      shared: {
+        project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+        default_agent: 'antigravity',
+        runner: {
+          boards: {
+            'board-cnt': {
+              worktree: true,
+              roles: {
+                writer: { worktree: true },
+              },
+            },
+          },
+        },
+      },
+      config: mergeWorkspaceConfigs(
+        {
+          project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          default_agent: 'antigravity',
+          runner: {
+            boards: {
+              'board-cnt': {
+                worktree: true,
+                roles: {
+                  writer: { worktree: true },
+                },
+              },
+            },
+          },
+        },
+        undefined,
+      ),
+    }
+    const fixedSetup = createRunnerSetupState({
+      board: SAMPLE_CONTENT_BOARD,
+      workspaceConfig: sharedExplicitWtLoaded.config,
+      agents: SAMPLE_AGENTS,
+      isGitRepo: false,
+    })
+    const fixedSaved = buildRunnerSetupLocalConfig(fixedSetup, sharedExplicitWtLoaded)
+    expect(fixedSaved.localConfig.runner?.boards?.['board-cnt']?.worktree).toBe(false)
+    expect(fixedSaved.localConfig.runner?.boards?.['board-cnt']?.roles?.['writer']?.worktree).toBe(
+      false,
+    )
+    expect(
+      resolveEnabledRunnerBoards(fixedSaved.resolvedConfig, { isGitRepo: false })['board-cnt']
+        ?.roles,
+    ).toEqual({
+      writer: { agent: 'antigravity', max_concurrency: 1, worktree: false },
+    })
+
+    // 2. Git repo with board-level worktree: false preserves board.worktree on sparse save and writes explicit role override when toggled ON
+    const localBoardWtConfig = {
+      default_agent: 'antigravity',
+      runner: {
+        boards: {
+          'board-cnt': {
+            name: 'Content / CNT',
+            enabled: true,
+            worktree: false,
+            roles: {
+              writer: {},
+              editor: {},
+            },
+          },
+        },
+      },
+    }
+    const boardWtLoaded: LoadedWorkspaceConfig = {
+      rootDir: '/tmp/mixed-git-repo',
+      local: localBoardWtConfig,
+      config: mergeWorkspaceConfigs(undefined, localBoardWtConfig),
+    }
+    let gitSetup = createRunnerSetupState({
+      board: SAMPLE_CONTENT_BOARD,
+      workspaceConfig: boardWtLoaded.config,
+      agents: SAMPLE_AGENTS,
+      isGitRepo: true,
+    })
+    expect(gitSetup.boards[0]?.worktree).toBe(false)
+    expect(gitSetup.roles.map((r) => r.worktree)).toEqual([false, false])
+
+    // Toggle editor (row 1) worktree ON (override board default) while keeping writer inheriting board.worktree: false
+    gitSetup = { ...gitSetup, focusedRow: 1, focusedCol: 'worktree' }
+    gitSetup = handleRunnerSetupKey(gitSetup, ' ').state
+    expect(gitSetup.roles.map((r) => r.worktree)).toEqual([false, true])
+
+    const gitSaved = buildRunnerSetupLocalConfig(gitSetup, boardWtLoaded)
+    expect(gitSaved.localConfig.runner?.boards?.['board-cnt']?.worktree).toBe(false)
+    expect(gitSaved.localConfig.runner?.boards?.['board-cnt']?.roles?.['writer']).toEqual({})
+    expect(gitSaved.localConfig.runner?.boards?.['board-cnt']?.roles?.['editor']).toEqual({
+      worktree: true,
+    })
+    expect(
+      resolveBoardRunnerRoles(gitSaved.resolvedConfig, 'board-cnt', { isGitRepo: true }),
+    ).toEqual({
+      writer: { agent: 'antigravity', max_concurrency: 1, worktree: false },
+      editor: { agent: 'antigravity', max_concurrency: 1, worktree: true },
+    })
+  })
 })

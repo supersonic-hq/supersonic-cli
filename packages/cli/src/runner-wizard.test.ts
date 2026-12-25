@@ -351,6 +351,8 @@ describe('runRunnerSetupWizard', () => {
     const rendered = readOutput()
     expect(rendered).toContain('Supersonic Runner Setup')
     expect(rendered).toContain('Board: Engineering (ENG)')
+    expect(rendered).toContain('Detected agents:')
+    expect(rendered).not.toContain('Detected coding agents:')
     expect(rendered).toContain('claude-code (Claude Code)')
     expect(rendered).toContain('codex (Codex)')
     expect(rendered).toContain('Saved runner configuration to')

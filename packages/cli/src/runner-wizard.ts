@@ -396,7 +396,7 @@ export async function runRunnerSetupWizard(
     )
   }
   writeLine('')
-  writeLine(palette.boldPaper('Detected coding agents:'))
+  writeLine(palette.boldPaper('Detected agents:'))
   agents.forEach((agent, index) => {
     const label = `${String(index + 1)}. ${agent.id} (${agent.displayName})`
     writeLine(`  ${palette.paper(label.padEnd(32))} ${formatAgentStatusBadge(agent, palette)}`)

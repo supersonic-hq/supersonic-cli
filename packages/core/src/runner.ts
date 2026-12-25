@@ -1015,6 +1015,7 @@ export class AutonomousQueueRunner {
           role,
           runId,
           worktreePath: worktree.path,
+          inPlace: worktree.inPlace,
           ...(checkpoint ? { checkpoint } : {}),
         },
         ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
@@ -1424,14 +1425,18 @@ export class AutonomousQueueRunner {
         break
       case 'operator_stopped':
         this.log(
-          `Stopped worker for ${currentSlot.taskKey} (operator request); preserved worktree at ${currentSlot.worktreePath}.`,
+          currentSlot.inPlace
+            ? `Stopped worker for ${currentSlot.taskKey} (operator request).`
+            : `Stopped worker for ${currentSlot.taskKey} (operator request); preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       case 'board_dropped': {
         const exitDetail =
           exitCode === null ? `signal ${signal ?? 'unknown'}` : `code ${String(exitCode)}`
         this.log(
-          `Worker for ${currentSlot.taskKey} (${roleLabel}) exited (${exitDetail}) after board was dropped; released slot without pausing and preserved worktree at ${currentSlot.worktreePath}.`,
+          currentSlot.inPlace
+            ? `Worker for ${currentSlot.taskKey} (${roleLabel}) exited (${exitDetail}) after board was dropped; released slot without pausing.`
+            : `Worker for ${currentSlot.taskKey} (${roleLabel}) exited (${exitDetail}) after board was dropped; released slot without pausing and preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       }
@@ -1443,14 +1448,18 @@ export class AutonomousQueueRunner {
             : ''
         const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
         this.log(
-          `Paused role "${roleLabel}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved worktree at ${currentSlot.worktreePath}.`,
+          currentSlot.inPlace
+            ? `Paused role "${roleLabel}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}.`
+            : `Paused role "${roleLabel}" (${reason}${exitDetail}) for ${currentSlot.taskKey}${stderrDetail}; preserved worktree at ${currentSlot.worktreePath}.`,
         )
         break
       }
       case 'observation_unavailable': {
         this.log(
           resolution.warning ??
-            `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${roleLabel}) after retries; released slot without pausing role and preserved worktree at ${currentSlot.worktreePath}.`,
+            (currentSlot.inPlace
+              ? `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${roleLabel}) after retries; released slot without pausing role.`
+              : `Warning: could not verify post-exit task state for ${currentSlot.taskKey} (${roleLabel}) after retries; released slot without pausing role and preserved worktree at ${currentSlot.worktreePath}.`),
         )
         break
       }
@@ -1469,11 +1478,12 @@ export class AutonomousQueueRunner {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,
         })
-        const worktreeNote = removal.removed
-          ? 'removed clean worktree'
-          : `preserved worktree (${removal.reason ?? 'preserved'})`
+        const worktreeSuffix =
+          currentSlot.inPlace || removal.reason === 'in_place'
+            ? ''
+            : `; ${removal.removed ? 'removed clean worktree' : `preserved worktree (${removal.reason ?? 'preserved'})`}`
         this.log(
-          `Worker for ${currentSlot.taskKey} exited without claiming (task blocked by prerequisites: ${(resolution.blockers ?? []).join(', ')}); ${worktreeNote}.`,
+          `Worker for ${currentSlot.taskKey} exited without claiming (task blocked by prerequisites: ${(resolution.blockers ?? []).join(', ')})${worktreeSuffix}.`,
         )
         break
       }
@@ -1482,11 +1492,12 @@ export class AutonomousQueueRunner {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,
         })
-        const worktreeNote = removal.removed
-          ? 'removed clean worktree'
-          : `preserved worktree (${removal.reason ?? 'preserved'})`
+        const worktreeSuffix =
+          currentSlot.inPlace || removal.reason === 'in_place'
+            ? ''
+            : `; ${removal.removed ? 'removed clean worktree' : `preserved worktree (${removal.reason ?? 'preserved'})`}`
         this.log(
-          `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${roleLabel}"); ${worktreeNote}.`,
+          `Worker for ${currentSlot.taskKey} exited without claiming or handing off (still unclaimed in "${resolution.taskStatus ?? 'claimable'}" for "${roleLabel}")${worktreeSuffix}.`,
         )
         break
       }
@@ -1495,12 +1506,17 @@ export class AutonomousQueueRunner {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,
         })
-        const worktreeNote = removal.removed
-          ? 'removed clean worktree'
-          : `preserved worktree (${removal.reason ?? 'preserved'})`
-        this.log(
-          `${resolution.warning ?? `Warning: circuit breaker tripped for ${currentSlot.taskKey} (${roleLabel}).`} (${worktreeNote}).`,
-        )
+        const baseWarning =
+          resolution.warning ??
+          `Warning: circuit breaker tripped for ${currentSlot.taskKey} (${roleLabel}).`
+        if (currentSlot.inPlace || removal.reason === 'in_place') {
+          this.log(baseWarning)
+        } else {
+          const worktreeNote = removal.removed
+            ? 'removed clean worktree'
+            : `preserved worktree (${removal.reason ?? 'preserved'})`
+          this.log(`${baseWarning} (${worktreeNote}).`)
+        }
         break
       }
       case 'handoff': {
@@ -1511,7 +1527,10 @@ export class AutonomousQueueRunner {
           repoRoot: this.options.repoRoot,
           inPlace: currentSlot.inPlace,
         })
-        if (removal.removed) {
+        if (currentSlot.inPlace || removal.reason === 'in_place') {
+          const stageNote = observation?.status ? ` (${observation.status})` : ''
+          this.log(`Completed handoff for ${currentSlot.taskKey}${stageNote}.`)
+        } else if (removal.removed) {
           this.log(`Removed clean worktree for ${currentSlot.taskKey} after handoff.`)
         } else {
           this.log(

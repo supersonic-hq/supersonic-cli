@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildAgentLaunchSpec,
   buildAgentResumeSpec,
+  buildTaskLaunchPrompt,
   detectAllMcpClients,
   detectMcpClientConfig,
   OFFICIAL_AGENT_PRESETS,
@@ -543,5 +544,35 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       'developer',
       withoutModel.prompt,
     ])
+  })
+
+  it('renders domain-neutral workspace line in launch prompts when inPlace is true vs isolated worktree', () => {
+    const isolatedPrompt = buildTaskLaunchPrompt({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      taskId: 't-1',
+      taskKey: 'ENG-343',
+      taskTitle: 'Isolated task',
+      role: 'developer',
+      runId: 'run-1',
+      worktreePath: '/tmp/repo/.supersonic/worktrees/ENG-343',
+      inPlace: false,
+    })
+    expect(isolatedPrompt).toContain('- worktree: /tmp/repo/.supersonic/worktrees/ENG-343')
+    expect(isolatedPrompt).not.toContain('- workspace:')
+
+    const inPlacePrompt = buildTaskLaunchPrompt({
+      projectId: 'p-1',
+      boardId: 'b-cnt',
+      taskId: 't-2',
+      taskKey: 'CNT-12',
+      taskTitle: 'Draft launch post',
+      role: 'writer',
+      runId: 'run-2',
+      worktreePath: '/tmp/content-folder',
+      inPlace: true,
+    })
+    expect(inPlacePrompt).toContain('- workspace: /tmp/content-folder (in-place)')
+    expect(inPlacePrompt).not.toContain('- worktree:')
   })
 })

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, posix, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -7,6 +7,30 @@ const execFileAsync = promisify(execFile)
 
 export const DEFAULT_WORKTREE_FETCH_THROTTLE_MS = 30_000
 const DEFAULT_GIT_FETCH_TIMEOUT_MS = 15_000
+const DEFAULT_GIT_PROBE_TIMEOUT_MS = 5_000
+
+/**
+ * Non-failing probe that returns `true` when `repoRoot` is inside a Git working tree
+ * (including subdirectories and linked Git worktrees), and `false` for non-git directories,
+ * bare repositories, missing directories, or when `git` is unavailable.
+ */
+export function isGitRepository(repoRoot: string): boolean {
+  const resolvedRoot = resolve(repoRoot)
+  if (!existsSync(resolvedRoot)) {
+    return false
+  }
+  try {
+    const stdout = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: resolvedRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: DEFAULT_GIT_PROBE_TIMEOUT_MS,
+    })
+    return stdout.trim() === 'true'
+  } catch {
+    return false
+  }
+}
 
 export interface GitWorktreeManagerOptions {
   fetchThrottleMs?: number
@@ -126,6 +150,7 @@ export class GitWorktreeManager implements WorktreeProvider {
   private readonly lastFetchAtByRepo = new Map<string, number>()
   private readonly lastFetchSucceededByRepo = new Map<string, boolean>()
   private readonly inflightFetchByRepo = new Map<string, Promise<boolean>>()
+  private readonly isGitRepoByRoot = new Map<string, boolean>()
 
   constructor(options: GitWorktreeManagerOptions = {}) {
     this.fetchThrottleMs = options.fetchThrottleMs ?? DEFAULT_WORKTREE_FETCH_THROTTLE_MS
@@ -141,6 +166,17 @@ export class GitWorktreeManager implements WorktreeProvider {
         created: false,
         bootstrapped: false,
       }
+    }
+
+    let insideGitRepo = this.isGitRepoByRoot.get(repoRoot)
+    if (insideGitRepo === undefined) {
+      insideGitRepo = isGitRepository(repoRoot)
+      this.isGitRepoByRoot.set(repoRoot, insideGitRepo)
+    }
+    if (!insideGitRepo) {
+      throw new Error(
+        `Workspace is not a Git repository; cannot create an isolated worktree for ${options.taskKey}. Set "worktree": false in .supersonic/config.json or .supersonic/config.local.json, or initialize Git (${repoRoot}).`,
+      )
     }
 
     const safeKey = sanitizeTaskKey(options.taskKey)

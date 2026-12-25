@@ -69,6 +69,8 @@ export interface RunnerSetupBoardDraft {
   boardName: string
   boardKey: string
   enabled: boolean
+  /** Optional board-level worktree default from config (`runner.boards.<boardId>.worktree`). */
+  worktree?: boolean
   roles: RunnerSetupRoleDraft[]
   usedFallbackRoles: boolean
   /** Whether this board already existed in shared or local config when Runner Setup opened. */
@@ -145,6 +147,8 @@ export interface RunnerSetupState {
   agentChoices: Array<string | null>
   /** Active board role drafts (mirrors `boards[activeBoardIndex].roles`). */
   roles: RunnerSetupRoleDraft[]
+  /** Whether the workspace root is inside a Git working tree. */
+  isGitRepo: boolean
   /** Whether the active board fell back to default roles. */
   usedFallbackRoles: boolean
   permissions: AgentPermissionMode
@@ -455,6 +459,8 @@ export interface CreateRunnerSetupStateOptions {
   initialBoardId?: string
   workspaceConfig: ResolvedWorkspaceConfig
   agents: readonly DetectedAgentOption[]
+  /** Whether the workspace root is inside a Git working tree (defaults to `true`). */
+  isGitRepo?: boolean
   returnView?: CockpitWorkspaceView
   projectName?: string
   /** Optional inline notice shown on open (e.g. pressing `R` with zero enabled boards). */
@@ -465,11 +471,13 @@ function buildBoardDraft(
   board: RunnerSetupBoardInput,
   workspaceConfig: ResolvedWorkspaceConfig,
   agents: readonly DetectedAgentOption[],
+  isGitRepo: boolean,
 ): RunnerSetupBoardDraft {
   const { roles: discoveredRoles, usedFallback } = discoverBoardRoles(board)
   const existingBoardCfg = workspaceConfig.runner.boards[board.id]
   const hasExistingBoard = Boolean(existingBoardCfg)
   const existingRolesRaw = existingBoardCfg?.roles ?? {}
+  const boardWorktree = existingBoardCfg?.worktree
 
   // Include any configured roles on this board even if they are not currently in board.roles
   const roleNames = [...discoveredRoles]
@@ -499,7 +507,7 @@ function buildBoardDraft(
           RUNNER_SETUP_MIN_CONCURRENCY,
           Math.min(RUNNER_SETUP_MAX_CONCURRENCY, rawRoleCfg.max_concurrency ?? 1),
         ),
-        worktree: rawRoleCfg.worktree ?? true,
+        worktree: isGitRepo ? (rawRoleCfg.worktree ?? boardWorktree ?? true) : false,
         wasConfigured: true,
       }
     }
@@ -509,7 +517,7 @@ function buildBoardDraft(
       enabled: false,
       agent: defaultSuggestedAgent,
       maxConcurrency: 1,
-      worktree: true,
+      worktree: isGitRepo ? (boardWorktree ?? true) : false,
       wasConfigured: false,
     }
   })
@@ -523,6 +531,7 @@ function buildBoardDraft(
     boardName: board.name,
     boardKey: board.key ?? '',
     enabled: boardEnabled,
+    ...(boardWorktree !== undefined ? { worktree: boardWorktree } : {}),
     roles: roleDrafts,
     usedFallbackRoles: usedFallback,
     wasConfigured: hasExistingBoard,
@@ -531,6 +540,7 @@ function buildBoardDraft(
 
 export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): RunnerSetupState {
   const { board, workspaceConfig, agents } = options
+  const isGitRepo = options.isGitRepo ?? true
   const inputBoards: RunnerSetupBoardInput[] =
     options.boards && options.boards.length > 0 ? [...options.boards] : [board]
 
@@ -538,7 +548,7 @@ export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): 
     inputBoards.unshift(board)
   }
 
-  const boardDrafts = inputBoards.map((b) => buildBoardDraft(b, workspaceConfig, agents))
+  const boardDrafts = inputBoards.map((b) => buildBoardDraft(b, workspaceConfig, agents, isGitRepo))
   const targetBoardId = options.initialBoardId ?? board.id
   const initialIdx = Math.max(
     0,
@@ -568,6 +578,7 @@ export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): 
     agents: [...agents],
     agentChoices,
     roles: activeDraft.roles,
+    isGitRepo,
     usedFallbackRoles: activeDraft.usedFallbackRoles,
     permissions: workspaceConfig.runner.permissions,
     globalMaxConcurrency: workspaceConfig.runner.max_concurrency ?? null,
@@ -644,7 +655,9 @@ export function hydrateRunnerSetupState(
       ? 'enabled'
       : targetRole && targetRole.agent === null && currentSetup.focusedCol !== 'enabled'
         ? 'agent'
-        : currentSetup.focusedCol
+        : !currentSetup.isGitRepo && currentSetup.focusedCol === 'worktree'
+          ? 'concurrency'
+          : currentSetup.focusedCol
 
   const nextAgentChoices = [...currentSetup.agentChoices]
   for (const choice of refreshed.agentChoices) {
@@ -756,6 +769,24 @@ export function buildRunnerSetupLocalConfig(
         : {}),
     }
 
+    const existingLocalBoardWorktree =
+      existingLocalBoard && existingLocalBoard !== null ? existingLocalBoard.worktree : undefined
+    let nextLocalBoardWorktree: boolean | undefined
+    if (!setup.isGitRepo) {
+      if (sharedBoard?.worktree === true) {
+        nextLocalBoardWorktree = false
+      } else if (existingLocalBoardWorktree === false) {
+        nextLocalBoardWorktree = false
+      }
+    } else if (
+      existingLocalBoardWorktree !== undefined ||
+      (boardDraft.worktree !== undefined && boardDraft.worktree !== sharedBoard?.worktree)
+    ) {
+      nextLocalBoardWorktree = boardDraft.worktree
+    }
+    const effectiveBoardWorktree =
+      nextLocalBoardWorktree ?? sharedBoard?.worktree ?? setup.isGitRepo
+
     for (const draft of boardDraft.roles) {
       const sharedRole = sharedBoard?.roles?.[draft.role]
       const existingLocalRole =
@@ -809,11 +840,10 @@ export function buildRunnerSetupLocalConfig(
       ) {
         sparseRole.max_concurrency = draft.maxConcurrency
       }
-      if (
-        !draft.worktree ||
-        (sharedRole?.worktree !== undefined && sharedRole.worktree !== draft.worktree)
-      ) {
-        sparseRole.worktree = draft.worktree
+      const targetRoleWorktree = setup.isGitRepo ? draft.worktree : false
+      const inheritedRoleWorktree = sharedRole?.worktree ?? effectiveBoardWorktree
+      if (targetRoleWorktree !== inheritedRoleWorktree) {
+        sparseRole.worktree = targetRoleWorktree
       }
       nextLocalBoardRoles[draft.role] = sparseRole
     }
@@ -831,6 +861,7 @@ export function buildRunnerSetupLocalConfig(
     const nextLocalBoard: LocalBoardRunnerConfig = {
       name: boardLabel,
       enabled: boardDraft.enabled,
+      ...(nextLocalBoardWorktree !== undefined ? { worktree: nextLocalBoardWorktree } : {}),
       roles: nextLocalBoardRoles,
     }
     nextLocalBoards[boardDraft.boardId] = nextLocalBoard
@@ -907,7 +938,9 @@ function buildFocusStops(setup: RunnerSetupState): FocusStop[] {
     stops.push({ row: i, col: 'agent' })
     if (role.agent !== null) {
       stops.push({ row: i, col: 'concurrency' })
-      stops.push({ row: i, col: 'worktree' })
+      if (setup.isGitRepo) {
+        stops.push({ row: i, col: 'worktree' })
+      }
     }
   }
   stops.push({ row: getPermissionsRow(setup), col: 'enabled' })
@@ -949,7 +982,9 @@ function stepFocusRow(setup: RunnerSetupState, delta: 1 | -1): RunnerSetupState 
   const nextCol: RunnerSetupColumn =
     targetRole && targetRole.agent === null && setup.focusedCol !== 'enabled'
       ? 'agent'
-      : setup.focusedCol
+      : !setup.isGitRepo && setup.focusedCol === 'worktree'
+        ? 'concurrency'
+        : setup.focusedCol
   return {
     ...setup,
     focusedRow: nextRow,
@@ -985,7 +1020,9 @@ function switchBoardTab(setup: RunnerSetupState, nextIndex: number): RunnerSetup
       ? 'enabled'
       : targetRole && targetRole.agent === null && setup.focusedCol !== 'enabled'
         ? 'agent'
-        : setup.focusedCol
+        : !setup.isGitRepo && setup.focusedCol === 'worktree'
+          ? 'concurrency'
+          : setup.focusedCol
 
   return syncActiveBoardFields({
     ...setup,
@@ -1389,7 +1426,7 @@ export function handleRunnerSetupKey(
       }
     }
 
-    if (setup.focusedCol === 'worktree' && currentRole.agent !== null) {
+    if (setup.focusedCol === 'worktree' && currentRole.agent !== null && setup.isGitRepo) {
       return {
         state: updateActiveBoardDraft(setup, (board) => ({
           ...board,
@@ -1457,7 +1494,7 @@ export function handleRunnerSetupKey(
       }
     }
 
-    if (setup.focusedCol === 'worktree' && currentRole.agent !== null) {
+    if (setup.focusedCol === 'worktree' && currentRole.agent !== null && setup.isGitRepo) {
       return {
         state: updateActiveBoardDraft(setup, (board) => ({
           ...board,
@@ -1615,6 +1652,7 @@ export function handleRunnerSetupMouse(
       }
     }
     if (
+      setup.isGitRepo &&
       rowHit.worktreeRect &&
       roleDraft.agent !== null &&
       rectContains(rowHit.worktreeRect, event.x, event.y)
@@ -2266,7 +2304,7 @@ function renderDesktopBody(
   const enabledColW = 5 // "[x]  "
   const roleColW = Math.min(20, Math.max(12, maxRoleLen + 2))
   const concColW = 12
-  const wtColW = 15
+  const wtColW = 16
   const agentColW = Math.max(16, width - 2 - enabledColW - roleColW - concColW - wtColW - 3)
 
   const enabledStartX = 2
@@ -2334,29 +2372,35 @@ function renderDesktopBody(
           concColW,
         )
 
-    // Worktree cell: [✓] Isolated / [ ] Shared
-    const wtFocused = isRowFocused && setup.focusedCol === 'worktree' && !isSkipped
-    const wtCheck = draft.worktree
-      ? wtFocused
-        ? palette.boldTeal('[✓]')
-        : isDimmed
-          ? palette.slate('[✓]')
-          : palette.teal('[✓]')
-      : wtFocused
-        ? palette.boldAmber('[ ]')
-        : palette.slate('[ ]')
-    const wtLabel = draft.worktree
-      ? wtFocused
-        ? palette.boldPaper('Isolated')
-        : isDimmed
-          ? palette.slate('Isolated')
-          : palette.paper('Isolated')
-      : wtFocused
-        ? palette.boldPaper('Shared')
-        : palette.slate('Shared')
-    const wtCell = isSkipped
-      ? padVisible(palette.slate('—'), wtColW)
-      : padVisible(`${wtCheck} ${wtLabel}`, wtColW)
+    // Worktree cell: [✓] Isolated / [ ] Shared (or disabled [ ] Off (no git) in non-git workspaces)
+    const wtFocused =
+      setup.isGitRepo && isRowFocused && setup.focusedCol === 'worktree' && !isSkipped
+    let wtCell: string
+    if (isSkipped) {
+      wtCell = padVisible(palette.slate('—'), wtColW)
+    } else if (!setup.isGitRepo) {
+      wtCell = padVisible(palette.slate('[ ] Off (no git)'), wtColW)
+    } else {
+      const wtCheck = draft.worktree
+        ? wtFocused
+          ? palette.boldTeal('[✓]')
+          : isDimmed
+            ? palette.slate('[✓]')
+            : palette.teal('[✓]')
+        : wtFocused
+          ? palette.boldAmber('[ ]')
+          : palette.slate('[ ]')
+      const wtLabel = draft.worktree
+        ? wtFocused
+          ? palette.boldPaper('Isolated')
+          : isDimmed
+            ? palette.slate('Isolated')
+            : palette.paper('Isolated')
+        : wtFocused
+          ? palette.boldPaper('Shared')
+          : palette.slate('Shared')
+      wtCell = padVisible(`${wtCheck} ${wtLabel}`, wtColW)
+    }
 
     const rawLine = clampLine(
       `${pointer}${enabledCell}${roleCell} ${agentCell} ${concCell} ${wtCell}`,
@@ -2443,7 +2487,11 @@ function renderDesktopBody(
       enabledRect: { x: 0, y: rowY, width: enabledStartX + enabledColW + roleColW, height: 1 },
       agentRect: { x: agentStartX, y: rowY, width: agentColW, height: 1 },
       concurrencyRect: { x: concStartX, y: rowY, width: concColW, height: 1 },
-      worktreeRect: { x: wtStartX, y: rowY, width: Math.max(1, width - wtStartX), height: 1 },
+      ...(setup.isGitRepo
+        ? {
+            worktreeRect: { x: wtStartX, y: rowY, width: Math.max(1, width - wtStartX), height: 1 },
+          }
+        : {}),
     })
   }
 
@@ -2578,7 +2626,7 @@ function renderNarrowCardBody(
     // Line 3: Slots + Worktree (only when role is not skipped)
     if (!isSkipped) {
       const concFocused = isRoleFocused && setup.focusedCol === 'concurrency'
-      const wtFocused = isRoleFocused && setup.focusedCol === 'worktree'
+      const wtFocused = setup.isGitRepo && isRoleFocused && setup.focusedCol === 'worktree'
       const cLeft = concFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
       const cRight = concFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
       const cVal = concFocused
@@ -2587,27 +2635,33 @@ function renderNarrowCardBody(
           ? palette.slate(String(draft.maxConcurrency))
           : palette.paper(String(draft.maxConcurrency))
 
-      const wtBox = draft.worktree
-        ? wtFocused
-          ? palette.boldTeal('[✓]')
-          : isDimmed
-            ? palette.slate('[✓]')
-            : palette.teal('[✓]')
-        : wtFocused
-          ? palette.boldAmber('[ ]')
-          : palette.slate('[ ]')
-      const wtVal = draft.worktree
-        ? wtFocused
-          ? palette.boldPaper('On')
-          : isDimmed
-            ? palette.slate('On')
-            : palette.paper('On')
-        : wtFocused
-          ? palette.boldPaper('Off')
-          : palette.slate('Off')
+      let wtSection: string
+      if (!setup.isGitRepo) {
+        wtSection = palette.slate('[ ] Off (no git)')
+      } else {
+        const wtBox = draft.worktree
+          ? wtFocused
+            ? palette.boldTeal('[✓]')
+            : isDimmed
+              ? palette.slate('[✓]')
+              : palette.teal('[✓]')
+          : wtFocused
+            ? palette.boldAmber('[ ]')
+            : palette.slate('[ ]')
+        const wtVal = draft.worktree
+          ? wtFocused
+            ? palette.boldPaper('On')
+            : isDimmed
+              ? palette.slate('On')
+              : palette.paper('On')
+          : wtFocused
+            ? palette.boldPaper('Off')
+            : palette.slate('Off')
+        wtSection = `${wtBox} ${wtVal}`
+      }
 
       const slotsWtRaw = clampLine(
-        `  ${palette.slate('Slots:')} ${cLeft}${cVal}${cRight}  ${palette.slate('Worktree:')} ${wtBox} ${wtVal}`,
+        `  ${palette.slate('Slots:')} ${cLeft}${cVal}${cRight}  ${palette.slate('Worktree:')} ${wtSection}`,
         width,
       )
       const lineFocused = concFocused || wtFocused
@@ -2720,7 +2774,11 @@ function renderNarrowCardBody(
           roleIndex: item.roleIndex,
           rowRect: { x: 0, y: rowY, width, height: 1 },
           concurrencyRect: { x: 0, y: rowY, width: splitX, height: 1 },
-          worktreeRect: { x: splitX, y: rowY, width: Math.max(1, width - splitX), height: 1 },
+          ...(setup.isGitRepo
+            ? {
+                worktreeRect: { x: splitX, y: rowY, width: Math.max(1, width - splitX), height: 1 },
+              }
+            : {}),
         })
       }
     }
@@ -2775,6 +2833,16 @@ export function renderRunnerSetupStatusLine(
     setup.boards.length > 1
       ? `${String(enabledBoards)}/${String(setup.boards.length)} boards on${capSummary} · `
       : ''
+
+  if (!setup.isGitRepo) {
+    const nonGitNote =
+      safeWidth >= 72
+        ? `${multiNote}Non-git workspace (in-place) · writes ${LOCAL_CONFIG_FILENAME}`
+        : safeWidth >= 54
+          ? `${multiNote}Non-git (in-place) · ${LOCAL_CONFIG_FILENAME}`
+          : `${multiNote}Non-git · in-place`
+    return clampLine(`${palette.slate('·')} ${palette.slate(nonGitNote)}`, safeWidth)
+  }
 
   const fallbackNote = setup.usedFallbackRoles
     ? safeWidth >= 60

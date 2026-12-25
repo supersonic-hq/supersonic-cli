@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   GitWorktreeManager,
+  isGitRepository,
   isPosixAbsolutePath,
   joinRemotePosixPath,
   normalizeRemotePosixPath,
@@ -481,5 +482,53 @@ describe('GitWorktreeManager', () => {
     }).trim()
     expect(wtHead2).toBe(localNewSha)
     expect(existsSync(join(handle2.path, 'offline-local.txt'))).toBe(true)
+  })
+
+  it('auto-detects Git repositories accurately and supports non-git in-place runs without invoking git or bootstrap', async () => {
+    const gitRepo = makeGitRepo('main')
+    const nestedDir = join(gitRepo, 'docs', 'guides')
+    mkdirSync(nestedDir, { recursive: true })
+
+    const manager = new GitWorktreeManager()
+    const wt = await manager.ensureWorktree({ repoRoot: gitRepo, taskKey: 'ENG-343' })
+
+    expect(isGitRepository(gitRepo)).toBe(true)
+    expect(isGitRepository(nestedDir)).toBe(true)
+    expect(isGitRepository(wt.path)).toBe(true)
+
+    const bareRepo = mkdtempSync(join(tmpdir(), 'supersonic-bare-'))
+    tempDirs.push(bareRepo)
+    execFileSync('git', ['init', '--bare'], { cwd: bareRepo })
+    expect(isGitRepository(bareRepo)).toBe(false)
+
+    const nonGitDir = mkdtempSync(join(tmpdir(), 'supersonic-nongit-'))
+    tempDirs.push(nonGitDir)
+    expect(isGitRepository(nonGitDir)).toBe(false)
+    expect(isGitRepository(join(nonGitDir, 'missing-subdir'))).toBe(false)
+
+    // inPlace: true in a non-git directory never invokes git or bootstrapCommand
+    const markerFile = join(nonGitDir, '.bootstrap-should-not-run')
+    const inPlaceHandle = await manager.ensureWorktree({
+      repoRoot: nonGitDir,
+      taskKey: 'CNT-10',
+      inPlace: true,
+      bootstrapCommand: `echo ran > "${markerFile}"`,
+    })
+    expect(inPlaceHandle).toEqual({
+      path: nonGitDir,
+      inPlace: true,
+      created: false,
+      bootstrapped: false,
+    })
+    expect(existsSync(markerFile)).toBe(false)
+
+    // inPlace: false (or omitted) in a non-git directory fails fast with a clear actionable error
+    await expect(
+      manager.ensureWorktree({
+        repoRoot: nonGitDir,
+        taskKey: 'CNT-11',
+        inPlace: false,
+      }),
+    ).rejects.toThrow(/not a Git repository.*"worktree": false/i)
   })
 })
