@@ -5962,4 +5962,582 @@ sys.stdout.buffer.write(b''.join(chunks))
     input3.write('q')
     await session3
   })
+
+  it('enforces safe interactive takeover (a) for in-place runs via deterministic session IDs, manifest recency guard, safe fallbacks, and untouched isolated worktrees (ENG-345)', async () => {
+    const configDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const isolatedWorktree = join(repoDir, '.supersonic', 'worktrees', 'ENG-411')
+    mkdirSync(isolatedWorktree, { recursive: true })
+    mkdirSync(join(repoDir, '.supersonic', 'runs'), { recursive: true })
+
+    saveLocalConfig(repoDir, {
+      runner: {
+        cooldown_ms: 30_000,
+        permissions: 'auto',
+        boards: {
+          'b-1': {
+            roles: {
+              developer: { agent: 'claude-code', max_concurrency: 2, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const snapshot: BoardSnapshot = {
+      board: {
+        id: 'b-1',
+        key: 'ENG',
+        name: 'Engineering',
+        stage_order: ['Ready', 'In progress', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          'In progress': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+        roles: ['developer'],
+      },
+      tasks: [
+        {
+          id: 't-401',
+          key: 'ENG-401',
+          title: 'Claude older in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-403',
+          key: 'ENG-403',
+          title: 'Pi older in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-405',
+          key: 'ENG-405',
+          title: 'Codex latest in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-406',
+          key: 'ENG-406',
+          title: 'Codex superseded in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-407',
+          key: 'ENG-407',
+          title: 'Antigravity superseded in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-409',
+          key: 'ENG-409',
+          title: 'OpenCode superseded in-place',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+        {
+          id: 't-411',
+          key: 'ENG-411',
+          title: 'Codex isolated worktree',
+          status: 'In progress',
+          role: 'developer',
+          assignee_kind: 'role',
+          claimable: false,
+          leased: false,
+          lease_run: null,
+          checkpoint: null,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    const claudeOldSession = '550e8400-e29b-41d4-a716-446655440401'
+    const claudeNewSession = '550e8400-e29b-41d4-a716-446655440402'
+    const piOldSession = '550e8400-e29b-41d4-a716-446655440403'
+    const piNewSession = '550e8400-e29b-41d4-a716-446655440404'
+
+    const persistDone = (overrides: {
+      runId: string
+      taskId: string
+      taskKey: string
+      agent: string
+      worktreePath: string
+      startedAt: number
+      endedAt: number
+      sessionId?: string
+      inPlace: boolean
+    }) => {
+      const logPath = buildWorkerLogPath(repoDir, overrides.taskKey, overrides.runId)
+      writeFileSync(logPath, `log for ${overrides.taskKey}\n`, 'utf8')
+      writeWorkerRunManifest(repoDir, {
+        runId: overrides.runId,
+        pid: null,
+        taskId: overrides.taskId,
+        taskKey: overrides.taskKey,
+        role: 'developer',
+        agent: overrides.agent,
+        worktreePath: overrides.worktreePath,
+        logPath,
+        startedAt: overrides.startedAt,
+        endedAt: overrides.endedAt,
+        exitCode: 0,
+        status: 'completed',
+        launchMode: 'runner',
+        summary: 'Finished',
+        projectId: 'p-1',
+        boardId: 'b-1',
+        ...(overrides.sessionId ? { sessionId: overrides.sessionId } : {}),
+        inPlace: overrides.inPlace,
+      })
+    }
+
+    // Newer runs on disk that supersede older in-place runs in repoDir
+    persistDone({
+      runId: claudeOldSession,
+      taskId: 't-401',
+      taskKey: 'ENG-401',
+      agent: 'claude-code',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_001_000,
+      endedAt: 1_700_000_002_000,
+      sessionId: claudeOldSession,
+      inPlace: true,
+    })
+    persistDone({
+      runId: claudeNewSession,
+      taskId: 't-402',
+      taskKey: 'ENG-402',
+      agent: 'claude-code',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_010_000,
+      endedAt: 1_700_000_011_000,
+      sessionId: claudeNewSession,
+      inPlace: true,
+    })
+    persistDone({
+      runId: piOldSession,
+      taskId: 't-403',
+      taskKey: 'ENG-403',
+      agent: 'pi',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_003_000,
+      endedAt: 1_700_000_004_000,
+      sessionId: piOldSession,
+      inPlace: true,
+    })
+    persistDone({
+      runId: piNewSession,
+      taskId: 't-404',
+      taskKey: 'ENG-404',
+      agent: 'pi',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_012_000,
+      endedAt: 1_700_000_013_000,
+      sessionId: piNewSession,
+      inPlace: true,
+    })
+    // Codex: ENG-406 older in-place, ENG-405 newer in-place, ENG-411 isolated worktree
+    persistDone({
+      runId: 'run-406-old',
+      taskId: 't-406',
+      taskKey: 'ENG-406',
+      agent: 'codex',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_020_000,
+      endedAt: 1_700_000_021_000,
+      inPlace: true,
+    })
+    persistDone({
+      runId: 'run-405-latest',
+      taskId: 't-405',
+      taskKey: 'ENG-405',
+      agent: 'codex',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_030_000,
+      endedAt: 1_700_000_031_000,
+      inPlace: true,
+    })
+    persistDone({
+      runId: 'run-411-isolated',
+      taskId: 't-411',
+      taskKey: 'ENG-411',
+      agent: 'codex',
+      worktreePath: isolatedWorktree,
+      startedAt: 1_700_000_005_000,
+      endedAt: 1_700_000_006_000,
+      inPlace: false,
+    })
+    // Antigravity: ENG-407 older in-place, ENG-408 newer in-place
+    persistDone({
+      runId: 'run-407-old',
+      taskId: 't-407',
+      taskKey: 'ENG-407',
+      agent: 'antigravity',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_040_000,
+      endedAt: 1_700_000_041_000,
+      inPlace: true,
+    })
+    persistDone({
+      runId: 'run-408-new',
+      taskId: 't-408',
+      taskKey: 'ENG-408',
+      agent: 'antigravity',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_050_000,
+      endedAt: 1_700_000_051_000,
+      inPlace: true,
+    })
+    // OpenCode: ENG-409 older in-place, ENG-410 newer in-place
+    persistDone({
+      runId: 'run-409-old',
+      taskId: 't-409',
+      taskKey: 'ENG-409',
+      agent: 'opencode',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_060_000,
+      endedAt: 1_700_000_061_000,
+      inPlace: true,
+    })
+    persistDone({
+      runId: 'run-410-new',
+      taskId: 't-410',
+      taskKey: 'ENG-410',
+      agent: 'opencode',
+      worktreePath: repoDir,
+      startedAt: 1_700_000_070_000,
+      endedAt: 1_700_000_071_000,
+      inPlace: true,
+    })
+
+    server.use(
+      ...createRestHandlers({ listTasks: () => snapshot }, TEST_SERVER),
+      http.post(TEST_MCP, async () =>
+        HttpResponse.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { events: [], cursor: 'c-345', hasMore: false },
+        }),
+      ),
+    )
+
+    const takeoverCalls: Array<{
+      command: string
+      args: readonly string[]
+      cwd: string
+      env: NodeJS.ProcessEnv
+    }> = []
+    const takeoverFn: InteractiveTakeoverFn = (command, args, opts) => {
+      takeoverCalls.push({ command, args, cwd: opts.cwd, env: opts.env })
+      const child = new EventEmitter() as EventEmitter & BackgroundChildProcess
+      setTimeout(() => {
+        child.emit('exit', 0, null)
+      }, 10)
+      return child
+    }
+
+    const baseState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot,
+      initialView: 'workers',
+    })
+
+    // Place the 7 target workers in deterministic order in workers list so we can step through with 'j' + 'a'
+    const initialState = {
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-401',
+          taskKey: 'ENG-401',
+          role: 'developer',
+          agent: 'claude-code',
+          runId: claudeOldSession,
+          sessionId: claudeOldSession,
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-401', claudeOldSession),
+          startedAt: 1_700_000_001_000,
+          endedAt: 1_700_000_002_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-403',
+          taskKey: 'ENG-403',
+          role: 'developer',
+          agent: 'pi',
+          runId: piOldSession,
+          sessionId: piOldSession,
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-403', piOldSession),
+          startedAt: 1_700_000_003_000,
+          endedAt: 1_700_000_004_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-405',
+          taskKey: 'ENG-405',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-405-latest',
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-405', 'run-405-latest'),
+          startedAt: 1_700_000_030_000,
+          endedAt: 1_700_000_031_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-406',
+          taskKey: 'ENG-406',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-406-old',
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-406', 'run-406-old'),
+          startedAt: 1_700_000_020_000,
+          endedAt: 1_700_000_021_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-407',
+          taskKey: 'ENG-407',
+          role: 'developer',
+          agent: 'antigravity',
+          runId: 'run-407-old',
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-407', 'run-407-old'),
+          startedAt: 1_700_000_040_000,
+          endedAt: 1_700_000_041_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-409',
+          taskKey: 'ENG-409',
+          role: 'developer',
+          agent: 'opencode',
+          runId: 'run-409-old',
+          worktreePath: repoDir,
+          inPlace: true,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-409', 'run-409-old'),
+          startedAt: 1_700_000_060_000,
+          endedAt: 1_700_000_061_000,
+          runStatus: 'completed' as const,
+        },
+        {
+          taskId: 't-411',
+          taskKey: 'ENG-411',
+          role: 'developer',
+          agent: 'codex',
+          runId: 'run-411-isolated',
+          worktreePath: isolatedWorktree,
+          inPlace: false,
+          state: 'done' as const,
+          host: 'headless' as const,
+          target: buildWorkerLogPath(repoDir, 'ENG-411', 'run-411-isolated'),
+          startedAt: 1_700_000_005_000,
+          endedAt: 1_700_000_006_000,
+          runStatus: 'completed' as const,
+        },
+      ],
+    }
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 36)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      takeoverProcess: takeoverFn,
+      signalTarget: new EventEmitter(),
+    })
+
+    const waitForTakeoverCount = async (expected: number) => {
+      for (let i = 0; i < 40 && takeoverCalls.length < expected; i += 1) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    await new Promise((r) => setTimeout(r, 30))
+
+    // 1. ENG-401 (older in-place Claude Code with persisted sessionId) -> exact --resume <uuid> (no warning)
+    const before1 = output.allText().length
+    input.write('a')
+    await waitForTakeoverCount(1)
+    expect(takeoverCalls[0]).toMatchObject({
+      command: 'claude',
+      args: ['--dangerously-skip-permissions', '--resume', claudeOldSession],
+      cwd: repoDir,
+    })
+    expect(stripAnsi(output.allText().slice(before1))).not.toContain('Warning:')
+
+    // 2. ENG-403 (older in-place Pi with persisted sessionId) -> exact --session <uuid> (no warning)
+    const before2 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(2)
+    expect(takeoverCalls[1]).toMatchObject({
+      command: 'pi',
+      args: ['--approve', '--session', piOldSession],
+      cwd: repoDir,
+    })
+    expect(stripAnsi(output.allText().slice(before2))).not.toContain('Warning:')
+
+    // 3. ENG-405 (latest in-place Codex without sessionId) -> allows codex resume --last (no warning)
+    const before3 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(3)
+    expect(takeoverCalls[2]).toMatchObject({
+      command: 'codex',
+      args: ['resume', '--last'],
+      cwd: repoDir,
+    })
+    expect(stripAnsi(output.allText().slice(before3))).not.toContain('Warning:')
+
+    // 4. ENG-406 (superseded in-place Codex) -> warning banner + activity log, launches `codex resume` picker (NOT --last)
+    const before4 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(4)
+    expect(takeoverCalls[3]).toMatchObject({
+      command: 'codex',
+      args: ['resume'],
+      cwd: repoDir,
+    })
+    const out4 = stripAnsi(output.allText().slice(before4))
+    expect(out4).toContain('Warning: In-place Codex run for ENG-406 was superseded by ENG-405')
+    expect(out4).toContain('session picker')
+
+    // 5. ENG-407 (superseded in-place Antigravity) -> warning + fresh --prompt-interactive seeded with read_task
+    const before5 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(5)
+    expect(takeoverCalls[4]?.command).toBe('agy')
+    expect(takeoverCalls[4]?.args.slice(0, 4)).toEqual([
+      '--dangerously-skip-permissions',
+      '--mode',
+      'auto',
+      '--prompt-interactive',
+    ])
+    expect(takeoverCalls[4]?.args[4]).toContain('read_task')
+    expect(takeoverCalls[4]?.args[4]).toContain('t-407')
+    expect(takeoverCalls[4]?.args[4]).toContain('ENG-408')
+    const out5 = stripAnsi(output.allText().slice(before5))
+    expect(out5).toContain(
+      'Warning: In-place Antigravity run for ENG-407 was superseded by ENG-408',
+    )
+
+    // 6. ENG-409 (superseded in-place OpenCode) -> warning + fresh --prompt seeded with read_task
+    const before6 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(6)
+    expect(takeoverCalls[5]?.command).toBe('opencode')
+    expect(takeoverCalls[5]?.args[0]).toBe('--prompt')
+    expect(takeoverCalls[5]?.args[1]).toContain('read_task')
+    expect(takeoverCalls[5]?.args[1]).toContain('t-409')
+    expect(takeoverCalls[5]?.args[1]).toContain('ENG-410')
+    expect(stripAnsi(output.allText().slice(before6))).toContain(
+      'Warning: In-place OpenCode run for ENG-409 was superseded by ENG-410',
+    )
+
+    // 7. ENG-411 (isolated worktree Codex) -> unaffected, still uses codex resume --last directly with no warning
+    const before7 = output.allText().length
+    input.write('j')
+    await new Promise((r) => setTimeout(r, 15))
+    input.write('a')
+    await waitForTakeoverCount(7)
+    expect(takeoverCalls[6]).toMatchObject({
+      command: 'codex',
+      args: ['resume', '--last'],
+      cwd: isolatedWorktree,
+    })
+    expect(stripAnsi(output.allText().slice(before7))).not.toContain('Warning:')
+
+    input.write('q')
+    await sessionPromise
+  })
 })

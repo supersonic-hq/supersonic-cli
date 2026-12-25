@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -72,26 +73,51 @@ export const OFFICIAL_MCP_CLIENT_SPECS: readonly OfficialMcpClientSpec[] = [
   },
 ] as const
 
+export type AgentResumeFallbackKind = 'session_picker' | 'seeded_interactive'
+
+export type AgentResumeMode =
+  | 'exact_session'
+  | 'continue_latest'
+  | 'safe_fallback'
+  | 'custom_resume'
+  | 'shell_fallback'
+
 export interface DeclarativeAgentPreset {
   readonly id: OfficialMcpClientId
   readonly command: string
+  readonly supportsDeterministicSessionId: boolean
   readonly run: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly resume: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly modelArgFlag?: string
   readonly modelArgInsertBefore?: string
+  readonly resumeBySessionId: Readonly<Record<AgentPermissionMode, readonly string[]>>
+  readonly resumeSafeFallbackKind: AgentResumeFallbackKind
+  readonly resumeSafeFallback: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly env?: Readonly<Partial<Record<AgentPermissionMode, Readonly<Record<string, string>>>>>
 }
 
 export const OPENCODE_ALLOW_ALL_PERMISSION_JSON = JSON.stringify({ '*': 'allow' })
+
+const SUPERSONIC_SESSION_UUID_NAMESPACE = Buffer.from('7f1e8e4c7b654e92a8a05d9b6f0f5c01', 'hex')
+
+const RFC4122_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, DeclarativeAgentPreset>> =
   {
     'claude-code': {
       id: 'claude-code',
       command: 'claude',
+      supportsDeterministicSessionId: true,
       run: {
-        auto: ['--dangerously-skip-permissions', '--print', '{{prompt}}'],
-        prompt: ['--print', '{{prompt}}'],
+        auto: [
+          '--dangerously-skip-permissions',
+          '--session-id',
+          '{{session_id}}',
+          '--print',
+          '{{prompt}}',
+        ],
+        prompt: ['--session-id', '{{session_id}}', '--print', '{{prompt}}'],
       },
       resume: {
         auto: ['--dangerously-skip-permissions', '--continue'],
@@ -99,10 +125,20 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '--print',
+      resumeBySessionId: {
+        auto: ['--dangerously-skip-permissions', '--resume', '{{session_id}}'],
+        prompt: ['--resume', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'session_picker',
+      resumeSafeFallback: {
+        auto: ['--dangerously-skip-permissions', '--resume'],
+        prompt: ['--resume'],
+      },
     },
     codex: {
       id: 'codex',
       command: 'codex',
+      supportsDeterministicSessionId: false,
       run: {
         auto: ['exec', '--dangerously-bypass-approvals-and-sandbox', '{{prompt}}'],
         prompt: ['exec', '--sandbox', 'workspace-write', '{{prompt}}'],
@@ -113,10 +149,20 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '{{prompt}}',
+      resumeBySessionId: {
+        auto: ['resume', '{{session_id}}'],
+        prompt: ['resume', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'session_picker',
+      resumeSafeFallback: {
+        auto: ['resume'],
+        prompt: ['resume'],
+      },
     },
     antigravity: {
       id: 'antigravity',
       command: 'agy',
+      supportsDeterministicSessionId: false,
       run: {
         auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--print', '{{prompt}}'],
         prompt: ['--print', '{{prompt}}'],
@@ -127,13 +173,29 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '--print',
+      resumeBySessionId: {
+        auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--resume', '{{session_id}}'],
+        prompt: ['--resume', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'seeded_interactive',
+      resumeSafeFallback: {
+        auto: [
+          '--dangerously-skip-permissions',
+          '--mode',
+          'auto',
+          '--prompt-interactive',
+          '{{takeover_prompt}}',
+        ],
+        prompt: ['--prompt-interactive', '{{takeover_prompt}}'],
+      },
     },
     pi: {
       id: 'pi',
       command: 'pi',
+      supportsDeterministicSessionId: true,
       run: {
-        auto: ['--approve', '-p', '--', '{{prompt}}'],
-        prompt: ['-p', '--', '{{prompt}}'],
+        auto: ['--approve', '--session-id', '{{session_id}}', '-p', '--', '{{prompt}}'],
+        prompt: ['--session-id', '{{session_id}}', '-p', '--', '{{prompt}}'],
       },
       resume: {
         auto: ['--approve', '--continue'],
@@ -141,10 +203,20 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '-p',
+      resumeBySessionId: {
+        auto: ['--approve', '--session', '{{session_id}}'],
+        prompt: ['--session', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'session_picker',
+      resumeSafeFallback: {
+        auto: ['--approve', '--resume'],
+        prompt: ['--resume'],
+      },
     },
     opencode: {
       id: 'opencode',
       command: 'opencode',
+      supportsDeterministicSessionId: false,
       run: {
         auto: ['run', '{{prompt}}'],
         prompt: ['run', '{{prompt}}'],
@@ -155,6 +227,15 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '{{prompt}}',
+      resumeBySessionId: {
+        auto: ['--session', '{{session_id}}'],
+        prompt: ['--session', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'seeded_interactive',
+      resumeSafeFallback: {
+        auto: ['--prompt', '{{takeover_prompt}}'],
+        prompt: ['--prompt', '{{takeover_prompt}}'],
+      },
       env: {
         auto: {
           OPENCODE_PERMISSION: OPENCODE_ALLOW_ALL_PERMISSION_JSON,
@@ -372,6 +453,72 @@ export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
   return lines.join('\n')
 }
 
+export interface TaskTakeoverPromptInput {
+  projectId?: string
+  boardId?: string
+  taskId?: string
+  taskKey?: string
+  taskTitle?: string
+  role?: string | null
+  runId?: string
+  worktreePath: string
+  supersededBy?: { taskKey: string; runId: string } | null
+}
+
+export function buildTaskTakeoverPrompt(input: TaskTakeoverPromptInput): string {
+  const taskHeading = input.taskKey
+    ? input.taskTitle
+      ? `${input.taskKey}: ${input.taskTitle}`
+      : input.taskKey
+    : (input.taskId ?? 'the selected Supersonic task')
+  const supersededNote = input.supersededBy
+    ? `A newer in-place run (${input.supersededBy.taskKey}) ran in this workspace after this worker, so this is a fresh interactive takeover session to avoid attaching to the wrong transcript.`
+    : 'A newer in-place run superseded this directory’s latest session, so this is a fresh interactive takeover session to avoid attaching to the wrong transcript.'
+
+  const lines = [
+    `Interactive takeover for Supersonic task ${taskHeading}.`,
+    supersededNote,
+    '',
+    'Task context (never log or copy credentials):',
+    ...(input.projectId ? [`- project_id: ${input.projectId}`] : []),
+    ...(input.boardId ? [`- board_id: ${input.boardId}`] : []),
+    ...(input.taskId ? [`- task_id: ${input.taskId}`] : []),
+    ...(input.runId ? [`- previous_run_id: ${input.runId}`] : []),
+    ...(input.role ? [`- role: ${input.role}`] : []),
+    `- workspace: ${input.worktreePath}`,
+    '',
+    'Start by calling `read_task` via Supersonic MCP with `project_id`, `board_id`, `task_id`, and `mode: "resume"` to load the latest task details, checkpoint, and role guidance, then continue interactively with the operator.',
+  ]
+  return lines.join('\n')
+}
+
+function deriveUuidV5(name: string): string {
+  const hash = createHash('sha1')
+    .update(SUPERSONIC_SESSION_UUID_NAMESPACE)
+    .update(name, 'utf8')
+    .digest()
+  const bytes = Uint8Array.from(hash.subarray(0, 16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Buffer.from(bytes).toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+export function deriveDeterministicSessionId(agent: string, runId: string): string | undefined {
+  if (!isOfficialClient(agent)) {
+    return undefined
+  }
+  const preset = OFFICIAL_AGENT_PRESETS[agent]
+  if (!preset.supportsDeterministicSessionId) {
+    return undefined
+  }
+  const trimmed = runId.trim()
+  if (RFC4122_UUID_REGEX.test(trimmed)) {
+    return trimmed.toLowerCase()
+  }
+  return deriveUuidV5(`${agent}:${trimmed}`)
+}
+
 export interface BuildLaunchSpecOptions {
   agent: string
   model?: string
@@ -391,6 +538,7 @@ export interface AgentLaunchSpec {
   cwd: string
   env: Record<string, string>
   prompt: string
+  sessionId?: string
   mcpConfigured: boolean
   detectedConfigPath?: string
   mcpSetupHint?: string
@@ -403,11 +551,15 @@ export interface BuildResumeSpecOptions {
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   customTemplates?: Record<string, CustomAgentTemplate>
+  sessionId?: string | null
+  safeFallback?: boolean
+  supersededBy?: { taskKey: string; runId: string } | null
   taskContext?: {
     projectId?: string
     boardId?: string
     taskId?: string
     taskKey?: string
+    taskTitle?: string
     runId?: string
     role?: string | null
   }
@@ -420,6 +572,10 @@ export interface AgentResumeSpec {
   args: string[]
   cwd: string
   env: Record<string, string>
+  mode: AgentResumeMode
+  sessionId?: string
+  fallbackKind?: AgentResumeFallbackKind
+  warning?: string
   fallbackToShell: boolean
 }
 
@@ -467,6 +623,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
   const permissions: AgentPermissionMode = options.permissions ?? 'auto'
   const normalizedModel = options.model?.trim() || undefined
   const prompt = buildTaskLaunchPrompt(options.task)
+  const sessionId = deriveDeterministicSessionId(options.agent, options.task.runId)
   const baseEnv: Record<string, string> = {
     SUPERSONIC_RUN_ID: options.task.runId,
     SUPERSONIC_PROJECT_ID: options.task.projectId,
@@ -484,6 +641,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     project_id: options.task.projectId,
     board_id: options.task.boardId,
     run_id: options.task.runId,
+    session_id: sessionId ?? '',
     role: options.task.role ?? '',
     model: normalizedModel ?? '',
   }
@@ -511,6 +669,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
         ...presetEnv,
       },
       prompt,
+      ...(sessionId ? { sessionId } : {}),
       mcpConfigured: detection.configured,
       ...(detection.configPath ? { detectedConfigPath: detection.configPath } : {}),
       ...(mcpSetupHint ? { mcpSetupHint } : {}),
@@ -543,6 +702,18 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResumeSpec {
   const permissions: AgentPermissionMode = options.permissions ?? 'auto'
   const ctx = options.taskContext
+  const normalizedSessionId = options.sessionId?.trim() || undefined
+  const takeoverPrompt = buildTaskTakeoverPrompt({
+    ...(ctx?.projectId ? { projectId: ctx.projectId } : {}),
+    ...(ctx?.boardId ? { boardId: ctx.boardId } : {}),
+    ...(ctx?.taskId ? { taskId: ctx.taskId } : {}),
+    ...(ctx?.taskKey ? { taskKey: ctx.taskKey } : {}),
+    ...(ctx?.taskTitle ? { taskTitle: ctx.taskTitle } : {}),
+    ...(ctx?.runId ? { runId: ctx.runId } : {}),
+    ...(ctx?.role !== undefined ? { role: ctx.role } : {}),
+    worktreePath: options.worktreePath,
+    ...(options.supersededBy ? { supersededBy: options.supersededBy } : {}),
+  })
   const baseEnv: Record<string, string> = {
     ...(ctx?.runId ? { SUPERSONIC_RUN_ID: ctx.runId } : {}),
     ...(ctx?.projectId ? { SUPERSONIC_PROJECT_ID: ctx.projectId } : {}),
@@ -559,12 +730,62 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
     project_id: ctx?.projectId ?? '',
     board_id: ctx?.boardId ?? '',
     run_id: ctx?.runId ?? '',
+    session_id: normalizedSessionId ?? '',
+    takeover_prompt: takeoverPrompt,
     role: ctx?.role ?? '',
   }
 
   if (isOfficialClient(options.agent)) {
     const preset = OFFICIAL_AGENT_PRESETS[options.agent]
+    const spec = OFFICIAL_MCP_CLIENT_SPECS.find((s) => s.id === options.agent)!
     const presetEnv = preset.env?.[permissions] ?? {}
+
+    if (normalizedSessionId) {
+      return {
+        agent: options.agent,
+        permissions,
+        command: preset.command,
+        args: preset.resumeBySessionId[permissions].map((arg) => expandTemplate(arg, templateVars)),
+        cwd: options.worktreePath,
+        env: {
+          ...baseEnv,
+          ...presetEnv,
+        },
+        mode: 'exact_session',
+        sessionId: normalizedSessionId,
+        fallbackToShell: false,
+      }
+    }
+
+    if (options.safeFallback || options.supersededBy) {
+      const taskLabel = ctx?.taskKey ?? ctx?.taskId ?? 'this task'
+      const supersededDetail = options.supersededBy
+        ? `was superseded by ${options.supersededBy.taskKey} in ${options.worktreePath}`
+        : `was superseded by a newer run in ${options.worktreePath}`
+      const actionDetail =
+        preset.resumeSafeFallbackKind === 'session_picker'
+          ? 'opening interactive session picker instead of silently resuming the newer run'
+          : 'starting a fresh interactive session seeded with read_task context instead of silently resuming the newer run'
+      const warning = `In-place ${spec.displayName} run for ${taskLabel} ${supersededDetail}; ${actionDetail}.`
+      return {
+        agent: options.agent,
+        permissions,
+        command: preset.command,
+        args: preset.resumeSafeFallback[permissions].map((arg) =>
+          expandTemplate(arg, templateVars),
+        ),
+        cwd: options.worktreePath,
+        env: {
+          ...baseEnv,
+          ...presetEnv,
+        },
+        mode: 'safe_fallback',
+        fallbackKind: preset.resumeSafeFallbackKind,
+        warning,
+        fallbackToShell: false,
+      }
+    }
+
     return {
       agent: options.agent,
       permissions,
@@ -575,6 +796,7 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
         ...baseEnv,
         ...presetEnv,
       },
+      mode: 'continue_latest',
       fallbackToShell: false,
     }
   }
@@ -592,6 +814,7 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
         ...baseEnv,
         ...custom.env,
       },
+      mode: 'custom_resume',
       fallbackToShell: false,
     }
   }
@@ -606,6 +829,7 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
       ...baseEnv,
       ...custom?.env,
     },
+    mode: 'shell_fallback',
     fallbackToShell: true,
   }
 }

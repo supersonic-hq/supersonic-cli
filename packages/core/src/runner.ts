@@ -1023,6 +1023,16 @@ export class AutonomousQueueRunner {
         ...(this.options.customTemplates ? { customTemplates: this.options.customTemplates } : {}),
       })
 
+      if (launchSpec.sessionId) {
+        this.state = updateSlotDetails(this.state, taskId, {
+          sessionId: launchSpec.sessionId,
+        })
+        slot = this.state.activeSlots.get(taskId) ?? {
+          ...slot,
+          sessionId: launchSpec.sessionId,
+        }
+      }
+
       if (launchSpec.mcpSetupHint && !this.emittedMcpHints.has(roleConfig.agent)) {
         this.emittedMcpHints.add(roleConfig.agent)
         this.log(`Hint: ${launchSpec.mcpSetupHint}`)
@@ -1081,6 +1091,8 @@ export class AutonomousQueueRunner {
           boardId,
           ...(slot.dispatchedStatus ? { preLaunchStatus: slot.dispatchedStatus } : {}),
           preLaunchCheckpoint: checkpoint ?? null,
+          ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
+          inPlace: slot.inPlace,
         })
       } catch {
         // Best-effort manifest persistence
@@ -1403,6 +1415,8 @@ export class AutonomousQueueRunner {
           summary: manifestSummary,
           projectId: this.options.projectId,
           boardId: currentSlot.boardId,
+          ...(currentSlot.sessionId ? { sessionId: currentSlot.sessionId } : {}),
+          inPlace: currentSlot.inPlace,
         }
       }
       this.options.onRunFinished?.(finishedManifest)

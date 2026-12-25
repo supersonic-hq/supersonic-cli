@@ -140,7 +140,9 @@ export interface CockpitWorkerItem {
   role: string
   agent: string
   runId: string
+  sessionId?: string
   worktreePath: string
+  inPlace?: boolean
   state: 'working' | 'blocked' | 'error' | 'done'
   host: 'headless'
   target: string
@@ -397,6 +399,7 @@ export interface CockpitState {
   activeWorkerLog?: CockpitWorkerLogView | null
   confirmStopWorker?: CockpitWorkerItem | null
   confirmTakeoverWorker?: CockpitWorkerItem | null
+  confirmTakeoverWarning?: string | null
   runnerSetup?: RunnerSetupState | null
 }
 
@@ -998,6 +1001,7 @@ export function createInitialCockpitState(params: {
     activeWorkerLog: null,
     confirmStopWorker: null,
     confirmTakeoverWorker: null,
+    confirmTakeoverWarning: null,
     runnerSetup: params.runnerSetup ?? null,
   }
 }
@@ -2338,7 +2342,12 @@ export function handleCockpitKey(
 
   if (key === '\u0003' || matchesKey(key, Key.ctrl('c'))) {
     return {
-      state: { ...state, confirmStopWorker: null, confirmTakeoverWorker: null },
+      state: {
+        ...state,
+        confirmStopWorker: null,
+        confirmTakeoverWorker: null,
+        confirmTakeoverWarning: null,
+      },
       action: { type: 'quit' },
     }
   }
@@ -2393,6 +2402,7 @@ export function handleCockpitKey(
         state: {
           ...state,
           confirmTakeoverWorker: null,
+          confirmTakeoverWarning: null,
           statusMessage: `Stopping headless run and taking over ${targetWorker.taskKey}…`,
         },
         action: { type: 'takeover_worker', worker: targetWorker, stopRunning: true },
@@ -2402,6 +2412,7 @@ export function handleCockpitKey(
       state: {
         ...state,
         confirmTakeoverWorker: null,
+        confirmTakeoverWarning: null,
         statusMessage: 'Cancelled takeover.',
       },
       action: { type: 'none' },
@@ -2955,7 +2966,9 @@ export function handleCockpitKey(
         role: paused.role,
         agent: roleAgent,
         runId: paused.runId,
+        ...(paused.sessionId ? { sessionId: paused.sessionId } : {}),
         worktreePath: paused.worktreePath,
+        ...(paused.inPlace !== undefined ? { inPlace: paused.inPlace } : {}),
         state: paused.reason === 'blocked' ? 'blocked' : 'error',
         host: 'headless',
         target: paused.target?.target ?? paused.worktreePath,
@@ -2963,7 +2976,7 @@ export function handleCockpitKey(
         ...(paused.target?.pid !== undefined ? { pid: paused.target.pid } : {}),
         ...(paused.exitCode !== undefined ? { exitCode: paused.exitCode } : {}),
         attentionReason: paused.reason,
-        startedAt: Date.now(),
+        startedAt: paused.startedAt ?? Date.now(),
       }
     }
 
@@ -3085,11 +3098,43 @@ export function handleCockpitKey(
         const worker = filteredWorkers[idx]!
         if (worker.state === 'working') {
           const shortWorktree = formatShortWorktreePath(worker.worktreePath)
+          const supersededBy =
+            worker.inPlace === true && !worker.sessionId
+              ? [...state.workers, ...(state.recentWorkers ?? [])]
+                  .filter(
+                    (candidate) =>
+                      candidate.runId !== worker.runId &&
+                      candidate.agent === worker.agent &&
+                      candidate.worktreePath === worker.worktreePath &&
+                      (candidate.startedAt > worker.startedAt ||
+                        (candidate.startedAt === worker.startedAt &&
+                          (candidate.endedAt ?? candidate.startedAt) ===
+                            (worker.endedAt ?? worker.startedAt) &&
+                          candidate.runId.localeCompare(worker.runId) > 0)),
+                  )
+                  .toSorted((a, b) => {
+                    const aActivity = a.endedAt ?? a.startedAt
+                    const bActivity = b.endedAt ?? b.startedAt
+                    if (bActivity !== aActivity) {
+                      return bActivity - aActivity
+                    }
+                    if (b.startedAt !== a.startedAt) {
+                      return b.startedAt - a.startedAt
+                    }
+                    return b.runId.localeCompare(a.runId)
+                  })[0]
+              : undefined
+          const takeoverWarning = supersededBy
+            ? `Superseded in-place by ${supersededBy.taskKey} — safe fallback will launch`
+            : null
           return {
             state: {
               ...state,
               confirmTakeoverWorker: worker,
-              statusMessage: `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`,
+              confirmTakeoverWarning: takeoverWarning,
+              statusMessage: takeoverWarning
+                ? `Stop ${worker.taskKey} & take over? (${takeoverWarning}) [y/N]`
+                : `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`,
             },
             action: { type: 'none' },
           }
@@ -5641,6 +5686,7 @@ function renderConfirmTakeoverBanner(
   width: number,
   palette: AnsiPalette,
   y = 0,
+  warning?: string | null,
 ): { line: string; confirmRect: CockpitRect } {
   const safeWidth = Math.max(1, Math.floor(width))
   const wideActions = safeWidth >= 68
@@ -5668,10 +5714,18 @@ function renderConfirmTakeoverBanner(
   const bodyBudget = Math.max(0, leftBudget - visibleWidth(prefixPlain))
 
   const shortWorktree = formatShortWorktreePath(worker.worktreePath)
-  const fullPrompt = `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`
-  const basePrompt = `Stop headless run and take over in ${shortWorktree}?`
-  const mediumPrompt = `Stop ${worker.taskKey} & take over in ${shortWorktree}?`
-  const compactPrompt = `Stop ${worker.taskKey} & take over?`
+  const fullPrompt = warning
+    ? `Stop ${worker.taskKey} & take over? (${warning}) [y/N]`
+    : `Stop headless run and take over interactively in ${shortWorktree}? [y/N]`
+  const basePrompt = warning
+    ? `Stop ${worker.taskKey} & take over? (${warning})`
+    : `Stop headless run and take over in ${shortWorktree}?`
+  const mediumPrompt = warning
+    ? `Stop ${worker.taskKey} & take over (safe fallback)?`
+    : `Stop ${worker.taskKey} & take over in ${shortWorktree}?`
+  const compactPrompt = warning
+    ? `Stop ${worker.taskKey} (safe fallback)?`
+    : `Stop ${worker.taskKey} & take over?`
 
   let chosenPlain = ''
   if (bodyBudget > 0) {
@@ -5706,7 +5760,13 @@ function renderStatusToast(
   footerUpdateNotice: CockpitUpdateNotice | null = null,
 ): string {
   if (state.confirmTakeoverWorker) {
-    return renderConfirmTakeoverBanner(state.confirmTakeoverWorker, width, palette).line
+    return renderConfirmTakeoverBanner(
+      state.confirmTakeoverWorker,
+      width,
+      palette,
+      0,
+      state.confirmTakeoverWarning,
+    ).line
   }
   if (state.confirmStopWorker) {
     return renderConfirmStopBanner(state.confirmStopWorker, width, palette).line
@@ -7992,6 +8052,7 @@ function renderInteractiveCockpitFrame(
       innerWidth,
       palette,
       bannerY,
+      state.confirmTakeoverWarning,
     )
     lines.push(banner.line)
     confirmTakeoverRect = banner.confirmRect
@@ -8620,6 +8681,7 @@ export function handleCockpitMouse(
         state: {
           ...state,
           confirmTakeoverWorker: null,
+          confirmTakeoverWarning: null,
           statusMessage: `Stopping headless run and taking over ${targetWorker.taskKey}…`,
         },
         action: { type: 'takeover_worker', worker: targetWorker, stopRunning: true },
@@ -8629,6 +8691,7 @@ export function handleCockpitMouse(
     state = {
       ...state,
       confirmTakeoverWorker: null,
+      confirmTakeoverWarning: null,
       statusMessage: 'Cancelled takeover.',
     }
     clearedConfirmStop = true
@@ -8925,7 +8988,9 @@ export interface LaunchTaskFromCockpitOptions {
 
 export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOptions): Promise<{
   runId: string
+  sessionId?: string
   worktreePath: string
+  inPlace: boolean
   mcpConfigured: boolean
   mcpSetupHint?: string
   worktreeNotice?: string
@@ -8970,7 +9035,9 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
 
   return {
     runId,
+    ...(spec.sessionId ? { sessionId: spec.sessionId } : {}),
     worktreePath: wt.path,
+    inPlace: wt.inPlace,
     mcpConfigured: spec.mcpConfigured,
     ...(spec.mcpSetupHint ? { mcpSetupHint: spec.mcpSetupHint } : {}),
     ...(wt.notice ? { worktreeNotice: wt.notice } : {}),

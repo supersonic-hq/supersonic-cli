@@ -28,6 +28,7 @@ export interface RunnerSlot {
   taskId: string
   taskKey: string
   runId: string
+  sessionId?: string
   worktreePath: string
   inPlace: boolean
   startedAt: number
@@ -45,7 +46,10 @@ export interface RunnerPausedRole {
   taskId: string
   taskKey: string
   runId: string
+  sessionId?: string
   worktreePath: string
+  inPlace?: boolean
+  startedAt?: number
   reason: RunnerPauseReason
   exitCode?: number | null
   lastStderrLine?: string
@@ -791,7 +795,7 @@ export function tryBeginDispatch(
 export function updateSlotDetails(
   state: RunnerState,
   taskId: string,
-  patch: Partial<Pick<RunnerSlot, 'worktreePath' | 'inPlace' | 'target'>>,
+  patch: Partial<Pick<RunnerSlot, 'worktreePath' | 'inPlace' | 'target' | 'sessionId'>>,
 ): RunnerState {
   const existing = state.activeSlots.get(taskId)
   if (!existing) {
@@ -1063,7 +1067,10 @@ export function resolveSlotExit(
         taskId: slot.taskId,
         taskKey: slot.taskKey,
         runId: slot.runId,
+        ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
         worktreePath: slot.worktreePath,
+        inPlace: slot.inPlace,
+        startedAt: slot.startedAt,
         reason: 'crash_without_handoff',
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(lastStderrLine ? { lastStderrLine } : {}),
@@ -1158,7 +1165,10 @@ export function resolveSlotExit(
       taskId: slot.taskId,
       taskKey: slot.taskKey,
       runId: slot.runId,
+      ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
       worktreePath: slot.worktreePath,
+      inPlace: slot.inPlace,
+      startedAt: slot.startedAt,
       reason,
       ...(exitCode !== undefined ? { exitCode } : {}),
       ...(lastStderrLine ? { lastStderrLine } : {}),

@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
 import { McpClient } from './mcp-client'
+import { listWorkerRunManifests, type WorkerRunManifest } from './run-manifests'
 import {
   AutonomousQueueRunner,
   defaultAgentSpawner,
@@ -3803,7 +3807,7 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     expect(engBoard.getTask('t-eng-waiting')?.status).toBe('Done')
   })
 
-  it('forwards per-role model from role config into buildAgentLaunchSpec and omits --model when unset', async () => {
+  it('forwards per-role model from role config into buildAgentLaunchSpec alongside deterministic --session-id and omits --model when unset', async () => {
     const wt = makeMemoryWorktreeProvider(true)
     const launched: AgentLaunchSpec[] = []
     const logs: string[] = []
@@ -3861,14 +3865,153 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     await runner.waitForIdle()
 
     expect(launched).toHaveLength(2)
+    const piRunId = launched[0]!.env['SUPERSONIC_RUN_ID']!
     expect(launched[0]?.command).toBe('pi')
     expect(launched[0]?.model).toBe('grok-4')
-    expect(launched[0]?.args.slice(0, 5)).toEqual(['--approve', '--model', 'grok-4', '-p', '--'])
+    expect(launched[0]?.sessionId).toBe(piRunId)
+    expect(launched[0]?.args.slice(0, 7)).toEqual([
+      '--approve',
+      '--session-id',
+      piRunId,
+      '--model',
+      'grok-4',
+      '-p',
+      '--',
+    ])
     expect(logs.some((line) => line.includes('pi · grok-4'))).toBe(true)
 
+    const claudeRunId = launched[1]!.env['SUPERSONIC_RUN_ID']!
     expect(launched[1]?.command).toBe('claude')
     expect(launched[1]?.model).toBeUndefined()
+    expect(launched[1]?.sessionId).toBe(claudeRunId)
     expect(launched[1]?.args).not.toContain('--model')
+    expect(launched[1]?.args.slice(0, 4)).toEqual([
+      '--dangerously-skip-permissions',
+      '--session-id',
+      claudeRunId,
+      '--print',
+    ])
+  })
+
+  it('persists deterministic sessionId and inPlace on in-place worker manifests and paused roles (ENG-345)', async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'supersonic-runner-inplace-'))
+    try {
+      const board = new FakeBoard({
+        tasks: [
+          {
+            id: 't-claude-ip',
+            key: 'CNT-101',
+            title: 'In-place Claude draft',
+            status: 'Ready',
+            role: 'writer',
+          },
+          {
+            id: 't-codex-ip',
+            key: 'CNT-102',
+            title: 'In-place Codex review',
+            status: 'Ready',
+            role: 'editor',
+          },
+        ],
+      })
+      server.use(...board.createHandlers())
+
+      const wt = makeMemoryWorktreeProvider(true)
+      const handles: Array<{
+        spec: AgentLaunchSpec
+        exit: (exitCode: number | null, stderr?: string) => void
+      }> = []
+      const spawner = (spec: AgentLaunchSpec) => {
+        let resolveExit!: (res: { exitCode: number | null; stderr?: string }) => void
+        const waitForExit = new Promise<{ exitCode: number | null; stderr?: string }>((r) => {
+          resolveExit = r
+        })
+        handles.push({
+          spec,
+          exit: (exitCode, stderr) =>
+            resolveExit({ exitCode, ...(stderr !== undefined ? { stderr } : {}) }),
+        })
+        return { waitForExit: () => waitForExit }
+      }
+      const finishedManifests: WorkerRunManifest[] = []
+
+      const runner = new AutonomousQueueRunner({
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok',
+        projectId: board.projectId,
+        boardId: board.boardId,
+        repoRoot: repoDir,
+        roles: {
+          writer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+          editor: { agent: 'codex', max_concurrency: 1, worktree: false },
+        },
+        worktreeProvider: wt,
+        spawner,
+        onRunFinished: (m) => finishedManifests.push(m),
+      })
+
+      expect(await runner.drainAllRoles()).toBe(2)
+      expect(handles).toHaveLength(2)
+
+      const claudeHandle = handles.find((h) => h.spec.agent === 'claude-code')!
+      const codexHandle = handles.find((h) => h.spec.agent === 'codex')!
+
+      // Claude Code receives deterministic --session-id matching its runId UUID
+      const claudeRunId = claudeHandle.spec.env['SUPERSONIC_RUN_ID']!
+      expect(claudeHandle.spec.sessionId).toBe(claudeRunId)
+      expect(claudeHandle.spec.args).toContain('--session-id')
+      expect(claudeHandle.spec.args).toContain(claudeRunId)
+      expect(claudeHandle.spec.cwd).toBe(repoDir)
+
+      // Codex has no caller-supplied creation sessionId
+      expect(codexHandle.spec.sessionId).toBeUndefined()
+      expect(codexHandle.spec.cwd).toBe(repoDir)
+
+      // Disk manifests record sessionId and inPlace: true
+      const diskManifests = listWorkerRunManifests(repoDir)
+      const claudeDisk = diskManifests.find((m) => m.manifest.taskKey === 'CNT-101')?.manifest
+      const codexDisk = diskManifests.find((m) => m.manifest.taskKey === 'CNT-102')?.manifest
+      expect(claudeDisk?.sessionId).toBe(claudeRunId)
+      expect(claudeDisk?.inPlace).toBe(true)
+      expect(codexDisk?.sessionId).toBeUndefined()
+      expect(codexDisk?.inPlace).toBe(true)
+
+      // Crash Claude worker without handoff -> pausedRole preserves sessionId and inPlace: true
+      const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+      await workerClient.claimTask(board.projectId, board.boardId, 't-claude-ip', claudeRunId)
+      claudeHandle.exit(1, 'claude crash')
+
+      // Finish Codex worker cleanly
+      const codexRunId = codexHandle.spec.env['SUPERSONIC_RUN_ID']!
+      const codexClaim = await workerClient.claimTask(
+        board.projectId,
+        board.boardId,
+        't-codex-ip',
+        codexRunId,
+      )
+      await workerClient.callTool('handoff', {
+        project_id: board.projectId,
+        board_id: board.boardId,
+        task_id: 't-codex-ip',
+        lease_id: codexClaim.lease_id!,
+        run_id: codexRunId,
+        status: 'Done',
+        checkpoint: 'Edited',
+      })
+      codexHandle.exit(0)
+      await runner.waitForIdle()
+
+      const paused = runner.getPausedRoles()
+      expect(paused).toHaveLength(1)
+      expect(paused[0]?.taskKey).toBe('CNT-101')
+      expect(paused[0]?.sessionId).toBe(claudeRunId)
+      expect(paused[0]?.inPlace).toBe(true)
+      expect(finishedManifests.find((m) => m.taskKey === 'CNT-101')?.sessionId).toBe(claudeRunId)
+      expect(finishedManifests.find((m) => m.taskKey === 'CNT-101')?.inPlace).toBe(true)
+      expect(finishedManifests.find((m) => m.taskKey === 'CNT-102')?.inPlace).toBe(true)
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true })
+    }
   })
 
   it('emits domain-neutral workspace prompt and omits noisy worktree preservation logs for in-place runs (ENG-343)', async () => {
