@@ -6,6 +6,7 @@ import { buildWorkerLogPath } from './host-spawner'
 import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
 import {
   buildWorkerManifestPath,
+  evaluateInPlaceTakeoverRecency,
   inferExitedManifestOutcome,
   isManualExitUnclaimedNoOp,
   isProcessAlive,
@@ -346,5 +347,223 @@ describe('run-manifests', () => {
         observedTask: makeTask({ status: 'In progress' }),
       }),
     ).toBe(false)
+  })
+
+  it('persists sessionId and inPlace on manifests and guards in-place takeover recency across boards (ENG-345)', () => {
+    const repo = makeTempDir()
+    const isolatedWorktree = join(repo, '.supersonic', 'worktrees', 'ENG-340')
+
+    // 1. Persisted deterministic sessionId + inPlace round-trip cleanly
+    const claudeOld = makeManifest(repo, {
+      runId: 'run-claude-old',
+      taskId: 't-claude-old',
+      taskKey: 'ENG-341',
+      agent: 'claude-code',
+      worktreePath: repo,
+      startedAt: 1_700_000_001_000,
+      endedAt: 1_700_000_002_000,
+      status: 'completed',
+      sessionId: '550e8400-e29b-41d4-a716-446655440001',
+      inPlace: true,
+    })
+    const claudeNew = makeManifest(repo, {
+      runId: 'run-claude-new',
+      taskId: 't-claude-new',
+      taskKey: 'ENG-342',
+      agent: 'claude-code',
+      worktreePath: repo,
+      startedAt: 1_700_000_005_000,
+      endedAt: 1_700_000_006_000,
+      status: 'completed',
+      sessionId: '550e8400-e29b-41d4-a716-446655440002',
+      inPlace: true,
+    })
+    writeWorkerRunManifest(repo, claudeOld)
+    writeWorkerRunManifest(repo, claudeNew)
+
+    const loadedClaudeOld = readWorkerRunManifest(manifestPathForLogPath(claudeOld.logPath))
+    expect(loadedClaudeOld?.sessionId).toBe('550e8400-e29b-41d4-a716-446655440001')
+    expect(loadedClaudeOld?.inPlace).toBe(true)
+
+    // Even though claudeNew ran later in the same directory, claudeOld has a persisted sessionId -> exact resume allowed
+    expect(
+      evaluateInPlaceTakeoverRecency(repo, {
+        runId: claudeOld.runId,
+        agent: 'claude-code',
+        worktreePath: repo,
+        startedAt: claudeOld.startedAt,
+      }),
+    ).toEqual({
+      inPlace: true,
+      sessionId: '550e8400-e29b-41d4-a716-446655440001',
+      isLatest: true,
+    })
+
+    // 2. In-place client without sessionId (codex): older run superseded by newer run across boards
+    const codexOld = makeManifest(repo, {
+      runId: 'run-codex-old',
+      taskId: 't-codex-old',
+      taskKey: 'CNT-10',
+      boardId: 'board-content',
+      agent: 'codex',
+      worktreePath: repo,
+      startedAt: 1_700_000_010_000,
+      endedAt: 1_700_000_012_000,
+      status: 'completed',
+      inPlace: true,
+    })
+    const codexNew = makeManifest(repo, {
+      runId: 'run-codex-new',
+      taskId: 't-codex-new',
+      taskKey: 'AST-20',
+      boardId: 'board-assets',
+      agent: 'codex',
+      worktreePath: repo,
+      startedAt: 1_700_000_020_000,
+      endedAt: 1_700_000_025_000,
+      status: 'completed',
+      inPlace: true,
+    })
+    // A newer run of a DIFFERENT agent in the same repo must NOT supersede codexNew
+    const agyNewer = makeManifest(repo, {
+      runId: 'run-agy-newer',
+      taskId: 't-agy-newer',
+      taskKey: 'CNT-11',
+      boardId: 'board-content',
+      agent: 'antigravity',
+      worktreePath: repo,
+      startedAt: 1_700_000_030_000,
+      endedAt: 1_700_000_031_000,
+      status: 'completed',
+      inPlace: true,
+    })
+    // An isolated worktree run of codex (inPlace: false) must remain unaffected
+    const codexIsolated = makeManifest(repo, {
+      runId: 'run-codex-wt',
+      taskId: 't-codex-wt',
+      taskKey: 'ENG-340',
+      boardId: 'board-eng',
+      agent: 'codex',
+      worktreePath: isolatedWorktree,
+      startedAt: 1_700_000_001_000,
+      endedAt: 1_700_000_002_000,
+      status: 'completed',
+      inPlace: false,
+    })
+
+    writeWorkerRunManifest(repo, codexOld)
+    writeWorkerRunManifest(repo, codexNew)
+    writeWorkerRunManifest(repo, agyNewer)
+    writeWorkerRunManifest(repo, codexIsolated)
+
+    // Latest in-place codex run (AST-20) -> safe to resume --last even though agy ran later
+    expect(
+      evaluateInPlaceTakeoverRecency(repo, {
+        runId: codexNew.runId,
+        agent: 'codex',
+        worktreePath: repo,
+        startedAt: codexNew.startedAt,
+        endedAt: codexNew.endedAt,
+        inPlace: true,
+      }),
+    ).toEqual({
+      inPlace: true,
+      isLatest: true,
+    })
+
+    // Superseded in-place codex run (CNT-10) -> blocked by recency guard and points to AST-20
+    expect(
+      evaluateInPlaceTakeoverRecency(repo, {
+        runId: codexOld.runId,
+        agent: 'codex',
+        worktreePath: repo,
+        startedAt: codexOld.startedAt,
+        endedAt: codexOld.endedAt,
+        inPlace: true,
+      }),
+    ).toEqual({
+      inPlace: true,
+      isLatest: false,
+      supersededBy: {
+        runId: codexNew.runId,
+        taskId: codexNew.taskId,
+        taskKey: 'AST-20',
+        startedAt: codexNew.startedAt,
+        endedAt: codexNew.endedAt,
+        status: 'completed',
+      },
+    })
+
+    // Isolated worktree run -> unaffected
+    expect(
+      evaluateInPlaceTakeoverRecency(repo, {
+        runId: codexIsolated.runId,
+        agent: 'codex',
+        worktreePath: isolatedWorktree,
+        startedAt: codexIsolated.startedAt,
+        inPlace: false,
+      }),
+    ).toEqual({
+      inPlace: false,
+      isLatest: true,
+    })
+
+    // 3. Concurrently running live process of same agent in same repo supersedes a finished run,
+    //    whereas a stale dead manifest with an earlier startedAt does not false-positive
+    const agyLive = makeManifest(repo, {
+      runId: 'run-agy-live',
+      pid: 99901,
+      taskId: 't-agy-live',
+      taskKey: 'CNT-12',
+      agent: 'antigravity',
+      worktreePath: repo,
+      startedAt: 1_700_000_028_000,
+      endedAt: null,
+      status: 'running',
+      inPlace: true,
+    })
+    writeWorkerRunManifest(repo, agyLive)
+
+    const liveResult = evaluateInPlaceTakeoverRecency(
+      repo,
+      {
+        runId: agyNewer.runId,
+        agent: 'antigravity',
+        worktreePath: repo,
+        startedAt: agyNewer.startedAt,
+        endedAt: agyNewer.endedAt,
+        status: 'completed',
+        inPlace: true,
+      },
+      {
+        killProcess: (pid) => {
+          if (pid === 99901) {
+            return
+          }
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+        },
+      },
+    )
+    expect(liveResult.isLatest).toBe(false)
+    expect(liveResult.supersededBy?.taskKey).toBe('CNT-12')
+
+    const deadResult = evaluateInPlaceTakeoverRecency(
+      repo,
+      {
+        runId: agyNewer.runId,
+        agent: 'antigravity',
+        worktreePath: repo,
+        startedAt: agyNewer.startedAt,
+        endedAt: agyNewer.endedAt,
+        status: 'completed',
+        inPlace: true,
+      },
+      {
+        killProcess: () => {
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+        },
+      },
+    )
+    expect(deadResult.isLatest).toBe(true)
   })
 })

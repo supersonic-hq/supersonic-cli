@@ -1410,9 +1410,11 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(headlessSpec?.args).not.toContain('--dangerously-skip-permissions')
     expect(headlessSpec?.args).not.toContain('--model')
 
-    // Forwarding per-role model through launchTaskFromCockpit
-    let modelSpec: { command: string; model?: string; args: string[] } | undefined
-    await launchTaskFromCockpit({
+    // Forwarding per-role model through launchTaskFromCockpit alongside deterministic --session-id
+    let modelSpec:
+      | { command: string; model?: string; sessionId?: string; args: string[] }
+      | undefined
+    const modelLaunch = await launchTaskFromCockpit({
       client,
       projectId: 'p-1',
       boardId: 'b-1',
@@ -1427,6 +1429,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         modelSpec = {
           command: spec.command,
           ...(spec.model ? { model: spec.model } : {}),
+          ...(spec.sessionId ? { sessionId: spec.sessionId } : {}),
           args: spec.args,
         }
         return { waitForExit: async () => ({ exitCode: 0 }) }
@@ -1434,7 +1437,16 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     expect(modelSpec?.command).toBe('pi')
     expect(modelSpec?.model).toBe('grok-4')
-    expect(modelSpec?.args.slice(0, 5)).toEqual(['--approve', '--model', 'grok-4', '-p', '--'])
+    expect(modelSpec?.sessionId).toBe(modelLaunch.runId)
+    expect(modelSpec?.args.slice(0, 7)).toEqual([
+      '--approve',
+      '--session-id',
+      modelLaunch.runId,
+      '--model',
+      'grok-4',
+      '-p',
+      '--',
+    ])
   })
 
   it('renders passive update badges without line overflow across 60/90/140 cols and NO_COLOR', () => {
@@ -6332,5 +6344,117 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       renderCockpit(workersState, { width: 46, height: 28, interactive: true, color: 'none' }),
     )
     expect(narrowWorkersRendered).toContain('CNT-7 handed off (Done)')
+  })
+
+  it('surfaces in-place recency warning in takeover confirmation banner across desktop and narrow viewports and returns sessionId/inPlace from launchTaskFromCockpit (ENG-345)', async () => {
+    const repoRoot = '/tmp/shared-workspace'
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+    })
+
+    const stateWithSupersededInPlace: CockpitState = {
+      ...baseState,
+      workers: [
+        {
+          taskId: 't-old',
+          taskKey: 'CNT-10',
+          role: 'writer',
+          agent: 'codex',
+          runId: 'run-old',
+          worktreePath: repoRoot,
+          inPlace: true,
+          state: 'working',
+          host: 'headless',
+          target: '/tmp/shared-workspace/.supersonic/runs/CNT-10.log',
+          logPath: '/tmp/shared-workspace/.supersonic/runs/CNT-10.log',
+          startedAt: 1_700_000_001_000,
+        },
+        {
+          taskId: 't-mid',
+          taskKey: 'CNT-11',
+          role: 'writer',
+          agent: 'codex',
+          runId: 'run-mid',
+          worktreePath: repoRoot,
+          inPlace: true,
+          state: 'working',
+          host: 'headless',
+          target: '/tmp/shared-workspace/.supersonic/runs/CNT-11.log',
+          logPath: '/tmp/shared-workspace/.supersonic/runs/CNT-11.log',
+          startedAt: 1_700_000_005_000,
+        },
+        {
+          taskId: 't-newest',
+          taskKey: 'CNT-12',
+          role: 'writer',
+          agent: 'codex',
+          runId: 'run-newest',
+          worktreePath: repoRoot,
+          inPlace: true,
+          state: 'working',
+          host: 'headless',
+          target: '/tmp/shared-workspace/.supersonic/runs/CNT-12.log',
+          logPath: '/tmp/shared-workspace/.supersonic/runs/CNT-12.log',
+          startedAt: 1_700_000_010_000,
+        },
+      ],
+    }
+
+    // Pressing 'a' on the older running in-place codex worker surfaces the newest superseding candidate in the confirm banner
+    const prompted = handleCockpitKey(stateWithSupersededInPlace, 'a')
+    expect(prompted.action.type).toBe('none')
+    expect(prompted.state.confirmTakeoverWorker?.taskKey).toBe('CNT-10')
+    expect(prompted.state.confirmTakeoverWarning).toContain('CNT-12')
+    expect(prompted.state.confirmTakeoverWarning).not.toContain('CNT-11')
+    expect(prompted.state.statusMessage).toContain('safe fallback')
+
+    for (const width of [60, 90, 140]) {
+      const rendered = renderCockpit(prompted.state, {
+        width,
+        height: 24,
+        color: width === 60 ? 'none' : 'truecolor',
+        interactive: true,
+      })
+      assertFitsViewport(rendered, width, 24)
+      const plain = stripAnsi(rendered)
+      expect(plain).toContain('CNT-10')
+      expect(plain).toContain(width >= 90 ? 'CNT-12' : 'safe fallback')
+    }
+
+    // Confirming clears confirmTakeoverWarning and dispatches takeover_worker
+    const confirmed = handleCockpitKey(prompted.state, 'y')
+    expect(confirmed.state.confirmTakeoverWarning).toBeNull()
+    expect(confirmed.action.type).toBe('takeover_worker')
+
+    // launchTaskFromCockpit returns deterministic sessionId and inPlace
+    const launched = await launchTaskFromCockpit({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      task: sampleSnapshot.tasks[0]!,
+      agent: 'pi',
+      repoRoot,
+      inPlace: true,
+      worktreeProvider: {
+        ensureWorktree: async () => ({
+          path: repoRoot,
+          inPlace: true,
+          created: false,
+          bootstrapped: false,
+        }),
+        isClean: async () => true,
+        removeWorktree: async () => ({ removed: false, reason: 'in_place' }),
+      },
+      spawner: (spec) => ({
+        pid: 12345,
+        target: { host: 'headless', target: '/tmp/pi.log', logPath: '/tmp/pi.log', pid: 12345 },
+        waitForExit: async () => ({ exitCode: spec.args.includes('--session-id') ? 0 : 1 }),
+      }),
+    })
+    expect(launched.inPlace).toBe(true)
+    expect(launched.sessionId).toBe(launched.runId)
+    expect(launched.worktreePath).toBe(repoRoot)
   })
 })

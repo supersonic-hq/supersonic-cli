@@ -48,6 +48,8 @@ export const WorkerRunManifestSchema = z.object({
   boardId: z.string().min(1).optional(),
   preLaunchStatus: z.string().optional(),
   preLaunchCheckpoint: z.string().nullable().optional(),
+  sessionId: z.string().min(1).nullable().optional(),
+  inPlace: z.boolean().optional(),
 })
 
 export type WorkerRunManifest = z.infer<typeof WorkerRunManifestSchema>
@@ -126,7 +128,15 @@ export function updateWorkerRunManifest(
   patch: Partial<
     Pick<
       WorkerRunManifest,
-      'pid' | 'endedAt' | 'exitCode' | 'status' | 'summary' | 'worktreePath' | 'logPath'
+      | 'pid'
+      | 'endedAt'
+      | 'exitCode'
+      | 'status'
+      | 'summary'
+      | 'worktreePath'
+      | 'logPath'
+      | 'sessionId'
+      | 'inPlace'
     >
   >,
 ): WorkerRunManifest | null {
@@ -422,5 +432,185 @@ export function removeManifestForLogPath(logPath: string): boolean {
     return true
   } catch {
     return false
+  }
+}
+
+export interface InPlaceRecencyTarget {
+  runId: string
+  agent: string
+  worktreePath: string
+  startedAt?: number | undefined
+  endedAt?: number | null | undefined
+  status?: WorkerRunStatus | undefined
+  sessionId?: string | null | undefined
+  inPlace?: boolean | undefined
+}
+
+export interface InPlaceRunCandidate {
+  runId: string
+  taskId: string
+  taskKey: string
+  agent: string
+  worktreePath: string
+  startedAt: number
+  endedAt?: number | null | undefined
+  status?: WorkerRunStatus | undefined
+  pid?: number | null | undefined
+  sessionId?: string | null | undefined
+  inPlace?: boolean | undefined
+}
+
+export interface SupersedingRunSummary {
+  runId: string
+  taskId: string
+  taskKey: string
+  startedAt: number
+  endedAt?: number | null | undefined
+  status?: WorkerRunStatus | undefined
+}
+
+export interface EvaluateInPlaceRecencyOptions {
+  additionalRuns?: readonly InPlaceRunCandidate[]
+  killProcess?: ManifestProcessKillFn
+}
+
+export interface InPlaceRecencyResult {
+  readonly inPlace: boolean
+  readonly sessionId?: string
+  readonly isLatest: boolean
+  readonly supersededBy?: SupersedingRunSummary
+}
+
+function compareRunRecencyDesc(a: InPlaceRunCandidate, b: InPlaceRunCandidate): number {
+  const aActivity = a.endedAt ?? a.startedAt
+  const bActivity = b.endedAt ?? b.startedAt
+  if (bActivity !== aActivity) {
+    return bActivity - aActivity
+  }
+  if (b.startedAt !== a.startedAt) {
+    return b.startedAt - a.startedAt
+  }
+  return b.runId.localeCompare(a.runId)
+}
+
+export function evaluateInPlaceTakeoverRecency(
+  repoRoot: string,
+  target: InPlaceRecencyTarget,
+  options: EvaluateInPlaceRecencyOptions = {},
+): InPlaceRecencyResult {
+  const byRunId = new Map<string, InPlaceRunCandidate>()
+
+  if (existsSync(repoRoot)) {
+    for (const { manifest } of listWorkerRunManifests(repoRoot)) {
+      byRunId.set(manifest.runId, {
+        runId: manifest.runId,
+        taskId: manifest.taskId,
+        taskKey: manifest.taskKey,
+        agent: manifest.agent,
+        worktreePath: manifest.worktreePath,
+        startedAt: manifest.startedAt,
+        endedAt: manifest.endedAt ?? null,
+        status: manifest.status,
+        pid: manifest.pid ?? null,
+        sessionId: manifest.sessionId ?? null,
+        ...(manifest.inPlace !== undefined ? { inPlace: manifest.inPlace } : {}),
+      })
+    }
+  }
+
+  for (const candidate of options.additionalRuns ?? []) {
+    const existing = byRunId.get(candidate.runId)
+    if (!existing) {
+      byRunId.set(candidate.runId, candidate)
+    } else {
+      byRunId.set(candidate.runId, {
+        ...candidate,
+        ...existing,
+        sessionId: existing.sessionId ?? candidate.sessionId ?? null,
+        ...(existing.inPlace !== undefined
+          ? { inPlace: existing.inPlace }
+          : candidate.inPlace !== undefined
+            ? { inPlace: candidate.inPlace }
+            : {}),
+      })
+    }
+  }
+
+  const persistedTarget = byRunId.get(target.runId)
+  const resolvedSessionId =
+    target.sessionId?.trim() || persistedTarget?.sessionId?.trim() || undefined
+  const normalizedRepoRoot = resolve(repoRoot)
+  const normalizedTargetPath = resolve(target.worktreePath)
+  const resolvedInPlace =
+    target.inPlace ?? persistedTarget?.inPlace ?? normalizedTargetPath === normalizedRepoRoot
+
+  if (resolvedSessionId) {
+    return {
+      inPlace: resolvedInPlace,
+      sessionId: resolvedSessionId,
+      isLatest: true,
+    }
+  }
+
+  if (!resolvedInPlace) {
+    return {
+      inPlace: false,
+      isLatest: true,
+    }
+  }
+
+  const targetStartedAt = persistedTarget?.startedAt ?? target.startedAt ?? 0
+  const targetEndedAt = persistedTarget?.endedAt ?? target.endedAt ?? null
+  const targetStatus = persistedTarget?.status ?? target.status
+
+  const superseding: InPlaceRunCandidate[] = []
+  for (const candidate of byRunId.values()) {
+    if (candidate.runId === target.runId) {
+      continue
+    }
+    if (candidate.agent !== target.agent) {
+      continue
+    }
+    if (resolve(candidate.worktreePath) !== normalizedTargetPath) {
+      continue
+    }
+
+    const startedAfter = candidate.startedAt > targetStartedAt
+    const endedAfter =
+      targetEndedAt !== null && candidate.endedAt != null && candidate.endedAt > targetEndedAt
+    const tiedAndOrderedAfter =
+      candidate.startedAt === targetStartedAt &&
+      (candidate.endedAt ?? candidate.startedAt) === (targetEndedAt ?? targetStartedAt) &&
+      candidate.runId.localeCompare(target.runId) > 0
+    const liveWhileTargetFinished =
+      candidate.status === 'running' &&
+      targetStatus !== 'running' &&
+      isProcessAlive(candidate.pid, options.killProcess)
+
+    if (startedAfter || endedAfter || tiedAndOrderedAfter || liveWhileTargetFinished) {
+      superseding.push(candidate)
+    }
+  }
+
+  if (superseding.length === 0) {
+    return {
+      inPlace: true,
+      isLatest: true,
+    }
+  }
+
+  superseding.sort(compareRunRecencyDesc)
+  const newest = superseding[0]!
+  return {
+    inPlace: true,
+    isLatest: false,
+    supersededBy: {
+      runId: newest.runId,
+      taskId: newest.taskId,
+      taskKey: newest.taskKey,
+      startedAt: newest.startedAt,
+      ...(newest.endedAt !== undefined ? { endedAt: newest.endedAt } : {}),
+      ...(newest.status !== undefined ? { status: newest.status } : {}),
+    },
   }
 }

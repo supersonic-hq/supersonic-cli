@@ -29,6 +29,7 @@ import {
   emitOsc7501,
   encodeOsc7501,
   encodeOscWindowTitle,
+  evaluateInPlaceTakeoverRecency,
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   getActiveBoardStage,
@@ -81,6 +82,7 @@ import {
   type CockpitState,
   type CockpitWorkerItem,
   type HeadlessSpawner,
+  type InPlaceRunCandidate,
   type InstallChannel,
   type SupersonicRestClient,
   type OpenWebUrlResult,
@@ -313,7 +315,9 @@ function manifestToCockpitWorkerItem(
     role: manifest.role,
     agent: manifest.agent,
     runId: manifest.runId,
+    ...(manifest.sessionId ? { sessionId: manifest.sessionId } : {}),
     worktreePath: manifest.worktreePath,
+    ...(manifest.inPlace !== undefined ? { inPlace: manifest.inPlace } : {}),
     state,
     host: 'headless',
     target: manifest.logPath,
@@ -710,6 +714,8 @@ export async function runInteractiveTuiSession(
       summary: patch.summary ?? worker.summary ?? null,
       projectId,
       boardId: worker.boardId ?? currentBoardId,
+      ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+      ...(worker.inPlace !== undefined ? { inPlace: worker.inPlace } : {}),
     }
     persistWorkerManifest(synthesized)
     return synthesized
@@ -828,7 +834,9 @@ export async function runInteractiveTuiSession(
           role: slot.role,
           agent: slot.agent,
           runId: slot.runId,
+          ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
           worktreePath: slot.worktreePath,
+          inPlace: slot.inPlace,
           state: 'working',
           host: 'headless',
           target: slot.target?.target ?? slot.worktreePath,
@@ -2412,6 +2420,7 @@ export async function runInteractiveTuiSession(
       boardSwitcher: null,
       confirmStopWorker: null,
       confirmTakeoverWorker: null,
+      confirmTakeoverWarning: null,
       runnerSetup: setupState,
       statusMessage:
         opts?.initialNotice ??
@@ -2659,6 +2668,49 @@ export async function runInteractiveTuiSession(
     }
 
     const latestConfig = loadCurrentWorkspaceConfig()
+    const additionalRuns: InPlaceRunCandidate[] = [
+      ...state.workers,
+      ...(state.recentWorkers ?? []),
+    ].map((item) => {
+      const status = item.runStatus ?? (item.state === 'working' ? 'running' : undefined)
+      return {
+        runId: item.runId,
+        taskId: item.taskId,
+        taskKey: item.taskKey,
+        agent: item.agent,
+        worktreePath: item.worktreePath,
+        startedAt: item.startedAt,
+        ...(item.endedAt !== undefined ? { endedAt: item.endedAt } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(item.pid !== undefined ? { pid: item.pid } : {}),
+        ...(item.sessionId ? { sessionId: item.sessionId } : {}),
+        ...(item.inPlace !== undefined ? { inPlace: item.inPlace } : {}),
+      }
+    })
+
+    const targetStatus = worker.runStatus ?? (worker.state === 'working' ? 'running' : undefined)
+    const recency = evaluateInPlaceTakeoverRecency(
+      cwd,
+      {
+        runId: worker.runId,
+        agent: worker.agent,
+        worktreePath: worker.worktreePath,
+        startedAt: worker.startedAt,
+        ...(worker.endedAt !== undefined ? { endedAt: worker.endedAt } : {}),
+        ...(targetStatus !== undefined ? { status: targetStatus } : {}),
+        ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+        ...(worker.inPlace !== undefined ? { inPlace: worker.inPlace } : {}),
+      },
+      {
+        additionalRuns,
+        ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+      },
+    )
+
+    const matchedTask =
+      state.snapshot.tasks.find((t) => t.id === worker.taskId) ??
+      state.projectTasks?.find((t) => t.id === worker.taskId)
+
     const resumeSpec = buildAgentResumeSpec({
       agent: worker.agent,
       worktreePath: worker.worktreePath,
@@ -2666,15 +2718,38 @@ export async function runInteractiveTuiSession(
       env,
       platform,
       customTemplates: latestConfig.custom_templates,
+      ...(recency.sessionId ? { sessionId: recency.sessionId } : {}),
+      safeFallback: !recency.isLatest,
+      ...(recency.supersededBy
+        ? {
+            supersededBy: {
+              taskKey: recency.supersededBy.taskKey,
+              runId: recency.supersededBy.runId,
+            },
+          }
+        : {}),
       taskContext: {
         projectId,
         boardId: worker.boardId ?? currentBoardId,
         taskId: worker.taskId,
         taskKey: worker.taskKey,
+        ...(matchedTask?.title ? { taskTitle: matchedTask.title } : {}),
         runId: worker.runId,
         role: worker.role,
       },
     })
+
+    if (resumeSpec.warning) {
+      state = appendRunnerActivity(state, resumeSpec.warning, 'warn', undefined, {
+        boardId: worker.boardId ?? currentBoardId,
+        ...(worker.boardKey ? { boardKey: worker.boardKey } : {}),
+      })
+      try {
+        output.write(`Warning: ${resumeSpec.warning}\n`)
+      } catch {
+        // Ignore banner write errors on virtual streams
+      }
+    }
 
     const spawnTakeover: InteractiveTakeoverFn = options.takeoverProcess ?? spawn
     let takeoverError: string | null = null
@@ -3151,7 +3226,9 @@ export async function runInteractiveTuiSession(
             role: taskToLaunch.role ?? 'worker',
             agent: resolvedAgent,
             runId: res.runId,
+            ...(res.sessionId ? { sessionId: res.sessionId } : {}),
             worktreePath: res.worktreePath,
+            inPlace: res.inPlace,
             state: 'working',
             host: 'headless',
             target: res.target?.target ?? logPath,
@@ -3182,6 +3259,8 @@ export async function runInteractiveTuiSession(
             boardId: launchBoardId,
             preLaunchStatus,
             preLaunchCheckpoint,
+            ...(res.sessionId ? { sessionId: res.sessionId } : {}),
+            inPlace: res.inPlace,
           })
 
           if (res.handle) {

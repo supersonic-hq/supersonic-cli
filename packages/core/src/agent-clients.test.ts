@@ -6,6 +6,8 @@ import {
   buildAgentLaunchSpec,
   buildAgentResumeSpec,
   buildTaskLaunchPrompt,
+  buildTaskTakeoverPrompt,
+  deriveDeterministicSessionId,
   detectAllMcpClients,
   detectMcpClientConfig,
   OFFICIAL_AGENT_PRESETS,
@@ -174,20 +176,31 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       expect(spec.prompt).toContain('task_locked')
     }
 
-    // 1. Claude Code
+    // 1. Claude Code (supports deterministic --session-id <uuid> on creation)
     const claudeAuto = specFor('claude-code', 'auto')
+    const expectedClaudeSessionId = deriveDeterministicSessionId('claude-code', sampleTask.runId)!
     expect(claudeAuto.command).toBe('claude')
+    expect(claudeAuto.sessionId).toBe(expectedClaudeSessionId)
     expect(claudeAuto.args).toEqual([
       '--dangerously-skip-permissions',
+      '--session-id',
+      expectedClaudeSessionId,
       '--print',
       claudeAuto.prompt,
     ])
     const claudePrompt = specFor('claude-code', 'prompt')
-    expect(claudePrompt.args).toEqual(['--print', claudePrompt.prompt])
+    expect(claudePrompt.sessionId).toBe(expectedClaudeSessionId)
+    expect(claudePrompt.args).toEqual([
+      '--session-id',
+      expectedClaudeSessionId,
+      '--print',
+      claudePrompt.prompt,
+    ])
 
-    // 2. Codex
+    // 2. Codex (no caller-supplied creation session ID flag)
     const codexAuto = specFor('codex', 'auto')
     expect(codexAuto.command).toBe('codex')
+    expect(codexAuto.sessionId).toBeUndefined()
     expect(codexAuto.args).toEqual([
       'exec',
       '--dangerously-bypass-approvals-and-sandbox',
@@ -196,9 +209,10 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     const codexPrompt = specFor('codex', 'prompt')
     expect(codexPrompt.args).toEqual(['exec', '--sandbox', 'workspace-write', codexPrompt.prompt])
 
-    // 3. Antigravity
+    // 3. Antigravity (no caller-supplied creation session ID flag)
     const agyAuto = specFor('antigravity', 'auto')
     expect(agyAuto.command).toBe('agy')
+    expect(agyAuto.sessionId).toBeUndefined()
     expect(agyAuto.args).toEqual([
       '--dangerously-skip-permissions',
       '--mode',
@@ -209,16 +223,33 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     const agyPrompt = specFor('antigravity', 'prompt')
     expect(agyPrompt.args).toEqual(['--print', agyPrompt.prompt])
 
-    // 4. Pi
+    // 4. Pi (supports deterministic --session-id <id> on creation)
     const piAuto = specFor('pi', 'auto')
+    const expectedPiSessionId = deriveDeterministicSessionId('pi', sampleTask.runId)!
     expect(piAuto.command).toBe('pi')
-    expect(piAuto.args).toEqual(['--approve', '-p', '--', piAuto.prompt])
+    expect(piAuto.sessionId).toBe(expectedPiSessionId)
+    expect(piAuto.args).toEqual([
+      '--approve',
+      '--session-id',
+      expectedPiSessionId,
+      '-p',
+      '--',
+      piAuto.prompt,
+    ])
     const piPrompt = specFor('pi', 'prompt')
-    expect(piPrompt.args).toEqual(['-p', '--', piPrompt.prompt])
+    expect(piPrompt.sessionId).toBe(expectedPiSessionId)
+    expect(piPrompt.args).toEqual([
+      '--session-id',
+      expectedPiSessionId,
+      '-p',
+      '--',
+      piPrompt.prompt,
+    ])
 
-    // 5. OpenCode
+    // 5. OpenCode (no caller-supplied creation session ID for v1/v2 compatibility)
     const opencodeAuto = specFor('opencode', 'auto')
     expect(opencodeAuto.command).toBe('opencode')
+    expect(opencodeAuto.sessionId).toBeUndefined()
     expect(opencodeAuto.args).toEqual(['run', opencodeAuto.prompt])
     expect(opencodeAuto.env['OPENCODE_PERMISSION']).toBe(OPENCODE_ALLOW_ALL_PERMISSION_JSON)
     expect(opencodeAuto.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
@@ -397,27 +428,40 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     ).toThrow(/Unknown agent preset/)
   })
 
-  it('emits verified --model flags on all 5 official presets when model is set and omits them when unset', () => {
+  it('emits verified --model flags alongside deterministic --session-id on all 5 official presets when model is set and omits --model when unset', () => {
     const homeDir = makeTempDir()
     const workspaceDir = makeTempDir()
+    const expectedClaudeSessionId = deriveDeterministicSessionId('claude-code', sampleTask.runId)!
+    const expectedPiSessionId = deriveDeterministicSessionId('pi', sampleTask.runId)!
 
     const cases: ReadonlyArray<{
       agent: (typeof OFFICIAL_MCP_CLIENTS)[number]
       model: string
+      expectedSessionId?: string
       expectedAuto: (prompt: string) => string[]
       expectedPrompt: (prompt: string) => string[]
     }> = [
       {
         agent: 'claude-code',
         model: 'opus',
+        expectedSessionId: expectedClaudeSessionId,
         expectedAuto: (prompt) => [
           '--dangerously-skip-permissions',
+          '--session-id',
+          expectedClaudeSessionId,
           '--model',
           'opus',
           '--print',
           prompt,
         ],
-        expectedPrompt: (prompt) => ['--model', 'opus', '--print', prompt],
+        expectedPrompt: (prompt) => [
+          '--session-id',
+          expectedClaudeSessionId,
+          '--model',
+          'opus',
+          '--print',
+          prompt,
+        ],
       },
       {
         agent: 'codex',
@@ -455,8 +499,26 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       {
         agent: 'pi',
         model: 'xai/grok-4',
-        expectedAuto: (prompt) => ['--approve', '--model', 'xai/grok-4', '-p', '--', prompt],
-        expectedPrompt: (prompt) => ['--model', 'xai/grok-4', '-p', '--', prompt],
+        expectedSessionId: expectedPiSessionId,
+        expectedAuto: (prompt) => [
+          '--approve',
+          '--session-id',
+          expectedPiSessionId,
+          '--model',
+          'xai/grok-4',
+          '-p',
+          '--',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => [
+          '--session-id',
+          expectedPiSessionId,
+          '--model',
+          'xai/grok-4',
+          '-p',
+          '--',
+          prompt,
+        ],
       },
       {
         agent: 'opencode',
@@ -476,6 +538,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         workspaceDir,
       })
       expect(autoSpec.model).toBe(entry.model)
+      expect(autoSpec.sessionId).toBe(entry.expectedSessionId)
       expect(autoSpec.args).toEqual(entry.expectedAuto(autoSpec.prompt))
 
       const promptSpec = buildAgentLaunchSpec({
@@ -487,9 +550,10 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         workspaceDir,
       })
       expect(promptSpec.model).toBe(entry.model)
+      expect(promptSpec.sessionId).toBe(entry.expectedSessionId)
       expect(promptSpec.args).toEqual(entry.expectedPrompt(promptSpec.prompt))
 
-      // Whitespace-only or omitted model never emits --model
+      // Whitespace-only or omitted model never emits --model while preserving --session-id
       const blankModelSpec = buildAgentLaunchSpec({
         agent: entry.agent,
         model: '   ',
@@ -499,7 +563,12 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         workspaceDir,
       })
       expect(blankModelSpec.model).toBeUndefined()
+      expect(blankModelSpec.sessionId).toBe(entry.expectedSessionId)
       expect(blankModelSpec.args).not.toContain('--model')
+      if (entry.expectedSessionId) {
+        expect(blankModelSpec.args).toContain('--session-id')
+        expect(blankModelSpec.args).toContain(entry.expectedSessionId)
+      }
     }
   })
 
@@ -574,5 +643,204 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     })
     expect(inPlacePrompt).toContain('- workspace: /tmp/content-folder (in-place)')
     expect(inPlacePrompt).not.toContain('- worktree:')
+  })
+
+  it('derives RFC 4122 deterministic session IDs for supporting clients and supports exact-ID resume & safe fallbacks (ENG-345)', () => {
+    const rfcUuid = '550e8400-e29b-41d4-a716-446655440000'
+    expect(deriveDeterministicSessionId('claude-code', rfcUuid)).toBe(rfcUuid)
+    expect(deriveDeterministicSessionId('pi', rfcUuid.toUpperCase())).toBe(rfcUuid)
+
+    // Non-UUID runId deterministically hashes into a valid RFC 4122 UUIDv5
+    const derived1 = deriveDeterministicSessionId('claude-code', 'run-custom-123')
+    const derived2 = deriveDeterministicSessionId('claude-code', 'run-custom-123')
+    expect(derived1).toBe(derived2)
+    expect(derived1).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(deriveDeterministicSessionId('codex', rfcUuid)).toBeUndefined()
+    expect(deriveDeterministicSessionId('antigravity', rfcUuid)).toBeUndefined()
+    expect(deriveDeterministicSessionId('opencode', rfcUuid)).toBeUndefined()
+    expect(deriveDeterministicSessionId('custom-agent', rfcUuid)).toBeUndefined()
+
+    // Exact-ID resume takes precedence over safeFallback across all 5 official clients
+    const exactClaude = buildAgentResumeSpec({
+      agent: 'claude-code',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      sessionId: rfcUuid,
+      safeFallback: true,
+      supersededBy: { taskKey: 'ENG-999', runId: 'run-newer' },
+      taskContext: { taskKey: 'ENG-345', taskId: sampleTask.taskId },
+    })
+    expect(exactClaude).toMatchObject({
+      command: 'claude',
+      args: ['--dangerously-skip-permissions', '--resume', rfcUuid],
+      mode: 'exact_session',
+      sessionId: rfcUuid,
+      fallbackToShell: false,
+    })
+    expect(exactClaude.warning).toBeUndefined()
+
+    expect(
+      buildAgentResumeSpec({
+        agent: 'pi',
+        worktreePath: '/tmp/repo',
+        permissions: 'prompt',
+        sessionId: rfcUuid,
+      }),
+    ).toMatchObject({
+      command: 'pi',
+      args: ['--session', rfcUuid],
+      mode: 'exact_session',
+      sessionId: rfcUuid,
+    })
+
+    expect(
+      buildAgentResumeSpec({
+        agent: 'codex',
+        worktreePath: '/tmp/repo',
+        sessionId: rfcUuid,
+      }),
+    ).toMatchObject({
+      command: 'codex',
+      args: ['resume', rfcUuid],
+      mode: 'exact_session',
+      sessionId: rfcUuid,
+    })
+
+    expect(
+      buildAgentResumeSpec({
+        agent: 'antigravity',
+        worktreePath: '/tmp/repo',
+        permissions: 'auto',
+        sessionId: rfcUuid,
+      }),
+    ).toMatchObject({
+      command: 'agy',
+      args: ['--dangerously-skip-permissions', '--mode', 'auto', '--resume', rfcUuid],
+      mode: 'exact_session',
+      sessionId: rfcUuid,
+    })
+
+    expect(
+      buildAgentResumeSpec({
+        agent: 'opencode',
+        worktreePath: '/tmp/repo',
+        sessionId: 'ses_abc123',
+      }),
+    ).toMatchObject({
+      command: 'opencode',
+      args: ['--session', 'ses_abc123'],
+      mode: 'exact_session',
+      sessionId: 'ses_abc123',
+    })
+
+    // Safe fallbacks when in-place run without sessionId is superseded
+    const fallbackCtx = {
+      projectId: sampleTask.projectId,
+      boardId: sampleTask.boardId,
+      taskId: sampleTask.taskId,
+      taskKey: 'ENG-345',
+      taskTitle: 'Safe interactive takeover',
+      runId: 'run-older',
+      role: 'developer',
+    }
+    const supersededBy = { taskKey: 'ENG-346', runId: 'run-newer' }
+
+    const claudeFallback = buildAgentResumeSpec({
+      agent: 'claude-code',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(claudeFallback).toMatchObject({
+      command: 'claude',
+      args: ['--dangerously-skip-permissions', '--resume'],
+      mode: 'safe_fallback',
+      fallbackKind: 'session_picker',
+      fallbackToShell: false,
+    })
+    expect(claudeFallback.warning).toContain('ENG-345')
+    expect(claudeFallback.warning).toContain('ENG-346')
+    expect(claudeFallback.warning).toContain('session picker')
+
+    const codexFallback = buildAgentResumeSpec({
+      agent: 'codex',
+      worktreePath: '/tmp/repo',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(codexFallback).toMatchObject({
+      command: 'codex',
+      args: ['resume'],
+      mode: 'safe_fallback',
+      fallbackKind: 'session_picker',
+    })
+    expect(codexFallback.args).not.toContain('--last')
+
+    const piFallback = buildAgentResumeSpec({
+      agent: 'pi',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(piFallback).toMatchObject({
+      command: 'pi',
+      args: ['--approve', '--resume'],
+      mode: 'safe_fallback',
+      fallbackKind: 'session_picker',
+    })
+
+    const agyFallback = buildAgentResumeSpec({
+      agent: 'antigravity',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(agyFallback.command).toBe('agy')
+    expect(agyFallback.mode).toBe('safe_fallback')
+    expect(agyFallback.fallbackKind).toBe('seeded_interactive')
+    expect(agyFallback.args.slice(0, 4)).toEqual([
+      '--dangerously-skip-permissions',
+      '--mode',
+      'auto',
+      '--prompt-interactive',
+    ])
+    expect(agyFallback.args[4]).toContain('read_task')
+    expect(agyFallback.args[4]).toContain(sampleTask.taskId)
+    expect(agyFallback.args[4]).toContain('ENG-346')
+    expect(agyFallback.warning).toContain('fresh interactive session')
+
+    const opencodeFallback = buildAgentResumeSpec({
+      agent: 'opencode',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(opencodeFallback.command).toBe('opencode')
+    expect(opencodeFallback.mode).toBe('safe_fallback')
+    expect(opencodeFallback.fallbackKind).toBe('seeded_interactive')
+    expect(opencodeFallback.args[0]).toBe('--prompt')
+    expect(opencodeFallback.args[1]).toContain('read_task')
+    expect(opencodeFallback.args[1]).toContain(sampleTask.taskId)
+    expect(opencodeFallback.env['OPENCODE_PERMISSION']).toBe(OPENCODE_ALLOW_ALL_PERMISSION_JSON)
+
+    // Direct helper smoke check
+    const promptText = buildTaskTakeoverPrompt({
+      ...fallbackCtx,
+      worktreePath: '/tmp/repo',
+      supersededBy,
+    })
+    expect(promptText).toContain('ENG-345: Safe interactive takeover')
+    expect(promptText).toContain('mode: "resume"')
   })
 })
