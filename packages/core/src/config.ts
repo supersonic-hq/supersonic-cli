@@ -14,6 +14,7 @@ export const PROJECT_CONFIG_FILENAME = '.supersonic/config.json'
 export const LOCAL_CONFIG_FILENAME = '.supersonic/config.local.json'
 export const SUPERSONIC_GITIGNORE_ENTRIES = ['config.local.json', 'runs/', 'worktrees/'] as const
 export const DEFAULT_CONFIG_COOLDOWN_MS = 30_000
+export const DEFAULT_CONFIG_POST_HANDOFF_GRACE_MS = 20_000
 export const DEFAULT_CONFIG_PERMISSIONS = 'auto' as const
 
 export const CustomAgentTemplateSchema = z
@@ -64,6 +65,7 @@ export type BoardRunnerConfig = z.infer<typeof BoardRunnerConfigSchema>
 export const RunnerConfigSchema = z
   .object({
     cooldown_ms: z.number().int().nonnegative().optional(),
+    post_handoff_grace_ms: z.number().int().nonnegative().optional(),
     permissions: AgentPermissionModeSchema.optional(),
     max_concurrency: z.number().int().positive().optional(),
     boards: z.record(z.string(), BoardRunnerConfigSchema).optional(),
@@ -86,6 +88,7 @@ export type LocalBoardRunnerConfig = z.infer<typeof LocalBoardRunnerConfigSchema
 export const LocalRunnerConfigSchema = z
   .object({
     cooldown_ms: z.number().int().nonnegative().optional(),
+    post_handoff_grace_ms: z.number().int().nonnegative().optional(),
     permissions: AgentPermissionModeSchema.optional(),
     max_concurrency: z.number().int().positive().nullable().optional(),
     boards: z.record(z.string(), LocalBoardRunnerConfigSchema.nullable()).optional(),
@@ -147,6 +150,7 @@ export interface ResolvedBoardRunnerConfig {
 
 export interface ResolvedRunnerConfig {
   cooldown_ms: number
+  post_handoff_grace_ms: number
   permissions: AgentPermissionMode
   max_concurrency?: number
   boards: Record<string, ResolvedBoardRunnerConfig>
@@ -395,6 +399,10 @@ export function mergeWorkspaceConfigs(
   const runner: ResolvedRunnerConfig = {
     cooldown_ms:
       local?.runner?.cooldown_ms ?? shared?.runner?.cooldown_ms ?? DEFAULT_CONFIG_COOLDOWN_MS,
+    post_handoff_grace_ms:
+      local?.runner?.post_handoff_grace_ms ??
+      shared?.runner?.post_handoff_grace_ms ??
+      DEFAULT_CONFIG_POST_HANDOFF_GRACE_MS,
     permissions:
       local?.runner?.permissions ?? shared?.runner?.permissions ?? DEFAULT_CONFIG_PERMISSIONS,
     ...(resolvedMaxConcurrency !== undefined ? { max_concurrency: resolvedMaxConcurrency } : {}),

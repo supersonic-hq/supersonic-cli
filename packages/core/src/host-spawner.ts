@@ -25,6 +25,7 @@ export type WorkerHostKind = 'headless'
 const MAX_STDERR_TAIL_BYTES = 16_384
 export const DEFAULT_MAX_RUN_LOGS = 50
 export const DEFAULT_MAX_RUN_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000
+export const DEFAULT_KILL_GRACE_MS = 5_000
 
 export interface PruneWorkerLogsOptions {
   maxFiles?: number
@@ -45,9 +46,27 @@ export interface ReadWorkerOutputResult {
 }
 
 export type ProcessKillFn = (pid: number, signal?: NodeJS.Signals | number) => void
+export type WindowsTreeKillFn = (pid: number) => void
+
+export interface TerminateProcessGroupOptions {
+  signal?: NodeJS.Signals | number
+  killProcess?: ProcessKillFn
+  killGraceMs?: number
+  platform?: NodeJS.Platform
+  terminateWindowsTree?: WindowsTreeKillFn
+  isAlive?: () => boolean
+}
+
+export interface TerminateProcessGroupResult {
+  status: 'sent' | 'esrch'
+  cancelEscalation?: () => void
+}
 
 export interface StopWorkerOptions {
   killProcess?: ProcessKillFn
+  killGraceMs?: number
+  platform?: NodeJS.Platform
+  terminateWindowsTree?: WindowsTreeKillFn
 }
 
 export interface StopWorkerResult {
@@ -95,6 +114,9 @@ export interface HeadlessSpawnerOptions {
   env?: NodeJS.ProcessEnv
   spawnHeadless?: HeadlessSpawnFn
   killProcess?: ProcessKillFn
+  killGraceMs?: number
+  platform?: NodeJS.Platform
+  terminateWindowsTree?: WindowsTreeKillFn
   onSpawned?: (info: { spec: AgentLaunchSpec; target: WorkerTargetInfo; pid?: number }) => void
 }
 
@@ -269,6 +291,142 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function getErrnoCode(err: unknown): string | undefined {
+  return isRecord(err) && typeof err['code'] === 'string' ? err['code'] : undefined
+}
+
+function sendPosixProcessGroupSignal(
+  pid: number,
+  signal: NodeJS.Signals | number,
+  killFn: ProcessKillFn,
+): 'sent' | 'esrch' {
+  try {
+    killFn(-pid, signal)
+    return 'sent'
+  } catch (groupErr) {
+    const groupCode = getErrnoCode(groupErr)
+    if (groupCode !== 'ESRCH' && groupCode !== 'EPERM') {
+      throw groupErr
+    }
+    try {
+      killFn(pid, signal)
+      return 'sent'
+    } catch (pidErr) {
+      if (getErrnoCode(pidErr) === 'ESRCH') {
+        return 'esrch'
+      }
+      throw pidErr
+    }
+  }
+}
+
+function isPosixProcessOrGroupAlive(pid: number, killFn: ProcessKillFn): boolean {
+  try {
+    killFn(-pid, 0)
+    return true
+  } catch (groupErr) {
+    const groupCode = getErrnoCode(groupErr)
+    if (groupCode !== 'ESRCH' && groupCode !== 'EPERM') {
+      return false
+    }
+    try {
+      killFn(pid, 0)
+      return true
+    } catch (pidErr) {
+      return getErrnoCode(pidErr) === 'EPERM'
+    }
+  }
+}
+
+function defaultTerminateWindowsTree(pid: number, killFn: ProcessKillFn): void {
+  const fallbackKill = () => {
+    try {
+      killFn(pid, 'SIGKILL')
+    } catch {
+      // Ignore ESRCH or already-exited process
+    }
+  }
+  try {
+    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    killer.once('error', fallbackKill)
+    try {
+      killer.unref()
+    } catch {
+      // Ignore unref errors
+    }
+  } catch {
+    fallbackKill()
+  }
+}
+
+export function terminateProcessGroup(
+  pid: number,
+  options: TerminateProcessGroupOptions = {},
+): TerminateProcessGroupResult {
+  const signal = options.signal ?? 'SIGTERM'
+  const platform = options.platform ?? process.platform
+  const killFn: ProcessKillFn = options.killProcess ?? process.kill.bind(process)
+  const killGraceMs = Math.max(0, options.killGraceMs ?? DEFAULT_KILL_GRACE_MS)
+
+  if (platform === 'win32') {
+    if (options.isAlive && !options.isAlive()) {
+      return { status: 'esrch' }
+    }
+    try {
+      if (options.terminateWindowsTree) {
+        options.terminateWindowsTree(pid)
+      } else {
+        defaultTerminateWindowsTree(pid, killFn)
+      }
+      return { status: 'sent' }
+    } catch (err) {
+      if (getErrnoCode(err) === 'ESRCH') {
+        return { status: 'esrch' }
+      }
+      throw err
+    }
+  }
+
+  const outcome = sendPosixProcessGroupSignal(pid, signal, killFn)
+  if (outcome === 'esrch') {
+    return { status: 'esrch' }
+  }
+
+  if (signal === 'SIGKILL' || signal === 9 || signal === 0) {
+    return { status: 'sent' }
+  }
+
+  let cleared = false
+  const timer = setTimeout(() => {
+    if (cleared) {
+      return
+    }
+    const stillAlive = options.isAlive ? options.isAlive() : isPosixProcessOrGroupAlive(pid, killFn)
+    if (!stillAlive) {
+      return
+    }
+    try {
+      sendPosixProcessGroupSignal(pid, 'SIGKILL', killFn)
+    } catch {
+      // Best-effort SIGKILL escalation
+    }
+  }, killGraceMs)
+  if (typeof timer.unref === 'function') {
+    timer.unref()
+  }
+
+  return {
+    status: 'sent',
+    cancelEscalation: () => {
+      cleared = true
+      clearTimeout(timer)
+    },
+  }
+}
+
 export function stopWorkerTarget(
   target: WorkerTargetInfo,
   options: StopWorkerOptions = {},
@@ -280,21 +438,31 @@ export function stopWorkerTarget(
       message: 'Cannot stop worker: process PID is unavailable.',
     }
   }
-  const killFn: ProcessKillFn = options.killProcess ?? process.kill.bind(process)
+  const platform = options.platform ?? process.platform
   try {
-    killFn(pid, 'SIGTERM')
-    return {
-      stopped: true,
-      message: `Sent SIGTERM to worker (PID ${String(pid)}).`,
-    }
-  } catch (err) {
-    const code = isRecord(err) && typeof err['code'] === 'string' ? err['code'] : undefined
-    if (code === 'ESRCH') {
+    const result = terminateProcessGroup(pid, {
+      signal: 'SIGTERM',
+      ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+      ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
+      platform,
+      ...(options.terminateWindowsTree
+        ? { terminateWindowsTree: options.terminateWindowsTree }
+        : {}),
+    })
+    if (result.status === 'esrch') {
       return {
         stopped: true,
         message: `Worker (PID ${String(pid)}) already exited.`,
       }
     }
+    return {
+      stopped: true,
+      message:
+        platform === 'win32'
+          ? `Terminated worker process tree (PID ${String(pid)}).`
+          : `Sent SIGTERM to worker process group (PID ${String(pid)}).`,
+    }
+  } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return {
       stopped: false,
@@ -340,6 +508,7 @@ function spawnDetachedHeadlessWorker(
   }
 
   let closed = false
+  let cancelEscalation: (() => void) | undefined
   const killFn: ProcessKillFn = options.killProcess ?? process.kill.bind(process)
 
   const exitPromise = new Promise<SpawnedAgentExit>((resolveExit) => {
@@ -350,6 +519,8 @@ function spawnDetachedHeadlessWorker(
       }
       settled = true
       closed = true
+      cancelEscalation?.()
+      cancelEscalation = undefined
       resolveExit(result)
     }
 
@@ -380,19 +551,31 @@ function spawnDetachedHeadlessWorker(
     if (closed) {
       return
     }
+    if (child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
+      cancelEscalation?.()
+      cancelEscalation = undefined
+      try {
+        const result = terminateProcessGroup(child.pid, {
+          signal,
+          killProcess: killFn,
+          ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
+          ...(options.platform ? { platform: options.platform } : {}),
+          ...(options.terminateWindowsTree
+            ? { terminateWindowsTree: options.terminateWindowsTree }
+            : {}),
+          isAlive: () => !closed,
+        })
+        cancelEscalation = result.cancelEscalation
+        return
+      } catch {
+        // Fall through to child.kill fallback below
+      }
+    }
     if (typeof child.kill === 'function') {
       try {
         child.kill(signal)
-        return
       } catch {
-        // Fall through to process.kill
-      }
-    }
-    if (child.pid !== undefined && child.pid > 0) {
-      try {
-        killFn(child.pid, signal)
-      } catch {
-        // Ignore ESRCH
+        // Ignore ESRCH or already-exited child
       }
     }
   }
@@ -525,10 +708,14 @@ export function createHeadlessSpawner(options: HeadlessSpawnerOptions): Headless
           message: `Sent SIGTERM to worker ${worker.taskKey}${worker.pid !== undefined ? ` (PID ${String(worker.pid)})` : ''}.`,
         }
       }
-      return stopWorkerTarget(
-        target,
-        options.killProcess ? { killProcess: options.killProcess } : undefined,
-      )
+      return stopWorkerTarget(target, {
+        ...(options.killProcess ? { killProcess: options.killProcess } : {}),
+        ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
+        ...(options.platform ? { platform: options.platform } : {}),
+        ...(options.terminateWindowsTree
+          ? { terminateWindowsTree: options.terminateWindowsTree }
+          : {}),
+      })
     },
     stopAll() {
       for (const worker of uniqueWorkers()) {

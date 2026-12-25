@@ -2361,6 +2361,7 @@ async function runTuiCommand(
       repoRoot: ctx.cwd,
       ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       cooldownMs: workspaceConfig.runner.cooldown_ms,
+      postHandoffGraceMs: workspaceConfig.runner.post_handoff_grace_ms,
       permissions: workspaceConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: workspaceConfig.custom_templates,

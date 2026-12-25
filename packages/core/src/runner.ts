@@ -9,7 +9,7 @@ import {
   type SubscribeEventsOptions,
   type WorkspaceEvent,
 } from './events'
-import { buildWorkerLogPath } from './host-spawner'
+import { buildWorkerLogPath, stopWorkerTarget } from './host-spawner'
 import type { BoardSnapshot } from './mcp-client'
 import { RestApiError, SupersonicRestClient } from './rest-client'
 import {
@@ -19,6 +19,7 @@ import {
   type WorkerRunStatus,
 } from './run-manifests'
 import {
+  DEFAULT_POST_HANDOFF_GRACE_MS,
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
   beginRoleDrain,
@@ -32,6 +33,7 @@ import {
   getTrippedCircuitBreakers,
   hasGlobalCapacity,
   hasRoleCapacity,
+  isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
   markRunnerStopped,
@@ -66,6 +68,22 @@ const MAX_STDERR_LINE_LENGTH = 240
 
 export const DEFAULT_OBSERVATION_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000]
 export const DEFAULT_OBSERVATION_REDRAIN_DELAY_MS = 5_000
+export const DEFAULT_POST_HANDOFF_POLL_MS = 15_000
+
+interface ActiveSlotMonitor {
+  readonly taskId: string
+  readonly boardId: string
+  readonly runId: string
+  readonly handle: SpawnedAgentHandle
+  readonly reapedPromise: Promise<void>
+  readonly resolveReaped: () => void
+  settled: boolean
+  reaped: boolean
+  checkInFlight: boolean
+  pendingRecheck: boolean
+  reapGraceTimer?: ReturnType<typeof setTimeout>
+  confirmedObservation?: SlotExitTaskObservation
+}
 
 function isTransientObservationError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {
@@ -207,6 +225,13 @@ export function defaultAgentSpawner(spec: AgentLaunchSpec): SpawnedAgentHandle {
 
   return {
     ...(child.pid !== undefined ? { pid: child.pid } : {}),
+    kill: (signal: NodeJS.Signals | number = 'SIGTERM') => {
+      try {
+        child.kill(signal)
+      } catch {
+        // Ignore ESRCH or already-exited child
+      }
+    },
     waitForExit: () =>
       new Promise((resolveExit) => {
         let settled = false
@@ -266,6 +291,8 @@ export interface QueueRunnerOptions {
   repoRoot: string
   homeDir?: string
   cooldownMs?: number
+  postHandoffGraceMs?: number
+  postHandoffPollMs?: number
   permissions?: AgentPermissionMode
   circuitBreakerMaxNoProgress?: number
   circuitBreakerMaxDispatchesInWindow?: number
@@ -316,7 +343,9 @@ export class AutonomousQueueRunner {
   private fsmConfig: RunnerFsmConfig
   private state: RunnerState = createInitialRunnerState()
   private readonly pendingCompletions = new Set<Promise<void>>()
+  private readonly slotMonitors = new Map<string, ActiveSlotMonitor>()
   private readonly emittedMcpHints = new Set<string>()
+  private postHandoffPollTimer?: ReturnType<typeof setInterval>
   private roundRobinDrainInFlight = false
   private pendingRoundRobinRedrain = false
   private runSignal?: AbortSignal
@@ -445,9 +474,11 @@ export class AutonomousQueueRunner {
 
   stop(): void {
     this.state = markRunnerStopped(this.state)
+    this.clearPostHandoffTimers()
   }
 
   markWorkerStopped(taskId: string): boolean {
+    this.cancelSlotReapTimer(taskId)
     const result = markSlotOperatorStopped(this.state, taskId)
     this.state = result.state
     return result.marked
@@ -485,6 +516,11 @@ export class AutonomousQueueRunner {
       return false
     }
     const label = this.formatBoardLabel(boardId)
+    for (const monitor of this.slotMonitors.values()) {
+      if (monitor.boardId === boardId) {
+        this.cancelSlotReapTimer(monitor.taskId)
+      }
+    }
     this.watchedBoards.delete(boardId)
     this.droppedBoardIds.add(boardId)
     this.fsmConfig = this.buildFsmConfig()
@@ -846,15 +882,24 @@ export class AutonomousQueueRunner {
         return false
       }
       this.options.onBoardEvent?.(targetBoardId, event)
+      const taskId = typeof payload['task_id'] === 'string' ? payload['task_id'] : undefined
+      if (taskId) {
+        if (this.state.activeSlots.has(taskId)) {
+          this.schedulePostHandoffCheck(taskId)
+        }
+      } else {
+        this.checkActiveSlotsPostHandoff(targetBoardId)
+      }
       return false
     }
 
     if (event.event === 'task.human_gated') {
+      const taskId = typeof payload['task_id'] === 'string' ? payload['task_id'] : undefined
       const taskKey =
         typeof payload['task_key'] === 'string'
           ? payload['task_key']
-          : typeof payload['task_id'] === 'string'
-            ? payload['task_id'].slice(0, 8)
+          : taskId
+            ? taskId.slice(0, 8)
             : 'task'
       const status = typeof payload['status'] === 'string' ? payload['status'] : 'human-gated'
       const boardCfg = this.watchedBoards.get(targetBoardId)
@@ -862,6 +907,9 @@ export class AutonomousQueueRunner {
         this.initialBoardCount > 1 && boardCfg?.boardKey ? `${boardCfg.boardKey} · ` : ''
       this.log(`Human-gated ${boardPrefix}${taskKey} (${status}); waiting for a human in web app.`)
       this.options.onBoardEvent?.(targetBoardId, event)
+      if (taskId && this.state.activeSlots.has(taskId)) {
+        this.schedulePostHandoffCheck(taskId)
+      }
       return false
     }
 
@@ -907,7 +955,7 @@ export class AutonomousQueueRunner {
         ? rawTaskCursor
         : undefined
 
-    return await this.dispatchClaimableTask({
+    const dispatched = await this.dispatchClaimableTask({
       boardId: targetBoardId,
       ...(boardCfg.boardKey ? { boardKey: boardCfg.boardKey } : {}),
       taskId,
@@ -918,6 +966,10 @@ export class AutonomousQueueRunner {
       ...(cursor !== undefined ? { cursor } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     })
+    if (!dispatched && this.state.activeSlots.has(taskId)) {
+      this.schedulePostHandoffCheck(taskId)
+    }
+    return dispatched
   }
 
   private async dispatchClaimableTask(candidate: {
@@ -1159,12 +1211,14 @@ export class AutonomousQueueRunner {
             return
           }
           this.log(`Event stream resynced (${reason}); draining claimable tasks.`)
+          this.checkActiveSlotsPostHandoff()
           await this.drainAllRoles()
         },
         onFallbackTick: async () => {
           if (this.isStopped()) {
             return
           }
+          this.checkActiveSlotsPostHandoff()
           await this.drainAllRoles()
         },
         onError: (err) => {
@@ -1283,17 +1337,370 @@ export class AutonomousQueueRunner {
     return null
   }
 
-  private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
-    const exit = await handle.waitForExit()
-    await this.finalizeSlotExit(slot, exit)
+  private async fetchSingleTaskObservation(
+    boardId: string,
+    taskId: string,
+  ): Promise<SlotExitTaskObservation | null> {
+    const observationSignal = this.options.waitForIdleOnAbort === false ? undefined : this.runSignal
+    if (observationSignal?.aborted) {
+      return null
+    }
+    try {
+      const detail = await this.client.readTask(
+        this.options.projectId,
+        boardId,
+        taskId,
+        observationSignal ? { signal: observationSignal } : undefined,
+      )
+      const observedCursor = detail.cursor ?? detail.task.cursor
+      return {
+        status: detail.task.status,
+        role: detail.task.role ?? null,
+        assigneeKind: detail.task.assignee_kind ?? null,
+        blockers: detail.task.blockers,
+        ...(detail.task.leased !== undefined ? { leased: detail.task.leased } : {}),
+        ...(detail.task.lease_run !== undefined ? { leaseRun: detail.task.lease_run } : {}),
+        ...(observedCursor !== undefined ? { cursor: observedCursor } : {}),
+        ...(detail.board?.statuses ? { boardStatuses: detail.board.statuses } : {}),
+      }
+    } catch (err) {
+      if (isBoardUnavailableError(err)) {
+        const reason = err instanceof RestApiError ? err.code : 'board_unavailable'
+        this.dropWatchedBoard(boardId, reason)
+      }
+      return null
+    }
   }
 
-  private async finalizeSlotExit(slot: RunnerSlot, exit: SpawnedAgentExit): Promise<void> {
+  private ensurePostHandoffPollTimer(): void {
+    if (this.postHandoffPollTimer || this.isStopped() || this.slotMonitors.size === 0) {
+      return
+    }
+    const pollMs = this.options.postHandoffPollMs ?? DEFAULT_POST_HANDOFF_POLL_MS
+    if (pollMs <= 0) {
+      return
+    }
+    this.postHandoffPollTimer = setInterval(() => {
+      if (this.isStopped() || this.slotMonitors.size === 0) {
+        this.stopPostHandoffPollTimer()
+        return
+      }
+      this.checkActiveSlotsPostHandoff()
+    }, pollMs)
+    if (typeof this.postHandoffPollTimer.unref === 'function') {
+      this.postHandoffPollTimer.unref()
+    }
+  }
+
+  private stopPostHandoffPollTimer(): void {
+    if (this.postHandoffPollTimer) {
+      clearInterval(this.postHandoffPollTimer)
+      delete this.postHandoffPollTimer
+    }
+  }
+
+  private cancelSlotReapTimer(taskId: string): void {
+    const monitor = this.slotMonitors.get(taskId)
+    if (monitor?.reapGraceTimer) {
+      clearTimeout(monitor.reapGraceTimer)
+      delete monitor.reapGraceTimer
+    }
+  }
+
+  private clearPostHandoffTimers(): void {
+    this.stopPostHandoffPollTimer()
+    for (const monitor of this.slotMonitors.values()) {
+      if (monitor.reapGraceTimer) {
+        clearTimeout(monitor.reapGraceTimer)
+        delete monitor.reapGraceTimer
+      }
+    }
+  }
+
+  private checkActiveSlotsPostHandoff(boardIdFilter?: string): void {
+    if (this.isStopped()) {
+      return
+    }
+    for (const monitor of this.slotMonitors.values()) {
+      if (boardIdFilter && monitor.boardId !== boardIdFilter) {
+        continue
+      }
+      if (!monitor.settled && !monitor.reaped && !monitor.reapGraceTimer) {
+        this.schedulePostHandoffCheck(monitor.taskId)
+      }
+    }
+  }
+
+  private schedulePostHandoffCheck(taskId: string): void {
+    if (this.isStopped()) {
+      return
+    }
+    const monitor = this.slotMonitors.get(taskId)
+    if (!monitor || monitor.settled || monitor.reaped || monitor.reapGraceTimer) {
+      return
+    }
+    if (monitor.checkInFlight) {
+      monitor.pendingRecheck = true
+      return
+    }
+    const check = this.runPostHandoffCheck(monitor)
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingCompletions.delete(check)
+      })
+    this.pendingCompletions.add(check)
+  }
+
+  private async runPostHandoffCheck(monitor: ActiveSlotMonitor): Promise<void> {
+    if (monitor.settled || monitor.reaped || monitor.reapGraceTimer || this.isStopped()) {
+      return
+    }
+    const slot = this.state.activeSlots.get(monitor.taskId)
+    if (
+      !slot ||
+      slot.runId !== monitor.runId ||
+      this.state.operatorStoppedTaskIds.has(monitor.taskId) ||
+      this.droppedBoardIds.has(slot.boardId)
+    ) {
+      return
+    }
+
+    monitor.checkInFlight = true
+    let observation: SlotExitTaskObservation | null = null
+    try {
+      observation = await this.fetchSingleTaskObservation(slot.boardId, slot.taskId)
+    } finally {
+      monitor.checkInFlight = false
+    }
+
+    if (monitor.settled || monitor.reaped || monitor.reapGraceTimer || this.isStopped()) {
+      return
+    }
+    const currentSlot = this.state.activeSlots.get(monitor.taskId)
+    if (
+      !currentSlot ||
+      currentSlot.runId !== monitor.runId ||
+      this.state.operatorStoppedTaskIds.has(monitor.taskId) ||
+      this.droppedBoardIds.has(currentSlot.boardId)
+    ) {
+      return
+    }
+
+    if (observation) {
+      if (observation.boardStatuses) {
+        this.state = updateBoardStatuses(this.state, observation.boardStatuses, currentSlot.boardId)
+      }
+      const boardStatuses =
+        observation.boardStatuses ??
+        this.state.lastBoardStatusesByBoard.get(currentSlot.boardId) ??
+        this.state.lastBoardStatuses
+
+      if (isConfirmedSlotPostHandoff(currentSlot, observation, boardStatuses)) {
+        monitor.pendingRecheck = false
+        monitor.confirmedObservation = observation
+        this.armPostHandoffReapTimer(monitor)
+        return
+      }
+    }
+
+    if (monitor.pendingRecheck) {
+      monitor.pendingRecheck = false
+      await this.runPostHandoffCheck(monitor)
+    }
+  }
+
+  private armPostHandoffReapTimer(monitor: ActiveSlotMonitor): void {
+    if (monitor.settled || monitor.reaped || monitor.reapGraceTimer || this.isStopped()) {
+      return
+    }
+    const graceMs = Math.max(0, this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS)
+    const timer = setTimeout(() => {
+      delete monitor.reapGraceTimer
+      const reapTask = this.reapLingeringPostHandoffSlot(monitor)
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.log(`Post-handoff reap failed for ${monitor.taskId}: ${msg}`)
+        })
+        .finally(() => {
+          this.pendingCompletions.delete(reapTask)
+        })
+      this.pendingCompletions.add(reapTask)
+    }, graceMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    monitor.reapGraceTimer = timer
+  }
+
+  private async reapLingeringPostHandoffSlot(monitor: ActiveSlotMonitor): Promise<void> {
+    if (monitor.settled || monitor.reaped || this.isStopped()) {
+      return
+    }
+    const slotBeforeRead = this.state.activeSlots.get(monitor.taskId)
+    if (
+      !slotBeforeRead ||
+      slotBeforeRead.runId !== monitor.runId ||
+      this.state.operatorStoppedTaskIds.has(monitor.taskId) ||
+      this.droppedBoardIds.has(slotBeforeRead.boardId)
+    ) {
+      return
+    }
+
+    const freshObs = await this.fetchSingleTaskObservation(
+      slotBeforeRead.boardId,
+      slotBeforeRead.taskId,
+    )
+
+    if (monitor.settled || monitor.reaped || this.isStopped()) {
+      return
+    }
+    const currentSlot = this.state.activeSlots.get(monitor.taskId)
+    if (
+      !currentSlot ||
+      currentSlot.runId !== monitor.runId ||
+      this.state.operatorStoppedTaskIds.has(monitor.taskId) ||
+      this.droppedBoardIds.has(currentSlot.boardId)
+    ) {
+      return
+    }
+
+    let effectiveObs: SlotExitTaskObservation | undefined
+    if (freshObs) {
+      if (freshObs.boardStatuses) {
+        this.state = updateBoardStatuses(this.state, freshObs.boardStatuses, currentSlot.boardId)
+      }
+      const boardStatuses =
+        freshObs.boardStatuses ??
+        this.state.lastBoardStatusesByBoard.get(currentSlot.boardId) ??
+        this.state.lastBoardStatuses
+      if (!isConfirmedSlotPostHandoff(currentSlot, freshObs, boardStatuses)) {
+        return
+      }
+      effectiveObs = freshObs
+    } else {
+      effectiveObs = monitor.confirmedObservation
+    }
+
+    if (!effectiveObs) {
+      return
+    }
+
+    monitor.reaped = true
+    monitor.settled = true
+    if (monitor.reapGraceTimer) {
+      clearTimeout(monitor.reapGraceTimer)
+      delete monitor.reapGraceTimer
+    }
+    if (this.slotMonitors.get(monitor.taskId) === monitor) {
+      this.slotMonitors.delete(monitor.taskId)
+    }
+    if (this.slotMonitors.size === 0) {
+      this.stopPostHandoffPollTimer()
+    }
+
+    try {
+      const roleLabel = this.formatBoardRoleLabel(
+        currentSlot.boardId,
+        currentSlot.role,
+        currentSlot.boardKey,
+      )
+      this.log(
+        `Reaped lingering post-handoff worker for ${currentSlot.taskKey} (${roleLabel}); freeing slot.`,
+      )
+
+      if (typeof monitor.handle.kill === 'function') {
+        try {
+          monitor.handle.kill('SIGTERM')
+        } catch {
+          // Best-effort process-group teardown
+        }
+      } else if (currentSlot.target?.pid !== undefined) {
+        stopWorkerTarget(currentSlot.target)
+      }
+
+      const graceMs = Math.max(0, this.options.postHandoffGraceMs ?? DEFAULT_POST_HANDOFF_GRACE_MS)
+      const briefExitWaitMs = Math.min(50, graceMs)
+      let exit: SpawnedAgentExit = { exitCode: null, signal: 'SIGTERM' }
+      if (briefExitWaitMs > 0) {
+        const maybeExited = await Promise.race<SpawnedAgentExit | null>([
+          monitor.handle.waitForExit().catch(() => null),
+          sleepWithAbort(briefExitWaitMs, this.runSignal).then(() => null),
+        ])
+        if (maybeExited) {
+          exit = maybeExited
+        }
+      }
+
+      await this.finalizeSlotExit(currentSlot, exit, {
+        preObserved: effectiveObs,
+        reapedPostHandoff: true,
+      })
+    } finally {
+      monitor.resolveReaped()
+    }
+  }
+
+  private async monitorSlot(slot: RunnerSlot, handle: SpawnedAgentHandle): Promise<void> {
+    let resolveReaped!: () => void
+    const reapedPromise = new Promise<void>((resolve) => {
+      resolveReaped = resolve
+    })
+    const monitor: ActiveSlotMonitor = {
+      taskId: slot.taskId,
+      boardId: slot.boardId,
+      runId: slot.runId,
+      handle,
+      reapedPromise,
+      resolveReaped,
+      settled: false,
+      reaped: false,
+      checkInFlight: false,
+      pendingRecheck: false,
+    }
+    this.slotMonitors.set(slot.taskId, monitor)
+    this.ensurePostHandoffPollTimer()
+
+    const raceResult = await Promise.race<
+      { kind: 'exited'; exit: SpawnedAgentExit } | { kind: 'reaped' }
+    >([
+      handle.waitForExit().then((exit) => ({ kind: 'exited' as const, exit })),
+      reapedPromise.then(() => ({ kind: 'reaped' as const })),
+    ])
+
+    if (monitor.reapGraceTimer) {
+      clearTimeout(monitor.reapGraceTimer)
+      delete monitor.reapGraceTimer
+    }
+    if (this.slotMonitors.get(slot.taskId) === monitor) {
+      this.slotMonitors.delete(slot.taskId)
+    }
+    if (this.slotMonitors.size === 0) {
+      this.stopPostHandoffPollTimer()
+    }
+
+    if (raceResult.kind === 'reaped' || monitor.settled) {
+      void handle.waitForExit().catch(() => undefined)
+      return
+    }
+
+    monitor.settled = true
+    await this.finalizeSlotExit(slot, raceResult.exit)
+  }
+
+  private async finalizeSlotExit(
+    slot: RunnerSlot,
+    exit: SpawnedAgentExit,
+    options?: {
+      preObserved?: SlotExitTaskObservation
+      reapedPostHandoff?: boolean
+    },
+  ): Promise<void> {
     const { exitCode, signal, stderr } = exit
     const currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
 
-    let observation: SlotExitTaskObservation | null = null
+    let observation: SlotExitTaskObservation | null = options?.preObserved ?? null
     if (
+      !observation &&
       signal !== 'DETACHED' &&
       !this.state.operatorStoppedTaskIds.has(slot.taskId) &&
       !this.droppedBoardIds.has(currentSlot.boardId)
@@ -1312,6 +1719,7 @@ export class AutonomousQueueRunner {
         ...(lastStderrLine ? { lastStderrLine } : {}),
         observation,
         ...(boardDropped ? { boardDropped: true } : {}),
+        ...(options?.reapedPostHandoff ? { reapedPostHandoff: true } : {}),
       },
       this.fsmConfig,
       this.now(),
@@ -1326,8 +1734,9 @@ export class AutonomousQueueRunner {
       switch (resolution.outcome) {
         case 'handoff':
           manifestStatus = 'completed'
-          manifestSummary =
-            exitCode !== 0
+          manifestSummary = options?.reapedPostHandoff
+            ? `Handed off${observation?.status ? ` (${observation.status})` : ''} (reaped lingering worker)`
+            : exitCode !== 0
               ? `Handed off${observation?.status ? ` (${observation.status})` : ''} (exited with ${exitCode === null ? (signal ?? 'unknown') : `code ${String(exitCode)}`})`
               : `Handed off${observation?.status ? ` (${observation.status})` : ''}`
           break

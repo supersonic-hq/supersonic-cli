@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLaunchSpec } from './agent-clients'
 import { manifestPathForLogPath, writeWorkerRunManifest } from './run-manifests'
 import {
+  DEFAULT_KILL_GRACE_MS,
   DEFAULT_MAX_RUN_LOGS,
   DEFAULT_MAX_RUN_LOG_AGE_MS,
   buildWorkerLogPath,
@@ -23,6 +24,7 @@ import {
   readWorkerLogTail,
   readWorkerOutput,
   stopWorkerTarget,
+  terminateProcessGroup,
   type HeadlessChildProcess,
   type HeadlessSpawnFn,
 } from './host-spawner'
@@ -152,23 +154,23 @@ describe('host-spawner', () => {
     expect(readFileSync(handle.target!.logPath!, 'utf8')).toContain('booting...')
   })
 
-  it('stops tracked workers via SIGTERM and handles ESRCH and missing PIDs cleanly', async () => {
+  it('stops tracked workers via POSIX process-group SIGTERM, falls back to pid on ESRCH/EPERM, and handles missing PIDs cleanly', async () => {
     const repoRoot = makeTempDir()
     const signals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
-    const killedSignals: Array<NodeJS.Signals | number | undefined> = []
     const fakeChild = new EventEmitter() as HeadlessChildProcess & {
       emit: EventEmitter['emit']
     }
     Object.assign(fakeChild, {
       pid: 9001,
-      kill(sig?: NodeJS.Signals | number) {
-        killedSignals.push(sig)
+      kill() {
         return true
       },
     })
 
     const spawner = createHeadlessSpawner({
       repoRoot,
+      platform: 'linux',
+      killGraceMs: 5_000,
       spawnHeadless: () => fakeChild,
       killProcess: (pid, signal) => {
         signals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
@@ -178,7 +180,7 @@ describe('host-spawner', () => {
     const handle = await spawner.spawn(makeLaunchSpec())
     const stopRes = spawner.stopTarget(handle.target!)
     expect(stopRes.stopped).toBe(true)
-    expect(killedSignals).toEqual(['SIGTERM'])
+    expect(signals).toEqual([{ pid: -9001, signal: 'SIGTERM' }])
 
     fakeChild.emit('exit', 0, 'SIGTERM')
     await handle.waitForExit()
@@ -188,9 +190,11 @@ describe('host-spawner', () => {
 
     expect(stopWorkerTarget({ host: 'headless', target: '/tmp/a.log' }).stopped).toBe(false)
 
+    // Both -pid and pid throw ESRCH -> already exited
     const esrchRes = stopWorkerTarget(
       { host: 'headless', target: '/tmp/a.log', pid: 7777 },
       {
+        platform: 'linux',
         killProcess: () => {
           const err = new Error('no such process') as NodeJS.ErrnoException
           err.code = 'ESRCH'
@@ -201,16 +205,241 @@ describe('host-spawner', () => {
     expect(esrchRes.stopped).toBe(true)
     expect(esrchRes.message).toContain('already exited')
 
+    // -pid throws EPERM -> falls back cleanly to pid
+    const fallbackSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+    const fallbackRes = stopWorkerTarget(
+      { host: 'headless', target: '/tmp/a.log', pid: 8889 },
+      {
+        platform: 'darwin',
+        killGraceMs: 5_000,
+        killProcess: (pid, signal) => {
+          fallbackSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+          if (pid < 0) {
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+          }
+        },
+      },
+    )
+    expect(fallbackRes.stopped).toBe(true)
+    expect(fallbackSignals).toEqual([
+      { pid: -8889, signal: 'SIGTERM' },
+      { pid: 8889, signal: 'SIGTERM' },
+    ])
+
+    // Standard POSIX stopWorkerTarget targets process group -pid
+    const okSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
     const okRes = stopWorkerTarget(
       { host: 'headless', target: '/tmp/a.log', pid: 8888 },
       {
+        platform: 'linux',
+        killGraceMs: 5_000,
         killProcess: (pid, signal) => {
-          signals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+          okSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
         },
       },
     )
     expect(okRes.stopped).toBe(true)
-    expect(signals).toEqual([{ pid: 8888, signal: 'SIGTERM' }])
+    expect(okSignals).toEqual([{ pid: -8888, signal: 'SIGTERM' }])
+  })
+
+  it('escalates SIGTERM to SIGKILL on POSIX when process ignores SIGTERM, and cancels escalation when it exits cleanly', async () => {
+    expect(DEFAULT_KILL_GRACE_MS).toBe(5_000)
+    const repoRoot = makeTempDir()
+
+    // 1. Tracked worker ignores SIGTERM -> escalates to SIGKILL on -pid after grace timeout
+    const stubbornSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+    const stubbornChild = new EventEmitter() as HeadlessChildProcess & {
+      emit: EventEmitter['emit']
+    }
+    Object.assign(stubbornChild, { pid: 5501 })
+
+    const stubbornSpawner = createHeadlessSpawner({
+      repoRoot,
+      platform: 'linux',
+      killGraceMs: 30,
+      spawnHeadless: () => stubbornChild,
+      killProcess: (pid, signal) => {
+        stubbornSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+      },
+    })
+    const stubbornHandle = await stubbornSpawner.spawn(makeLaunchSpec())
+    stubbornHandle.kill?.('SIGTERM')
+    expect(stubbornSignals).toEqual([{ pid: -5501, signal: 'SIGTERM' }])
+
+    await new Promise((r) => setTimeout(r, 70))
+    expect(stubbornSignals).toEqual([
+      { pid: -5501, signal: 'SIGTERM' },
+      { pid: -5501, signal: 'SIGKILL' },
+    ])
+    stubbornChild.emit('exit', null, 'SIGKILL')
+    await stubbornHandle.waitForExit()
+
+    // 2. Tracked worker exits before killGraceMs -> escalation cancelled, no SIGKILL sent
+    const politeSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+    const politeChild = new EventEmitter() as HeadlessChildProcess & {
+      emit: EventEmitter['emit']
+    }
+    Object.assign(politeChild, { pid: 5502 })
+
+    const politeSpawner = createHeadlessSpawner({
+      repoRoot,
+      platform: 'linux',
+      killGraceMs: 40,
+      spawnHeadless: () => politeChild,
+      killProcess: (pid, signal) => {
+        politeSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+      },
+    })
+    const politeHandle = await politeSpawner.spawn(makeLaunchSpec())
+    politeHandle.kill?.('SIGTERM')
+    politeChild.emit('exit', 0, 'SIGTERM')
+    await politeHandle.waitForExit()
+
+    await new Promise((r) => setTimeout(r, 70))
+    expect(politeSignals).toEqual([{ pid: -5502, signal: 'SIGTERM' }])
+
+    // 3. Untracked stopWorkerTarget escalates SIGTERM -> SIGKILL when liveness probe stays alive
+    const untrackedSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+    stopWorkerTarget(
+      { host: 'headless', target: '/tmp/untracked.log', pid: 5503 },
+      {
+        platform: 'darwin',
+        killGraceMs: 30,
+        killProcess: (pid, signal) => {
+          untrackedSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+        },
+      },
+    )
+    await new Promise((r) => setTimeout(r, 70))
+    expect(untrackedSignals).toEqual([
+      { pid: -5503, signal: 'SIGTERM' },
+      { pid: -5503, signal: 0 },
+      { pid: -5503, signal: 'SIGKILL' },
+    ])
+
+    // 4. Untracked stopWorkerTarget skips SIGKILL when liveness probe returns ESRCH
+    const exitedSignals: Array<{ pid: number; signal?: NodeJS.Signals | number }> = []
+    stopWorkerTarget(
+      { host: 'headless', target: '/tmp/exited.log', pid: 5504 },
+      {
+        platform: 'linux',
+        killGraceMs: 30,
+        killProcess: (pid, signal) => {
+          exitedSignals.push({ pid, ...(signal !== undefined ? { signal } : {}) })
+          if (signal === 0) {
+            throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
+          }
+        },
+      },
+    )
+    await new Promise((r) => setTimeout(r, 70))
+    expect(exitedSignals).toEqual([
+      { pid: -5504, signal: 'SIGTERM' },
+      { pid: -5504, signal: 0 },
+      { pid: 5504, signal: 0 },
+    ])
+  })
+
+  it('terminates full Windows process tree via taskkill hook for both stopWorkerTarget and tracked workers', async () => {
+    const repoRoot = makeTempDir()
+    const winKilledPids: number[] = []
+
+    const stopRes = stopWorkerTarget(
+      { host: 'headless', target: 'C:\\repo\\.supersonic\\runs\\ENG-1.log', pid: 6101 },
+      {
+        platform: 'win32',
+        terminateWindowsTree: (pid) => {
+          winKilledPids.push(pid)
+        },
+      },
+    )
+    expect(stopRes.stopped).toBe(true)
+    expect(stopRes.message).toContain('process tree')
+
+    const fakeChild = new EventEmitter() as HeadlessChildProcess & {
+      emit: EventEmitter['emit']
+    }
+    Object.assign(fakeChild, { pid: 6102 })
+    const spawner = createHeadlessSpawner({
+      repoRoot,
+      platform: 'win32',
+      spawnHeadless: () => fakeChild,
+      terminateWindowsTree: (pid) => {
+        winKilledPids.push(pid)
+      },
+    })
+    const handle = await spawner.spawn(makeLaunchSpec())
+    handle.kill?.('SIGTERM')
+    expect(winKilledPids).toEqual([6101, 6102])
+
+    // ESRCH on Windows tree terminator reports already exited
+    const esrchWin = terminateProcessGroup(6103, {
+      platform: 'win32',
+      terminateWindowsTree: () => {
+        throw Object.assign(new Error('not found'), { code: 'ESRCH' })
+      },
+    })
+    expect(esrchWin.status).toBe('esrch')
+  })
+
+  it('kills an entire detached POSIX process group including a SIGTERM-ignoring grandchild server', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const repoRoot = makeTempDir()
+    const grandchildPidFile = join(repoRoot, 'grandchild.pid')
+    const spawner = createHeadlessSpawner({
+      repoRoot,
+      killGraceMs: 120,
+    })
+
+    // Parent ignores SIGTERM and spawns a grandchild that also ignores SIGTERM and writes its PID
+    const script = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'process.on("SIGTERM", () => {});',
+      'const child = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 10000);"], { stdio: "ignore" });',
+      `fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid));`,
+      'setInterval(() => {}, 10000);',
+    ].join('\n')
+
+    const handle = await spawner.spawn(
+      makeLaunchSpec({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: repoRoot,
+      }),
+    )
+
+    // Wait until grandchild PID file is written
+    const deadline = Date.now() + 3_000
+    while (!existsSync(grandchildPidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(existsSync(grandchildPidFile)).toBe(true)
+    const grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim())
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true)
+
+    // Verify grandchild is alive before kill
+    expect(() => process.kill(grandchildPid, 0)).not.toThrow()
+
+    // Trigger SIGTERM -> SIGKILL process-group escalation
+    handle.kill?.('SIGTERM')
+    const exit = await handle.waitForExit()
+    expect(exit.signal).toBe('SIGKILL')
+
+    // Give kernel a brief moment to reap grandchild after group SIGKILL
+    const reapDeadline = Date.now() + 2_000
+    let grandchildAlive = true
+    while (grandchildAlive && Date.now() < reapDeadline) {
+      try {
+        process.kill(grandchildPid, 0)
+        await new Promise((r) => setTimeout(r, 20))
+      } catch {
+        grandchildAlive = false
+      }
+    }
+    expect(grandchildAlive).toBe(false)
   })
 
   it('spawns a real detached headless node process and captures stdout/stderr to log file', async () => {

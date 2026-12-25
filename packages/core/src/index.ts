@@ -1,6 +1,7 @@
 export {
   DEFAULT_CONFIG_COOLDOWN_MS,
   DEFAULT_CONFIG_PERMISSIONS,
+  DEFAULT_CONFIG_POST_HANDOFF_GRACE_MS,
   DEFAULT_MCP_ENDPOINT,
   DEFAULT_SERVER_URL,
   LOCAL_CONFIG_FILENAME,
@@ -269,6 +270,7 @@ export {
   AutonomousQueueRunner,
   DEFAULT_OBSERVATION_REDRAIN_DELAY_MS,
   DEFAULT_OBSERVATION_RETRY_DELAYS_MS,
+  DEFAULT_POST_HANDOFF_POLL_MS,
   defaultAgentSpawner,
   extractLastStderrLine,
   redactStderrSecrets,
@@ -290,6 +292,7 @@ export {
   DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES,
   DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS,
   DEFAULT_CIRCUIT_BREAKER_WINDOW_MS,
+  DEFAULT_POST_HANDOFF_GRACE_MS,
   DEFAULT_RUNNER_COOLDOWN_MS,
   abortDispatch,
   beginRoleDrain,
@@ -310,6 +313,7 @@ export {
   hasGlobalCapacity,
   hasRoleCapacity,
   hasTaskAdvanced,
+  isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
   markRunnerStopped,
@@ -338,6 +342,7 @@ export {
 } from './runner-state'
 
 export {
+  DEFAULT_KILL_GRACE_MS,
   DEFAULT_MAX_RUN_LOGS,
   DEFAULT_MAX_RUN_LOG_AGE_MS,
   buildWorkerLogPath,
@@ -346,6 +351,7 @@ export {
   readWorkerLogTail,
   readWorkerOutput,
   stopWorkerTarget,
+  terminateProcessGroup,
   type HeadlessChildProcess,
   type HeadlessSpawnFn,
   type HeadlessSpawner,
@@ -357,6 +363,9 @@ export {
   type ReadWorkerOutputResult,
   type StopWorkerOptions,
   type StopWorkerResult,
+  type TerminateProcessGroupOptions,
+  type TerminateProcessGroupResult,
+  type WindowsTreeKillFn,
   type WorkerHostKind,
 } from './host-spawner'
 

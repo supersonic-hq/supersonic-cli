@@ -4105,3 +4105,558 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     ).toBe(false)
   })
 })
+
+describe('AutonomousQueueRunner post-handoff zombie worker reaper (ENG-354)', () => {
+  it('reaps a lingering developer worker after handoff to Reviewer, cleans worktree, and dispatches Reviewer immediately', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-reap-rev',
+          key: 'ENG-354',
+          title: 'Fix post-handoff deadlock',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const dispatches: string[] = []
+    const killedRoles: Array<{ role: string; signal: NodeJS.Signals | number | undefined }> = []
+    const finishedManifests: Array<{ role: string; status: string; summary: string | null }> = []
+    const logs: string[] = []
+    const controller = new AbortController()
+    let resolveReviewerDone!: () => void
+    const reviewerDone = new Promise<void>((resolve) => {
+      resolveReviewerDone = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-reap-rev',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      postHandoffGraceMs: 40,
+      postHandoffPollMs: 0,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onRunFinished: (manifest) => {
+        finishedManifests.push({
+          role: manifest.role,
+          status: manifest.status,
+          summary: manifest.summary ?? null,
+        })
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const role = spec.prompt.match(/- role:\s*(\S+)/)?.[1] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        dispatches.push(`${taskKey}:${role}`)
+
+        if (role === 'developer') {
+          // Developer claims and hands off to reviewer, then HANGS indefinitely (e.g. leftover preview server)
+          const hungExit = new Promise<{ exitCode: number | null; signal?: string | null }>(() => {
+            // Never resolves on its own even if SIGTERM is ignored
+          })
+          void (async () => {
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'In review',
+              role: 'reviewer',
+              checkpoint: 'PR opened, lingering dev server still running',
+            })
+          })()
+          return {
+            pid: 41001,
+            kill: (sig) => {
+              killedRoles.push({ role, signal: sig })
+            },
+            waitForExit: () => hungExit,
+          }
+        }
+
+        // Reviewer claims and completes Done cleanly
+        return {
+          pid: 41002,
+          waitForExit: async () => {
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'reviewer',
+              checkpoint: 'LGTM',
+            })
+            resolveReviewerDone()
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await reviewerDone
+    await runner.waitForIdle()
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(dispatches).toEqual(['ENG-354:developer', 'ENG-354:reviewer'])
+    expect(killedRoles).toEqual([{ role: 'developer', signal: 'SIGTERM' }])
+    expect(
+      logs.some((line) =>
+        line.includes(
+          'Reaped lingering post-handoff worker for ENG-354 (developer); freeing slot.',
+        ),
+      ),
+    ).toBe(true)
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(finishedManifests[0]).toMatchObject({
+      role: 'developer',
+      status: 'completed',
+    })
+    expect(wt.removedPaths).toContain('/tmp/repo-reap-rev/.supersonic/worktrees/ENG-354')
+    expect(board.getTask('t-reap-rev')?.status).toBe('Done')
+  })
+
+  it('reaps lingering workers after handoff to Human review and Done (including periodic fallback without SSE), freeing concurrency without pausing', async () => {
+    const board = new FakeBoard({
+      statuses: {
+        Backlog: { kind: 'waiting', role: null },
+        Ready: { kind: 'claimable', role: null },
+        'In progress': { kind: 'working', role: null },
+        'Waiting for human': { kind: 'human', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+      stageOrder: ['Backlog', 'Ready', 'In progress', 'Waiting for human', 'Done'],
+      tasks: [
+        {
+          id: 't-human',
+          key: 'ENG-355',
+          title: 'Hand off to human review then hang',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-done',
+          key: 'ENG-356',
+          title: 'Hand off to Done then hang',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const dispatches: string[] = []
+    const killedTasks: string[] = []
+    const logs: string[] = []
+    const controller = new AbortController()
+    let resolveBothReaped!: () => void
+    const bothReaped = new Promise<void>((resolve) => {
+      resolveBothReaped = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-reap-human-done',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+      },
+      cooldownMs: 30_000,
+      postHandoffGraceMs: 35,
+      postHandoffPollMs: 25,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      onRunFinished: (manifest) => {
+        if (manifest.taskKey === 'ENG-356' && manifest.status === 'completed') {
+          resolveBothReaped()
+        }
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        dispatches.push(taskKey)
+
+        let resolveExit!: (exit: { exitCode: number | null; signal?: string | null }) => void
+        const exitPromise = new Promise<{ exitCode: number | null; signal?: string | null }>(
+          (resolve) => {
+            resolveExit = resolve
+          },
+        )
+
+        void (async () => {
+          const claimed = await workerClient.claimTask(
+            board.projectId,
+            board.boardId,
+            taskId,
+            runId,
+          )
+          expect(claimed.outcome).toBe('claimed')
+          if (taskId === 't-human') {
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Waiting for human',
+              assignee_kind: 'human',
+              checkpoint: 'Needs human approval',
+            })
+          } else {
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'developer',
+              checkpoint: 'All done',
+            })
+          }
+        })()
+
+        return {
+          pid: taskId === 't-human' ? 42001 : 42002,
+          kill: () => {
+            killedTasks.push(taskKey)
+            resolveExit({ exitCode: null, signal: 'SIGTERM' })
+          },
+          waitForExit: () => exitPromise,
+        }
+      },
+    })
+
+    // First test via live SSE stream (covers task.human_gated + freeing max_concurrency: 1 for ENG-356)
+    const runPromise = runner.run(controller.signal)
+    await bothReaped
+    await runner.waitForIdle()
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(dispatches).toEqual(['ENG-355', 'ENG-356'])
+    expect(killedTasks).toEqual(['ENG-355', 'ENG-356'])
+    expect(runner.getPausedRoles()).toHaveLength(0)
+    expect(runner.getActiveSlots()).toHaveLength(0)
+    expect(wt.removedPaths).toEqual([
+      '/tmp/repo-reap-human-done/.supersonic/worktrees/ENG-355',
+      '/tmp/repo-reap-human-done/.supersonic/worktrees/ENG-356',
+    ])
+    expect(logs.filter((l) => l.includes('Reaped lingering post-handoff worker'))).toHaveLength(2)
+
+    // Now test pure periodic fallback check (no SSE subscription at all) when task moves to Done
+    const board2 = new FakeBoard({
+      tasks: [
+        {
+          id: 't-poll-done',
+          key: 'ENG-357',
+          title: 'Completed without SSE event delivery',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board2.createHandlers())
+    const wt2 = makeMemoryWorktreeProvider(true)
+    let pollKilled = false
+    const pollRunner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board2.projectId,
+      boardId: board2.boardId,
+      repoRoot: '/tmp/repo-reap-poll',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      postHandoffGraceMs: 25,
+      postHandoffPollMs: 20,
+      worktreeProvider: wt2,
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        void (async () => {
+          const claimed = await workerClient.claimTask(
+            board2.projectId,
+            board2.boardId,
+            taskId,
+            runId,
+          )
+          await workerClient.callTool('handoff', {
+            project_id: board2.projectId,
+            board_id: board2.boardId,
+            task_id: taskId,
+            lease_id: claimed.lease_id!,
+            run_id: runId,
+            status: 'Done',
+            role: 'developer',
+            checkpoint: 'Completed silently',
+          })
+        })()
+        return {
+          pid: 42003,
+          kill: () => {
+            pollKilled = true
+          },
+          waitForExit: () => new Promise(() => {}),
+        }
+      },
+    })
+
+    expect(await pollRunner.drainAllRoles()).toBe(1)
+    await pollRunner.waitForIdle()
+    expect(pollKilled).toBe(true)
+    expect(pollRunner.getPausedRoles()).toHaveLength(0)
+    expect(pollRunner.getActiveSlots()).toHaveLength(0)
+    expect(wt2.removedPaths).toEqual(['/tmp/repo-reap-poll/.supersonic/worktrees/ENG-357'])
+  })
+
+  it('never reaps a freshly launched worker that has not yet called claim when unrelated board.updated or duplicate task.claimable arrives', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-fresh',
+          key: 'ENG-358',
+          title: 'Slow startup worker',
+          status: 'Ready',
+          role: 'developer',
+        },
+        {
+          id: 't-other',
+          key: 'ENG-359',
+          title: 'Unrelated task',
+          status: 'Backlog',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    let killCount = 0
+    let resolveSpawned!: () => void
+    const spawnedPromise = new Promise<void>((resolve) => {
+      resolveSpawned = resolve
+    })
+    let allowProceed!: () => void
+    const proceedPromise = new Promise<void>((resolve) => {
+      allowProceed = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-fresh',
+      roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: true } },
+      postHandoffGraceMs: 25,
+      postHandoffPollMs: 20,
+      worktreeProvider: wt,
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        resolveSpawned()
+        return {
+          pid: 43001,
+          kill: () => {
+            killCount += 1
+          },
+          waitForExit: async () => {
+            await proceedPromise
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'developer',
+              checkpoint: 'Finished after slow boot',
+            })
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    expect(await runner.drainAllRoles()).toBe(1)
+    await spawnedPromise
+
+    // Fire duplicate task.claimable AND board.updated while worker hasn't called claim yet
+    const freshTask = board.getTask('t-fresh')!
+    const otherTask = board.getTask('t-other')!
+    await runner.handleWorkspaceEvent(board.emitTaskClaimable(freshTask))
+    await runner.handleWorkspaceEvent(board.emitBoardUpdated(freshTask))
+    await runner.handleWorkspaceEvent(board.emitBoardUpdated(otherTask))
+
+    // Wait well past postHandoffGraceMs + postHandoffPollMs — worker MUST stay alive and active
+    await new Promise((r) => setTimeout(r, 100))
+    expect(killCount).toBe(0)
+    expect(runner.getActiveSlots()).toHaveLength(1)
+
+    // Now let the worker claim, hand off, and exit cleanly
+    allowProceed()
+    await runner.waitForIdle()
+    expect(killCount).toBe(0)
+    expect(board.getTask('t-fresh')?.status).toBe('Done')
+    expect(runner.getPausedRoles()).toHaveLength(0)
+  })
+
+  it('cancels the post-handoff grace timer cleanly without killing when worker exits naturally during the grace window', async () => {
+    const board = new FakeBoard({
+      tasks: [
+        {
+          id: 't-natural',
+          key: 'ENG-360',
+          title: 'Exits cleanly during grace window',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(true)
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const dispatches: string[] = []
+    const logs: string[] = []
+    let devKillCount = 0
+    const controller = new AbortController()
+    let resolveReviewerDone!: () => void
+    const reviewerDone = new Promise<void>((resolve) => {
+      resolveReviewerDone = resolve
+    })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      repoRoot: '/tmp/repo-natural',
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: true },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      },
+      postHandoffGraceMs: 120,
+      postHandoffPollMs: 0,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? ''
+        const role = spec.prompt.match(/- role:\s*(\S+)/)?.[1] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        dispatches.push(`${taskKey}:${role}`)
+
+        return {
+          pid: role === 'developer' ? 44001 : 44002,
+          kill: () => {
+            if (role === 'developer') {
+              devKillCount += 1
+            }
+          },
+          waitForExit: async () => {
+            const claimed = await workerClient.claimTask(
+              board.projectId,
+              board.boardId,
+              taskId,
+              runId,
+            )
+            expect(claimed.outcome).toBe('claimed')
+            if (role === 'developer') {
+              await workerClient.callTool('handoff', {
+                project_id: board.projectId,
+                board_id: board.boardId,
+                task_id: taskId,
+                lease_id: claimed.lease_id!,
+                run_id: runId,
+                status: 'In review',
+                role: 'reviewer',
+                checkpoint: 'Ready for review',
+              })
+              // Exit naturally well before 120ms grace window expires
+              await new Promise((r) => setTimeout(r, 25))
+              return { exitCode: 0 }
+            }
+            await workerClient.callTool('handoff', {
+              project_id: board.projectId,
+              board_id: board.boardId,
+              task_id: taskId,
+              lease_id: claimed.lease_id!,
+              run_id: runId,
+              status: 'Done',
+              role: 'reviewer',
+              checkpoint: 'Approved',
+            })
+            resolveReviewerDone()
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const runPromise = runner.run(controller.signal)
+    await reviewerDone
+    // Wait past the original 120ms grace window to ensure cancelled timer never fires late
+    await new Promise((r) => setTimeout(r, 160))
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(dispatches).toEqual(['ENG-360:developer', 'ENG-360:reviewer'])
+    expect(devKillCount).toBe(0)
+    expect(logs.some((line) => line.includes('Reaped lingering post-handoff worker'))).toBe(false)
+    expect(board.getTask('t-natural')?.status).toBe('Done')
+  })
+})

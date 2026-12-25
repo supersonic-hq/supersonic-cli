@@ -2262,6 +2262,7 @@ export async function runInteractiveTuiSession(
       repoRoot: cwd,
       ...(homeDir ? { homeDir } : {}),
       cooldownMs: latestConfig.runner.cooldown_ms,
+      postHandoffGraceMs: latestConfig.runner.post_handoff_grace_ms,
       permissions: latestConfig.runner.permissions,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,

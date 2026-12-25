@@ -2120,21 +2120,23 @@ describe('runInteractiveTuiSession', () => {
     await new Promise((r) => setTimeout(r, 15))
     expect(killedPids).toEqual([])
 
-    // 3. Press 'X' then 'y' -> sends SIGTERM to PID 44444
+    // 3. Press 'X' then 'y' -> sends SIGTERM to process group -44444 on POSIX
+    const pid44444 = process.platform === 'win32' ? 44444 : -44444
+    const pid55555 = process.platform === 'win32' ? 55555 : -55555
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
-    expect(killedPids).toEqual([{ pid: 44444, signal: 'SIGTERM' }])
+    expect(killedPids).toEqual([{ pid: pid44444, signal: 'SIGTERM' }])
 
-    // 4. After first worker is removed, index 0 is now ENG-230 -> 'X' + 'y' sends SIGTERM to PID 55555
+    // 4. After first worker is removed, index 0 is now ENG-230 -> 'X' + 'y' sends SIGTERM to process group -55555
     input.write('X')
     await new Promise((r) => setTimeout(r, 15))
     input.write('y')
     await new Promise((r) => setTimeout(r, 25))
     expect(killedPids).toEqual([
-      { pid: 44444, signal: 'SIGTERM' },
-      { pid: 55555, signal: 'SIGTERM' },
+      { pid: pid44444, signal: 'SIGTERM' },
+      { pid: pid55555, signal: 'SIGTERM' },
     ])
 
     input.write('q')
@@ -3066,7 +3068,9 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     input.write('y')
     await new Promise((r) => setTimeout(r, 90))
 
-    expect(killedPids).toEqual([{ pid: 70001, signal: 'SIGTERM' }])
+    expect(killedPids).toEqual([
+      { pid: process.platform === 'win32' ? 70001 : -70001, signal: 'SIGTERM' },
+    ])
     expect(takeoverCalls[0]).toEqual({
       command: 'claude',
       args: ['--dangerously-skip-permissions', '--continue'],
@@ -3109,7 +3113,9 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     // 5. Quitting TUI ('q') exits immediately WITHOUT killing detached headless worker ENG-265 (PID 70002)
     input.write('q')
     await sessionPromise
-    expect(killedPids).toEqual([{ pid: 70001, signal: 'SIGTERM' }])
+    expect(killedPids).toEqual([
+      { pid: process.platform === 'win32' ? 70001 : -70001, signal: 'SIGTERM' },
+    ])
     expect(output.allText()).toContain('1 detached worker remains running')
     expect(output.allText()).toContain('ENG-265')
   })
@@ -4568,7 +4574,10 @@ sys.stdout.buffer.write(b''.join(chunks))
     await new Promise((r) => setTimeout(r, 20))
     input.write('y')
     await new Promise((r) => setTimeout(r, 40))
-    expect(killSignals).toContainEqual({ pid: 88501, signal: 'SIGTERM' })
+    expect(killSignals).toContainEqual({
+      pid: process.platform === 'win32' ? 88501 : -88501,
+      signal: 'SIGTERM',
+    })
     expect(readWorkerRunManifest(manifestPathForLogPath(aliveLog))?.status).toBe('stopped')
 
     // 4. Switch to Board (1), manually launch ENG-503 with `x`, then exit with code 0 while task remains untouched in Ready
