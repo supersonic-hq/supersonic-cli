@@ -879,6 +879,9 @@ export function buildRunnerSetupLocalConfig(
     ...(loaded.local?.runner?.cooldown_ms !== undefined
       ? { cooldown_ms: loaded.local.runner.cooldown_ms }
       : {}),
+    ...(loaded.local?.runner?.post_handoff_grace_ms !== undefined
+      ? { post_handoff_grace_ms: loaded.local.runner.post_handoff_grace_ms }
+      : {}),
     ...(setup.permissions !== DEFAULT_CONFIG_PERMISSIONS ||
     (loaded.shared?.runner?.permissions !== undefined &&
       loaded.shared.runner.permissions !== setup.permissions)

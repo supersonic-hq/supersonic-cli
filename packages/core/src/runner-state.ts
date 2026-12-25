@@ -3,6 +3,7 @@ import type { Osc7501Metadata, Osc7501State } from './terminal'
 
 export const DEFAULT_BOARD_ID = 'default'
 export const DEFAULT_RUNNER_COOLDOWN_MS = 30_000
+export const DEFAULT_POST_HANDOFF_GRACE_MS = 20_000
 export const DEFAULT_CIRCUIT_BREAKER_MAX_NO_PROGRESS = 2
 export const DEFAULT_CIRCUIT_BREAKER_MAX_DISPATCHES = 3
 export const DEFAULT_CIRCUIT_BREAKER_WINDOW_MS = 5 * 60_000
@@ -172,6 +173,7 @@ export interface SlotExitInput {
   lastStderrLine?: string
   observation: SlotExitTaskObservation | null
   boardDropped?: boolean
+  reapedPostHandoff?: boolean
 }
 
 export type SlotExitOutcome =
@@ -891,6 +893,46 @@ export function hasConfirmedHandoff(
   return false
 }
 
+/**
+ * Returns true only when `observation` proves the task has genuinely transitioned away
+ * from `slot`'s pre-launch claimable state AND no longer holds `slot.runId`'s lease
+ * (and is not blocked or still being worked by the same role).
+ *
+ * Safety invariant: returns false for a freshly spawned worker that has not yet called
+ * `claim` (where status/role/cursor still match the pre-launch state) as well as for any
+ * active worker still holding `slot.runId`'s lease.
+ */
+export function isConfirmedSlotPostHandoff(
+  slot: RunnerSlot,
+  observation: SlotExitTaskObservation,
+  boardStatuses: BoardSnapshot['board']['statuses'],
+): boolean {
+  if (observation.leaseRun === slot.runId) {
+    return false
+  }
+
+  const taskStatus = observation.status
+  const isBlocked = taskStatus?.toLowerCase() === 'blocked'
+  const hasBlockers = observation.blockers.length > 0
+  if (isBlocked || hasBlockers) {
+    return false
+  }
+
+  const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
+  const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
+  const routedToOtherRole = effectiveRole !== undefined && effectiveRole !== slot.role
+  const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
+
+  const leasedByOther =
+    (Boolean(observation.leaseRun) && observation.leaseRun !== slot.runId) ||
+    observation.leased === true
+  if (leasedByOther && !routedToOtherRole && !isHumanAssigned) {
+    return false
+  }
+
+  return hasConfirmedHandoff(slot, observation, boardStatuses)
+}
+
 function parseDeferredCompositeRole(deferredKey: string, fallbackBoardId: string): BoardRoleTarget {
   const sepIdx = deferredKey.indexOf(':')
   if (sepIdx > 0 && sepIdx < deferredKey.length - 1) {
@@ -1053,7 +1095,8 @@ export function resolveSlotExit(
     nextState.lastBoardStatusesByBoard.get(slotBoardId) ??
     nextState.lastBoardStatuses
   const taskStatus = observation?.status
-  const handoffTargetRole = observation?.role ?? undefined
+  const handoffTargetRole =
+    observation?.role ?? (taskStatus ? boardStatuses[taskStatus]?.role : undefined) ?? undefined
   const taskBlockers = observation?.blockers ?? []
   const crashed = exitCode !== 0
 
@@ -1140,16 +1183,7 @@ export function resolveSlotExit(
 
   const isBlocked = taskStatus?.toLowerCase() === 'blocked'
   const hasBlockers = taskBlockers.length > 0
-  const statusMeta = taskStatus ? boardStatuses[taskStatus] : undefined
-  const effectiveRole = observation.role ?? statusMeta?.role ?? undefined
-  const routedToOtherRole = effectiveRole !== undefined && effectiveRole !== slot.role
-  const isHumanAssigned = observation.assigneeKind === 'human' || statusMeta?.kind === 'human'
-  const confirmedHandoff =
-    !stillLeasedByUs &&
-    !isBlocked &&
-    !hasBlockers &&
-    (!leasedByOther || routedToOtherRole || isHumanAssigned) &&
-    hasConfirmedHandoff(slot, observation, boardStatuses)
+  const confirmedHandoff = isConfirmedSlotPostHandoff(slot, observation, boardStatuses)
 
   if (isBlocked || stillLeasedByUs || (crashed && !confirmedHandoff)) {
     const reason: RunnerPausedRole['reason'] = isBlocked
@@ -1337,9 +1371,10 @@ export function resolveSlotExit(
   const exitDetail =
     exitCode === null ? `signal ${signal ?? 'unknown'}` : `code ${String(exitCode)}`
   const stderrDetail = lastStderrLine ? ` · stderr: ${lastStderrLine}` : ''
-  const handoffWarning = crashed
-    ? `Warning: worker for ${slot.taskKey} (${slot.role}) exited with ${exitDetail} after completing handoff${taskStatus ? ` (${taskStatus})` : ''}${stderrDetail}; continuing without pausing role.`
-    : undefined
+  const handoffWarning =
+    crashed && !input.reapedPostHandoff
+      ? `Warning: worker for ${slot.taskKey} (${slot.role}) exited with ${exitDetail} after completing handoff${taskStatus ? ` (${taskStatus})` : ''}${stderrDetail}; continuing without pausing role.`
+      : undefined
 
   return {
     state: {

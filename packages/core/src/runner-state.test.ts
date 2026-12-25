@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_BOARD_ID,
+  DEFAULT_POST_HANDOFF_GRACE_MS,
   abortDispatch,
   beginRoleDrain,
   boardRoleKey,
@@ -17,6 +18,7 @@ import {
   hasGlobalCapacity,
   hasRoleCapacity,
   hasTaskAdvanced,
+  isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
   markRunnerStopped,
@@ -1222,5 +1224,202 @@ describe('runner-state pure FSM', () => {
     expect(zeroRes.state.pausedRoles.size).toBe(0)
     expect(zeroRes.statusChange?.state).toBe('idle')
     expect(zeroRes.warning).toBeUndefined()
+  })
+
+  it('confirms post-handoff state strictly and finalizes reaped slots cleanly without pausing roles (ENG-354)', () => {
+    expect(DEFAULT_POST_HANDOFF_GRACE_MS).toBe(20_000)
+
+    const statusesWithHumanAndLocked = {
+      ...BOARD_STATUSES,
+      'Waiting for human': { kind: 'human' as const, role: null },
+      'Review queue': { kind: 'claimable' as const, role: 'reviewer' },
+    }
+    let state = updateBoardStatuses(createInitialRunnerState(), statusesWithHumanAndLocked)
+
+    const dispatched = tryBeginDispatch(
+      state,
+      {
+        taskId: 't-354',
+        role: 'developer',
+        taskKey: 'ENG-354',
+        runId: 'run-dev-354',
+        repoRoot: '/repo',
+        status: 'Ready',
+        cursor: 100,
+      },
+      DEFAULT_CONFIG,
+      1_000,
+    )
+    expect(dispatched.accepted).toBe(true)
+    if (!dispatched.accepted) {
+      throw new Error('expected dispatch accepted')
+    }
+    state = dispatched.state
+    const slot = dispatched.slot
+
+    // 1. Freshly launched worker that hasn't called claim yet -> NEVER post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'Ready',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 100,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(false)
+
+    // 2. Actively working (still leased by this run) -> NEVER post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: true,
+          leaseRun: 'run-dev-354',
+          cursor: 101,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(false)
+
+    // 3. Task locked by another developer run -> NOT post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'In progress',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: true,
+          leaseRun: 'other-dev-run',
+          cursor: 101,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(false)
+
+    // 4. Blocked task -> NOT post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'Blocked',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(false)
+
+    // 5. Handed off to Reviewer (explicit role) -> confirmed post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'In review',
+          role: 'reviewer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(true)
+
+    // 6. Handed off to role-locked stage (role: null, stage locked to reviewer) -> confirmed post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'Review queue',
+          role: null,
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(true)
+
+    // 7. Handed off to human review -> confirmed post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'Waiting for human',
+          role: null,
+          assigneeKind: 'human',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(true)
+
+    // 8. Handed off to Done (completed stage) -> confirmed post-handoff
+    expect(
+      isConfirmedSlotPostHandoff(
+        slot,
+        {
+          status: 'Done',
+          role: 'developer',
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+        statusesWithHumanAndLocked,
+      ),
+    ).toBe(true)
+
+    // 9. Reaped slot exit resolves as clean handoff, removes worktree, clears reviewer cooldown,
+    //    drains reviewer first, never pauses role, and omits noisy crash warning
+    const resolved = resolveSlotExit(
+      state,
+      {
+        slot,
+        exitCode: null,
+        signal: 'SIGTERM',
+        reapedPostHandoff: true,
+        observation: {
+          status: 'Review queue',
+          role: null,
+          assigneeKind: 'role',
+          blockers: [],
+          leased: false,
+          leaseRun: null,
+          cursor: 102,
+        },
+      },
+      DEFAULT_CONFIG,
+      5_000,
+    )
+    expect(resolved.outcome).toBe('handoff')
+    expect(resolved.removeWorktree).toBe(true)
+    expect(resolved.pausedRole).toBeUndefined()
+    expect(resolved.state.pausedRoles.size).toBe(0)
+    expect(resolved.warning).toBeUndefined()
+    expect(resolved.rolesToDrain[0]).toBe('reviewer')
   })
 })

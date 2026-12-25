@@ -467,10 +467,12 @@ export class FakeBoard {
       checkpoint: task.checkpoint,
     })
 
-    // Emit SEP-3415 board.updated + task.claimable immediately (before worker process exits)
+    // Emit SEP-3415 board.updated + task.claimable / task.human_gated immediately (before worker process exits)
     this.emitBoardUpdated(task)
     if (this.isClaimable(task.id)) {
       this.emitTaskClaimable(task)
+    } else if (task.assignee_kind === 'human' || this.statuses[task.status]?.kind === 'human') {
+      this.emitTaskHumanGated(task)
     }
 
     const nowCompleted = this.statuses[task.status]?.kind === 'completed'

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  DEFAULT_CONFIG_POST_HANDOFF_GRACE_MS,
   DEFAULT_MCP_ENDPOINT,
   DEFAULT_SERVER_URL,
   SUPERSONIC_VERSION,
@@ -205,6 +206,7 @@ describe('workspace config merge precedence & board_id runner resolution', () =>
     expect(merged.server_url).toBe('https://team.supersonic.test')
     expect(merged.default_agent).toBe('opencode')
     expect(merged.runner.cooldown_ms).toBe(20_000)
+    expect(merged.runner.post_handoff_grace_ms).toBe(DEFAULT_CONFIG_POST_HANDOFF_GRACE_MS)
     expect(merged.runner.permissions).toBe('prompt')
     expect(Object.keys(merged.custom_templates).toSorted()).toEqual([
       'localBot',
@@ -388,6 +390,19 @@ describe('workspace config merge precedence & board_id runner resolution', () =>
     ).toThrow()
     expect(() =>
       parseSupersonicLocalConfig(JSON.stringify({ runner: { max_concurrency: 1.5 } })),
+    ).toThrow()
+
+    // post_handoff_grace_ms parses in shared & local configs with local precedence
+    const sharedGrace = parseSupersonicProjectConfig(
+      JSON.stringify({ project_id: PROJECT_ID, runner: { post_handoff_grace_ms: 25_000 } }),
+    )
+    expect(mergeWorkspaceConfigs(sharedGrace).runner.post_handoff_grace_ms).toBe(25_000)
+    const localGrace = parseSupersonicLocalConfig(
+      JSON.stringify({ runner: { post_handoff_grace_ms: 12_000 } }),
+    )
+    expect(mergeWorkspaceConfigs(sharedGrace, localGrace).runner.post_handoff_grace_ms).toBe(12_000)
+    expect(() =>
+      parseSupersonicLocalConfig(JSON.stringify({ runner: { post_handoff_grace_ms: -1 } })),
     ).toThrow()
   })
 })
