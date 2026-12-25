@@ -395,4 +395,153 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       }),
     ).toThrow(/Unknown agent preset/)
   })
+
+  it('emits verified --model flags on all 5 official presets when model is set and omits them when unset', () => {
+    const homeDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+
+    const cases: ReadonlyArray<{
+      agent: (typeof OFFICIAL_MCP_CLIENTS)[number]
+      model: string
+      expectedAuto: (prompt: string) => string[]
+      expectedPrompt: (prompt: string) => string[]
+    }> = [
+      {
+        agent: 'claude-code',
+        model: 'opus',
+        expectedAuto: (prompt) => [
+          '--dangerously-skip-permissions',
+          '--model',
+          'opus',
+          '--print',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => ['--model', 'opus', '--print', prompt],
+      },
+      {
+        agent: 'codex',
+        model: 'gpt-5.4',
+        expectedAuto: (prompt) => [
+          'exec',
+          '--dangerously-bypass-approvals-and-sandbox',
+          '--model',
+          'gpt-5.4',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => [
+          'exec',
+          '--sandbox',
+          'workspace-write',
+          '--model',
+          'gpt-5.4',
+          prompt,
+        ],
+      },
+      {
+        agent: 'antigravity',
+        model: 'gemini-neon',
+        expectedAuto: (prompt) => [
+          '--dangerously-skip-permissions',
+          '--mode',
+          'auto',
+          '--model',
+          'gemini-neon',
+          '--print',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => ['--model', 'gemini-neon', '--print', prompt],
+      },
+      {
+        agent: 'pi',
+        model: 'xai/grok-4',
+        expectedAuto: (prompt) => ['--approve', '--model', 'xai/grok-4', '-p', '--', prompt],
+        expectedPrompt: (prompt) => ['--model', 'xai/grok-4', '-p', '--', prompt],
+      },
+      {
+        agent: 'opencode',
+        model: 'anthropic/claude-sonnet-5-5',
+        expectedAuto: (prompt) => ['run', '--model', 'anthropic/claude-sonnet-5-5', prompt],
+        expectedPrompt: (prompt) => ['run', '--model', 'anthropic/claude-sonnet-5-5', prompt],
+      },
+    ]
+
+    for (const entry of cases) {
+      const autoSpec = buildAgentLaunchSpec({
+        agent: entry.agent,
+        model: `  ${entry.model}  `,
+        task: sampleTask,
+        permissions: 'auto',
+        homeDir,
+        workspaceDir,
+      })
+      expect(autoSpec.model).toBe(entry.model)
+      expect(autoSpec.args).toEqual(entry.expectedAuto(autoSpec.prompt))
+
+      const promptSpec = buildAgentLaunchSpec({
+        agent: entry.agent,
+        model: entry.model,
+        task: sampleTask,
+        permissions: 'prompt',
+        homeDir,
+        workspaceDir,
+      })
+      expect(promptSpec.model).toBe(entry.model)
+      expect(promptSpec.args).toEqual(entry.expectedPrompt(promptSpec.prompt))
+
+      // Whitespace-only or omitted model never emits --model
+      const blankModelSpec = buildAgentLaunchSpec({
+        agent: entry.agent,
+        model: '   ',
+        task: sampleTask,
+        permissions: 'auto',
+        homeDir,
+        workspaceDir,
+      })
+      expect(blankModelSpec.model).toBeUndefined()
+      expect(blankModelSpec.args).not.toContain('--model')
+    }
+  })
+
+  it('expands {{model}} template variable in custom_templates (empty string when unset)', () => {
+    const workspaceDir = makeTempDir()
+    const customTemplates = {
+      'grok-runner': {
+        command: 'my-cli',
+        args: ['run', '--model', '{{model}}', '--role', '{{role}}', '{{prompt}}'],
+      },
+    }
+
+    const withModel = buildAgentLaunchSpec({
+      agent: 'grok-runner',
+      model: 'grok-4',
+      task: sampleTask,
+      workspaceDir,
+      customTemplates,
+    })
+    expect(withModel.model).toBe('grok-4')
+    expect(withModel.args).toEqual([
+      'run',
+      '--model',
+      'grok-4',
+      '--role',
+      'developer',
+      withModel.prompt,
+    ])
+
+    const withoutModel = buildAgentLaunchSpec({
+      agent: 'grok-runner',
+      task: sampleTask,
+      workspaceDir,
+      customTemplates,
+    })
+    expect(withoutModel.model).toBeUndefined()
+    expect(withoutModel.args).toEqual([
+      'run',
+      '--model',
+      '',
+      '--role',
+      'developer',
+      withoutModel.prompt,
+    ])
+  })
 })

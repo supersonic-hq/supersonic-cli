@@ -2572,7 +2572,7 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
       }),
     )
 
-    // Configure default_agent=claude-code, but reviewer role uses codex
+    // Configure default_agent=claude-code, but reviewer role uses codex with a per-role model
     saveLocalConfig(repoDir, {
       default_agent: 'claude-code',
       runner: {
@@ -2581,7 +2581,7 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
           'b-1': {
             roles: {
               developer: { agent: 'claude-code', max_concurrency: 1 },
-              reviewer: { agent: 'codex', max_concurrency: 1 },
+              reviewer: { agent: 'codex', model: 'gpt-5.4', max_concurrency: 1 },
             },
           },
         },
@@ -2694,6 +2694,13 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
 
     expect(spawnedSpecs).toHaveLength(1)
     expect(spawnedSpecs[0]?.command).toBe('codex')
+    expect(spawnedSpecs[0]?.model).toBe('gpt-5.4')
+    expect(spawnedSpecs[0]?.args.slice(0, 4)).toEqual([
+      'exec',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--model',
+      'gpt-5.4',
+    ])
     const renderedAll = stripAnsi(output.chunks.join(''))
     expect(renderedAll).toContain('already has an active worker')
   })

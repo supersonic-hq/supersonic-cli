@@ -3802,4 +3802,72 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     expect(launchedTaskIds).toEqual(['t-cnt-inflight', 't-eng-waiting'])
     expect(engBoard.getTask('t-eng-waiting')?.status).toBe('Done')
   })
+
+  it('forwards per-role model from role config into buildAgentLaunchSpec and omits --model when unset', async () => {
+    const wt = makeMemoryWorktreeProvider(true)
+    const launched: AgentLaunchSpec[] = []
+    const logs: string[] = []
+
+    server.use(
+      ...createSupersonicHandlers((body) => {
+        if (body.method === 'tools/call') {
+          const name = typeof body.params?.['name'] === 'string' ? body.params['name'] : ''
+          if (name === 'read_task') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    task: {
+                      id: 't-1',
+                      key: 'CNT-1',
+                      title: 'Draft post',
+                      status: 'Done',
+                      leased: false,
+                      lease_run: null,
+                    },
+                  }),
+                },
+              ],
+            }
+          }
+        }
+        return {}
+      }),
+    )
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      repoRoot: '/tmp/repo',
+      roles: {
+        writer: { agent: 'pi', model: 'grok-4', max_concurrency: 1, worktree: false },
+        editor: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      },
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      spawner: (spec) => {
+        launched.push(spec)
+        return { waitForExit: async () => ({ exitCode: 0 }) }
+      },
+    })
+
+    expect(await runner.handleClaimableEvent(claimableEvent('t-w', 'writer', 'CNT-1'))).toBe(true)
+    expect(await runner.handleClaimableEvent(claimableEvent('t-e', 'editor', 'CNT-2'))).toBe(true)
+    await runner.waitForIdle()
+
+    expect(launched).toHaveLength(2)
+    expect(launched[0]?.command).toBe('pi')
+    expect(launched[0]?.model).toBe('grok-4')
+    expect(launched[0]?.args.slice(0, 5)).toEqual(['--approve', '--model', 'grok-4', '-p', '--'])
+    expect(logs.some((line) => line.includes('pi · grok-4'))).toBe(true)
+
+    expect(launched[1]?.command).toBe('claude')
+    expect(launched[1]?.model).toBeUndefined()
+    expect(launched[1]?.args).not.toContain('--model')
+  })
 })

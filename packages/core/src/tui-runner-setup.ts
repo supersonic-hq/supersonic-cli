@@ -1,6 +1,11 @@
 import { accessSync, constants, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { truncateToWidth, visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
+import {
+  stripTerminalSequences,
+  truncateToWidth,
+  visibleWidth,
+  type TuiMouseEvent,
+} from '@earendil-works/pi-tui'
 import {
   OFFICIAL_MCP_CLIENT_SPECS,
   detectAllMcpClients,
@@ -51,6 +56,8 @@ export interface RunnerSetupRoleDraft {
   enabled: boolean
   /** Selected agent id, or `null` when opted out (`skip`). */
   agent: string | null
+  /** Optional configured model override (preserved on save and displayed inline). */
+  model?: string
   maxConcurrency: number
   worktree: boolean
   /** Whether this role already existed in shared or local config when Runner Setup opened. */
@@ -482,10 +489,12 @@ function buildBoardDraft(
     if (rawRoleCfg) {
       const resolvedAgent =
         rawRoleCfg.agent ?? workspaceConfig.default_agent ?? defaultSuggestedAgent
+      const configuredModel = rawRoleCfg.model?.trim() || undefined
       return {
         role,
         enabled: rawRoleCfg.enabled !== false,
         agent: resolvedAgent,
+        ...(configuredModel ? { model: configuredModel } : {}),
         maxConcurrency: Math.max(
           RUNNER_SETUP_MIN_CONCURRENCY,
           Math.min(RUNNER_SETUP_MAX_CONCURRENCY, rawRoleCfg.max_concurrency ?? 1),
@@ -767,7 +776,7 @@ export function buildRunnerSetupLocalConfig(
         continue
       }
 
-      if (!draft.enabled && !hadRoleConfig) {
+      if (!draft.enabled && !hadRoleConfig && !draft.model?.trim()) {
         // Untouched unconfigured role stays omitted
         delete nextLocalBoardRoles[draft.role]
         continue
@@ -785,6 +794,13 @@ export function buildRunnerSetupLocalConfig(
         (sharedRole?.agent !== undefined && sharedRole.agent !== draft.agent)
       ) {
         sparseRole.agent = draft.agent
+      }
+      const draftModel = draft.model?.trim() || undefined
+      if (
+        draftModel &&
+        (sharedRole?.model !== draftModel || existingLocalRole?.model !== undefined)
+      ) {
+        sparseRole.model = draftModel
       }
       if (
         draft.maxConcurrency !== 1 ||
@@ -1663,14 +1679,19 @@ export function handleRunnerSetupMouse(
 // Width-safe rendering helpers
 // ---------------------------------------------------------------------------
 
+function truncateSafe(text: string, maxWidth: number): string {
+  const truncated = truncateToWidth(text, maxWidth, '…')
+  return text.includes('\u001b') ? truncated : stripTerminalSequences(truncated)
+}
+
 function clampLine(line: string, width: number): string {
   const safeWidth = Math.max(1, Math.floor(width))
-  return visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth, '…') : line
+  return visibleWidth(line) > safeWidth ? truncateSafe(line, safeWidth) : line
 }
 
 function padVisible(text: string, width: number): string {
   const safeWidth = Math.max(0, Math.floor(width))
-  const clipped = visibleWidth(text) > safeWidth ? truncateToWidth(text, safeWidth, '…') : text
+  const clipped = visibleWidth(text) > safeWidth ? truncateSafe(text, safeWidth) : text
   const vis = visibleWidth(clipped)
   return vis < safeWidth ? `${clipped}${' '.repeat(safeWidth - vis)}` : clipped
 }
@@ -1728,6 +1749,93 @@ function formatAgentInlineBadge(
     return tone(compact ? '(no MCP)' : 'installed · no MCP', palette.amber)
   }
   return tone(compact ? '! missing' : '! not on PATH', palette.amber)
+}
+
+function renderAgentSelectorValue(options: {
+  agent: string | null
+  model?: string | undefined
+  agents: readonly DetectedAgentOption[]
+  palette: TuiPalette
+  maxWidth: number
+  focused: boolean
+  dimmed: boolean
+  compact: boolean
+}): string {
+  const { agent, agents, palette, maxWidth, focused, dimmed, compact } = options
+  const isSkipped = agent === null
+  const agentText = agent ?? 'skip'
+  const modelText = isSkipped ? undefined : options.model?.trim() || undefined
+  const arrowsLeft = focused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
+  const arrowsRight = focused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
+
+  const styleAgent = (text: string) =>
+    isSkipped
+      ? focused
+        ? palette.boldPaper(text)
+        : palette.slate(text)
+      : dimmed
+        ? focused
+          ? palette.paper(text)
+          : palette.slate(text)
+        : focused
+          ? palette.boldTeal(text)
+          : palette.paper(text)
+
+  const styleModel = (text: string) =>
+    !dimmed && focused ? palette.paper(text) : palette.slate(text)
+
+  const primaryBadge = formatAgentInlineBadge(agent, agents, palette, compact, dimmed)
+  if (!modelText) {
+    return `${arrowsLeft}${styleAgent(agentText)}${arrowsRight}${primaryBadge ? ` ${primaryBadge}` : ''}`
+  }
+
+  const safeMaxWidth = Math.max(8, Math.floor(maxWidth))
+  const arrowWidth = 4 // "◀ " + " ▶"
+  const sepPlain = ' · '
+  const sepWidth = visibleWidth(sepPlain)
+  const agentWidth = visibleWidth(agentText)
+  const modelWidth = visibleWidth(modelText)
+
+  const buildWithBadge = (
+    badgeStr: string,
+    displayAgent: string,
+    displayModel?: string,
+  ): string => {
+    const modelPart = displayModel ? `${palette.slate(sepPlain)}${styleModel(displayModel)}` : ''
+    return `${arrowsLeft}${styleAgent(displayAgent)}${modelPart}${arrowsRight}${badgeStr ? ` ${badgeStr}` : ''}`
+  }
+
+  const primaryBadgeW = primaryBadge ? 1 + visibleWidth(primaryBadge) : 0
+  if (arrowWidth + agentWidth + sepWidth + modelWidth + primaryBadgeW <= safeMaxWidth) {
+    return buildWithBadge(primaryBadge, agentText, modelText)
+  }
+
+  const modelBudgetWithPrimary = safeMaxWidth - arrowWidth - primaryBadgeW - agentWidth - sepWidth
+  if (modelBudgetWithPrimary >= 4) {
+    return buildWithBadge(primaryBadge, agentText, truncateSafe(modelText, modelBudgetWithPrimary))
+  }
+
+  if (!compact) {
+    const compactBadge = formatAgentInlineBadge(agent, agents, palette, true, dimmed)
+    const compactBadgeW = compactBadge ? 1 + visibleWidth(compactBadge) : 0
+    const modelBudgetWithCompact = safeMaxWidth - arrowWidth - compactBadgeW - agentWidth - sepWidth
+    if (modelBudgetWithCompact >= 4) {
+      return buildWithBadge(
+        compactBadge,
+        agentText,
+        truncateSafe(modelText, modelBudgetWithCompact),
+      )
+    }
+  }
+
+  const innerBudget = Math.max(1, safeMaxWidth - arrowWidth)
+  const modelBudgetNoBadge = innerBudget - agentWidth - sepWidth
+  if (modelBudgetNoBadge >= 2) {
+    return buildWithBadge('', agentText, truncateSafe(modelText, modelBudgetNoBadge))
+  }
+
+  const combined = truncateSafe(`${agentText}${sepPlain}${modelText}`, innerBudget)
+  return `${arrowsLeft}${styleAgent(combined)}${arrowsRight}`
 }
 
 function formatDetectedAgentsSummary(
@@ -2201,25 +2309,19 @@ function renderDesktopBody(
         : palette.paper(draft.role)
     const roleCell = padVisible(roleLabel, roleColW)
 
-    // Agent cell: ◀ agent ▶ + badge
+    // Agent cell: ◀ agent [· model] ▶ + badge
     const agentFocused = isRowFocused && setup.focusedCol === 'agent'
-    const agentText = draft.agent ?? 'skip'
-    const arrowsLeft = agentFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
-    const arrowsRight = agentFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
-    const agentStyled = isSkipped
-      ? agentFocused
-        ? palette.boldPaper('skip')
-        : palette.slate('skip')
-      : isDimmed
-        ? agentFocused
-          ? palette.paper(agentText)
-          : palette.slate(agentText)
-        : agentFocused
-          ? palette.boldTeal(agentText)
-          : palette.paper(agentText)
-    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, false, isDimmed)
     const agentCell = padVisible(
-      `${arrowsLeft}${agentStyled}${arrowsRight}${badge ? ` ${badge}` : ''}`,
+      renderAgentSelectorValue({
+        agent: draft.agent,
+        model: draft.model,
+        agents: setup.agents,
+        palette,
+        maxWidth: agentColW,
+        focused: agentFocused,
+        dimmed: isDimmed,
+        compact: false,
+      }),
       agentColW,
     )
 
@@ -2452,27 +2554,20 @@ function renderNarrowCardBody(
       roleIndex: idx,
     })
 
-    // Line 2: Agent selector (Agent: ◀ antigravity ▶ (MCP ✓))
+    // Line 2: Agent selector (Agent: ◀ antigravity [· model] ▶ (MCP ✓))
     const agentFocused = isRoleFocused && setup.focusedCol === 'agent'
-    const agentText = draft.agent ?? 'skip'
-    const aLeft = agentFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
-    const aRight = agentFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
-    const aVal = isSkipped
-      ? agentFocused
-        ? palette.boldPaper('skip')
-        : palette.slate('skip')
-      : isDimmed
-        ? agentFocused
-          ? palette.paper(agentText)
-          : palette.slate(agentText)
-        : agentFocused
-          ? palette.boldTeal(agentText)
-          : palette.paper(agentText)
-    const badge = formatAgentInlineBadge(draft.agent, setup.agents, palette, true, isDimmed)
-    const agentRaw = clampLine(
-      `  ${palette.slate('Agent:')} ${aLeft}${aVal}${aRight}${badge ? ` ${badge}` : ''}`,
-      width,
-    )
+    const agentPrefix = `  ${palette.slate('Agent:')} `
+    const agentSelector = renderAgentSelectorValue({
+      agent: draft.agent,
+      model: draft.model,
+      agents: setup.agents,
+      palette,
+      maxWidth: Math.max(8, width - visibleWidth(agentPrefix)),
+      focused: agentFocused,
+      dimmed: isDimmed,
+      compact: true,
+    })
+    const agentRaw = clampLine(`${agentPrefix}${agentSelector}`, width)
     allLines.push({
       text: agentFocused ? palette.paintRowSurface(agentRaw, width) : padVisible(agentRaw, width),
       isFocusedLine: agentFocused,

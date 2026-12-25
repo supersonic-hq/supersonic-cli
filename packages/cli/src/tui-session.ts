@@ -3039,9 +3039,13 @@ export async function runInteractiveTuiSession(
         inferBoardKeyFromTaskKey(taskToLaunch.key)
       const latestConfig = loadCurrentWorkspaceConfig()
       const boardRoles = getBoardRoles(latestConfig, launchBoardId)
+      const rawRoleConfig = taskToLaunch.role
+        ? latestConfig.runner.boards[launchBoardId]?.roles[taskToLaunch.role]
+        : undefined
       const roleConfig = taskToLaunch.role ? boardRoles[taskToLaunch.role] : undefined
-      const roleAgent = roleConfig?.agent
+      const roleAgent = roleConfig?.agent ?? rawRoleConfig?.agent
       const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
+      const resolvedModel = roleConfig?.model ?? (rawRoleConfig?.model?.trim() || undefined)
       const resolvedPermissions = latestConfig.runner.permissions
       const preLaunchStatus = taskToLaunch.status
       const preLaunchStageKind = state.snapshot.board.statuses[preLaunchStatus]?.kind
@@ -3055,6 +3059,7 @@ export async function runInteractiveTuiSession(
         boardId: launchBoardId,
         task: taskToLaunch,
         agent: resolvedAgent,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
         repoRoot: cwd,
         ...(homeDir ? { homeDir } : {}),

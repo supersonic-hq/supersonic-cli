@@ -1004,6 +1004,7 @@ export class AutonomousQueueRunner {
 
       const launchSpec = buildAgentLaunchSpec({
         agent: roleConfig.agent,
+        ...(roleConfig.model ? { model: roleConfig.model } : {}),
         permissions: this.permissions,
         task: {
           projectId: this.options.projectId,
@@ -1048,8 +1049,11 @@ export class AutonomousQueueRunner {
     }
 
     const roleLabel = this.formatBoardRoleLabel(boardId, role)
+    const agentLabel = roleConfig.model
+      ? `${roleConfig.agent} · ${roleConfig.model}`
+      : roleConfig.agent
     this.log(
-      `Dispatched ${taskKey} (${roleLabel} · ${roleConfig.agent})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
+      `Dispatched ${taskKey} (${roleLabel} · ${agentLabel})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )
     if (existsSync(this.options.repoRoot)) {
       try {

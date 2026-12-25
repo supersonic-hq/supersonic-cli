@@ -586,6 +586,7 @@ export async function runRunnerSetupWizard(
       for (const role of boardRoles) {
         const nextRoleConfig = configuredForBoard[role]
         const sharedRole = sharedBoard?.roles?.[role]
+        const existingLocalRole = existingLocalBoard?.roles?.[role]
         if (nextRoleConfig) {
           const sparseRole: RoleRunnerConfig = {}
           if (
@@ -593,6 +594,17 @@ export async function runRunnerSetupWizard(
             (sharedRole?.agent !== undefined && sharedRole.agent !== nextRoleConfig.agent)
           ) {
             sparseRole.agent = nextRoleConfig.agent
+          }
+          const preservedModel =
+            nextRoleConfig.model?.trim() ||
+            existingLocalRole?.model?.trim() ||
+            existingBoardRoles[role]?.model?.trim() ||
+            undefined
+          if (
+            preservedModel &&
+            (sharedRole?.model !== preservedModel || existingLocalRole?.model !== undefined)
+          ) {
+            sparseRole.model = preservedModel
           }
           if (
             nextRoleConfig.max_concurrency !== 1 ||
