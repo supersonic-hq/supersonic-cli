@@ -3870,4 +3870,95 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     expect(launched[1]?.model).toBeUndefined()
     expect(launched[1]?.args).not.toContain('--model')
   })
+
+  it('emits domain-neutral workspace prompt and omits noisy worktree preservation logs for in-place runs (ENG-343)', async () => {
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'b-cnt-inplace'
+    const board = new FakeBoard({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      projectId,
+      boardId,
+      boardKey: 'CNT',
+      boardName: 'Content',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Write release notes',
+          status: 'Ready',
+          role: 'writer',
+        },
+        {
+          id: 't-cnt-2',
+          key: 'CNT-2',
+          title: 'Unclaimed no-op draft',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    server.use(...board.createHandlers())
+
+    const wt = makeMemoryWorktreeProvider(false)
+    const launchedSpecs: AgentLaunchSpec[] = []
+    const logs: string[] = []
+    const mcpClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId,
+      boardId,
+      roles: {
+        writer: { agent: 'claude-code', max_concurrency: 2, worktree: false },
+      },
+      repoRoot: '/tmp/content-workspace',
+      cooldownMs: 1_000,
+      worktreeProvider: wt,
+      onLog: (msg) => {
+        logs.push(msg)
+      },
+      spawner: (spec) => {
+        launchedSpecs.push(spec)
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          waitForExit: async () => {
+            if (taskId === 't-cnt-1') {
+              const claim = await mcpClient.claimTask(projectId, boardId, taskId, runId)
+              if (claim.outcome === 'claimed' && claim.lease_id) {
+                await mcpClient.callTool('handoff', {
+                  project_id: projectId,
+                  board_id: boardId,
+                  task_id: taskId,
+                  lease_id: claim.lease_id,
+                  run_id: runId,
+                  status: 'Done',
+                  role: 'writer',
+                  checkpoint: 'Published release notes',
+                })
+              }
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    await runner.drainAllRoles()
+    await runner.waitForIdle()
+
+    expect(launchedSpecs).toHaveLength(2)
+    for (const spec of launchedSpecs) {
+      expect(spec.prompt).toContain('- workspace: /tmp/content-workspace (in-place)')
+      expect(spec.prompt).not.toContain('- worktree:')
+    }
+
+    // Clean handoff and unclaimed logs with zero noisy "(in_place)" worktree messages
+    expect(logs.some((line) => line.includes('Completed handoff for CNT-1 (Done).'))).toBe(true)
+    expect(
+      logs.some((line) => /preserved worktree/i.test(line) || line.includes('(in_place)')),
+    ).toBe(false)
+  })
 })

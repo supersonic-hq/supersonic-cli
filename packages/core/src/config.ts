@@ -54,6 +54,7 @@ export const BoardRunnerConfigSchema = z
   .object({
     name: z.string().min(1).optional(),
     enabled: z.boolean().optional(),
+    worktree: z.boolean().optional(),
     roles: z.record(z.string(), RoleRunnerConfigSchema).optional(),
   })
   .strict()
@@ -75,6 +76,7 @@ export const LocalBoardRunnerConfigSchema = z
   .object({
     name: z.string().min(1).optional(),
     enabled: z.boolean().optional(),
+    worktree: z.boolean().optional(),
     roles: z.record(z.string(), RoleRunnerConfigSchema.nullable()).optional(),
   })
   .strict()
@@ -139,6 +141,7 @@ export type SupersonicLocalConfigInput = z.input<typeof SupersonicLocalConfigSch
 export interface ResolvedBoardRunnerConfig {
   name?: string
   enabled: boolean
+  worktree?: boolean
   roles: Record<string, RoleRunnerConfig>
 }
 
@@ -162,11 +165,25 @@ export interface ResolvedEnabledBoardRoleEntry {
   config: ResolvedRoleRunnerConfig
 }
 
-export interface ResolveBoardRunnerRolesOptions {
+export interface ResolveWorktreeForBoardRoleOptions {
+  /** Whether the workspace root is inside a Git working tree (defaults to `true`). */
+  isGitRepo?: boolean
+  /** Optional workspace root path for actionable error messages. */
+  workspaceRoot?: string
+}
+
+export class WorktreeUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'WorktreeUnavailableError'
+  }
+}
+
+export interface ResolveBoardRunnerRolesOptions extends ResolveWorktreeForBoardRoleOptions {
   includeDisabled?: boolean
 }
 
-export interface ResolveEnabledRunnerBoardsOptions {
+export interface ResolveEnabledRunnerBoardsOptions extends ResolveWorktreeForBoardRoleOptions {
   boardIds?: readonly string[]
 }
 
@@ -335,6 +352,7 @@ export function mergeWorkspaceConfigs(
     mergedBoards[bId] = {
       ...(boardCfg.name ? { name: boardCfg.name } : {}),
       enabled: boardCfg.enabled ?? true,
+      ...(boardCfg.worktree !== undefined ? { worktree: boardCfg.worktree } : {}),
       roles,
     }
   }
@@ -359,9 +377,11 @@ export function mergeWorkspaceConfigs(
     }
     const name = localBoardCfg.name ?? existing?.name
     const enabled = localBoardCfg.enabled ?? existing?.enabled ?? true
+    const worktree = localBoardCfg.worktree ?? existing?.worktree
     mergedBoards[bId] = {
       ...(name ? { name } : {}),
       enabled,
+      ...(worktree !== undefined ? { worktree } : {}),
       roles,
     }
   }
@@ -390,6 +410,40 @@ export function mergeWorkspaceConfigs(
     custom_templates: customTemplates,
     runner,
   }
+}
+
+/**
+ * Resolves the effective `worktree` setting for a board/role pair using the precedence:
+ * `role.worktree ?? board.worktree ?? (isGitRepo ? true : false)`.
+ *
+ * Throws `WorktreeUnavailableError` when `isGitRepo` is `false` and the config
+ * explicitly requests `worktree: true` (never silently drops isolation).
+ */
+export function resolveWorktreeForBoardRole(
+  config: ResolvedWorkspaceConfig,
+  boardId: string,
+  role?: string | null,
+  options?: ResolveWorktreeForBoardRoleOptions,
+): boolean {
+  const isGitRepo = options?.isGitRepo ?? true
+  const boardCfg = config.runner.boards[boardId]
+  const roleCfg = role ? boardCfg?.roles[role] : undefined
+  const resolved = roleCfg?.worktree ?? boardCfg?.worktree ?? isGitRepo
+
+  if (!isGitRepo && resolved) {
+    const boardLabel = boardCfg?.name ? `${boardCfg.name} (${boardId})` : boardId
+    const rootHint = options?.workspaceRoot ? ` (${options.workspaceRoot})` : ''
+    if (roleCfg?.worktree === true && role) {
+      throw new WorktreeUnavailableError(
+        `Workspace is not a Git repository; runner role "${role}" on board ${boardLabel} explicitly sets "worktree": true. Set "worktree": false in ${PROJECT_CONFIG_FILENAME} or ${LOCAL_CONFIG_FILENAME}, or initialize Git${rootHint}.`,
+      )
+    }
+    throw new WorktreeUnavailableError(
+      `Workspace is not a Git repository; board ${boardLabel} explicitly sets "worktree": true. Set "worktree": false in ${PROJECT_CONFIG_FILENAME} or ${LOCAL_CONFIG_FILENAME}, or initialize Git${rootHint}.`,
+    )
+  }
+
+  return resolved
 }
 
 export function resolveBoardRunnerRoles(
@@ -422,7 +476,7 @@ export function resolveBoardRunnerRoles(
       agent,
       ...(normalizedModel ? { model: normalizedModel } : {}),
       max_concurrency: roleCfg.max_concurrency ?? 1,
-      worktree: roleCfg.worktree ?? true,
+      worktree: resolveWorktreeForBoardRole(config, boardId, role, options),
     }
   }
   return resolved
@@ -436,13 +490,18 @@ export function resolveEnabledRunnerBoards(
     ? [...new Set(options.boardIds)]
     : Object.keys(config.runner.boards)
 
+  const worktreeOpts: ResolveBoardRunnerRolesOptions = {
+    ...(options?.isGitRepo !== undefined ? { isGitRepo: options.isGitRepo } : {}),
+    ...(options?.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
+  }
+
   const resolved: Record<string, ResolvedBoardRunnerTarget> = {}
   for (const boardId of candidateIds) {
     const boardCfg = config.runner.boards[boardId]
     if (!boardCfg || !boardCfg.enabled) {
       continue
     }
-    const roles = resolveBoardRunnerRoles(config, boardId)
+    const roles = resolveBoardRunnerRoles(config, boardId, worktreeOpts)
     if (Object.keys(roles).length === 0) {
       continue
     }

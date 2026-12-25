@@ -13,6 +13,7 @@ import {
   SUPERSONIC_VERSION,
   StreamTerminal,
   TuiAltScreen,
+  WorktreeUnavailableError,
   appendRunnerActivity,
   buildAgentResumeSpec,
   buildDocsTreeNodes,
@@ -40,6 +41,7 @@ import {
   hydrateRunnerSetupState,
   inferExitedManifestOutcome,
   isCompletedStage,
+  isGitRepository,
   isManualExitUnclaimedNoOp,
   isProcessAlive,
   isTaskClaimable,
@@ -52,12 +54,12 @@ import {
   readWorkerOutput,
   rehydrateWorkerRuns,
   renderCockpitFrame,
-  resolveBoardRunnerRoles,
   resolveCacheDir,
   resolveEnabledRunnerBoards,
   resolvePassiveUpdateNotice,
   resolveTuiTheme,
   resolveTuiThemeAsync,
+  resolveWorktreeForBoardRole,
   saveLastAccessedBoardId,
   saveLocalConfig,
   stopWorkerTarget,
@@ -172,6 +174,8 @@ export interface InteractiveTuiSessionOptions {
   scopedBoardIds?: readonly string[]
   watchedBoardMeta?: readonly BoardListItem[]
   cwd: string
+  /** Whether the workspace root is inside a Git working tree (auto-detected once when omitted). */
+  isGitRepo?: boolean
   configDir: string
   cacheDir?: string
   homeDir?: string
@@ -487,17 +491,14 @@ export async function runInteractiveTuiSession(
     { selectedColumnIndex: number; lastStageColumnIndex: number; includeDoneInAll: boolean }
   >()
 
+  const initialLoadedWorkspace = loadWorkspaceConfig(cwd)
+  const workspaceRootForGit = initialLoadedWorkspace.rootDir
+  const isGitRepo = options.isGitRepo ?? isGitRepository(workspaceRootForGit)
   const loadCurrentWorkspaceConfig = (): ResolvedWorkspaceConfig => loadWorkspaceConfig(cwd).config
-  const getBoardRoles = (cfg: ResolvedWorkspaceConfig, targetBoardId = currentBoardId) => {
-    try {
-      return resolveBoardRunnerRoles(cfg, targetBoardId)
-    } catch {
-      return {}
-    }
-  }
   const resolveWatchedRunnerBoards = (
     cfg: ResolvedWorkspaceConfig,
     activeBoard: { id: string; key: string; name: string } = state.snapshot.board,
+    opts?: { throwOnWorktreeError?: boolean },
   ): WatchedBoardRunnerConfig[] => {
     const candidateIds = options.scopedBoardIds
       ? [...new Set(options.scopedBoardIds)]
@@ -524,8 +525,15 @@ export async function runInteractiveTuiSession(
       }
       let enabledForBoard: ReturnType<typeof resolveEnabledRunnerBoards>
       try {
-        enabledForBoard = resolveEnabledRunnerBoards(cfg, { boardIds: [candidateId] })
-      } catch {
+        enabledForBoard = resolveEnabledRunnerBoards(cfg, {
+          boardIds: [candidateId],
+          isGitRepo,
+          workspaceRoot: workspaceRootForGit,
+        })
+      } catch (err) {
+        if (opts?.throwOnWorktreeError && err instanceof WorktreeUnavailableError) {
+          throw err
+        }
         continue
       }
       const target = enabledForBoard[candidateId]
@@ -2189,7 +2197,26 @@ export async function runInteractiveTuiSession(
       activeRunnerAbort = null
       prevAbort.abort()
     }
-    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    let watchedBoards: WatchedBoardRunnerConfig[]
+    try {
+      watchedBoards = resolveWatchedRunnerBoards(latestConfig, state.snapshot.board, {
+        throwOnWorktreeError: true,
+      })
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerEnabled: false,
+          statusMessage: `Runner error: ${msg}`,
+        },
+        `Runner error: ${msg}`,
+        'error',
+      )
+      syncWorkersState(latestConfig)
+      redraw()
+      return
+    }
     if (watchedBoards.length === 0) {
       const msg =
         'No enabled runner boards or roles available to start. Press C to configure runner roles.'
@@ -2374,6 +2401,7 @@ export async function runInteractiveTuiSession(
       initialBoardId: currentBoardId,
       workspaceConfig: loaded.config,
       agents,
+      isGitRepo,
       returnView: state.activeView,
       ...(opts?.initialNotice ? { initialNotice: opts.initialNotice } : {}),
     })
@@ -2405,6 +2433,7 @@ export async function runInteractiveTuiSession(
           initialBoardId: currentSetup.boardId,
           workspaceConfig: latestLoaded.config,
           agents: currentSetup.agents,
+          isGitRepo,
           returnView: currentSetup.returnView,
           ...(currentSetup.validationNotice
             ? { initialNotice: currentSetup.validationNotice }
@@ -2526,7 +2555,26 @@ export async function runInteractiveTuiSession(
     }
 
     const latestConfig = loadCurrentWorkspaceConfig()
-    const watchedBoards = resolveWatchedRunnerBoards(latestConfig)
+    let watchedBoards: WatchedBoardRunnerConfig[]
+    try {
+      watchedBoards = resolveWatchedRunnerBoards(latestConfig, state.snapshot.board, {
+        throwOnWorktreeError: true,
+      })
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      state = appendRunnerActivity(
+        {
+          ...state,
+          runnerEnabled: false,
+          statusMessage: `Runner error: ${msg}`,
+        },
+        `Runner error: ${msg}`,
+        'error',
+      )
+      syncWorkersState(latestConfig)
+      redraw()
+      return
+    }
     if (watchedBoards.length === 0) {
       openNativeRunnerSetup({ initialNotice: NO_ENABLED_BOARDS_NOTICE })
       return
@@ -3025,6 +3073,31 @@ export async function runInteractiveTuiSession(
         return
       }
 
+      const launchBoardId = currentBoardId
+      const launchBoardKey =
+        boardKeyById.get(launchBoardId) ??
+        state.snapshot.board.key ??
+        inferBoardKeyFromTaskKey(taskToLaunch.key)
+      const latestLoaded = loadWorkspaceConfig(cwd)
+      const latestConfig = latestLoaded.config
+      let resolvedWorktree: boolean
+      try {
+        resolvedWorktree = resolveWorktreeForBoardRole(
+          latestConfig,
+          launchBoardId,
+          taskToLaunch.role,
+          { isGitRepo, workspaceRoot: latestLoaded.rootDir },
+        )
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        state = appendRunnerActivity(
+          { ...state, statusMessage: `Launch failed: ${msg}` },
+          `Launch failed (${taskToLaunch.key}): ${msg}`,
+          'error',
+        )
+        redraw()
+        return
+      }
       launchingTaskIds.add(taskToLaunch.id)
       if (emitOscStatus) {
         lastOscSequence = emitOsc7501(output, 'working', {
@@ -3032,20 +3105,11 @@ export async function runInteractiveTuiSession(
           ...(taskToLaunch.role ? { role: taskToLaunch.role } : {}),
         })
       }
-      const launchBoardId = currentBoardId
-      const launchBoardKey =
-        boardKeyById.get(launchBoardId) ??
-        state.snapshot.board.key ??
-        inferBoardKeyFromTaskKey(taskToLaunch.key)
-      const latestConfig = loadCurrentWorkspaceConfig()
-      const boardRoles = getBoardRoles(latestConfig, launchBoardId)
-      const rawRoleConfig = taskToLaunch.role
+      const configuredRole = taskToLaunch.role
         ? latestConfig.runner.boards[launchBoardId]?.roles[taskToLaunch.role]
         : undefined
-      const roleConfig = taskToLaunch.role ? boardRoles[taskToLaunch.role] : undefined
-      const roleAgent = roleConfig?.agent ?? rawRoleConfig?.agent
-      const resolvedAgent = roleAgent ?? latestConfig.default_agent ?? 'claude-code'
-      const resolvedModel = roleConfig?.model ?? (rawRoleConfig?.model?.trim() || undefined)
+      const resolvedAgent = configuredRole?.agent ?? latestConfig.default_agent ?? 'claude-code'
+      const resolvedModel = configuredRole?.model?.trim() || undefined
       const resolvedPermissions = latestConfig.runner.permissions
       const preLaunchStatus = taskToLaunch.status
       const preLaunchStageKind = state.snapshot.board.statuses[preLaunchStatus]?.kind
@@ -3062,6 +3126,7 @@ export async function runInteractiveTuiSession(
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
         repoRoot: cwd,
+        inPlace: !resolvedWorktree,
         ...(homeDir ? { homeDir } : {}),
         ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
         customTemplates: latestConfig.custom_templates,

@@ -119,6 +119,12 @@ function makeTempDir(): string {
   return dir
 }
 
+function makeGitTempDir(): string {
+  const dir = makeTempDir()
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' })
+  return dir
+}
+
 class MockTtyInput extends PassThrough {
   isTTY = true
   isRaw = false
@@ -414,7 +420,7 @@ describe('runInteractiveTuiSession', () => {
 
   it('refreshes board via openBoard on r, refuses fake Runner: ON when unconfigured, and toggles real runner when configured', async () => {
     const configDir = makeTempDir()
-    const repoDir = makeTempDir()
+    const repoDir = makeGitTempDir()
     let openBoardCount = 0
     let runnerEventStreams = 0
 
@@ -727,7 +733,7 @@ describe('runInteractiveTuiSession', () => {
 
     // 2. End-to-end inside runInteractiveTuiSession with options.spawner omitted
     const configDir = makeTempDir()
-    const repoDir = makeTempDir()
+    const repoDir = makeGitTempDir()
     saveLocalConfig(repoDir, {
       runner: {
         cooldown_ms: 30_000,
@@ -4606,7 +4612,7 @@ sys.stdout.buffer.write(b''.join(chunks))
 
   it('keeps Runner OFF (R:OFF) with zero zombie dispatches when an in-flight worker hands off after toggling R off (ENG-314)', async () => {
     const configDir = makeTempDir()
-    const repoDir = makeTempDir()
+    const repoDir = makeGitTempDir()
     const board = new FakeBoard({
       endpoint: TEST_MCP,
       projectId: 'p-1',
@@ -5726,5 +5732,234 @@ sys.stdout.buffer.write(b''.join(chunks))
     input.write('q')
     project.closeStreams()
     await sessionPromise
+  })
+
+  it('honors board-level worktree: false and non-git auto-detection on manual x launch, and fails fast on explicit worktree: true in non-git workspaces (ENG-343)', async () => {
+    // 1. Mixed Git repo with board-level worktree: false -> manual 'x' runs in-place without git worktree add or bootstrap
+    const configDir1 = makeTempDir()
+    const gitRepoDir = makeGitTempDir()
+    execFileSync('git', ['config', 'user.email', 'test@supersonic.local'], { cwd: gitRepoDir })
+    execFileSync('git', ['config', 'user.name', 'Supersonic Test'], { cwd: gitRepoDir })
+    writeFileSync(join(gitRepoDir, 'README.md'), '# mixed repo\n')
+    execFileSync('git', ['add', 'README.md'], { cwd: gitRepoDir })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir, stdio: 'ignore' })
+
+    const cntBoardId = 'b-cnt-manual'
+    saveLocalConfig(gitRepoDir, {
+      default_agent: 'claude-code',
+      runner: {
+        boards: {
+          [cntBoardId]: {
+            name: 'Content / CNT',
+            worktree: false,
+            roles: {
+              writer: { agent: 'pi' },
+            },
+          },
+        },
+      },
+    })
+
+    const cntSnapshot: BoardSnapshot = {
+      board: {
+        id: cntBoardId,
+        name: 'Content',
+        key: 'CNT',
+        roles: ['writer'],
+        stage_order: ['Ready', 'In progress', 'Done'],
+        statuses: {
+          Ready: { kind: 'claimable', role: 'writer' },
+          'In progress': { kind: 'working', role: null },
+          Done: { kind: 'completed', role: null },
+        },
+      },
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Write changelog post',
+          status: 'Ready',
+          role: 'writer',
+          assignee_kind: 'role',
+          claimable: true,
+          leased: false,
+          blockers: [],
+          prerequisites: [],
+        },
+      ],
+    }
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'events/poll') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { events: [], cursor: 'c-1', hasMore: false },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+    )
+
+    const gitBootstrapMarker = join(gitRepoDir, '.bootstrap-should-not-run')
+    const gitSpecs: AgentLaunchSpec[] = []
+    const input1 = new MockTtyInput()
+    const output1 = new MockTtyOutput(100, 28)
+    const client1 = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const session1 = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: cntBoardId,
+        snapshot: cntSnapshot,
+      }),
+      client: client1,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: cntBoardId,
+      cwd: gitRepoDir,
+      configDir: configDir1,
+      worktreeBootstrap: `echo ran > "${gitBootstrapMarker}"`,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: input1,
+      output: output1,
+      spawner: (spec) => {
+        gitSpecs.push(spec)
+        return { waitForExit: () => new Promise(() => {}) }
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+    input1.write('x')
+    for (let i = 0; i < 30 && gitSpecs.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    expect(gitSpecs).toHaveLength(1)
+    expect(gitSpecs[0]?.agent).toBe('pi')
+    expect(gitSpecs[0]?.cwd).toBe(gitRepoDir)
+    expect(gitSpecs[0]?.prompt).toContain(`- workspace: ${gitRepoDir} (in-place)`)
+    expect(gitSpecs[0]?.prompt).not.toContain('- worktree:')
+    expect(existsSync(gitBootstrapMarker)).toBe(false)
+    expect(existsSync(join(gitRepoDir, '.supersonic', 'worktrees', 'CNT-1'))).toBe(false)
+
+    input1.write('q')
+    await session1
+
+    // 2. Non-git workspace: manual 'x' with unset worktree auto-detects in-place (real GitWorktreeManager)
+    const configDir2 = makeTempDir()
+    const nonGitDir = makeTempDir()
+    const nonGitBootstrapMarker = join(nonGitDir, '.bootstrap-should-not-run')
+    const nonGitSpecs: AgentLaunchSpec[] = []
+    const input2 = new MockTtyInput()
+    const output2 = new MockTtyOutput(100, 28)
+    const session2 = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: cntBoardId,
+        snapshot: cntSnapshot,
+      }),
+      client: client1,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: cntBoardId,
+      cwd: nonGitDir,
+      configDir: configDir2,
+      worktreeBootstrap: `echo ran > "${nonGitBootstrapMarker}"`,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: input2,
+      output: output2,
+      spawner: (spec) => {
+        nonGitSpecs.push(spec)
+        return { waitForExit: () => new Promise(() => {}) }
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+    input2.write('x')
+    for (let i = 0; i < 30 && nonGitSpecs.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    expect(nonGitSpecs).toHaveLength(1)
+    expect(nonGitSpecs[0]?.cwd).toBe(nonGitDir)
+    expect(nonGitSpecs[0]?.prompt).toContain(`- workspace: ${nonGitDir} (in-place)`)
+    expect(existsSync(nonGitBootstrapMarker)).toBe(false)
+
+    input2.write('q')
+    await session2
+
+    // 3. Non-git workspace with explicit worktree: true fails fast on both 'x' launch and 'R' runner start
+    const configDir3 = makeTempDir()
+    const badNonGitDir = makeTempDir()
+    saveLocalConfig(badNonGitDir, {
+      runner: {
+        boards: {
+          [cntBoardId]: {
+            name: 'Content / CNT',
+            roles: {
+              writer: { agent: 'pi', worktree: true },
+            },
+          },
+        },
+      },
+    })
+    const badSpecs: AgentLaunchSpec[] = []
+    const input3 = new MockTtyInput()
+    const output3 = new MockTtyOutput(120, 28)
+    const session3 = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: cntBoardId,
+        snapshot: cntSnapshot,
+      }),
+      client: client1,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: cntBoardId,
+      cwd: badNonGitDir,
+      configDir: configDir3,
+      env: { NO_COLOR: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: input3,
+      output: output3,
+      spawner: (spec) => {
+        badSpecs.push(spec)
+        return { waitForExit: () => new Promise(() => {}) }
+      },
+      signalTarget: new EventEmitter(),
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+    input3.write('x')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(badSpecs).toHaveLength(0)
+    expect(stripAnsi(output3.allText())).toContain('not a Git repository')
+
+    input3.write('R')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(badSpecs).toHaveLength(0)
+    expect(stripAnsi(output3.allText())).toContain('Runner error:')
+    expect(stripAnsi(output3.allText())).not.toContain('Runner:ON')
+
+    input3.write('q')
+    await session3
   })
 })

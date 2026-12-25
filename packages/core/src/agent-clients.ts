@@ -346,6 +346,7 @@ export interface TaskPromptInput {
   role?: string | null
   runId: string
   worktreePath: string
+  inPlace?: boolean
   checkpoint?: string | null
 }
 
@@ -359,7 +360,9 @@ export function buildTaskLaunchPrompt(input: TaskPromptInput): string {
     `- task_id: ${input.taskId}`,
     `- run_id: ${input.runId}`,
     ...(input.role ? [`- role: ${input.role}`] : []),
-    `- worktree: ${input.worktreePath}`,
+    input.inPlace
+      ? `- workspace: ${input.worktreePath} (in-place)`
+      : `- worktree: ${input.worktreePath}`,
     ...(input.checkpoint ? [`- latest_checkpoint: ${input.checkpoint}`] : []),
     '',
     'First, claim this task yourself via Supersonic MCP (`claim`) with `project_id`, `board_id`, `task_id`, and `run_id` using your own MCP credential so you receive your own `lease_id` natively.',

@@ -1103,7 +1103,9 @@ export function resolveSlotExit(
       rolesToDrain: drainTargets.rolesToDrain,
       targetsToDrain: drainTargets.targetsToDrain,
       freedGlobalCapacity: hasGlobalCap && !released.state.stopped,
-      warning: `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role and preserved worktree at ${slot.worktreePath}.`,
+      warning: slot.inPlace
+        ? `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role.`
+        : `Warning: could not verify post-exit task state for ${slot.taskKey} (${slot.role}) after retries; released slot without pausing role and preserved worktree at ${slot.worktreePath}.`,
       statusChange: {
         state: 'idle',
         meta: {

@@ -15,6 +15,7 @@ import {
   SkillsUpdateCommandJsonSchema,
   SupersonicRestClient,
   UpdateCommandJsonSchema,
+  WorktreeUnavailableError,
   acquireUpdateLock,
   buildWebAppUrl,
   calendarEventWebUrl,
@@ -40,6 +41,7 @@ import {
   getHumanGatedTasks,
   getLastAccessedBoardId,
   isAutoUpdateDisabledByEnv,
+  isGitRepository,
   isHumanGatedTask,
   isNewerVersion,
   isSkillsCheckDue,
@@ -2081,7 +2083,12 @@ function parseTuiThemeFlag(args: readonly string[]): TuiThemePreference | undefi
 
 function resolveEnabledRunnerBoardsSafe(
   config: ResolvedWorkspaceConfig,
-  options?: { boardIds?: readonly string[] },
+  options?: {
+    boardIds?: readonly string[]
+    isGitRepo?: boolean
+    workspaceRoot?: string
+    rethrowWorktreeError?: boolean
+  },
 ): ReturnType<typeof resolveEnabledRunnerBoards> {
   const candidateIds = options?.boardIds
     ? [...new Set(options.boardIds)]
@@ -2089,12 +2096,19 @@ function resolveEnabledRunnerBoardsSafe(
   const resolved: ReturnType<typeof resolveEnabledRunnerBoards> = {}
   for (const candidateId of candidateIds) {
     try {
-      const single = resolveEnabledRunnerBoards(config, { boardIds: [candidateId] })
+      const single = resolveEnabledRunnerBoards(config, {
+        boardIds: [candidateId],
+        ...(options?.isGitRepo !== undefined ? { isGitRepo: options.isGitRepo } : {}),
+        ...(options?.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
+      })
       const target = single[candidateId]
       if (target) {
         resolved[candidateId] = target
       }
-    } catch {
+    } catch (err) {
+      if (options?.rethrowWorktreeError && err instanceof WorktreeUnavailableError) {
+        throw err
+      }
       // Ignore misconfigured boards in non-runner/interactive metadata checks
     }
   }
@@ -2132,6 +2146,8 @@ async function runTuiCommand(
 
   const loadedWorkspace = loadWorkspaceConfig(ctx.cwd)
   const workspaceConfig = loadedWorkspace.config
+  const isGitRepo = isGitRepository(loadedWorkspace.rootDir)
+  const worktreeResolveOpts = { isGitRepo, workspaceRoot: loadedWorkspace.rootDir }
   const serverOverride = parseFlagValue(args, '--server')
   const serverUrl = resolveServerUrl({
     ...(serverOverride ? { serverUrl: serverOverride } : {}),
@@ -2226,12 +2242,15 @@ async function runTuiCommand(
 
   let preResolvedEnabledRunnerBoards: ReturnType<typeof resolveEnabledRunnerBoards> | undefined
   if (runWithoutTui && boardSelectors.length === 0) {
-    preResolvedEnabledRunnerBoards = resolveEnabledRunnerBoards(workspaceConfig)
+    preResolvedEnabledRunnerBoards = resolveEnabledRunnerBoards(
+      workspaceConfig,
+      worktreeResolveOpts,
+    )
     if (Object.keys(preResolvedEnabledRunnerBoards).length === 0) {
       return {
         exitCode: 1,
         stdout: '',
-        stderr: `No runner roles configured or enabled in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
+        stderr: `No runner roles configured or enabled in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to agents, or add enabled runner.boards to ${localConfigPath}.\n`,
       }
     }
   }
@@ -2273,6 +2292,7 @@ async function runTuiCommand(
       })
       const scopedEnabled = resolveEnabledRunnerBoards(workspaceConfig, {
         boardIds: scopedBoards.map((b) => b.id),
+        ...worktreeResolveOpts,
       })
       watchedBoards = scopedBoards
         .filter((b) => Boolean(scopedEnabled[b.id]))
@@ -2288,13 +2308,14 @@ async function runTuiCommand(
         return {
           exitCode: 1,
           stdout: '',
-          stderr: `No runner roles configured or enabled for board ${scopedLabel} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or enable runner.boards in ${localConfigPath}.\n`,
+          stderr: `No runner roles configured or enabled for board ${scopedLabel} in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to agents, or enable runner.boards in ${localConfigPath}.\n`,
         }
       }
     } else {
       const activeById = new Map(activeBoards.map((b) => [b.id, b]))
       const enabledBoards =
-        preResolvedEnabledRunnerBoards ?? resolveEnabledRunnerBoards(workspaceConfig)
+        preResolvedEnabledRunnerBoards ??
+        resolveEnabledRunnerBoards(workspaceConfig, worktreeResolveOpts)
       watchedBoards = []
       for (const [bId, target] of Object.entries(enabledBoards)) {
         const active = activeById.get(bId)
@@ -2313,7 +2334,7 @@ async function runTuiCommand(
         return {
           exitCode: 1,
           stdout: '',
-          stderr: `No runner roles configured or enabled for active project boards in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to coding agents, or add enabled runner.boards to ${localConfigPath}.\n`,
+          stderr: `No runner roles configured or enabled for active project boards in ${localConfigPath}.\nRun "supersonic tui --configure-runner" in an interactive terminal to map board roles to agents, or add enabled runner.boards to ${localConfigPath}.\n`,
         }
       }
     }
@@ -2386,7 +2407,7 @@ async function runTuiCommand(
   }
 
   const enabledRunnerBoardIdsForInit = isInteractiveLiveTui
-    ? Object.keys(resolveEnabledRunnerBoardsSafe(workspaceConfig))
+    ? Object.keys(resolveEnabledRunnerBoardsSafe(workspaceConfig, worktreeResolveOpts))
     : undefined
 
   const resolvedTarget = await resolveProjectAndBoard({
@@ -2519,18 +2540,19 @@ async function runTuiCommand(
     }
   }
 
+  const strictRunValidation =
+    runRequested && !configureRequested && !runOnce && !jsonRequested && !openHumanGatesRequested
   const scopedEnabledBoards =
-    runRequested &&
-    !configureRequested &&
-    !runOnce &&
-    !jsonRequested &&
-    !openHumanGatesRequested &&
-    scopedBoardIds
-      ? resolveEnabledRunnerBoards(workspaceConfig, { boardIds: scopedBoardIds })
-      : resolveEnabledRunnerBoardsSafe(
-          workspaceConfig,
-          scopedBoardIds ? { boardIds: scopedBoardIds } : undefined,
-        )
+    strictRunValidation && scopedBoardIds
+      ? resolveEnabledRunnerBoards(workspaceConfig, {
+          boardIds: scopedBoardIds,
+          ...worktreeResolveOpts,
+        })
+      : resolveEnabledRunnerBoardsSafe(workspaceConfig, {
+          ...(scopedBoardIds ? { boardIds: scopedBoardIds } : {}),
+          ...worktreeResolveOpts,
+          ...(strictRunValidation ? { rethrowWorktreeError: true } : {}),
+        })
   const activeIdSet = activeBoardsMeta ? new Set(activeBoardsMeta.map((b) => b.id)) : null
   const hasRoles = Object.keys(scopedEnabledBoards).some(
     (bId) => !activeIdSet || activeIdSet.has(bId),
@@ -2731,6 +2753,7 @@ async function runTuiCommand(
     ...(scopedBoardIds ? { scopedBoardIds } : {}),
     ...(activeBoardsMeta ? { watchedBoardMeta: activeBoardsMeta } : {}),
     cwd: ctx.cwd,
+    isGitRepo,
     configDir: ctx.configDir,
     cacheDir: ctx.cacheDir,
     ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),

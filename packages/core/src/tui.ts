@@ -98,7 +98,7 @@ import {
   type RunnerSetupHitMap,
   type RunnerSetupState,
 } from './tui-runner-setup'
-import { GitWorktreeManager, type WorktreeProvider } from './worktree'
+import { GitWorktreeManager, isGitRepository, type WorktreeProvider } from './worktree'
 
 export interface HumanGatedItem {
   task: BoardTaskSummary
@@ -5360,7 +5360,7 @@ const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
   {
     key: 'x',
     compactKey: 'x',
-    desc: 'Launch task in worktree',
+    desc: 'Launch task',
   },
   {
     key: 'o / O',
@@ -6246,6 +6246,12 @@ function formatCompactActivityMessage(message: string, maxWidth: number): string
 
   if ((match = /^Removed clean worktree for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))) {
     concise = `${match[1]!} worktree cleaned`
+  } else if (
+    (match = /^Completed handoff for ([A-Z][A-Z0-9]{1,9}-\d+)\s*\(([^)]+)\).*$/i.exec(message))
+  ) {
+    concise = `${match[1]!} handed off (${match[2]!})`
+  } else if ((match = /^Completed handoff for ([A-Z][A-Z0-9]{1,9}-\d+)\b.*$/i.exec(message))) {
+    concise = `${match[1]!} handed off`
   } else if (
     (match = /^Preserved worktree for ([A-Z][A-Z0-9]{1,9}-\d+)\s*\(([^)]+)\).*$/i.exec(message))
   ) {
@@ -8929,10 +8935,12 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
   const runId = randomUUID()
 
   const provider = options.worktreeProvider ?? new GitWorktreeManager()
+  const resolvedInPlace =
+    options.inPlace ?? (options.worktreeProvider ? undefined : !isGitRepository(options.repoRoot))
   const wt = await provider.ensureWorktree({
     repoRoot: options.repoRoot,
     taskKey: options.task.key,
-    ...(options.inPlace !== undefined ? { inPlace: options.inPlace } : {}),
+    ...(resolvedInPlace !== undefined ? { inPlace: resolvedInPlace } : {}),
     ...(options.worktreeBootstrap ? { bootstrapCommand: options.worktreeBootstrap } : {}),
   })
 
@@ -8949,6 +8957,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
       role: options.task.role ?? null,
       runId,
       worktreePath: wt.path,
+      inPlace: wt.inPlace,
       checkpoint: options.task.checkpoint ?? null,
     },
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),

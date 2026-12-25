@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -58,6 +59,12 @@ const tempDirs: string[] = []
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-cli-'))
   tempDirs.push(dir)
+  return dir
+}
+
+function makeGitTempDir(): string {
+  const dir = makeTempDir()
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' })
   return dir
 }
 
@@ -187,7 +194,7 @@ describe('runCli', () => {
 
   it('supports login --api-key, status, mcp stdio bridge, tui --once, and runner --once via MSW', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     const homeDir = makeTempDir()
 
     saveProjectConfig(workspaceDir, {
@@ -753,7 +760,7 @@ describe('runCli', () => {
 
   it('emits OSC 7501 status updates from interactive tui and runner inside SSH terminals', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     saveProjectConfig(workspaceDir, {
       project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
       board_id: 'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
@@ -1204,7 +1211,7 @@ describe('runCli', () => {
 
   it('launches detached headless one-shot workers by default from interactive TTY tui', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     const homeDir = makeTempDir()
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
@@ -1340,7 +1347,7 @@ describe('runCli', () => {
 
   it('runs AutonomousQueueRunner headlessly for tui --run --once so one-shot flags are used', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     const homeDir = makeTempDir()
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
@@ -1478,7 +1485,7 @@ describe('runCli', () => {
 
   it('launches interactive runner setup wizard on first run, saves 0600 config.json, and optionally starts runner', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     const homeDir = makeTempDir()
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
@@ -1695,7 +1702,7 @@ describe('runCli', () => {
 
   it('manages TTY raw mode, alternate screen, cursor restore, resize redraw, refresh, and real runner toggle via runCli tui', async () => {
     const configDir = makeTempDir()
-    const workspaceDir = makeTempDir()
+    const workspaceDir = makeGitTempDir()
     const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
     const boardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
 
@@ -4417,5 +4424,151 @@ describe('skill drift detection, supersonic update --skills & MCP skills bridge'
       id: 2,
       result: { resultType: 'complete', cacheScope: 'public', skills: [] },
     })
+  })
+
+  it('auto-detects non-git workspaces for tui --run --once, fails fast on explicit worktree: true, and uses neutral copy (ENG-343)', async () => {
+    const configDir = makeTempDir()
+    const nonGitDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const boardId = 'd8e41a20-3322-4455-8899-abcdef012345'
+
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_nongit_cli_tok',
+        token_type: 'Bearer',
+        created_at: new Date().toISOString(),
+      },
+      configDir,
+    )
+
+    // 1. Unconfigured runner stderr uses neutral wording ("map board roles to agents")
+    saveProjectConfig(nonGitDir, {
+      project_id: projectId,
+      board_id: boardId,
+      server_url: TEST_SERVER,
+    })
+    const unconfiguredRes = await runCli(['tui', '--run', '--once'], {
+      configDir,
+      cwd: nonGitDir,
+      homeDir,
+    })
+    expect(unconfiguredRes.exitCode).toBe(1)
+    expect(unconfiguredRes.stderr).toContain('map board roles to agents')
+    expect(unconfiguredRes.stderr).not.toContain('coding agents')
+
+    // 2. Explicit worktree: true in a non-git workspace fails fast with an actionable error
+    saveLocalConfig(nonGitDir, {
+      runner: {
+        boards: {
+          [boardId]: {
+            name: 'Content / CNT',
+            roles: {
+              writer: { agent: 'pi', worktree: true },
+            },
+          },
+        },
+      },
+    })
+    const explicitWtRes = await runCli(['tui', '--run', '--once'], {
+      configDir,
+      cwd: nonGitDir,
+      homeDir,
+    })
+    expect(explicitWtRes.exitCode).toBe(1)
+    expect(explicitWtRes.stderr).toMatch(/not a Git repository.*"worktree": false/i)
+
+    // 3. Unset worktree in a non-git workspace defaults to in-place, never invokes git or worktree_bootstrap,
+    //    emits `- workspace: <path> (in-place)`, and logs clean handoff without noisy `(in_place)` worktree messages
+    const bootstrapMarker = join(nonGitDir, '.bootstrap-should-not-run')
+    saveProjectConfig(nonGitDir, {
+      project_id: projectId,
+      board_id: boardId,
+      server_url: TEST_SERVER,
+      worktree_bootstrap: `echo ran > "${bootstrapMarker}"`,
+    })
+    saveLocalConfig(nonGitDir, {
+      runner: {
+        boards: {
+          [boardId]: {
+            name: 'Content / CNT',
+            roles: {
+              writer: { agent: 'pi' },
+            },
+          },
+        },
+      },
+    })
+
+    const board = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId,
+      boardKey: 'CNT',
+      boardName: 'Content',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-343',
+          key: 'CNT-343',
+          title: 'Draft announcement',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [board],
+      disableStream: true,
+    })
+    server.use(...project.createHandlers())
+
+    const capturedSpecs: AgentLaunchSpec[] = []
+    const workerClient = new (await import('@supersonic/core')).McpClient({
+      endpoint: TEST_MCP,
+      token: 'sup_nongit_cli_tok',
+    })
+    const runRes = await runCli(['tui', '--run', '--once'], {
+      configDir,
+      cwd: nonGitDir,
+      homeDir,
+      spawner: (spec) => {
+        capturedSpecs.push(spec)
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          waitForExit: async () => {
+            const claim = await workerClient.claimTask(projectId, boardId, taskId, runId)
+            if (claim.outcome === 'claimed' && claim.lease_id) {
+              await workerClient.callTool('handoff', {
+                project_id: projectId,
+                board_id: boardId,
+                task_id: taskId,
+                lease_id: claim.lease_id,
+                run_id: runId,
+                status: 'Done',
+                role: 'writer',
+                checkpoint: 'Drafted announcement',
+              })
+            }
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    expect(runRes.exitCode).toBe(0)
+    expect(capturedSpecs).toHaveLength(1)
+    expect(capturedSpecs[0]?.cwd).toBe(nonGitDir)
+    expect(capturedSpecs[0]?.prompt).toContain(`- workspace: ${nonGitDir} (in-place)`)
+    expect(capturedSpecs[0]?.prompt).not.toContain('- worktree:')
+    expect(existsSync(bootstrapMarker)).toBe(false)
+    expect(runRes.stdout).toContain('Completed handoff for CNT-343 (Done).')
+    expect(runRes.stdout).not.toContain('(in_place)')
+    expect(runRes.stdout).not.toMatch(/preserved worktree/i)
   })
 })

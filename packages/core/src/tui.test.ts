@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { CURSOR_MARKER, Markdown, visibleWidth } from '@earendil-works/pi-tui'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { McpClient, type BoardSnapshot, type BoardTaskSummary } from './mcp-client'
@@ -6258,5 +6261,76 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     const snapRule = snapshotOut.split('\n').find((line) => /^─+$/.test(line))
     expect(snapRule).toBeDefined()
     expect(snapRule!.length).toBe(120)
+  })
+
+  it('uses neutral Launch task help copy and auto-detects non-git workspaces as in-place in launchTaskFromCockpit (ENG-343)', async () => {
+    const helpState: CockpitState = {
+      ...createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+      }),
+      showHelp: true,
+    }
+    const helpText = stripAnsi(
+      renderCockpit(helpState, { width: 120, height: 34, interactive: true, color: 'none' }),
+    )
+    expect(helpText).toContain('Launch task')
+    expect(helpText).not.toContain('Launch task in worktree')
+
+    const nonGitDir = mkdtempSync(join(tmpdir(), 'supersonic-tui-nongit-'))
+    const bootstrapMarker = join(nonGitDir, '.should-not-exist')
+    try {
+      let capturedPrompt = ''
+      let capturedCwd = ''
+      const res = await launchTaskFromCockpit({
+        projectId: 'p-1',
+        boardId: 'b-cnt',
+        task: {
+          ...sampleSnapshot.tasks[0]!,
+          key: 'CNT-7',
+          title: 'Outline blog post',
+          role: 'writer',
+        },
+        agent: 'claude-code',
+        repoRoot: nonGitDir,
+        homeDir: '/tmp/no-home',
+        worktreeBootstrap: `echo ran > "${bootstrapMarker}"`,
+        spawner: (spec) => {
+          capturedPrompt = spec.prompt
+          capturedCwd = spec.cwd
+          return { waitForExit: async () => ({ exitCode: 0 }) }
+        },
+      })
+
+      expect(res.worktreePath).toBe(nonGitDir)
+      expect(capturedCwd).toBe(nonGitDir)
+      expect(capturedPrompt).toContain(`- workspace: ${nonGitDir} (in-place)`)
+      expect(capturedPrompt).not.toContain('- worktree:')
+      expect(existsSync(bootstrapMarker)).toBe(false)
+    } finally {
+      rmSync(nonGitDir, { recursive: true, force: true })
+    }
+
+    // Compact activity formatting for clean in-place handoff logs
+    const workersState = appendRunnerActivity(
+      createInitialCockpitState({
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+        initialView: 'workers',
+      }),
+      'Completed handoff for CNT-7 (Done).',
+      'info',
+    )
+    const workersRendered = stripAnsi(
+      renderCockpit(workersState, { width: 90, height: 28, interactive: true, color: 'none' }),
+    )
+    expect(workersRendered).toContain('Completed handoff for CNT-7 (Done).')
+
+    const narrowWorkersRendered = stripAnsi(
+      renderCockpit(workersState, { width: 46, height: 28, interactive: true, color: 'none' }),
+    )
+    expect(narrowWorkersRendered).toContain('CNT-7 handed off (Done)')
   })
 })

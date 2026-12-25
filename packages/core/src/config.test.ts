@@ -6,6 +6,7 @@ import {
   DEFAULT_MCP_ENDPOINT,
   DEFAULT_SERVER_URL,
   SUPERSONIC_VERSION,
+  WorktreeUnavailableError,
   ensureSupersonicGitignore,
   findLocalConfigPath,
   findProjectConfigPath,
@@ -23,6 +24,7 @@ import {
   resolveEnabledRunnerBoards,
   resolveProjectContext,
   resolveWebOpenerFromEnv,
+  resolveWorktreeForBoardRole,
   saveLocalConfig,
   saveProjectConfig,
 } from './config'
@@ -615,5 +617,143 @@ describe('server URL, env dirs, gitignore, and directory walking', () => {
       worktree: true,
     })
     expect('model' in (sharedRoles['researcher'] ?? {})).toBe(false)
+  })
+
+  it('supports board-level worktree defaults, role overrides, and non-git auto-detection with fail-fast on explicit worktree: true', () => {
+    const shared = parseSupersonicProjectConfig(
+      JSON.stringify({
+        project_id: PROJECT_ID,
+        default_agent: 'claude-code',
+        runner: {
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Engineering / ENG',
+              roles: {
+                developer: {},
+                reviewer: { worktree: false },
+              },
+            },
+            [BOARD_OPS_ID]: {
+              name: 'Content / CNT',
+              worktree: false,
+              roles: {
+                writer: {},
+                demo: { worktree: true },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const local = parseSupersonicLocalConfig(
+      JSON.stringify({
+        runner: {
+          boards: {
+            [BOARD_OPS_ID]: {
+              roles: {
+                editor: { agent: 'antigravity' },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const merged = mergeWorkspaceConfigs(shared, local)
+    // Shared board.worktree is preserved when local omits it
+    expect(merged.runner.boards[BOARD_OPS_ID]?.worktree).toBe(false)
+    expect(merged.runner.boards[BOARD_ENG_ID]?.worktree).toBeUndefined()
+
+    // Git repo precedence: role.worktree ?? board.worktree ?? true
+    expect(resolveBoardRunnerRoles(merged, BOARD_ENG_ID, { isGitRepo: true })).toEqual({
+      developer: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+    })
+    expect(resolveBoardRunnerRoles(merged, BOARD_OPS_ID, { isGitRepo: true })).toEqual({
+      writer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      demo: { agent: 'claude-code', max_concurrency: 1, worktree: true },
+      editor: { agent: 'antigravity', max_concurrency: 1, worktree: false },
+    })
+
+    // Local board.worktree overrides shared board.worktree
+    const mergedWithLocalBoardWt = mergeWorkspaceConfigs(
+      shared,
+      parseSupersonicLocalConfig(
+        JSON.stringify({
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: {
+                worktree: false,
+              },
+            },
+          },
+        }),
+      ),
+    )
+    expect(mergedWithLocalBoardWt.runner.boards[BOARD_ENG_ID]?.worktree).toBe(false)
+    expect(
+      resolveWorktreeForBoardRole(mergedWithLocalBoardWt, BOARD_ENG_ID, 'developer', {
+        isGitRepo: true,
+      }),
+    ).toBe(false)
+    // Unconfigured role / null role inherits board.worktree
+    expect(
+      resolveWorktreeForBoardRole(mergedWithLocalBoardWt, BOARD_ENG_ID, null, {
+        isGitRepo: true,
+      }),
+    ).toBe(false)
+
+    // Non-git workspace: unset worktree defaults to false (inPlace: true)
+    expect(resolveBoardRunnerRoles(merged, BOARD_ENG_ID, { isGitRepo: false })).toEqual({
+      developer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+    })
+    expect(
+      resolveWorktreeForBoardRole(merged, BOARD_ENG_ID, 'unlisted-role', {
+        isGitRepo: false,
+      }),
+    ).toBe(false)
+
+    // Non-git workspace: explicit role.worktree: true fails fast with actionable error
+    expect(() =>
+      resolveBoardRunnerRoles(merged, BOARD_OPS_ID, {
+        isGitRepo: false,
+        workspaceRoot: '/tmp/content-workspace',
+      }),
+    ).toThrow(WorktreeUnavailableError)
+    expect(() =>
+      resolveEnabledRunnerBoards(merged, {
+        isGitRepo: false,
+        workspaceRoot: '/tmp/content-workspace',
+      }),
+    ).toThrow(/not a Git repository.*runner role "demo".*"worktree": true.*set "worktree": false/i)
+
+    // Non-git workspace: explicit board.worktree: true fails fast when role does not override to false
+    const explicitBoardWt = mergeWorkspaceConfigs(
+      parseSupersonicProjectConfig(
+        JSON.stringify({
+          project_id: PROJECT_ID,
+          default_agent: 'pi',
+          runner: {
+            boards: {
+              [BOARD_OPS_ID]: {
+                name: 'Content / CNT',
+                worktree: true,
+                roles: {
+                  writer: {},
+                },
+              },
+            },
+          },
+        }),
+      ),
+    )
+    expect(() =>
+      resolveEnabledBoardRoles(explicitBoardWt, {
+        isGitRepo: false,
+        workspaceRoot: '/tmp/content-workspace',
+      }),
+    ).toThrow(/not a Git repository.*board Content \/ CNT.*explicitly sets "worktree": true/i)
   })
 })
