@@ -4374,11 +4374,27 @@ function offsetRunnerSetupHitMapX(hitMap: RunnerSetupHitMap, dx: number): Runner
       ...(row.enabledRect ? { enabledRect: shiftRectX(row.enabledRect, dx) } : {}),
       ...(row.agentRect ? { agentRect: shiftRectX(row.agentRect, dx) } : {}),
       ...(row.concurrencyRect ? { concurrencyRect: shiftRectX(row.concurrencyRect, dx) } : {}),
+      ...(row.concurrencyDecrementRect
+        ? { concurrencyDecrementRect: shiftRectX(row.concurrencyDecrementRect, dx) }
+        : {}),
+      ...(row.concurrencyIncrementRect
+        ? { concurrencyIncrementRect: shiftRectX(row.concurrencyIncrementRect, dx) }
+        : {}),
       ...(row.worktreeRect ? { worktreeRect: shiftRectX(row.worktreeRect, dx) } : {}),
     })),
     ...(hitMap.permissionsRect ? { permissionsRect: shiftRectX(hitMap.permissionsRect, dx) } : {}),
     ...(hitMap.globalConcurrencyRect
       ? { globalConcurrencyRect: shiftRectX(hitMap.globalConcurrencyRect, dx) }
+      : {}),
+    ...(hitMap.globalConcurrencyDecrementRect
+      ? {
+          globalConcurrencyDecrementRect: shiftRectX(hitMap.globalConcurrencyDecrementRect, dx),
+        }
+      : {}),
+    ...(hitMap.globalConcurrencyIncrementRect
+      ? {
+          globalConcurrencyIncrementRect: shiftRectX(hitMap.globalConcurrencyIncrementRect, dx),
+        }
       : {}),
     ...(hitMap.agentPickerRows
       ? {
