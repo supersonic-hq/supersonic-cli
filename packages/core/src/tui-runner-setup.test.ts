@@ -18,6 +18,9 @@ import {
   NO_ENABLED_BOARDS_NOTICE,
   RUNNER_SETUP_BOARD_ENABLED_ROW,
   RUNNER_SETUP_DESKTOP_MIN_WIDTH,
+  RUNNER_SETUP_MAX_CONCURRENCY,
+  RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY,
+  RUNNER_SETUP_MIN_CONCURRENCY,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   handleRunnerSetupKey,
@@ -589,7 +592,10 @@ describe('tui-runner-setup', () => {
     expect(toggledBoard.state.boards[1]?.enabled).toBe(true)
 
     expect(renderedCnt.hitMap.globalConcurrencyRect).toBeDefined()
-    const clickedGlobal = handleRunnerSetupMouse(
+    expect(renderedCnt.hitMap.globalConcurrencyDecrementRect).toBeDefined()
+    expect(renderedCnt.hitMap.globalConcurrencyIncrementRect).toBeDefined()
+    // Clicking the row label focuses the row without unexpectedly incrementing
+    const focusedGlobal = handleRunnerSetupMouse(
       toggledBoard.state,
       makeMouseClick(
         renderedCnt.hitMap.globalConcurrencyRect!.x + 2,
@@ -597,7 +603,35 @@ describe('tui-runner-setup', () => {
       ),
       renderedCnt.hitMap,
     )
-    expect(clickedGlobal.state.globalMaxConcurrency).toBe(1)
+    expect(focusedGlobal.state.globalMaxConcurrency).toBeNull()
+    expect(focusedGlobal.state.focusedRow).toBe(toggledBoard.state.roles.length + 1)
+
+    // Clicking ▶ increments from unlimited -> 1, and clicking ◀ decrements back to unlimited
+    const incrementedGlobal = handleRunnerSetupMouse(
+      focusedGlobal.state,
+      makeMouseClick(
+        renderedCnt.hitMap.globalConcurrencyIncrementRect!.x + 1,
+        renderedCnt.hitMap.globalConcurrencyIncrementRect!.y,
+      ),
+      renderedCnt.hitMap,
+    )
+    expect(incrementedGlobal.state.globalMaxConcurrency).toBe(1)
+
+    const renderedAfterInc = renderRunnerSetupViewWithLayout(incrementedGlobal.state, {
+      width: 100,
+      height: 20,
+      palette,
+      originY: 0,
+    })
+    const decrementedGlobal = handleRunnerSetupMouse(
+      incrementedGlobal.state,
+      makeMouseClick(
+        renderedAfterInc.hitMap.globalConcurrencyDecrementRect!.x,
+        renderedAfterInc.hitMap.globalConcurrencyDecrementRect!.y,
+      ),
+      renderedAfterInc.hitMap,
+    )
+    expect(decrementedGlobal.state.globalMaxConcurrency).toBeNull()
   })
 
   it('renders cleanly within width across 120x36, 72x24, 52x24, and 42x24 (multi-board tabs horizontally scrollable & single-board restrained)', () => {
@@ -1355,5 +1389,441 @@ describe('tui-runner-setup', () => {
       writer: { agent: 'antigravity', max_concurrency: 1, worktree: false },
       editor: { agent: 'antigravity', max_concurrency: 1, worktree: true },
     })
+  })
+
+  it('decrements on ◀, increments on ▶, clamps boundaries, and focuses without mutating on middle clicks for per-role and global concurrency in desktop and narrow layouts (ENG-369)', () => {
+    const palette = createTuiPalette('truecolor', 'dark')
+    const baseConfig = mergeWorkspaceConfigs(undefined, {
+      runner: {
+        boards: {
+          'board-eng': {
+            enabled: true,
+            roles: {
+              developer: { agent: 'antigravity', max_concurrency: 2, worktree: true },
+              reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const layouts = [
+      { label: 'desktop-100', width: 100, height: 24 },
+      { label: 'desktop-72', width: 72, height: 24 },
+      { label: 'narrow-52', width: 52, height: 28 },
+      { label: 'narrow-42', width: 42, height: 28 },
+    ] as const
+
+    for (const layout of layouts) {
+      let setup = createRunnerSetupState({
+        board: SAMPLE_BOARD,
+        workspaceConfig: baseConfig,
+        agents: SAMPLE_AGENTS,
+      })
+
+      const render = (state: typeof setup) =>
+        renderRunnerSetupViewWithLayout(state, {
+          width: layout.width,
+          height: layout.height,
+          palette,
+          originY: 0,
+        })
+
+      // --- Per-role concurrency ---
+      const r1 = render(setup)
+      const devHit = r1.hitMap.roleRows.find(
+        (r) => r.roleIndex === 0 && r.concurrencyDecrementRect !== undefined,
+      )
+      expect(devHit, `${layout.label}: developer concurrency hit target`).toBeDefined()
+      const devDec = devHit!.concurrencyDecrementRect!
+      const devInc = devHit!.concurrencyIncrementRect!
+      const devLine = stripAnsi(r1.lines[devDec.y]!)
+
+      // Verify exact glyph column alignment in rendered output
+      expect(devLine[devDec.x]).toBe('◀')
+      expect(devLine[devInc.x + devInc.width - 1]).toBe('▶')
+      const devLeftGlyphX = devDec.x
+      const devRightGlyphX = devInc.x + devInc.width - 1
+      const devMiddleValueX = devDec.x + devDec.width // column of '2'
+      expect(devLine[devMiddleValueX]).toBe('2')
+
+      // Middle click focuses concurrency cell without changing value
+      const middleClick = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(devMiddleValueX, devDec.y),
+        r1.hitMap,
+      )
+      expect(middleClick.handled).toBe(true)
+      expect(middleClick.state.focusedRow).toBe(0)
+      expect(middleClick.state.focusedCol).toBe('concurrency')
+      expect(middleClick.state.roles[0]?.maxConcurrency).toBe(2)
+
+      // Clicking ◀ decrements 2 -> 1, then clamps at RUNNER_SETUP_MIN_CONCURRENCY (1)
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(devLeftGlyphX, devDec.y),
+        r1.hitMap,
+      ).state
+      expect(setup.roles[0]?.maxConcurrency).toBe(1)
+      expect(setup.focusedRow).toBe(0)
+      expect(setup.focusedCol).toBe('concurrency')
+
+      const rAtMin = render(setup)
+      const decAtMin = rAtMin.hitMap.roleRows.find(
+        (r) => r.roleIndex === 0 && r.concurrencyDecrementRect !== undefined,
+      )!.concurrencyDecrementRect!
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(decAtMin.x, decAtMin.y),
+        rAtMin.hitMap,
+      ).state
+      expect(setup.roles[0]?.maxConcurrency).toBe(RUNNER_SETUP_MIN_CONCURRENCY)
+
+      // Clicking ▶ increments 1 -> 2 -> ... -> RUNNER_SETUP_MAX_CONCURRENCY and clamps at max
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(devRightGlyphX, devInc.y),
+        r1.hitMap,
+      ).state
+      expect(setup.roles[0]?.maxConcurrency).toBe(2)
+
+      setup = {
+        ...setup,
+        boards: setup.boards.map((b, bi) =>
+          bi === 0
+            ? {
+                ...b,
+                roles: b.roles.map((r, ri) =>
+                  ri === 0 ? { ...r, maxConcurrency: RUNNER_SETUP_MAX_CONCURRENCY } : r,
+                ),
+              }
+            : b,
+        ),
+        roles: setup.roles.map((r, ri) =>
+          ri === 0 ? { ...r, maxConcurrency: RUNNER_SETUP_MAX_CONCURRENCY } : r,
+        ),
+      }
+      const rAtMax = render(setup)
+      const hitAtMax = rAtMax.hitMap.roleRows.find(
+        (r) => r.roleIndex === 0 && r.concurrencyIncrementRect !== undefined,
+      )!
+      const incAtMax = hitAtMax.concurrencyIncrementRect!
+      const decAtMax = hitAtMax.concurrencyDecrementRect!
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(incAtMax.x + incAtMax.width - 1, incAtMax.y),
+        rAtMax.hitMap,
+      ).state
+      expect(setup.roles[0]?.maxConcurrency).toBe(RUNNER_SETUP_MAX_CONCURRENCY)
+
+      // Clicking ◀ from max decrements to max - 1
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(decAtMax.x, decAtMax.y),
+        rAtMax.hitMap,
+      ).state
+      expect(setup.roles[0]?.maxConcurrency).toBe(RUNNER_SETUP_MAX_CONCURRENCY - 1)
+
+      // Worktree click on the same row still toggles worktree without altering concurrency
+      const wtRect = hitAtMax.worktreeRect!
+      expect(wtRect).toBeDefined()
+      const beforeWt = setup.roles[0]!.worktree
+      const beforeConc = setup.roles[0]!.maxConcurrency
+      const afterWt = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(wtRect.x + 1, wtRect.y),
+        rAtMax.hitMap,
+      ).state
+      expect(afterWt.roles[0]?.worktree).toBe(!beforeWt)
+      expect(afterWt.roles[0]?.maxConcurrency).toBe(beforeConc)
+
+      // --- Global max concurrency ---
+      const rGlobalNull = render(setup)
+      const gDecNull = rGlobalNull.hitMap.globalConcurrencyDecrementRect!
+      const gIncNull = rGlobalNull.hitMap.globalConcurrencyIncrementRect!
+      expect(gDecNull, `${layout.label}: global decrement rect`).toBeDefined()
+      expect(gIncNull, `${layout.label}: global increment rect`).toBeDefined()
+      const gLineNull = stripAnsi(rGlobalNull.lines[gDecNull.y]!)
+      expect(gLineNull[gDecNull.x]).toBe('◀')
+      expect(gLineNull[gIncNull.x + gIncNull.width - 1]).toBe('▶')
+      expect(gLineNull.slice(gDecNull.x + gDecNull.width, gIncNull.x)).toBe('unlimited')
+
+      // Middle click on "unlimited" focuses global concurrency row without mutating
+      const gMiddle = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gDecNull.x + gDecNull.width + 2, gDecNull.y),
+        rGlobalNull.hitMap,
+      )
+      expect(gMiddle.handled).toBe(true)
+      expect(gMiddle.state.focusedRow).toBe(setup.roles.length + 1)
+      expect(gMiddle.state.globalMaxConcurrency).toBeNull()
+
+      // Clicking ◀ at unlimited stays unlimited (clamped)
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gDecNull.x, gDecNull.y),
+        rGlobalNull.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBeNull()
+
+      // Clicking ▶ at unlimited -> 1
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gIncNull.x + gIncNull.width - 1, gIncNull.y),
+        rGlobalNull.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBe(1)
+
+      // Re-render at 1 (value width changed from 9 to 1) and verify exact glyph alignment
+      const rGlobalOne = render(setup)
+      const gDecOne = rGlobalOne.hitMap.globalConcurrencyDecrementRect!
+      const gIncOne = rGlobalOne.hitMap.globalConcurrencyIncrementRect!
+      const gLineOne = stripAnsi(rGlobalOne.lines[gDecOne.y]!)
+      expect(gLineOne[gDecOne.x]).toBe('◀')
+      expect(gLineOne[gIncOne.x + gIncOne.width - 1]).toBe('▶')
+      expect(gLineOne.slice(gDecOne.x + gDecOne.width, gIncOne.x)).toBe('1')
+
+      // Clicking ▶ at 1 -> 2
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gIncOne.x + gIncOne.width - 1, gIncOne.y),
+        rGlobalOne.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBe(2)
+
+      // Clicking ◀ at 2 -> 1 -> unlimited
+      const rGlobalTwo = render(setup)
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(
+          rGlobalTwo.hitMap.globalConcurrencyDecrementRect!.x,
+          rGlobalTwo.hitMap.globalConcurrencyDecrementRect!.y,
+        ),
+        rGlobalTwo.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBe(1)
+
+      const rGlobalOneAgain = render(setup)
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(
+          rGlobalOneAgain.hitMap.globalConcurrencyDecrementRect!.x,
+          rGlobalOneAgain.hitMap.globalConcurrencyDecrementRect!.y,
+        ),
+        rGlobalOneAgain.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBeNull()
+
+      // Verify upper clamp at RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY (16, 2-digit width)
+      setup = { ...setup, globalMaxConcurrency: RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY }
+      const rGlobalMax = render(setup)
+      const gDecMax = rGlobalMax.hitMap.globalConcurrencyDecrementRect!
+      const gIncMax = rGlobalMax.hitMap.globalConcurrencyIncrementRect!
+      const gLineMax = stripAnsi(rGlobalMax.lines[gDecMax.y]!)
+      expect(gLineMax[gDecMax.x]).toBe('◀')
+      expect(gLineMax[gIncMax.x + gIncMax.width - 1]).toBe('▶')
+      expect(gLineMax.slice(gDecMax.x + gDecMax.width, gIncMax.x)).toBe(
+        String(RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY),
+      )
+
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gIncMax.x + gIncMax.width - 1, gIncMax.y),
+        rGlobalMax.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBe(RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY)
+
+      setup = handleRunnerSetupMouse(
+        setup,
+        makeMouseClick(gDecMax.x, gDecMax.y),
+        rGlobalMax.hitMap,
+      ).state
+      expect(setup.globalMaxConcurrency).toBe(RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY - 1)
+    }
+
+    // Skipped role (agent: null) omits concurrency stepper arrow rects and ignores concurrency clicks
+    const skippedSetup = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      workspaceConfig: mergeWorkspaceConfigs(undefined, {
+        runner: {
+          boards: {
+            'board-eng': {
+              enabled: true,
+              roles: {
+                developer: { agent: 'antigravity', max_concurrency: 3, worktree: true },
+              },
+            },
+          },
+        },
+      }),
+      agents: SAMPLE_AGENTS,
+    })
+    const withSkipped = {
+      ...skippedSetup,
+      boards: skippedSetup.boards.map((b, bi) =>
+        bi === 0
+          ? {
+              ...b,
+              roles: b.roles.map((r, ri) => (ri === 0 ? { ...r, agent: null, enabled: false } : r)),
+            }
+          : b,
+      ),
+      roles: skippedSetup.roles.map((r, ri) =>
+        ri === 0 ? { ...r, agent: null, enabled: false } : r,
+      ),
+    }
+    const skippedRender = renderRunnerSetupViewWithLayout(withSkipped, {
+      width: 100,
+      height: 24,
+      palette,
+      originY: 0,
+    })
+    const skippedRowHit = skippedRender.hitMap.roleRows.find((r) => r.roleIndex === 0)!
+    expect(skippedRowHit.concurrencyDecrementRect).toBeUndefined()
+    expect(skippedRowHit.concurrencyIncrementRect).toBeUndefined()
+    const clickedSkipped = handleRunnerSetupMouse(
+      withSkipped,
+      makeMouseClick(skippedRowHit.concurrencyRect!.x, skippedRowHit.concurrencyRect!.y),
+      skippedRender.hitMap,
+    )
+    expect(clickedSkipped.state.roles[0]?.maxConcurrency).toBe(3)
+  })
+
+  it('shifts concurrency decrement/increment hit rects accurately across horizontally offset Cockpit overlays (ENG-369)', () => {
+    const existingConfig = mergeWorkspaceConfigs(undefined, {
+      runner: {
+        max_concurrency: 3,
+        boards: {
+          'board-eng': {
+            enabled: true,
+            roles: {
+              developer: { agent: 'antigravity', max_concurrency: 3, worktree: true },
+            },
+          },
+        },
+      },
+    })
+    const setup = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      workspaceConfig: existingConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    let state = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: SAMPLE_BOARD.id,
+      snapshot: { board: SAMPLE_BOARD, tasks: [] },
+      runnerSetup: setup,
+    })
+
+    // Desktop 120x30 has outerMarginX = 1, shifting every Runner Setup rect right by 1 column
+    const desktopFrame = renderCockpitFrame(state, {
+      width: 120,
+      height: 30,
+      color: 'none',
+    })
+    const rsHit = desktopFrame.hitMap.runnerSetupHitMap!
+    const devHit = rsHit.roleRows.find(
+      (r) => r.roleIndex === 0 && r.concurrencyDecrementRect !== undefined,
+    )!
+    expect(devHit.rowRect.x).toBe(1) // confirms horizontal outer margin shift
+
+    const devPlain = stripAnsi(desktopFrame.lines[devHit.concurrencyDecrementRect!.y]!)
+    expect(devPlain[devHit.concurrencyDecrementRect!.x]).toBe('◀')
+    expect(
+      devPlain[devHit.concurrencyIncrementRect!.x + devHit.concurrencyIncrementRect!.width - 1],
+    ).toBe('▶')
+
+    const globalPlain = stripAnsi(desktopFrame.lines[rsHit.globalConcurrencyDecrementRect!.y]!)
+    expect(globalPlain[rsHit.globalConcurrencyDecrementRect!.x]).toBe('◀')
+    expect(
+      globalPlain[
+        rsHit.globalConcurrencyIncrementRect!.x + rsHit.globalConcurrencyIncrementRect!.width - 1
+      ],
+    ).toBe('▶')
+
+    // Click shifted per-role ◀ -> decrements 3 -> 2
+    state = handleCockpitMouse(
+      state,
+      makeMouseClick(devHit.concurrencyDecrementRect!.x, devHit.concurrencyDecrementRect!.y),
+      desktopFrame.hitMap,
+    ).state
+    expect(state.runnerSetup?.roles[0]?.maxConcurrency).toBe(2)
+
+    // Click shifted per-role ▶ -> increments 2 -> 3
+    state = handleCockpitMouse(
+      state,
+      makeMouseClick(
+        devHit.concurrencyIncrementRect!.x + devHit.concurrencyIncrementRect!.width - 1,
+        devHit.concurrencyIncrementRect!.y,
+      ),
+      desktopFrame.hitMap,
+    ).state
+    expect(state.runnerSetup?.roles[0]?.maxConcurrency).toBe(3)
+
+    // Click shifted global ◀ -> decrements 3 -> 2
+    state = handleCockpitMouse(
+      state,
+      makeMouseClick(
+        rsHit.globalConcurrencyDecrementRect!.x,
+        rsHit.globalConcurrencyDecrementRect!.y,
+      ),
+      desktopFrame.hitMap,
+    ).state
+    expect(state.runnerSetup?.globalMaxConcurrency).toBe(2)
+
+    // Click shifted global ▶ -> increments 2 -> 3
+    const afterGlobalDecFrame = renderCockpitFrame(state, {
+      width: 120,
+      height: 30,
+      color: 'none',
+    })
+    const rsHit2 = afterGlobalDecFrame.hitMap.runnerSetupHitMap!
+    state = handleCockpitMouse(
+      state,
+      makeMouseClick(
+        rsHit2.globalConcurrencyIncrementRect!.x + rsHit2.globalConcurrencyIncrementRect!.width - 1,
+        rsHit2.globalConcurrencyIncrementRect!.y,
+      ),
+      afterGlobalDecFrame.hitMap,
+    ).state
+    expect(state.runnerSetup?.globalMaxConcurrency).toBe(3)
+
+    // Narrow 52x28 Cockpit overlay also aligns rendered ◀ / ▶ glyphs with shifted hit rects
+    const narrowFrame = renderCockpitFrame(state, {
+      width: 52,
+      height: 28,
+      color: 'none',
+    })
+    const narrowHit = narrowFrame.hitMap.runnerSetupHitMap!
+    const narrowDev = narrowHit.roleRows.find(
+      (r) => r.roleIndex === 0 && r.concurrencyDecrementRect !== undefined,
+    )!
+    expect(
+      stripAnsi(narrowFrame.lines[narrowDev.concurrencyDecrementRect!.y]!)[
+        narrowDev.concurrencyDecrementRect!.x
+      ],
+    ).toBe('◀')
+    expect(
+      stripAnsi(narrowFrame.lines[narrowHit.globalConcurrencyDecrementRect!.y]!)[
+        narrowHit.globalConcurrencyDecrementRect!.x
+      ],
+    ).toBe('◀')
+
+    const narrowDecRole = handleCockpitMouse(
+      state,
+      makeMouseClick(narrowDev.concurrencyDecrementRect!.x, narrowDev.concurrencyDecrementRect!.y),
+      narrowFrame.hitMap,
+    ).state
+    expect(narrowDecRole.runnerSetup?.roles[0]?.maxConcurrency).toBe(2)
+
+    const narrowDecGlobal = handleCockpitMouse(
+      narrowDecRole,
+      makeMouseClick(
+        narrowHit.globalConcurrencyDecrementRect!.x,
+        narrowHit.globalConcurrencyDecrementRect!.y,
+      ),
+      narrowFrame.hitMap,
+    ).state
+    expect(narrowDecGlobal.runnerSetup?.globalMaxConcurrency).toBe(2)
   })
 })

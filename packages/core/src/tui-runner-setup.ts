@@ -115,6 +115,8 @@ export interface RunnerSetupRoleRowHitTarget {
   readonly enabledRect?: RunnerSetupRect
   readonly agentRect?: RunnerSetupRect
   readonly concurrencyRect?: RunnerSetupRect
+  readonly concurrencyDecrementRect?: RunnerSetupRect
+  readonly concurrencyIncrementRect?: RunnerSetupRect
   readonly worktreeRect?: RunnerSetupRect
 }
 
@@ -124,6 +126,8 @@ export interface RunnerSetupHitMap {
   readonly roleRows: readonly RunnerSetupRoleRowHitTarget[]
   readonly permissionsRect?: RunnerSetupRect
   readonly globalConcurrencyRect?: RunnerSetupRect
+  readonly globalConcurrencyDecrementRect?: RunnerSetupRect
+  readonly globalConcurrencyIncrementRect?: RunnerSetupRect
   readonly agentPickerRows?: readonly {
     readonly choiceIndex: number
     readonly rect: RunnerSetupRect
@@ -1631,27 +1635,40 @@ export function handleRunnerSetupMouse(
         handled: true,
       }
     }
-    if (
-      rowHit.concurrencyRect &&
-      roleDraft.agent !== null &&
-      rectContains(rowHit.concurrencyRect, event.x, event.y)
-    ) {
-      const nextConc =
-        roleDraft.maxConcurrency >= RUNNER_SETUP_MAX_CONCURRENCY
-          ? RUNNER_SETUP_MIN_CONCURRENCY
-          : roleDraft.maxConcurrency + 1
-      return {
-        state: updateActiveBoardDraft(
-          { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'concurrency' },
-          (board) => ({
-            ...board,
-            roles: board.roles.map((r, i) =>
-              i === rowHit.roleIndex ? { ...r, maxConcurrency: nextConc } : r,
-            ),
-          }),
-        ),
-        action: { type: 'none' },
-        handled: true,
+    if (roleDraft.agent !== null) {
+      const concDelta: 1 | -1 | 0 =
+        rowHit.concurrencyDecrementRect &&
+        rectContains(rowHit.concurrencyDecrementRect, event.x, event.y)
+          ? -1
+          : rowHit.concurrencyIncrementRect &&
+              rectContains(rowHit.concurrencyIncrementRect, event.x, event.y)
+            ? 1
+            : 0
+      if (concDelta !== 0) {
+        const nextConc = Math.max(
+          RUNNER_SETUP_MIN_CONCURRENCY,
+          Math.min(RUNNER_SETUP_MAX_CONCURRENCY, roleDraft.maxConcurrency + concDelta),
+        )
+        return {
+          state: updateActiveBoardDraft(
+            { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'concurrency' },
+            (board) => ({
+              ...board,
+              roles: board.roles.map((r, i) =>
+                i === rowHit.roleIndex ? { ...r, maxConcurrency: nextConc } : r,
+              ),
+            }),
+          ),
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+      if (rowHit.concurrencyRect && rectContains(rowHit.concurrencyRect, event.x, event.y)) {
+        return {
+          state: { ...setup, focusedRow: rowHit.roleIndex, focusedCol: 'concurrency' },
+          action: { type: 'none' },
+          handled: true,
+        }
       }
     }
     if (
@@ -1697,6 +1714,26 @@ export function handleRunnerSetupMouse(
   }
 
   // Global max concurrency row click
+  const globalConcDelta: 1 | -1 | 0 =
+    hitMap.globalConcurrencyDecrementRect &&
+    rectContains(hitMap.globalConcurrencyDecrementRect, event.x, event.y)
+      ? -1
+      : hitMap.globalConcurrencyIncrementRect &&
+          rectContains(hitMap.globalConcurrencyIncrementRect, event.x, event.y)
+        ? 1
+        : 0
+  if (globalConcDelta !== 0) {
+    return {
+      state: {
+        ...setup,
+        focusedRow: getGlobalConcurrencyRow(setup),
+        focusedCol: 'enabled',
+        globalMaxConcurrency: adjustGlobalConcurrency(setup.globalMaxConcurrency, globalConcDelta),
+      },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
   if (
     hitMap.globalConcurrencyRect &&
     rectContains(hitMap.globalConcurrencyRect, event.x, event.y)
@@ -1706,7 +1743,6 @@ export function handleRunnerSetupMouse(
         ...setup,
         focusedRow: getGlobalConcurrencyRow(setup),
         focusedCol: 'enabled',
-        globalMaxConcurrency: cycleGlobalConcurrency(setup.globalMaxConcurrency),
       },
       action: { type: 'none' },
       handled: true,
@@ -2283,6 +2319,25 @@ function renderBoardEnabledToggleRow(
   return focused ? palette.paintRowSurface(raw, width) : padVisible(raw, width)
 }
 
+function makeStepperArrowRects(
+  leftArrowX: number,
+  valueWidth: number,
+  y: number,
+  lineWidth: number,
+): { decrementRect?: RunnerSetupRect; incrementRect?: RunnerSetupRect } {
+  const clip = (x: number, w: number): RunnerSetupRect | undefined => {
+    const start = Math.max(0, x)
+    const end = Math.min(lineWidth, x + w)
+    return end > start ? { x: start, y, width: end - start, height: 1 } : undefined
+  }
+  const decrementRect = clip(leftArrowX, 2) // "◀ "
+  const incrementRect = clip(leftArrowX + 2 + valueWidth, 2) // " ▶"
+  return {
+    ...(decrementRect ? { decrementRect } : {}),
+    ...(incrementRect ? { incrementRect } : {}),
+  }
+}
+
 function renderDesktopBody(
   setup: RunnerSetupState,
   width: number,
@@ -2295,6 +2350,8 @@ function renderDesktopBody(
   roleRows: RunnerSetupRoleRowHitTarget[]
   permissionsRect?: RunnerSetupRect
   globalConcurrencyRect?: RunnerSetupRect
+  globalConcurrencyDecrementRect?: RunnerSetupRect
+  globalConcurrencyIncrementRect?: RunnerSetupRect
 } {
   if (height <= 0) {
     return { lines: [], roleRows: [] }
@@ -2482,14 +2539,21 @@ function renderDesktopBody(
 
   for (let i = 0; i < visibleRoleRows.length && lines.length < height; i++) {
     const roleIndex = start + i
+    const draft = setup.roles[roleIndex]!
     const rowY = originY + lines.length
     lines.push(visibleRoleRows[i]!)
+    const concArrows =
+      draft.agent !== null
+        ? makeStepperArrowRects(concStartX, visibleWidth(String(draft.maxConcurrency)), rowY, width)
+        : {}
     roleRows.push({
       roleIndex,
       rowRect: { x: 0, y: rowY, width, height: 1 },
       enabledRect: { x: 0, y: rowY, width: enabledStartX + enabledColW + roleColW, height: 1 },
       agentRect: { x: agentStartX, y: rowY, width: agentColW, height: 1 },
       concurrencyRect: { x: concStartX, y: rowY, width: concColW, height: 1 },
+      ...(concArrows.decrementRect ? { concurrencyDecrementRect: concArrows.decrementRect } : {}),
+      ...(concArrows.incrementRect ? { concurrencyIncrementRect: concArrows.incrementRect } : {}),
       ...(setup.isGitRepo
         ? {
             worktreeRect: { x: wtStartX, y: rowY, width: Math.max(1, width - wtStartX), height: 1 },
@@ -2511,10 +2575,20 @@ function renderDesktopBody(
     permissionsRect = { x: 0, y: permY, width, height: 1 }
   }
   let globalConcurrencyRect: RunnerSetupRect | undefined
+  let globalConcurrencyDecrementRect: RunnerSetupRect | undefined
+  let globalConcurrencyIncrementRect: RunnerSetupRect | undefined
   if (lines.length < height) {
     const globalY = originY + lines.length
     lines.push(globalRow)
     globalConcurrencyRect = { x: 0, y: globalY, width, height: 1 }
+    const globalArrows = makeStepperArrowRects(
+      defaultsLabelW + 1,
+      visibleWidth(globalVal),
+      globalY,
+      width,
+    )
+    globalConcurrencyDecrementRect = globalArrows.decrementRect
+    globalConcurrencyIncrementRect = globalArrows.incrementRect
   }
 
   while (lines.length < height) {
@@ -2526,6 +2600,8 @@ function renderDesktopBody(
     roleRows,
     ...(permissionsRect ? { permissionsRect } : {}),
     ...(globalConcurrencyRect ? { globalConcurrencyRect } : {}),
+    ...(globalConcurrencyDecrementRect ? { globalConcurrencyDecrementRect } : {}),
+    ...(globalConcurrencyIncrementRect ? { globalConcurrencyIncrementRect } : {}),
   }
 }
 
@@ -2541,6 +2617,8 @@ function renderNarrowCardBody(
   roleRows: RunnerSetupRoleRowHitTarget[]
   permissionsRect?: RunnerSetupRect
   globalConcurrencyRect?: RunnerSetupRect
+  globalConcurrencyDecrementRect?: RunnerSetupRect
+  globalConcurrencyIncrementRect?: RunnerSetupRect
 } {
   if (height <= 0) {
     return { lines: [], roleRows: [] }
@@ -2554,6 +2632,9 @@ function renderNarrowCardBody(
     isFocusedLine: boolean
     kind?: 'board_enabled' | 'role_enabled' | 'role_agent' | 'role_slots' | 'permissions' | 'global'
     roleIndex?: number
+    stepperLeftX?: number
+    stepperValueWidth?: number
+    worktreeStartX?: number
   }
 
   const allLines: CardLine[] = []
@@ -2632,11 +2713,12 @@ function renderNarrowCardBody(
       const wtFocused = setup.isGitRepo && isRoleFocused && setup.focusedCol === 'worktree'
       const cLeft = concFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
       const cRight = concFocused ? palette.boldOrange(' ▶') : palette.slate(' ▶')
+      const cValText = String(draft.maxConcurrency)
       const cVal = concFocused
-        ? palette.boldPaper(String(draft.maxConcurrency))
+        ? palette.boldPaper(cValText)
         : isDimmed
-          ? palette.slate(String(draft.maxConcurrency))
-          : palette.paper(String(draft.maxConcurrency))
+          ? palette.slate(cValText)
+          : palette.paper(cValText)
 
       let wtSection: string
       if (!setup.isGitRepo) {
@@ -2663,8 +2745,12 @@ function renderNarrowCardBody(
         wtSection = `${wtBox} ${wtVal}`
       }
 
+      const slotsPrefix = `  ${palette.slate('Slots:')} `
+      const stepperLeftX = visibleWidth(slotsPrefix)
+      const stepperValueWidth = visibleWidth(cValText)
+      const worktreeStartX = stepperLeftX + 2 + stepperValueWidth + 2 + 2
       const slotsWtRaw = clampLine(
-        `  ${palette.slate('Slots:')} ${cLeft}${cVal}${cRight}  ${palette.slate('Worktree:')} ${wtSection}`,
+        `${slotsPrefix}${cLeft}${cVal}${cRight}  ${palette.slate('Worktree:')} ${wtSection}`,
         width,
       )
       const lineFocused = concFocused || wtFocused
@@ -2675,6 +2761,9 @@ function renderNarrowCardBody(
         isFocusedLine: lineFocused,
         kind: 'role_slots',
         roleIndex: idx,
+        stepperLeftX,
+        stepperValueWidth,
+        worktreeStartX,
       })
     }
 
@@ -2718,14 +2807,14 @@ function renderNarrowCardBody(
       ? palette.teal(gVal)
       : palette.slate(gVal)
   const gLabel = width >= 46 ? 'Global max:' : 'Global cap:'
-  const globalRaw = clampLine(
-    `${globalPrefix}${palette.slate(gLabel)} ${gLeft}${gStyled}${gRight}`,
-    width,
-  )
+  const globalPrefixText = `${globalPrefix}${palette.slate(gLabel)} `
+  const globalRaw = clampLine(`${globalPrefixText}${gLeft}${gStyled}${gRight}`, width)
   allLines.push({
     text: globalFocused ? palette.paintRowSurface(globalRaw, width) : padVisible(globalRaw, width),
     isFocusedLine: globalFocused,
     kind: 'global',
+    stepperLeftX: visibleWidth(globalPrefixText),
+    stepperValueWidth: visibleWidth(gVal),
   })
 
   // Scroll window keeping the focused line visible
@@ -2746,6 +2835,8 @@ function renderNarrowCardBody(
   let boardEnabledRect: RunnerSetupRect | undefined
   let permissionsRect: RunnerSetupRect | undefined
   let globalConcurrencyRect: RunnerSetupRect | undefined
+  let globalConcurrencyDecrementRect: RunnerSetupRect | undefined
+  let globalConcurrencyIncrementRect: RunnerSetupRect | undefined
   const roleRows: RunnerSetupRoleRowHitTarget[] = []
 
   for (let i = 0; i < slice.length; i++) {
@@ -2758,6 +2849,11 @@ function renderNarrowCardBody(
       permissionsRect = { x: 0, y: rowY, width, height: 1 }
     } else if (item.kind === 'global') {
       globalConcurrencyRect = { x: 0, y: rowY, width, height: 1 }
+      if (item.stepperLeftX !== undefined && item.stepperValueWidth !== undefined) {
+        const arrows = makeStepperArrowRects(item.stepperLeftX, item.stepperValueWidth, rowY, width)
+        globalConcurrencyDecrementRect = arrows.decrementRect
+        globalConcurrencyIncrementRect = arrows.incrementRect
+      }
     } else if (item.roleIndex !== undefined) {
       if (item.kind === 'role_enabled') {
         roleRows.push({
@@ -2772,14 +2868,21 @@ function renderNarrowCardBody(
           agentRect: { x: 0, y: rowY, width, height: 1 },
         })
       } else if (item.kind === 'role_slots') {
-        const splitX = Math.floor(width / 2)
+        const splitX = item.worktreeStartX ?? Math.floor(width / 2)
+        const concWidth = Math.max(1, Math.min(width, splitX))
+        const arrows =
+          item.stepperLeftX !== undefined && item.stepperValueWidth !== undefined
+            ? makeStepperArrowRects(item.stepperLeftX, item.stepperValueWidth, rowY, width)
+            : {}
         roleRows.push({
           roleIndex: item.roleIndex,
           rowRect: { x: 0, y: rowY, width, height: 1 },
-          concurrencyRect: { x: 0, y: rowY, width: splitX, height: 1 },
-          ...(setup.isGitRepo
+          concurrencyRect: { x: 0, y: rowY, width: concWidth, height: 1 },
+          ...(arrows.decrementRect ? { concurrencyDecrementRect: arrows.decrementRect } : {}),
+          ...(arrows.incrementRect ? { concurrencyIncrementRect: arrows.incrementRect } : {}),
+          ...(setup.isGitRepo && splitX < width
             ? {
-                worktreeRect: { x: splitX, y: rowY, width: Math.max(1, width - splitX), height: 1 },
+                worktreeRect: { x: splitX, y: rowY, width: width - splitX, height: 1 },
               }
             : {}),
         })
@@ -2796,6 +2899,8 @@ function renderNarrowCardBody(
     roleRows,
     ...(permissionsRect ? { permissionsRect } : {}),
     ...(globalConcurrencyRect ? { globalConcurrencyRect } : {}),
+    ...(globalConcurrencyDecrementRect ? { globalConcurrencyDecrementRect } : {}),
+    ...(globalConcurrencyIncrementRect ? { globalConcurrencyIncrementRect } : {}),
   }
 }
 
@@ -2955,6 +3060,12 @@ export function renderRunnerSetupViewWithLayout(
       ...(desktop.globalConcurrencyRect
         ? { globalConcurrencyRect: desktop.globalConcurrencyRect }
         : {}),
+      ...(desktop.globalConcurrencyDecrementRect
+        ? { globalConcurrencyDecrementRect: desktop.globalConcurrencyDecrementRect }
+        : {}),
+      ...(desktop.globalConcurrencyIncrementRect
+        ? { globalConcurrencyIncrementRect: desktop.globalConcurrencyIncrementRect }
+        : {}),
     }
   } else {
     const narrow = renderNarrowCardBody(setup, safeWidth, contentHeight, palette, contentOriginY)
@@ -2966,6 +3077,12 @@ export function renderRunnerSetupViewWithLayout(
       ...(narrow.permissionsRect ? { permissionsRect: narrow.permissionsRect } : {}),
       ...(narrow.globalConcurrencyRect
         ? { globalConcurrencyRect: narrow.globalConcurrencyRect }
+        : {}),
+      ...(narrow.globalConcurrencyDecrementRect
+        ? { globalConcurrencyDecrementRect: narrow.globalConcurrencyDecrementRect }
+        : {}),
+      ...(narrow.globalConcurrencyIncrementRect
+        ? { globalConcurrencyIncrementRect: narrow.globalConcurrencyIncrementRect }
         : {}),
     }
   }
