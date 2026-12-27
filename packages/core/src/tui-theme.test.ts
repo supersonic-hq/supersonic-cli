@@ -189,8 +189,54 @@ describe('tui-theme palette & color depth helpers', () => {
     expect(none.enabled).toBe(false)
     expect(none.paper('Title')).toBe('Title')
     expect(none.boldOrange('Accent')).toBe('Accent')
+    expect(none.boldItalicPaper('S U P E R S O N I C')).toBe('S U P E R S O N I C')
+    expect(none.boldItalicOrange('S U P E R S O N I C')).toBe('S U P E R S O N I C')
     expect(none.paintRowSurface('Row', 6)).toBe('Row   ')
     expect(none.paintAmberSurface('Gate', 6)).toBe('Gate  ')
+  })
+
+  it('emits single combined 1;3; bold-italic SGR sequences for boldItalicPaper and boldItalicOrange across depths and themes', () => {
+    const darkTc = createTuiPalette('truecolor', 'dark')
+    expect(darkTc.boldItalicPaper('S U P E R S O N I C')).toBe(
+      '\u001b[1;3;38;2;243;239;230mS U P E R S O N I C\u001b[0m',
+    )
+    expect(darkTc.boldItalicOrange('S U P E R S O N I C')).toBe(
+      '\u001b[1;3;38;2;245;106;59mS U P E R S O N I C\u001b[0m',
+    )
+    expect(darkTc.boldItalicPaper('')).toBe('')
+    expect(darkTc.boldItalicOrange('')).toBe('')
+
+    const lightTc = createTuiPalette('truecolor', 'light')
+    expect(lightTc.boldItalicPaper('S U P E R S O N I C')).toBe(
+      '\u001b[1;3;38;2;17;34;58mS U P E R S O N I C\u001b[0m',
+    )
+    expect(lightTc.boldItalicOrange('S U P E R S O N I C')).toBe(
+      '\u001b[1;3;38;2;173;54;23mS U P E R S O N I C\u001b[0m',
+    )
+
+    const dark256 = createTuiPalette('ansi256', 'dark')
+    expect(dark256.boldItalicPaper('SUPERSONIC')).toBe('\u001b[1;3;38;5;255mSUPERSONIC\u001b[0m')
+    expect(dark256.boldItalicOrange('SUPERSONIC')).toBe('\u001b[1;3;38;5;209mSUPERSONIC\u001b[0m')
+
+    const light256 = createTuiPalette('ansi256', 'light')
+    expect(light256.boldItalicPaper('SUPERSONIC')).toBe('\u001b[1;3;38;5;17mSUPERSONIC\u001b[0m')
+    expect(light256.boldItalicOrange('SUPERSONIC')).toBe('\u001b[1;3;38;5;130mSUPERSONIC\u001b[0m')
+
+    const dark16 = createTuiPalette('ansi16', 'dark')
+    expect(dark16.boldItalicPaper('SUPERSONIC')).toBe('\u001b[1;3;39mSUPERSONIC\u001b[0m')
+    expect(dark16.boldItalicOrange('SUPERSONIC')).toBe('\u001b[1;3;91mSUPERSONIC\u001b[0m')
+
+    const light16 = createTuiPalette('ansi16', 'light')
+    expect(light16.boldItalicPaper('SUPERSONIC')).toBe('\u001b[1;3;39mSUPERSONIC\u001b[0m')
+    expect(light16.boldItalicOrange('SUPERSONIC')).toBe('\u001b[1;3;31mSUPERSONIC\u001b[0m')
+
+    for (const theme of ['dark', 'light'] as const) {
+      const none = createTuiPalette('none', theme)
+      expect(none.boldItalicPaper('S U P E R S O N I C')).toBe('S U P E R S O N I C')
+      expect(none.boldItalicOrange('SUPERSONIC')).toBe('SUPERSONIC')
+      expect(none.boldItalicPaper('S U P E R S O N I C')).not.toContain('\u001b')
+      expect(none.boldItalicOrange('SUPERSONIC')).not.toContain('\u001b')
+    }
   })
 
   it('provides distinct origami jet pixel specs for dark and light themes', () => {

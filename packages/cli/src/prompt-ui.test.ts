@@ -52,16 +52,23 @@ function makeRawTty(columns = 80): {
 }
 
 describe('prompt-ui rendering & responsive widths', () => {
-  it('renders pixel-jet emblem at >= 56 cols and single-line wordmark below 56 cols across dark/light/NO_COLOR/ansi16', () => {
+  it('renders pixel-jet emblem at >= 56 cols and single-line wordmark below 56 cols across dark/light/NO_COLOR/ansi256/ansi16 with bold-italic orange wordmark', () => {
     const widths = [120, EMBLEM_MIN_WIDTH, 52, 42] as const
     const combos = [
       { depth: 'truecolor' as const, theme: 'dark' as const },
       { depth: 'truecolor' as const, theme: 'light' as const },
+      { depth: 'ansi256' as const, theme: 'dark' as const },
+      { depth: 'ansi256' as const, theme: 'light' as const },
       { depth: 'ansi16' as const, theme: 'dark' as const },
+      { depth: 'ansi16' as const, theme: 'light' as const },
       { depth: 'none' as const, theme: 'dark' as const },
+      { depth: 'none' as const, theme: 'light' as const },
     ]
 
     for (const width of widths) {
+      const expectedContentWidth = Math.min(Math.max(32, width), 76)
+      const expectedWordmark = width >= EMBLEM_MIN_WIDTH ? 'S U P E R S O N I C' : 'SUPERSONIC'
+
       for (const { depth, theme } of combos) {
         const palette = createTuiPalette(depth, theme)
         const lines = renderOnboardingHeader({
@@ -78,6 +85,22 @@ describe('prompt-ui rendering & responsive widths', () => {
           if (depth === 'none') {
             expect(line).toBe(stripAnsi(line))
           }
+        }
+
+        // Row 0 keeps unchanged visible cell width and right-aligned step badge
+        const row0 = lines[0] ?? ''
+        expect(visibleWidth(row0)).toBe(expectedContentWidth)
+        expect(stripAnsi(row0).endsWith('1/2')).toBe(true)
+
+        if (depth === 'none') {
+          expect(row0).not.toContain('\u001b')
+          expect(row0).toContain(expectedWordmark)
+        } else {
+          const styledWordmark = palette.boldItalicOrange(expectedWordmark)
+          expect(styledWordmark.startsWith('\u001b[1;3;')).toBe(true)
+          expect(styledWordmark.endsWith(`${expectedWordmark}\u001b[0m`)).toBe(true)
+          expect(styledWordmark.split('\u001b[0m')).toHaveLength(2)
+          expect(row0).toContain(styledWordmark)
         }
 
         const plain = lines.map(stripAnsi).join('\n')

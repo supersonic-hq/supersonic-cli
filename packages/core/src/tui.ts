@@ -4039,8 +4039,8 @@ function renderBrandMasthead(
     const boardPillStyled = hasMultipleBoards
       ? `${palette.boldOrange(board.key)}${palette.slate(' ▾')}`
       : palette.boldOrange(board.key)
-    const fullLeftPrefix = `${palette.boldPaper('SUPERSONIC')} ${palette.slate('·')} `
-    const compactLeftPrefix = `${palette.boldPaper('SUPERSONIC')} `
+    const fullLeftPrefix = `${palette.boldItalicPaper('SUPERSONIC')} ${palette.slate('·')} `
+    const compactLeftPrefix = `${palette.boldItalicPaper('SUPERSONIC')} `
     const fullLeft = `${fullLeftPrefix}${boardPillStyled}`
     const compactLeft = `${compactLeftPrefix}${boardPillStyled}`
     const tinyLeft = boardPillStyled
@@ -4138,7 +4138,9 @@ function renderBrandMasthead(
   // - NO_COLOR / non-TTY: clean 2-row plain ASCII origami jet with zero ANSI SGR escapes
   // - Color terminals: 4-row (15x8) or compact 3-row (13x6) Unicode half-block pixel-art origami jet
   const wordmark =
-    width >= 88 ? palette.boldPaper('S U P E R S O N I C') : palette.boldPaper('SUPERSONIC')
+    width >= 88
+      ? palette.boldItalicPaper('S U P E R S O N I C')
+      : palette.boldItalicPaper('SUPERSONIC')
   const subtitlePlain =
     width >= 90 ? `Cockpit · ${String(taskCount)} ${taskCount === 1 ? 'task' : 'tasks'}` : 'Cockpit'
 

@@ -164,11 +164,13 @@ export interface TuiPalette {
   underline: (s: string) => string
   orange: (s: string) => string
   boldOrange: (s: string) => string
+  boldItalicOrange: (s: string) => string
   teal: (s: string) => string
   boldTeal: (s: string) => string
   tealHi: (s: string) => string
   paper: (s: string) => string
   boldPaper: (s: string) => string
+  boldItalicPaper: (s: string) => string
   slate: (s: string) => string
   border: (s: string) => string
   amber: (s: string) => string
@@ -506,8 +508,8 @@ export function createTuiPalette(depth: ColorDepth, theme: TuiTheme = 'dark'): T
   const wrap = (code: string) => (text: string) =>
     enabled && text.length > 0 ? `\u001b[${code}m${text}\u001b[0m` : text
 
-  const fg = (spec: TuiColorTokenSpec, bold = false) => {
-    const pre = bold ? '1;' : ''
+  const fg = (spec: TuiColorTokenSpec, bold = false, italic = false) => {
+    const pre = `${bold ? '1;' : ''}${italic ? '3;' : ''}`
     if (depth === 'truecolor') {
       return wrap(`${pre}38;2;${spec.rgb}`)
     }
@@ -532,11 +534,13 @@ export function createTuiPalette(depth: ColorDepth, theme: TuiTheme = 'dark'): T
     underline: wrap('4'),
     orange: fg(tokens.orange),
     boldOrange: fg(tokens.orange, true),
+    boldItalicOrange: fg(tokens.orange, true, true),
     teal: fg(tokens.teal),
     boldTeal: fg(tokens.tealHi, true),
     tealHi: fg(tokens.tealHi),
     paper: fg(tokens.paper),
     boldPaper: fg(tokens.paper, true),
+    boldItalicPaper: fg(tokens.paper, true, true),
     slate: fg(tokens.slate),
     border: fg(tokens.border),
     amber: fg(tokens.amber),
