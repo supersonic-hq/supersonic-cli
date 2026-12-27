@@ -38,6 +38,10 @@ import {
   type WorkerRunManifest,
 } from '@supersonic/core'
 import { createTuiSessionDataController } from './tui-session-data'
+import {
+  createTuiSessionListenersController,
+  type TuiSessionListenersController,
+} from './tui-session-listeners'
 import { createTuiSessionRunnerController } from './tui-session-runner'
 import {
   buildMultiBoardRoleSlots,
@@ -287,6 +291,7 @@ export async function runInteractiveTuiSession(
   }
 
   let workersController: TuiSessionWorkersController | null = null
+  let listenersController: TuiSessionListenersController | null = null
   let viewComponentRef: CockpitViewComponent | null = null
 
   const runtime: TuiSessionRuntime = {
@@ -337,6 +342,8 @@ export async function runInteractiveTuiSession(
       lastOscSequence = seq
     },
     redraw,
+    refreshBoardListeners: (opts) =>
+      listenersController?.refreshBoardListeners(opts) ?? Promise.resolve(),
     syncWorkersState: (configOverride) => {
       workersController?.syncWorkersState(configOverride)
     },
@@ -360,6 +367,8 @@ export async function runInteractiveTuiSession(
   }
 
   const data = createTuiSessionDataController(runtime)
+  const listeners = createTuiSessionListenersController(runtime)
+  listenersController = listeners
   const runner = createTuiSessionRunnerController(runtime, data)
   const workers = createTuiSessionWorkersController(runtime, data, runner)
   workersController = workers
@@ -394,6 +403,9 @@ export async function runInteractiveTuiSession(
     if (action.type === 'refresh') {
       redraw()
       data.triggerRefresh()
+      void listeners.refreshBoardListeners({
+        allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
+      })
       return
     }
 
@@ -424,6 +436,8 @@ export async function runInteractiveTuiSession(
         if (activeBoardsList.length > 1) {
           void data.refreshOtherBoardsSnapshots()
         }
+      } else if (action.view === 'workers') {
+        void listeners.refreshBoardListeners({ allBoards: activeBoardsList.length > 1 })
       }
       return
     }
@@ -434,6 +448,7 @@ export async function runInteractiveTuiSession(
         ...(action.selectTaskId ? { selectTaskId: action.selectTaskId } : {}),
         persistLastBoard: true,
       })
+      void listeners.refreshBoardListeners({ boardIds: [action.boardId] })
       return
     }
 
@@ -630,6 +645,7 @@ export async function runInteractiveTuiSession(
     }
     cleanedUp = true
     data.clearPendingDocLoadTimer()
+    listeners.stopListenersPolling()
     workers.stopWorkerOutputPolling()
     workers.stopRehydratedWorkerPolling()
     remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
@@ -671,6 +687,10 @@ export async function runInteractiveTuiSession(
     tuiRunning = true
     workers.syncWorkersState()
     workers.startRehydratedWorkerPolling()
+    listeners.startListenersPolling()
+    void listeners.refreshBoardListeners({
+      allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
+    })
     redraw(true)
 
     if (options.onBeforeLoop) {
@@ -717,6 +737,7 @@ export async function runInteractiveTuiSession(
         activeBoardsList.length > 1
           ? { project_id: projectId }
           : { project_id: projectId, board_id: currentBoardId },
+      presence: false,
       signal: controller.signal,
       onOpen: ({ mode }) => {
         if (controller.signal.aborted) {

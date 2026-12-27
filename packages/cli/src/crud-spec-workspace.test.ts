@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { WORKSPACE_CRUD_COMMAND_GROUPS } from './crud-spec-workspace'
 
 describe('crud-spec-workspace', () => {
-  it('declares docs, search, backlinks, events, recurring, and attachments groups', () => {
+  it('declares docs, search, backlinks, events, recurring, attachments, and workers groups', () => {
     expect(WORKSPACE_CRUD_COMMAND_GROUPS.map((g) => g.name)).toEqual([
       'docs',
       'search',
@@ -10,6 +10,7 @@ describe('crud-spec-workspace', () => {
       'events',
       'recurring',
       'attachments',
+      'workers',
     ])
 
     const search = WORKSPACE_CRUD_COMMAND_GROUPS.find((g) => g.name === 'search')
@@ -22,7 +23,11 @@ describe('crud-spec-workspace', () => {
       const specs = group.leaf ? [group.leaf] : (group.subcommands ?? [])
       expect(specs.length).toBeGreaterThan(0)
       for (const sub of specs) {
-        expect(sub.mcpMappings.length).toBeGreaterThan(0)
+        if (group.name === 'workers' && sub.name === 'list') {
+          expect(sub.mcpMappings).toEqual([])
+        } else {
+          expect(sub.mcpMappings.length).toBeGreaterThan(0)
+        }
       }
     }
   })

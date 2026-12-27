@@ -320,6 +320,12 @@ export function createTuiSessionRunnerController(
         runtime.syncWorkersState(latestConfig)
         runtime.redraw()
       },
+      onListenersChanged: () => {
+        if (controller.signal.aborted || runtime.isCleanedUp()) {
+          return
+        }
+        void runtime.refreshBoardListeners?.({ allBoards: activeBoardsList.length > 1 })
+      },
       onRunFinished: (manifest) => {
         if (controller.signal.aborted) {
           return
@@ -655,5 +661,7 @@ export function createTuiSessionRunnerController(
     saveNativeRunnerSetup,
     triggerRunnerToggle,
     getActiveRunnerTask: () => activeRunnerTask,
+    getActiveWorkerId: () =>
+      activeRunner && !activeRunner.isStopped() ? activeRunner.getWorkerId() : null,
   }
 }

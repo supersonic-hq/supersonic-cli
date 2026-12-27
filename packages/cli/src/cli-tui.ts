@@ -26,6 +26,7 @@ import {
   resolveServerUrl,
   resolveTuiTheme,
   type BoardListItem,
+  type BoardListener,
   type CalendarEvent,
   type CockpitWorkspaceView,
   type DocumentSnapshot,
@@ -619,6 +620,16 @@ export async function runTuiCommand(
       : ctx.signal,
   )
 
+  let initialBoardListeners: BoardListener[] | undefined
+  if (!jsonRequested && !openHumanGatesRequested) {
+    try {
+      const listenersRes = await client.listBoardListeners(projectId, boardId, ctx.signal)
+      initialBoardListeners = listenersRes.listeners
+    } catch {
+      // Older servers or test mocks without /listeners remain supported gracefully
+    }
+  }
+
   const openRunnerSetupFromRunWithoutEnabled = runRequested && !hasRoles && interactive && !runOnce
   const openRunnerSetupOnStart =
     configureRequested || onboardingConfigureRunner || openRunnerSetupFromRunWithoutEnabled
@@ -684,6 +695,7 @@ export async function runTuiCommand(
         }
       : {}),
     runnerConfigured,
+    ...(initialBoardListeners !== undefined ? { boardListeners: initialBoardListeners } : {}),
     ...(workspaceConfig.runner.max_concurrency !== undefined
       ? { globalMaxConcurrency: workspaceConfig.runner.max_concurrency }
       : {}),

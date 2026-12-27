@@ -31,6 +31,7 @@ export {
   runEventsCommand,
   runRecurringCommand,
 } from './crud-workspace'
+export { runWorkersCommand } from './crud-workers'
 
 export const PROJECTS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('projects'))
 export const MEMBERS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('members'))
@@ -42,6 +43,7 @@ export const BACKLINKS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('backlink
 export const EVENTS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('events'))
 export const RECURRING_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('recurring'))
 export const ATTACHMENTS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('attachments'))
+export const WORKERS_HELP_TEXT = formatGroupHelp(getCommandGroupSpec('workers'))
 
 export async function runProjectsCommand(
   args: string[],

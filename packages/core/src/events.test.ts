@@ -952,4 +952,50 @@ describe('SEP-3415 events/stream with deduplication, revocation, and poll fallba
     expect(resyncs).toContain('reconnected')
     expect(res.cursor).toBe('cur-stream-upgraded')
   })
+
+  it('forwards presence, worker_id, and roles parameters on events/stream requests', async () => {
+    const encoder = new TextEncoder()
+    const capturedParams: Record<string, unknown>[] = []
+
+    server.use(
+      http.post(DEFAULT_MCP_ENDPOINT, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.params) {
+          capturedParams.push(body.params)
+        }
+        return new HttpResponse(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-p1"}\n\n'))
+              controller.close()
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+        )
+      }),
+    )
+
+    const ac = new AbortController()
+    await subscribeSep3415Events({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      events: ['task.claimable'],
+      arguments: { project_id: 'p-1', board_id: 'b-1' },
+      presence: false,
+      workerId: 'tui:w-123',
+      roles: ['developer', 'reviewer'],
+      signal: ac.signal,
+      onOpen: () => {
+        ac.abort()
+      },
+      onEvent: () => {},
+    })
+
+    expect(capturedParams).toHaveLength(1)
+    expect(capturedParams[0]).toMatchObject({
+      presence: false,
+      worker_id: 'tui:w-123',
+      roles: ['developer', 'reviewer'],
+    })
+  })
 })

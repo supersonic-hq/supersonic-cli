@@ -192,6 +192,30 @@ export {
 } from './rest-client'
 
 export {
+  BoardListenerHeartbeatResponseSchema,
+  BoardListenerSchema,
+  DEFAULT_LISTENER_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_LISTENER_TTL_SECONDS,
+  LISTENER_MODES,
+  LISTENER_SOURCES,
+  ListBoardListenersResponseSchema,
+  MAX_LISTENER_TTL_SECONDS,
+  MIN_LISTENER_TTL_SECONDS,
+  StopBoardListenerResponseSchema,
+  computeBoardListenerRoleCounts,
+  getNextListenerExpiryMs,
+  isBoardListenerExpired,
+  pruneExpiredBoardListeners,
+  type BoardListener,
+  type BoardListenerHeartbeatResponse,
+  type BoardListenerMode,
+  type BoardListenerSource,
+  type HeartbeatBoardListenersInput,
+  type ListBoardListenersResponse,
+  type StopBoardListenerResponse,
+} from './listeners'
+
+export {
   AccessRevokedError,
   EventsListResponseSchema,
   EventsPollResponseSchema,
@@ -265,6 +289,13 @@ export {
   type WorktreePathOptions,
   type WorktreeProvider,
 } from './worktree'
+
+export {
+  DEFAULT_LISTENER_STOP_TIMEOUT_MS,
+  RunnerListenerPresenceManager,
+  type ActiveWatchedRolesSnapshot,
+  type RunnerListenerPresenceOptions,
+} from './runner-listeners'
 
 export {
   AutonomousQueueRunner,
@@ -433,7 +464,10 @@ export {
   createInitialCockpitState,
   deriveCockpitOsc7501State,
   detectColorDepth,
+  formatListenerModeLabel,
+  formatListenerSourceLabel,
   getActiveBoardStage,
+  getActiveListenersForBoard,
   getActiveTasksTotalCount,
   getAllOrderedTasks,
   getAllTabDisplayCount,
@@ -441,6 +475,7 @@ export {
   getColumnTasks,
   getCompletedStages,
   getCompletedTasksTotalCount,
+  getFilteredBoardListenerEntries,
   getHumanGatedTasks,
   getSelectedTask,
   getStageDisplayCount,
@@ -455,6 +490,8 @@ export {
   launchTaskFromCockpit,
   mergeBoardSnapshotPreservingCompleted,
   parseCockpitKeys,
+  renderBoardListenerRow,
+  renderBoardListenersStrip,
   renderCockpit,
   renderCockpitFrame,
   formatTaskLeaseStatus,
@@ -469,6 +506,7 @@ export {
   updateCockpitSnapshot,
   visibleLength,
   wrapText,
+  type BoardListenerDisplayEntry,
   type CockpitAction,
   type CockpitBoardOption,
   type CockpitBoardSwitcherState,

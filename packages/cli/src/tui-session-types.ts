@@ -98,6 +98,7 @@ export interface InteractiveTuiSessionOptions {
         | 'readTask'
         | 'openBoard'
         | 'listBoardOptions'
+        | 'listBoardListeners'
       >
     >
   endpoint: string
@@ -134,6 +135,7 @@ export interface InteractiveTuiSessionOptions {
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
   rehydratedPollMs?: number
+  listenersPollMs?: number
   docLoadDebounceMs?: number
   isBinaryInstalled?: BinaryInstalledChecker
   signal?: AbortSignal
@@ -201,6 +203,10 @@ export interface TuiSessionRuntime {
   refreshPassiveUpdateNotice(current: CockpitState): CockpitState
   setLastOscSequence(seq: string): void
   redraw(force?: boolean): void
+  refreshBoardListeners?(opts?: {
+    boardIds?: readonly string[]
+    allBoards?: boolean
+  }): Promise<void>
   syncWorkersState(configOverride?: ResolvedWorkspaceConfig): void
   recordFinishedWorker(manifest: WorkerRunManifest): void
   suspendTuiForTakeover(): void
@@ -252,6 +258,7 @@ export interface TuiSessionRunnerController {
   saveNativeRunnerSetup(startRunner: boolean): void
   triggerRunnerToggle(requestedEnable: boolean): void
   getActiveRunnerTask(): Promise<void> | null
+  getActiveWorkerId(): string | null
 }
 
 export interface TuiSessionWorkersController {

@@ -2,6 +2,17 @@ import { randomUUID } from 'node:crypto'
 import { http, HttpResponse, type RequestHandler } from 'msw'
 import { z } from 'zod'
 import type { WorkspaceEvent } from '../events'
+import {
+  DEFAULT_LISTENER_TTL_SECONDS,
+  computeBoardListenerRoleCounts,
+  pruneExpiredBoardListeners,
+  type BoardListener,
+  type BoardListenerHeartbeatResponse,
+  type BoardListenerMode,
+  type BoardListenerSource,
+  type ListBoardListenersResponse,
+  type StopBoardListenerResponse,
+} from '../listeners'
 import type { BoardMetadata, BoardTaskSummary } from '../mcp-client'
 import { serverUrlFromEndpoint } from '../rest-client'
 import { DEFAULT_MCP_ENDPOINT, McpJsonRpcBodySchema } from './msw'
@@ -83,6 +94,20 @@ interface SseSubscriber {
   closed: boolean
 }
 
+function parseFakeListenerSource(value: unknown): BoardListenerSource | undefined {
+  if (value === 'tui' || value === 'skill' || value === 'stream') {
+    return value
+  }
+  return undefined
+}
+
+function parseFakeListenerMode(value: unknown): BoardListenerMode | undefined {
+  if (value === 'live' || value === 'poll') {
+    return value
+  }
+  return undefined
+}
+
 const DEFAULT_STAGE_ORDER = ['Backlog', 'Ready', 'In progress', 'In review', 'Done']
 
 const DEFAULT_STATUSES: Record<string, FakeBoardStage> = {
@@ -104,11 +129,22 @@ export class FakeBoard {
   readonly statuses: Record<string, FakeBoardStage>
 
   private readonly tasks = new Map<string, FakeBoardTaskRecord>()
+  private readonly listeners = new Map<string, BoardListener>()
   private readonly eventLog: WorkspaceEvent[] = []
   private readonly subscribers = new Set<SseSubscriber>()
   private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>()
   private readonly encoder = new TextEncoder()
   readonly toolCalls: FakeToolCallRecord[] = []
+  readonly listenerHeartbeats: Array<{
+    worker_id: string
+    source: BoardListenerSource
+    mode: BoardListenerMode
+    roles: string[]
+    poll_interval_seconds: number | null
+    ttl_seconds: number
+  }> = []
+  readonly listenerStops: string[] = []
+  readonly streamRequests: RecordedEventRequest[] = []
   private historySeq = 0
   private eventSeq = 0
 
@@ -172,6 +208,116 @@ export class FakeBoard {
 
   getTask(taskId: string): FakeBoardTaskRecord | undefined {
     return this.tasks.get(taskId)
+  }
+
+  heartbeatListener(input: {
+    worker_id: string
+    roles: string[]
+    source?: BoardListenerSource
+    mode?: BoardListenerMode
+    poll_interval_seconds?: number | null
+    ttl_seconds?: number
+    owner_handle?: string | null
+    account_id?: string
+    nowMs?: number
+  }): BoardListenerHeartbeatResponse {
+    const nowMs = input.nowMs ?? Date.now()
+    const source: BoardListenerSource = input.source ?? 'skill'
+    const mode: BoardListenerMode = input.mode ?? 'live'
+    const ttlSeconds = input.ttl_seconds ?? DEFAULT_LISTENER_TTL_SECONDS
+    const pollInterval = mode === 'poll' ? (input.poll_interval_seconds ?? 60) : null
+    const validRoles = this.roles.filter((r) => input.roles.includes(r))
+    if (validRoles.length === 0) {
+      throw new Error('roles must be a non-empty subset of board roles')
+    }
+
+    const record: BoardListener = {
+      worker_id: input.worker_id,
+      source,
+      mode,
+      roles: validRoles,
+      poll_interval_seconds: pollInterval,
+      account_id: input.account_id ?? 'acc-fake-1',
+      owner_handle: input.owner_handle !== undefined ? input.owner_handle : 'victor',
+      last_seen_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + ttlSeconds * 1000).toISOString(),
+    }
+    this.listeners.set(record.worker_id, record)
+    this.listenerHeartbeats.push({
+      worker_id: record.worker_id,
+      source: record.source,
+      mode: record.mode,
+      roles: [...record.roles],
+      poll_interval_seconds: record.poll_interval_seconds,
+      ttl_seconds: ttlSeconds,
+    })
+    return { board_id: this.boardId, ...record }
+  }
+
+  registerImplicitStreamListener(opts: {
+    worker_id?: string
+    roles?: string[]
+    roleFilter?: string
+    nowMs?: number
+  }): string | null {
+    const nowMs = opts.nowMs ?? Date.now()
+    const workerId = opts.worker_id ?? `stream:${randomUUID()}`
+    const existing = this.listeners.get(workerId)
+    if (
+      existing &&
+      (existing.source === 'tui' || existing.source === 'skill') &&
+      Date.parse(existing.expires_at) > nowMs
+    ) {
+      // Deduplicate with explicit TUI/Skill heartbeat without overwriting roles/source
+      return null
+    }
+    const resolvedRoles = opts.roles
+      ? this.roles.filter((r) => opts.roles!.includes(r))
+      : opts.roleFilter
+        ? this.roles.filter((r) => r === opts.roleFilter)
+        : [...this.roles]
+    if (resolvedRoles.length === 0) {
+      return null
+    }
+    const record: BoardListener = {
+      worker_id: workerId,
+      source: 'stream',
+      mode: 'live',
+      roles: resolvedRoles,
+      poll_interval_seconds: null,
+      account_id: 'acc-fake-1',
+      owner_handle: 'victor',
+      last_seen_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + 90_000).toISOString(),
+    }
+    this.listeners.set(workerId, record)
+    return workerId
+  }
+
+  removeImplicitStreamListener(workerId: string | null): void {
+    if (!workerId) {
+      return
+    }
+    const existing = this.listeners.get(workerId)
+    if (existing?.source === 'stream') {
+      this.listeners.delete(workerId)
+    }
+  }
+
+  stopListener(workerId: string): StopBoardListenerResponse {
+    this.listeners.delete(workerId)
+    this.listenerStops.push(workerId)
+    return { board_id: this.boardId, worker_id: workerId, stopped: true }
+  }
+
+  listListeners(nowMs = Date.now()): ListBoardListenersResponse {
+    const active = pruneExpiredBoardListeners([...this.listeners.values()], nowMs)
+    return {
+      board_id: this.boardId,
+      as_of: new Date(nowMs).toISOString(),
+      role_counts: computeBoardListenerRoleCounts(this.roles, active, nowMs),
+      listeners: active,
+    }
   }
 
   getBlockers(taskId: string): string[] {
@@ -693,6 +839,26 @@ export class FakeBoard {
             : {}),
           checkpoint: typeof args['checkpoint'] === 'string' ? args['checkpoint'] : '',
         })
+      case 'worker_heartbeat': {
+        if (args['action'] === 'stop') {
+          return this.stopListener(String(args['worker_id']))
+        }
+        const source = parseFakeListenerSource(args['source'])
+        const mode = parseFakeListenerMode(args['mode'])
+        const pollInterval =
+          typeof args['poll_interval_seconds'] === 'number' ||
+          args['poll_interval_seconds'] === null
+            ? args['poll_interval_seconds']
+            : undefined
+        return this.heartbeatListener({
+          worker_id: String(args['worker_id']),
+          roles: Array.isArray(args['roles']) ? args['roles'].map(String) : [],
+          ...(source ? { source } : {}),
+          ...(mode ? { mode } : {}),
+          ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
+          ...(typeof args['ttl_seconds'] === 'number' ? { ttl_seconds: args['ttl_seconds'] } : {}),
+        })
+      }
       default:
         throw new Error(`Unsupported fake-board tool: ${name}`)
     }
@@ -714,6 +880,48 @@ export class FakeBoard {
       http.get(`${baseUrl}/api/v1/projects/:projectId/boards/:boardId`, () => {
         return HttpResponse.json(this.getBoardMetadata())
       }),
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners`, () => {
+        return HttpResponse.json(this.listListeners())
+      }),
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/heartbeat`,
+        async ({ request }) => {
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const source = parseFakeListenerSource(body['source'])
+          const mode = parseFakeListenerMode(body['mode'])
+          const pollInterval =
+            typeof body['poll_interval_seconds'] === 'number' ||
+            body['poll_interval_seconds'] === null
+              ? body['poll_interval_seconds']
+              : undefined
+          try {
+            return HttpResponse.json(
+              this.heartbeatListener({
+                worker_id: String(body['worker_id']),
+                roles: Array.isArray(body['roles']) ? body['roles'].map(String) : [],
+                ...(source ? { source } : {}),
+                ...(mode ? { mode } : {}),
+                ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
+                ...(typeof body['ttl_seconds'] === 'number'
+                  ? { ttl_seconds: body['ttl_seconds'] }
+                  : {}),
+              }),
+            )
+          } catch (err) {
+            return HttpResponse.json(
+              { error: 'invalid', message: err instanceof Error ? err.message : 'invalid' },
+              { status: 422 },
+            )
+          }
+        },
+      ),
+      http.delete(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/:workerId`,
+        ({ params }) => {
+          const workerId = decodeURIComponent(String(params['workerId'] ?? ''))
+          return HttpResponse.json(this.stopListener(workerId))
+        },
+      ),
       http.get(`${baseUrl}/api/v1/projects/:projectId/tasks`, ({ request }) => {
         const url = new URL(request.url)
         const stage = url.searchParams.get('stage') ?? undefined
@@ -855,6 +1063,33 @@ export class FakeBoard {
         const boardId =
           typeof filterArgs?.['board_id'] === 'string' ? filterArgs['board_id'] : undefined
         const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+        const presenceParam = typeof params['presence'] === 'boolean' ? params['presence'] : true
+        const workerIdParam =
+          typeof params['worker_id'] === 'string' ? params['worker_id'] : undefined
+        const rolesParam = Array.isArray(params['roles'])
+          ? params['roles'].filter((item): item is string => typeof item === 'string')
+          : undefined
+        this.streamRequests.push({
+          ...(rawEvents
+            ? { events: rawEvents.filter((item): item is string => typeof item === 'string') }
+            : {}),
+          ...(filterArgs ? { arguments: filterArgs } : {}),
+          cursor: requestedCursor,
+          presence: presenceParam,
+          ...(workerIdParam ? { worker_id: workerIdParam } : {}),
+          ...(rolesParam ? { roles: rolesParam } : {}),
+        })
+
+        const implicitWorkerId =
+          presenceParam && eventTypes?.has('task.claimable')
+            ? this.registerImplicitStreamListener({
+                ...(workerIdParam ? { worker_id: workerIdParam } : {}),
+                ...(rolesParam ? { roles: rolesParam } : {}),
+                ...(typeof filterArgs?.['role'] === 'string'
+                  ? { roleFilter: filterArgs['role'] }
+                  : {}),
+              })
+            : null
 
         const currentCursor = `evt-${String(this.eventSeq)}`
         let subscriberRef: SseSubscriber | undefined
@@ -900,6 +1135,7 @@ export class FakeBoard {
                 if (!sub.closed) {
                   sub.closed = true
                   this.subscribers.delete(sub)
+                  this.removeImplicitStreamListener(implicitWorkerId)
                   try {
                     controller.close()
                   } catch {
@@ -915,6 +1151,7 @@ export class FakeBoard {
               subscriberRef.closed = true
               this.subscribers.delete(subscriberRef)
             }
+            this.removeImplicitStreamListener(implicitWorkerId)
           },
         })
 
@@ -1006,6 +1243,9 @@ export interface RecordedEventRequest {
   events?: string[]
   arguments?: Record<string, unknown>
   cursor?: string | null
+  presence?: boolean
+  worker_id?: string
+  roles?: string[]
 }
 
 export class FakeProject {
@@ -1181,10 +1421,19 @@ export class FakeProject {
           const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
           const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
           const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+          const presenceParam = typeof params['presence'] === 'boolean' ? params['presence'] : true
+          const workerIdParam =
+            typeof params['worker_id'] === 'string' ? params['worker_id'] : undefined
+          const rolesParam = Array.isArray(params['roles'])
+            ? params['roles'].filter((item): item is string => typeof item === 'string')
+            : undefined
           this.streamRequests.push({
             ...(rawEvents ? { events: rawEvents } : {}),
             ...(filterArgs ? { arguments: filterArgs } : {}),
             cursor: requestedCursor,
+            presence: presenceParam,
+            ...(workerIdParam ? { worker_id: workerIdParam } : {}),
+            ...(rolesParam ? { roles: rolesParam } : {}),
           })
 
           if (this.disableStream) {
@@ -1401,6 +1650,72 @@ export class FakeProject {
         }
         return HttpResponse.json(resolved.board.getBoardMetadata())
       }),
+
+      http.get(`${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners`, ({ params }) => {
+        const resolved = this.resolveBoardOrError(String(params['boardId'] ?? ''))
+        if (!resolved.ok) {
+          return HttpResponse.json(
+            { error: { code: resolved.code, message: resolved.message } },
+            { status: resolved.status },
+          )
+        }
+        return HttpResponse.json(resolved.board.listListeners())
+      }),
+
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/heartbeat`,
+        async ({ params, request }) => {
+          const resolved = this.resolveBoardOrError(String(params['boardId'] ?? ''))
+          if (!resolved.ok) {
+            return HttpResponse.json(
+              { error: { code: resolved.code, message: resolved.message } },
+              { status: resolved.status },
+            )
+          }
+          const body = z.record(z.string(), z.unknown()).parse(await request.json())
+          const source = parseFakeListenerSource(body['source'])
+          const mode = parseFakeListenerMode(body['mode'])
+          const pollInterval =
+            typeof body['poll_interval_seconds'] === 'number' ||
+            body['poll_interval_seconds'] === null
+              ? body['poll_interval_seconds']
+              : undefined
+          try {
+            return HttpResponse.json(
+              resolved.board.heartbeatListener({
+                worker_id: String(body['worker_id']),
+                roles: Array.isArray(body['roles']) ? body['roles'].map(String) : [],
+                ...(source ? { source } : {}),
+                ...(mode ? { mode } : {}),
+                ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
+                ...(typeof body['ttl_seconds'] === 'number'
+                  ? { ttl_seconds: body['ttl_seconds'] }
+                  : {}),
+              }),
+            )
+          } catch (err) {
+            return HttpResponse.json(
+              { error: 'invalid', message: err instanceof Error ? err.message : 'invalid' },
+              { status: 422 },
+            )
+          }
+        },
+      ),
+
+      http.delete(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/:workerId`,
+        ({ params }) => {
+          const resolved = this.resolveBoardOrError(String(params['boardId'] ?? ''))
+          if (!resolved.ok) {
+            return HttpResponse.json(
+              { error: { code: resolved.code, message: resolved.message } },
+              { status: resolved.status },
+            )
+          }
+          const workerId = decodeURIComponent(String(params['workerId'] ?? ''))
+          return HttpResponse.json(resolved.board.stopListener(workerId))
+        },
+      ),
 
       http.get(`${baseUrl}/api/v1/projects/:projectId/tasks`, ({ request }) => {
         const url = new URL(request.url)

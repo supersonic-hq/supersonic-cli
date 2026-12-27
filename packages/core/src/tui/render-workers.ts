@@ -1,5 +1,6 @@
 import { truncateToWidth } from '@earendil-works/pi-tui'
 import { hasEmptyStateTopInset } from '../tui-layout'
+import { getFilteredBoardListenerEntries, renderBoardListenerRow } from './render-listeners'
 import { renderActivityLogPane } from './render-workers-activity'
 import { padRightVisible, renderRule, truncateText, visibleLength, wrapText } from './text'
 import type {
@@ -437,6 +438,7 @@ export function renderPausedRoleRow(params: {
 
 const WORKERS_STACKED_MAX_RECENT_NARROW = 3
 const WORKERS_STACKED_MAX_RECENT_MEDIUM = 4
+const WORKERS_STACKED_MAX_LISTENERS = 4
 
 export function getEmptyActiveWorkersLines(state: CockpitState, width: number): string[] {
   const emptyMsg = state.runnerConfigured
@@ -453,6 +455,7 @@ export function renderWorkersLeftColumn(params: {
   originY?: number
   nowMs?: number
   maxRecentRows?: number
+  maxListenerRows?: number
   sectionSpacing?: boolean
   omitLocation?: boolean
 }): {
@@ -467,6 +470,7 @@ export function renderWorkersLeftColumn(params: {
     palette,
     nowMs,
     maxRecentRows,
+    maxListenerRows,
     sectionSpacing = true,
     omitLocation,
   } = params
@@ -482,6 +486,8 @@ export function renderWorkersLeftColumn(params: {
   const workers = filteredFleet.workers
   const paused = filteredFleet.pausedRoles
   const recentEntries = filteredFleet.recentEntries
+  const listenersData = getFilteredBoardListenerEntries(state, nowMs)
+  const listenerEntries = listenersData.entries
   const showBoardPrefix = filteredFleet.isMultiBoard
   const totalSelectable = workers.length + paused.length + recentEntries.length
   const selectedIdx = Math.max(
@@ -491,6 +497,12 @@ export function renderWorkersLeftColumn(params: {
 
   const emptyActiveLines = workers.length === 0 ? getEmptyActiveWorkersLines(state, width) : []
   const desiredPausedBody = paused.length
+  const desiredListenersBody =
+    listenerEntries.length === 0
+      ? 1
+      : maxListenerRows !== undefined
+        ? Math.min(listenerEntries.length, maxListenerRows)
+        : listenerEntries.length
   const desiredRecentBody =
     maxRecentRows !== undefined
       ? Math.min(recentEntries.length, maxRecentRows)
@@ -498,10 +510,15 @@ export function renderWorkersLeftColumn(params: {
 
   const showPaused = paused.length > 0 && height >= 4
   const minAfterPaused = 2 + (showPaused ? 2 : 0)
-  const showRecent = recentEntries.length > 0 && height - minAfterPaused >= 2
+  const showListeners =
+    listenersData.loaded &&
+    (listenerEntries.length > 0 ? height - minAfterPaused >= 2 : height - minAfterPaused >= 4)
+  const minAfterListeners = minAfterPaused + (showListeners ? 2 : 0)
+  const showRecent = recentEntries.length > 0 && height - minAfterListeners >= 2
   const emptyActiveTopInset =
     workers.length === 0 &&
     !showPaused &&
+    !showListeners &&
     !showRecent &&
     hasEmptyStateTopInset(Math.max(0, height - 1))
   const desiredActiveBody =
@@ -509,10 +526,14 @@ export function renderWorkersLeftColumn(params: {
       ? Math.max(1, emptyActiveLines.length + (emptyActiveTopInset ? 1 : 0))
       : workers.length
 
-  const baseMin = 2 + (showPaused ? 2 : 0) + (showRecent ? 2 : 0)
+  const baseMin = 2 + (showPaused ? 2 : 0) + (showListeners ? 2 : 0) + (showRecent ? 2 : 0)
   let spacerSlack = Math.max(0, height - baseMin)
   const usePausedSpacer = sectionSpacing && showPaused && spacerSlack >= 1
   if (usePausedSpacer) {
+    spacerSlack -= 1
+  }
+  const useListenersSpacer = sectionSpacing && showListeners && spacerSlack >= 1
+  if (useListenersSpacer) {
     spacerSlack -= 1
   }
   const useRecentSpacer = sectionSpacing && showRecent && spacerSlack >= 1
@@ -520,16 +541,23 @@ export function renderWorkersLeftColumn(params: {
     spacerSlack -= 1
   }
 
-  const totalHeaders = 1 + (showPaused ? 1 : 0) + (showRecent ? 1 : 0)
-  const totalSpacers = (usePausedSpacer ? 1 : 0) + (useRecentSpacer ? 1 : 0)
+  const totalHeaders = 1 + (showPaused ? 1 : 0) + (showListeners ? 1 : 0) + (showRecent ? 1 : 0)
+  const totalSpacers =
+    (usePausedSpacer ? 1 : 0) + (useListenersSpacer ? 1 : 0) + (useRecentSpacer ? 1 : 0)
   const bodyPool = Math.max(0, height - totalHeaders - totalSpacers)
 
   let workerRowsBudget = Math.min(bodyPool, 1)
   let pausedRowsBudget = showPaused ? Math.min(bodyPool - workerRowsBudget, 1) : 0
-  let recentRowsBudget = showRecent
+  let listenerRowsBudget = showListeners
     ? Math.min(bodyPool - workerRowsBudget - pausedRowsBudget, 1)
     : 0
-  let pool = Math.max(0, bodyPool - workerRowsBudget - pausedRowsBudget - recentRowsBudget)
+  let recentRowsBudget = showRecent
+    ? Math.min(bodyPool - workerRowsBudget - pausedRowsBudget - listenerRowsBudget, 1)
+    : 0
+  let pool = Math.max(
+    0,
+    bodyPool - workerRowsBudget - pausedRowsBudget - listenerRowsBudget - recentRowsBudget,
+  )
   while (pool > 0) {
     let progressed = false
     if (workerRowsBudget < desiredActiveBody && pool > 0) {
@@ -539,6 +567,11 @@ export function renderWorkersLeftColumn(params: {
     }
     if (showPaused && pausedRowsBudget < desiredPausedBody && pool > 0) {
       pausedRowsBudget += 1
+      pool -= 1
+      progressed = true
+    }
+    if (showListeners && listenerRowsBudget < desiredListenersBody && pool > 0) {
+      listenerRowsBudget += 1
       pool -= 1
       progressed = true
     }
@@ -660,6 +693,50 @@ export function renderWorkersLeftColumn(params: {
         ...(rendered.resumeRect ? { resumeRect: rendered.resumeRect } : {}),
       })
       lines.push(rendered.line)
+    }
+  }
+
+  // Board listeners section (remote TUI, /supersonic-worker Skill, events/stream, and local TUI)
+  if (showListeners && lines.length < height) {
+    if (useListenersSpacer && lines.length < height) {
+      lines.push(' '.repeat(width))
+    }
+    const effectiveListenerRows = Math.min(
+      listenerRowsBudget,
+      Math.max(0, height - lines.length - 1),
+    )
+    const overflowCount = Math.max(0, listenerEntries.length - effectiveListenerRows)
+    const listenersMeta =
+      overflowCount > 0
+        ? `${String(listenerEntries.length)} (+${String(overflowCount)} more)`
+        : String(listenerEntries.length)
+    sectionRuleRowIndices.add(lines.length)
+    lines.push(renderRule(width, palette, 'Board listeners', listenersMeta))
+    if (listenerEntries.length === 0) {
+      if (effectiveListenerRows > 0 && lines.length < height) {
+        lines.push(
+          padRightVisible(
+            `  ${palette.slate(truncateText('No active board listeners.', Math.max(1, width - 2)))}`,
+            width,
+          ),
+        )
+      }
+    } else {
+      const visibleListeners = listenerEntries.slice(0, effectiveListenerRows)
+      for (const entry of visibleListeners) {
+        if (lines.length >= height) {
+          break
+        }
+        lines.push(
+          renderBoardListenerRow({
+            entry,
+            width,
+            palette,
+            showBoardPrefix: showBoardPrefix && !filteredFleet.activeFilterId,
+            ...(nowMs !== undefined ? { nowMs } : {}),
+          }),
+        )
+      }
     }
   }
 
@@ -860,12 +937,22 @@ export function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
-  // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles + capped Recently finished) on top, Activity Log below
+  // Medium (80..109) & Narrow (< 80 list mode): stacked Active Workers (+ Paused Roles + Board listeners + capped Recently finished) on top, Activity Log below
   const recentDisplayCount = filteredFleet.recentEntries.length
+  const listenersData = getFilteredBoardListenerEntries(state, nowMs)
+  const stackedListenersCount = listenersData.loaded
+    ? Math.max(
+        listenersData.entries.length > 0 ? 1 : 0,
+        Math.min(listenersData.entries.length, WORKERS_STACKED_MAX_LISTENERS),
+      )
+    : 0
   const stackedMaxRecent =
     layoutWidth < 64 ? WORKERS_STACKED_MAX_RECENT_NARROW : WORKERS_STACKED_MAX_RECENT_MEDIUM
   const minTopCore =
-    2 + (filteredFleet.pausedRoles.length > 0 ? 2 : 0) + (recentDisplayCount > 0 ? 2 : 0)
+    2 +
+    (filteredFleet.pausedRoles.length > 0 ? 2 : 0) +
+    (stackedListenersCount > 0 ? 2 : 0) +
+    (recentDisplayCount > 0 ? 2 : 0)
   const hasLogSpacer = afterRunner >= minTopCore + 2 + 1
   const hasTopSpacer = allowTopSpacer && afterRunner >= minTopCore + 2 + (hasLogSpacer ? 1 : 0) + 1
 
@@ -887,9 +974,13 @@ export function renderWorkersViewWithLayout(params: {
       : filteredFleet.workers.length)
   const pausedNeed =
     filteredFleet.pausedRoles.length > 0 ? 1 + 1 + filteredFleet.pausedRoles.length : 0
+  const listenersNeed =
+    listenersData.loaded && (listenersData.entries.length > 0 || remainingForPanes >= 10)
+      ? 1 + 1 + Math.max(1, Math.min(listenersData.entries.length, WORKERS_STACKED_MAX_LISTENERS))
+      : 0
   const recentNeed =
     recentDisplayCount > 0 ? 1 + 1 + Math.min(recentDisplayCount, stackedMaxRecent) : 0
-  const actualTopNeed = activeNeed + pausedNeed + recentNeed
+  const actualTopNeed = activeNeed + pausedNeed + listenersNeed + recentNeed
 
   const minLogHeight = remainingForPanes >= 12 ? 4 : remainingForPanes >= 6 ? 3 : 2
   const maxTopAllowed = Math.max(2, remainingForPanes - minLogHeight)
@@ -906,6 +997,7 @@ export function renderWorkersViewWithLayout(params: {
     palette,
     originY: contentOriginY,
     maxRecentRows: stackedMaxRecent,
+    maxListenerRows: WORKERS_STACKED_MAX_LISTENERS,
     sectionSpacing: true,
     omitLocation: width < 64,
     ...(nowMs !== undefined ? { nowMs } : {}),

@@ -16,6 +16,7 @@ import {
   type WatchedBoardRunnerConfig,
 } from './runner-drain'
 import { resolveSlotExit } from './runner-exit'
+import { RunnerListenerPresenceManager, type ActiveWatchedRolesSnapshot } from './runner-listeners'
 import {
   DEFAULT_OBSERVATION_RETRY_DELAYS_MS,
   DEFAULT_POST_HANDOFF_POLL_MS,
@@ -131,10 +132,14 @@ export interface QueueRunnerOptions {
   worktreeProvider?: WorktreeProvider
   spawner?: AgentSpawner
   now?: () => number
+  workerId?: string
+  listenerHeartbeatIntervalMs?: number
+  listenerTtlSeconds?: number
   updateNotice?: string
   waitForIdleOnAbort?: boolean
   onLog?: (message: string) => void
   onStateChange?: () => void
+  onListenersChanged?: () => void
   onRunFinished?: (manifest: WorkerRunManifest) => void
   onBoardEvent?: (boardId: string, event: WorkspaceEvent) => void
   onBoardDropped?: (boardId: string, reason: string) => void
@@ -161,6 +166,7 @@ export class AutonomousQueueRunner {
   private readonly worktreeProvider: WorktreeProvider
   private readonly spawner: AgentSpawner
   private readonly now: () => number
+  private readonly workerId: string
   private readonly permissions: AgentPermissionMode
   private readonly watchedBoards = new Map<string, WatchedBoardRunnerConfig>()
   private readonly droppedBoardIds = new Set<string>()
@@ -172,6 +178,7 @@ export class AutonomousQueueRunner {
   private readonly emittedMcpHints = new Set<string>()
   private readonly slotMonitor: RunnerSlotMonitor
   private readonly drainDeps: RunnerDrainDeps
+  private readonly listenerPresence: RunnerListenerPresenceManager
   private roundRobinDrainInFlight = false
   private pendingRoundRobinRedrain = false
   private runSignal?: AbortSignal
@@ -180,6 +187,7 @@ export class AutonomousQueueRunner {
     this.options = options
     this.client = new SupersonicRestClient({ serverUrl: options.endpoint, token: options.token })
     this.now = options.now ?? (() => Date.now())
+    this.workerId = options.workerId?.trim() || `tui:${randomUUID()}`
     this.worktreeProvider = options.worktreeProvider ?? new GitWorktreeManager({ now: this.now })
     this.spawner = options.spawner ?? defaultAgentSpawner
     this.permissions = options.permissions ?? 'auto'
@@ -253,6 +261,20 @@ export class AutonomousQueueRunner {
       dispatchCandidate: (candidate) => this.dispatchClaimableTask(candidate),
       log: (message) => this.log(message),
     }
+    this.listenerPresence = new RunnerListenerPresenceManager({
+      client: this.client,
+      projectId: this.options.projectId,
+      workerId: this.workerId,
+      getActiveRolesByBoard: () => this.computeActiveWatchedRolesByBoard(),
+      ...(options.listenerHeartbeatIntervalMs !== undefined
+        ? { heartbeatIntervalMs: options.listenerHeartbeatIntervalMs }
+        : {}),
+      ...(options.listenerTtlSeconds !== undefined
+        ? { ttlSeconds: options.listenerTtlSeconds }
+        : {}),
+      onLog: (message) => this.log(message),
+      ...(options.onListenersChanged ? { onListenersChanged: options.onListenersChanged } : {}),
+    })
   }
 
   private trackCompletion(promise: Promise<void>): void {
@@ -297,6 +319,63 @@ export class AutonomousQueueRunner {
     }))
   }
 
+  getWorkerId(): string {
+    return this.workerId
+  }
+
+  updateWatchedBoards(boards: readonly WatchedBoardRunnerConfig[]): void {
+    this.watchedBoards.clear()
+    for (const board of boards) {
+      if (Object.keys(board.roles).length === 0) {
+        continue
+      }
+      this.watchedBoards.set(board.boardId, {
+        boardId: board.boardId,
+        ...(board.boardKey ? { boardKey: board.boardKey } : {}),
+        ...(board.boardName ? { boardName: board.boardName } : {}),
+        roles: { ...board.roles },
+      })
+    }
+    this.fsmConfig = this.buildFsmConfig()
+    this.notifyStateChange()
+    void this.listenerPresence.syncNow()
+  }
+
+  private computeActiveWatchedRolesByBoard(): ActiveWatchedRolesSnapshot {
+    const currentTime = this.now()
+    const tripped = getTrippedCircuitBreakers(this.state, currentTime)
+    const rolesByBoard = new Map<string, string[]>()
+    let nextBackoffExpiryMs: number | null = null
+
+    for (const [boardId, boardCfg] of this.watchedBoards) {
+      const activeRoles: string[] = []
+      for (const role of Object.keys(boardCfg.roles)) {
+        if (this.state.pausedRoles.has(boardRoleKey(boardId, role))) {
+          continue
+        }
+        const activeBreaker = tripped.find(
+          (entry) =>
+            entry.role === role &&
+            (!entry.boardId || entry.boardId === boardId) &&
+            (entry.backoffUntil === undefined || entry.backoffUntil > currentTime),
+        )
+        if (activeBreaker) {
+          if (activeBreaker.backoffUntil !== undefined) {
+            const delta = activeBreaker.backoffUntil - currentTime
+            if (nextBackoffExpiryMs === null || delta < nextBackoffExpiryMs) {
+              nextBackoffExpiryMs = delta
+            }
+          }
+          continue
+        }
+        activeRoles.push(role)
+      }
+      rolesByBoard.set(boardId, activeRoles)
+    }
+
+    return { rolesByBoard, nextBackoffExpiryMs }
+  }
+
   getDroppedBoardIds(): string[] {
     return [...this.droppedBoardIds]
   }
@@ -324,6 +403,7 @@ export class AutonomousQueueRunner {
   stop(): void {
     this.state = markRunnerStopped(this.state)
     this.slotMonitor.clearAllTimers()
+    this.listenerPresence.pauseTimers()
   }
 
   markWorkerStopped(taskId: string): boolean {
@@ -346,6 +426,7 @@ export class AutonomousQueueRunner {
       const target = result.resumedTarget
       this.log(`Resumed role "${this.formatBoardRoleLabel(target.boardId, target.role)}".`)
       this.notifyStateChange()
+      void this.listenerPresence.syncNow()
       if (this.watchedBoards.has(target.boardId)) {
         this.scheduleDrainBoardRole(target.boardId, target.role)
       }
@@ -378,6 +459,7 @@ export class AutonomousQueueRunner {
     this.log(`Dropped board ${label} from watch set (${reason}); ${remainingNote}`)
     this.options.onBoardDropped?.(boardId, reason)
     this.notifyStateChange()
+    void this.listenerPresence.syncNow()
     return true
   }
 
@@ -648,6 +730,9 @@ export class AutonomousQueueRunner {
       } else if (decision.log) {
         this.log(decision.log)
       }
+      if (decision.reason === 'circuit_breaker_tripped') {
+        void this.listenerPresence.syncNow()
+      }
       return false
     }
 
@@ -746,12 +831,15 @@ export class AutonomousQueueRunner {
         : { project_id: this.options.projectId }
 
     try {
+      void this.listenerPresence.start()
       const subResult = await subscribeSep3415Events({
         ...this.options.eventStreamOptions,
         endpoint: this.options.endpoint,
         token: this.options.token,
         events: ['task.claimable', 'board.updated', 'task.human_gated'],
         arguments: eventArguments,
+        presence: false,
+        workerId: this.workerId,
         ...(signal ? { signal } : {}),
         ...(maxFallbackPolls !== undefined ? { maxFallbackPolls } : {}),
         onOpen: async ({ mode }) => {
@@ -804,6 +892,7 @@ export class AutonomousQueueRunner {
     } finally {
       signal?.removeEventListener('abort', onSignalAbort)
       this.stop()
+      await this.listenerPresence.stopAll()
       delete this.runSignal
     }
   }
@@ -936,6 +1025,14 @@ export class AutonomousQueueRunner {
     }
 
     this.notifyStateChange()
+
+    if (
+      resolution.outcome === 'paused' ||
+      resolution.outcome === 'circuit_breaker_tripped' ||
+      resolution.circuitBreaker?.trippedAt !== undefined
+    ) {
+      void this.listenerPresence.syncNow()
+    }
 
     if (resolution.statusChange) {
       this.notifyStatus(resolution.statusChange.state, resolution.statusChange.meta)

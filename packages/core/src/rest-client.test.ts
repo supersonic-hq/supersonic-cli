@@ -609,4 +609,87 @@ describe('SupersonicRestClient (MSW)', () => {
     const legacySnap = await client.listTasks('proj-1', 'board-1', { stage: 'legacy' })
     expect(legacySnap.stage_counts).toBeUndefined()
   })
+
+  it('supports heartbeatBoardListeners, listBoardListeners, and stopBoardListener over REST v1', async () => {
+    const captured: Array<{ op: string; payload: unknown }> = []
+
+    server.use(
+      ...createRestHandlers(
+        {
+          heartbeatBoardListeners: (_projectId, boardId, body) => {
+            captured.push({ op: 'heartbeat', payload: { boardId, body } })
+            return {
+              board_id: boardId,
+              worker_id: String(body['worker_id']),
+              source: typeof body['source'] === 'string' ? body['source'] : 'tui',
+              mode: typeof body['mode'] === 'string' ? body['mode'] : 'live',
+              roles: Array.isArray(body['roles']) ? body['roles'].map(String) : [],
+              poll_interval_seconds:
+                typeof body['poll_interval_seconds'] === 'number'
+                  ? body['poll_interval_seconds']
+                  : null,
+              account_id: 'acc-1',
+              owner_handle: 'victor',
+              last_seen_at: '2026-12-27T16:00:00.000Z',
+              expires_at: '2026-12-27T16:02:00.000Z',
+            }
+          },
+          listBoardListeners: (_projectId, boardId) => {
+            captured.push({ op: 'list', payload: { boardId } })
+            return {
+              board_id: boardId,
+              as_of: '2026-12-27T16:00:05.000Z',
+              role_counts: { developer: 1, reviewer: 0 },
+              listeners: [
+                {
+                  worker_id: 'tui:abc/123',
+                  source: 'tui',
+                  mode: 'live',
+                  roles: ['developer'],
+                  poll_interval_seconds: null,
+                  account_id: 'acc-1',
+                  owner_handle: 'victor',
+                  last_seen_at: '2026-12-27T16:00:00.000Z',
+                  expires_at: '2026-12-27T16:02:00.000Z',
+                },
+              ],
+            }
+          },
+          stopBoardListener: (_projectId, boardId, workerId) => {
+            captured.push({ op: 'stop', payload: { boardId, workerId } })
+            return {
+              board_id: boardId,
+              worker_id: workerId,
+              stopped: true,
+            }
+          },
+        },
+        SERVER_URL,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: SERVER_URL, token: 'tok-123' })
+    const hb = await client.heartbeatBoardListeners('proj-1', 'board-1', {
+      worker_id: 'tui:abc/123',
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer'],
+      ttl_seconds: 120,
+    })
+    expect(hb.board_id).toBe('board-1')
+    expect(hb.worker_id).toBe('tui:abc/123')
+    expect(hb.owner_handle).toBe('victor')
+
+    const listed = await client.listBoardListeners('proj-1', 'board-1')
+    expect(listed.role_counts).toEqual({ developer: 1, reviewer: 0 })
+    expect(listed.listeners).toHaveLength(1)
+
+    const stopped = await client.stopBoardListener('proj-1', 'board-1', 'tui:abc/123')
+    expect(stopped).toEqual({
+      board_id: 'board-1',
+      worker_id: 'tui:abc/123',
+      stopped: true,
+    })
+    expect(captured.map((c) => c.op)).toEqual(['heartbeat', 'list', 'stop'])
+  })
 })

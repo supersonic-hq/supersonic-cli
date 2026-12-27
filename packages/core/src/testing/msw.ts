@@ -120,6 +120,19 @@ export interface RestV1HandlerMap {
   ) => unknown
   listEvents?: (projectId: string, url: URL, request: Request) => unknown
   searchLinks?: (projectId: string, url: URL, request: Request) => unknown
+  listBoardListeners?: (projectId: string, boardId: string, request: Request) => unknown
+  heartbeatBoardListeners?: (
+    projectId: string,
+    boardId: string,
+    body: Record<string, unknown>,
+    request: Request,
+  ) => unknown
+  stopBoardListener?: (
+    projectId: string,
+    boardId: string,
+    workerId: string,
+    request: Request,
+  ) => unknown
 }
 
 const JsonRecordSchema = z.record(z.string(), z.unknown())
@@ -507,6 +520,54 @@ export function createRestHandlers(
       ),
     )
   }
+  if (map.listBoardListeners) {
+    const fn = map.listBoardListeners
+    handlers.push(
+      http.get(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners`,
+        async ({ params, request }) =>
+          toJsonResponse(
+            await fn(String(params['projectId'] ?? ''), String(params['boardId'] ?? ''), request),
+          ),
+      ),
+    )
+  }
+  if (map.heartbeatBoardListeners) {
+    const fn = map.heartbeatBoardListeners
+    handlers.push(
+      http.post(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/heartbeat`,
+        async ({ params, request }) => {
+          const body = JsonRecordSchema.parse(await request.json())
+          return toJsonResponse(
+            await fn(
+              String(params['projectId'] ?? ''),
+              String(params['boardId'] ?? ''),
+              body,
+              request,
+            ),
+          )
+        },
+      ),
+    )
+  }
+  if (map.stopBoardListener) {
+    const fn = map.stopBoardListener
+    handlers.push(
+      http.delete(
+        `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/:workerId`,
+        async ({ params, request }) =>
+          toJsonResponse(
+            await fn(
+              String(params['projectId'] ?? ''),
+              String(params['boardId'] ?? ''),
+              decodeURIComponent(String(params['workerId'] ?? '')),
+              request,
+            ),
+          ),
+      ),
+    )
+  }
 
   return handlers
 }
@@ -652,6 +713,32 @@ export function createSupersonicHandlers(
             },
             req,
           ),
+        listBoardListeners: (_projectId, boardId) => ({
+          board_id: boardId,
+          as_of: new Date().toISOString(),
+          role_counts: {},
+          listeners: [],
+        }),
+        heartbeatBoardListeners: (_projectId, boardId, body) => ({
+          board_id: boardId,
+          worker_id: typeof body['worker_id'] === 'string' ? body['worker_id'] : 'tui:test',
+          source: typeof body['source'] === 'string' ? body['source'] : 'tui',
+          mode: typeof body['mode'] === 'string' ? body['mode'] : 'live',
+          roles: Array.isArray(body['roles']) ? body['roles'].map(String) : ['developer'],
+          poll_interval_seconds:
+            typeof body['poll_interval_seconds'] === 'number'
+              ? body['poll_interval_seconds']
+              : null,
+          account_id: 'acc-test',
+          owner_handle: 'tester',
+          last_seen_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+        }),
+        stopBoardListener: (_projectId, boardId, workerId) => ({
+          board_id: boardId,
+          worker_id: workerId,
+          stopped: true,
+        }),
       },
       endpoint,
     ),

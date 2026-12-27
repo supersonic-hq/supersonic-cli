@@ -60,6 +60,16 @@ import {
   type TtyWritable,
 } from './tui-session'
 
+async function waitUntilCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition')
+    }
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
 function assertBalancedOsc8(frame: string): void {
   let i = 0
   let open = false
@@ -6548,5 +6558,149 @@ sys.stdout.buffer.write(b''.join(chunks))
 
     input.write('q')
     await sessionPromise
+  })
+
+  it('stays silent in browse-only TUI while displaying remote listeners, and heartbeats/deregisters cleanly when runner is active (ENG-388)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+    const board = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [],
+    })
+    // Seed a remote /supersonic-worker Skill listener + an events/stream listener
+    board.heartbeatListener({
+      worker_id: 'skill:remote-1',
+      source: 'skill',
+      mode: 'poll',
+      poll_interval_seconds: 300,
+      roles: ['reviewer'],
+      owner_handle: 'alice',
+      ttl_seconds: 600,
+    })
+    board.heartbeatListener({
+      worker_id: 'stream:remote-2',
+      source: 'stream',
+      mode: 'live',
+      roles: ['developer'],
+      owner_handle: 'bob',
+      ttl_seconds: 120,
+    })
+
+    server.use(...board.createHandlers())
+
+    // Save local runner config so R can start the runner on demand
+    saveProjectConfig(repoDir, { project_id: projectId, board_id: boardId })
+    saveLocalConfig(repoDir, {
+      runner: {
+        boards: {
+          [boardId]: {
+            enabled: true,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId,
+      snapshot: {
+        board: board.getBoardMetadata(),
+        tasks: [],
+      },
+      runnerConfigured: true,
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId,
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      listenersPollMs: 0,
+      input,
+      output,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      signalTarget: new EventEmitter(),
+    })
+
+    // Wait for browse-only startup fetch + SSE stream open
+    await waitUntilCondition(() => board.streamRequests.length >= 1)
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('developer 1'))
+
+    // 1. Browse-only silence: ZERO tui heartbeats sent and events/stream opted out (`presence: false`)
+    expect(board.streamRequests[0]?.presence).toBe(false)
+    expect(board.listenerHeartbeats.filter((h) => h.source === 'tui')).toHaveLength(0)
+    expect(board.listListeners().listeners.map((l) => l.worker_id)).toEqual([
+      'skill:remote-1',
+      'stream:remote-2',
+    ])
+
+    // Board (1) header shows remote listeners
+    const boardPlain = stripAnsi(output.allText())
+    expect(boardPlain).toContain('Listeners')
+    expect(boardPlain).toContain('developer 1')
+    expect(boardPlain).toContain('reviewer 1')
+
+    // Switch to Workers (4) -> shows remote Skill + Stream listeners
+    const beforeWorkers = output.allText().length
+    input.write('4')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeWorkers)).includes('Board listeners'),
+    )
+    const workersPlain = stripAnsi(output.allText().slice(beforeWorkers))
+    expect(workersPlain).toContain('Skill')
+    expect(workersPlain).toContain('Poll · 5m')
+    expect(workersPlain).toContain('@alice')
+    expect(workersPlain).toContain('Stream')
+    expect(workersPlain).toContain('@bob')
+
+    // 2. Press R to toggle runner ON -> emits explicit TUI heartbeat and renders TUI (local)
+    const beforeRun = output.allText().length
+    input.write('R')
+    await waitUntilCondition(
+      () => board.listenerHeartbeats.filter((h) => h.source === 'tui').length >= 1,
+    )
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeRun)).includes('TUI (local)'),
+    )
+
+    const tuiHeartbeat = board.listenerHeartbeats.find((h) => h.source === 'tui')
+    expect(tuiHeartbeat).toMatchObject({
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer'],
+      ttl_seconds: 120,
+    })
+    expect(board.listListeners().role_counts).toEqual({ developer: 2, reviewer: 1 })
+
+    // 3. Quit TUI -> runner deregisters its TUI listener cleanly, leaving only remote listeners
+    input.write('q')
+    await sessionPromise
+
+    expect(board.listenerStops).toContain(tuiHeartbeat!.worker_id)
+    expect(board.listListeners().listeners.map((l) => l.worker_id)).toEqual([
+      'skill:remote-1',
+      'stream:remote-2',
+    ])
   })
 })

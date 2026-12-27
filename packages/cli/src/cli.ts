@@ -32,6 +32,7 @@ import {
   runRecurringCommand,
   runSearchCommand,
   runTasksCommand,
+  runWorkersCommand,
 } from './crud-commands'
 import { isInteractiveTty } from './runner-wizard'
 import { SETUP_HELP_TEXT, isSetupTarget, runSetup, type SetupCommandRunner } from './setup'
@@ -80,6 +81,7 @@ Commands:
   events       Calendar events CRUD (list|create|update|delete [--json] [--readonly])
   recurring    Recurring task schedules CRUD (list|create|update|delete [--json] [--readonly])
   attachments  Read, download, and upload project attachments (read|upload [--json] [--readonly])
+  workers      Register, stop, and list standing board role listeners (heartbeat|stop|list [--json] [--readonly])
   agent        Configure coding agents, Remote HTTP MCP, skills, and .supersonic/config.json (setup [client] [--cli-only] [--dry-run] [--json])
   login        Authenticate with Supersonic (auto-device over SSH/headless, --device, --callback-port, --api-key, --api-key-stdin)
   open         Open the Supersonic web app for this repo, board, or task (alias: web; --documents, --calendar, --activity, --projects, --external, --print-url)
@@ -372,6 +374,17 @@ export async function runCli(
 
     if (command === 'attachments') {
       return await runAttachmentsCommand(rest, {
+        cwd,
+        configDir,
+        env,
+        stdin: ctx.stdin ?? process.stdin,
+        stdout: ctx.stdout ?? process.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+    }
+
+    if (command === 'workers') {
+      return await runWorkersCommand(rest, {
         cwd,
         configDir,
         env,

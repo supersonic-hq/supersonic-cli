@@ -1,6 +1,15 @@
 import { z } from 'zod'
 import { mcpEndpointForServer, normalizeServerUrl } from './config'
 import {
+  BoardListenerHeartbeatResponseSchema,
+  ListBoardListenersResponseSchema,
+  StopBoardListenerResponseSchema,
+  type BoardListenerHeartbeatResponse,
+  type HeartbeatBoardListenersInput,
+  type ListBoardListenersResponse,
+  type StopBoardListenerResponse,
+} from './listeners'
+import {
   BoardListItemSchema,
   BoardMetadataSchema,
   BoardSnapshotSchema,
@@ -980,5 +989,49 @@ export class SupersonicRestClient {
     }
 
     return items
+  }
+
+  async listBoardListeners(
+    projectId: string,
+    boardId: string,
+    signal?: AbortSignal,
+  ): Promise<ListBoardListenersResponse> {
+    const raw = await this.requestJson(
+      'GET',
+      `/api/v1/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/listeners`,
+      signal ? { signal } : {},
+    )
+    return ListBoardListenersResponseSchema.parse(raw)
+  }
+
+  async heartbeatBoardListeners(
+    projectId: string,
+    boardId: string,
+    input: HeartbeatBoardListenersInput,
+    signal?: AbortSignal,
+  ): Promise<BoardListenerHeartbeatResponse> {
+    const raw = await this.requestJson(
+      'POST',
+      `/api/v1/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/listeners/heartbeat`,
+      {
+        body: input,
+        ...(signal ? { signal } : {}),
+      },
+    )
+    return BoardListenerHeartbeatResponseSchema.parse(raw)
+  }
+
+  async stopBoardListener(
+    projectId: string,
+    boardId: string,
+    workerId: string,
+    signal?: AbortSignal,
+  ): Promise<StopBoardListenerResponse> {
+    const raw = await this.requestJson(
+      'DELETE',
+      `/api/v1/projects/${encodeURIComponent(projectId)}/boards/${encodeURIComponent(boardId)}/listeners/${encodeURIComponent(workerId)}`,
+      signal ? { signal } : {},
+    )
+    return StopBoardListenerResponseSchema.parse(raw)
   }
 }
