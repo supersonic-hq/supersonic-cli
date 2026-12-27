@@ -258,6 +258,7 @@ export interface TuiSessionRunnerController {
   saveNativeRunnerSetup(startRunner: boolean): void
   triggerRunnerToggle(requestedEnable: boolean): void
   getActiveRunnerTask(): Promise<void> | null
+  getPendingRunnerTasks(): Promise<void>[]
   getActiveWorkerId(): string | null
 }
 

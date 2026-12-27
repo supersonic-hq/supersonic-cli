@@ -80,6 +80,7 @@ export interface FakeBoardOptions {
   stageOrder?: string[]
   statuses?: Record<string, FakeBoardStage>
   tasks?: FakeBoardTaskInput[]
+  now?: () => number
 }
 
 export interface FakeToolCallRecord {
@@ -108,6 +109,76 @@ function parseFakeListenerMode(value: unknown): BoardListenerMode | undefined {
   return undefined
 }
 
+function parseFakeHeartbeatInput(raw: Record<string, unknown>): {
+  worker_id: string
+  roles: string[]
+  source?: BoardListenerSource
+  mode?: BoardListenerMode
+  poll_interval_seconds?: number | null
+  ttl_seconds?: number
+} {
+  const source = parseFakeListenerSource(raw['source'])
+  const mode = parseFakeListenerMode(raw['mode'])
+  const pollInterval =
+    typeof raw['poll_interval_seconds'] === 'number' || raw['poll_interval_seconds'] === null
+      ? raw['poll_interval_seconds']
+      : undefined
+  return {
+    worker_id: String(raw['worker_id']),
+    roles: Array.isArray(raw['roles']) ? raw['roles'].map(String) : [],
+    ...(source ? { source } : {}),
+    ...(mode ? { mode } : {}),
+    ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
+    ...(typeof raw['ttl_seconds'] === 'number' ? { ttl_seconds: raw['ttl_seconds'] } : {}),
+  }
+}
+
+async function handleFakeHeartbeatRestRequest(
+  board: FakeBoard,
+  request: Request,
+): Promise<Response> {
+  const body = z.record(z.string(), z.unknown()).parse(await request.json())
+  try {
+    return HttpResponse.json(board.heartbeatListener(parseFakeHeartbeatInput(body)))
+  } catch (err) {
+    return HttpResponse.json(
+      { error: 'invalid', message: err instanceof Error ? err.message : 'invalid' },
+      { status: 422 },
+    )
+  }
+}
+
+function parseFakeEventStreamParams(params: Record<string, unknown>): {
+  rawEvents: string[] | undefined
+  filterArgs: Record<string, unknown> | undefined
+  requestedCursor: string | null
+  presence: boolean
+  workerId: string | undefined
+  roles: string[] | undefined
+  recorded: RecordedEventRequest
+} {
+  const rawEvents = Array.isArray(params['events'])
+    ? params['events'].filter((item): item is string => typeof item === 'string')
+    : undefined
+  const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
+  const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
+  const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
+  const presence = typeof params['presence'] === 'boolean' ? params['presence'] : true
+  const workerId = typeof params['worker_id'] === 'string' ? params['worker_id'] : undefined
+  const roles = Array.isArray(params['roles'])
+    ? params['roles'].filter((item): item is string => typeof item === 'string')
+    : undefined
+  const recorded: RecordedEventRequest = {
+    ...(rawEvents ? { events: rawEvents } : {}),
+    ...(filterArgs ? { arguments: filterArgs } : {}),
+    cursor: requestedCursor,
+    presence,
+    ...(workerId ? { worker_id: workerId } : {}),
+    ...(roles ? { roles } : {}),
+  }
+  return { rawEvents, filterArgs, requestedCursor, presence, workerId, roles, recorded }
+}
+
 const DEFAULT_STAGE_ORDER = ['Backlog', 'Ready', 'In progress', 'In review', 'Done']
 
 const DEFAULT_STATUSES: Record<string, FakeBoardStage> = {
@@ -134,6 +205,7 @@ export class FakeBoard {
   private readonly subscribers = new Set<SseSubscriber>()
   private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>()
   private readonly encoder = new TextEncoder()
+  private readonly now: () => number
   readonly toolCalls: FakeToolCallRecord[] = []
   readonly listenerHeartbeats: Array<{
     worker_id: string
@@ -157,6 +229,7 @@ export class FakeBoard {
     this.roles = [...(options.roles ?? ['developer', 'reviewer'])]
     this.stageOrder = [...(options.stageOrder ?? DEFAULT_STAGE_ORDER)]
     this.statuses = { ...(options.statuses ?? DEFAULT_STATUSES) }
+    this.now = options.now ?? Date.now
 
     for (const task of options.tasks ?? []) {
       this.addTask(task)
@@ -221,7 +294,7 @@ export class FakeBoard {
     account_id?: string
     nowMs?: number
   }): BoardListenerHeartbeatResponse {
-    const nowMs = input.nowMs ?? Date.now()
+    const nowMs = input.nowMs ?? this.now()
     const source: BoardListenerSource = input.source ?? 'skill'
     const mode: BoardListenerMode = input.mode ?? 'live'
     const ttlSeconds = input.ttl_seconds ?? DEFAULT_LISTENER_TTL_SECONDS
@@ -260,7 +333,7 @@ export class FakeBoard {
     roleFilter?: string
     nowMs?: number
   }): string | null {
-    const nowMs = opts.nowMs ?? Date.now()
+    const nowMs = opts.nowMs ?? this.now()
     const workerId = opts.worker_id ?? `stream:${randomUUID()}`
     const existing = this.listeners.get(workerId)
     if (
@@ -310,7 +383,7 @@ export class FakeBoard {
     return { board_id: this.boardId, worker_id: workerId, stopped: true }
   }
 
-  listListeners(nowMs = Date.now()): ListBoardListenersResponse {
+  listListeners(nowMs = this.now()): ListBoardListenersResponse {
     const active = pruneExpiredBoardListeners([...this.listeners.values()], nowMs)
     return {
       board_id: this.boardId,
@@ -843,21 +916,7 @@ export class FakeBoard {
         if (args['action'] === 'stop') {
           return this.stopListener(String(args['worker_id']))
         }
-        const source = parseFakeListenerSource(args['source'])
-        const mode = parseFakeListenerMode(args['mode'])
-        const pollInterval =
-          typeof args['poll_interval_seconds'] === 'number' ||
-          args['poll_interval_seconds'] === null
-            ? args['poll_interval_seconds']
-            : undefined
-        return this.heartbeatListener({
-          worker_id: String(args['worker_id']),
-          roles: Array.isArray(args['roles']) ? args['roles'].map(String) : [],
-          ...(source ? { source } : {}),
-          ...(mode ? { mode } : {}),
-          ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
-          ...(typeof args['ttl_seconds'] === 'number' ? { ttl_seconds: args['ttl_seconds'] } : {}),
-        })
+        return this.heartbeatListener(parseFakeHeartbeatInput(args))
       }
       default:
         throw new Error(`Unsupported fake-board tool: ${name}`)
@@ -885,35 +944,7 @@ export class FakeBoard {
       }),
       http.post(
         `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/heartbeat`,
-        async ({ request }) => {
-          const body = z.record(z.string(), z.unknown()).parse(await request.json())
-          const source = parseFakeListenerSource(body['source'])
-          const mode = parseFakeListenerMode(body['mode'])
-          const pollInterval =
-            typeof body['poll_interval_seconds'] === 'number' ||
-            body['poll_interval_seconds'] === null
-              ? body['poll_interval_seconds']
-              : undefined
-          try {
-            return HttpResponse.json(
-              this.heartbeatListener({
-                worker_id: String(body['worker_id']),
-                roles: Array.isArray(body['roles']) ? body['roles'].map(String) : [],
-                ...(source ? { source } : {}),
-                ...(mode ? { mode } : {}),
-                ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
-                ...(typeof body['ttl_seconds'] === 'number'
-                  ? { ttl_seconds: body['ttl_seconds'] }
-                  : {}),
-              }),
-            )
-          } catch (err) {
-            return HttpResponse.json(
-              { error: 'invalid', message: err instanceof Error ? err.message : 'invalid' },
-              { status: 422 },
-            )
-          }
-        },
+        ({ request }) => handleFakeHeartbeatRestRequest(this, request),
       ),
       http.delete(
         `${baseUrl}/api/v1/projects/:projectId/boards/:boardId/listeners/:workerId`,
@@ -1053,38 +1084,18 @@ export class FakeBoard {
       const body = McpJsonRpcBodySchema.parse(raw)
 
       if (body.method === 'events/stream') {
-        const params = body.params ?? {}
-        const rawEvents = Array.isArray(params['events']) ? params['events'] : undefined
-        const eventTypes = rawEvents
-          ? new Set(rawEvents.filter((item): item is string => typeof item === 'string'))
-          : null
-        const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
-        const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
+        const parsed = parseFakeEventStreamParams(body.params ?? {})
+        const eventTypes = parsed.rawEvents ? new Set(parsed.rawEvents) : null
+        const { filterArgs, requestedCursor } = parsed
         const boardId =
           typeof filterArgs?.['board_id'] === 'string' ? filterArgs['board_id'] : undefined
-        const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
-        const presenceParam = typeof params['presence'] === 'boolean' ? params['presence'] : true
-        const workerIdParam =
-          typeof params['worker_id'] === 'string' ? params['worker_id'] : undefined
-        const rolesParam = Array.isArray(params['roles'])
-          ? params['roles'].filter((item): item is string => typeof item === 'string')
-          : undefined
-        this.streamRequests.push({
-          ...(rawEvents
-            ? { events: rawEvents.filter((item): item is string => typeof item === 'string') }
-            : {}),
-          ...(filterArgs ? { arguments: filterArgs } : {}),
-          cursor: requestedCursor,
-          presence: presenceParam,
-          ...(workerIdParam ? { worker_id: workerIdParam } : {}),
-          ...(rolesParam ? { roles: rolesParam } : {}),
-        })
+        this.streamRequests.push(parsed.recorded)
 
         const implicitWorkerId =
-          presenceParam && eventTypes?.has('task.claimable')
+          parsed.presence && eventTypes?.has('task.claimable')
             ? this.registerImplicitStreamListener({
-                ...(workerIdParam ? { worker_id: workerIdParam } : {}),
-                ...(rolesParam ? { roles: rolesParam } : {}),
+                ...(parsed.workerId ? { worker_id: parsed.workerId } : {}),
+                ...(parsed.roles ? { roles: parsed.roles } : {}),
                 ...(typeof filterArgs?.['role'] === 'string'
                   ? { roleFilter: filterArgs['role'] }
                   : {}),
@@ -1414,27 +1425,9 @@ export class FakeProject {
         const body = McpJsonRpcBodySchema.parse(raw)
 
         if (body.method === 'events/stream') {
-          const params = body.params ?? {}
-          const rawEvents = Array.isArray(params['events'])
-            ? params['events'].filter((item): item is string => typeof item === 'string')
-            : undefined
-          const parsedFilterArgs = z.record(z.string(), z.unknown()).safeParse(params['arguments'])
-          const filterArgs = parsedFilterArgs.success ? parsedFilterArgs.data : undefined
-          const requestedCursor = typeof params['cursor'] === 'string' ? params['cursor'] : null
-          const presenceParam = typeof params['presence'] === 'boolean' ? params['presence'] : true
-          const workerIdParam =
-            typeof params['worker_id'] === 'string' ? params['worker_id'] : undefined
-          const rolesParam = Array.isArray(params['roles'])
-            ? params['roles'].filter((item): item is string => typeof item === 'string')
-            : undefined
-          this.streamRequests.push({
-            ...(rawEvents ? { events: rawEvents } : {}),
-            ...(filterArgs ? { arguments: filterArgs } : {}),
-            cursor: requestedCursor,
-            presence: presenceParam,
-            ...(workerIdParam ? { worker_id: workerIdParam } : {}),
-            ...(rolesParam ? { roles: rolesParam } : {}),
-          })
+          const parsed = parseFakeEventStreamParams(body.params ?? {})
+          const { rawEvents, filterArgs, requestedCursor } = parsed
+          this.streamRequests.push(parsed.recorded)
 
           if (this.disableStream) {
             return HttpResponse.json({
@@ -1672,33 +1665,7 @@ export class FakeProject {
               { status: resolved.status },
             )
           }
-          const body = z.record(z.string(), z.unknown()).parse(await request.json())
-          const source = parseFakeListenerSource(body['source'])
-          const mode = parseFakeListenerMode(body['mode'])
-          const pollInterval =
-            typeof body['poll_interval_seconds'] === 'number' ||
-            body['poll_interval_seconds'] === null
-              ? body['poll_interval_seconds']
-              : undefined
-          try {
-            return HttpResponse.json(
-              resolved.board.heartbeatListener({
-                worker_id: String(body['worker_id']),
-                roles: Array.isArray(body['roles']) ? body['roles'].map(String) : [],
-                ...(source ? { source } : {}),
-                ...(mode ? { mode } : {}),
-                ...(pollInterval !== undefined ? { poll_interval_seconds: pollInterval } : {}),
-                ...(typeof body['ttl_seconds'] === 'number'
-                  ? { ttl_seconds: body['ttl_seconds'] }
-                  : {}),
-              }),
-            )
-          } catch (err) {
-            return HttpResponse.json(
-              { error: 'invalid', message: err instanceof Error ? err.message : 'invalid' },
-              { status: 422 },
-            )
-          }
+          return handleFakeHeartbeatRestRequest(resolved.board, request)
         },
       ),
 

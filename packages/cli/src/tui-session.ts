@@ -448,7 +448,6 @@ export async function runInteractiveTuiSession(
         ...(action.selectTaskId ? { selectTaskId: action.selectTaskId } : {}),
         persistLastBoard: true,
       })
-      void listeners.refreshBoardListeners({ boardIds: [action.boardId] })
       return
     }
 
@@ -763,6 +762,9 @@ export async function runInteractiveTuiSession(
       },
       onResync: () => {
         data.scheduleBoardRefresh()
+        void listeners.refreshBoardListeners({
+          allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
+        })
         if (state.docs.loaded) {
           void data.refreshDocsPages({ reloadActiveDoc: true })
         }
@@ -829,10 +831,7 @@ export async function runInteractiveTuiSession(
     if (eventsTask) {
       pending.push(eventsTask)
     }
-    const activeRunnerTask = runner.getActiveRunnerTask()
-    if (activeRunnerTask) {
-      pending.push(activeRunnerTask)
-    }
+    pending.push(...runner.getPendingRunnerTasks())
     if (pending.length > 0) {
       await Promise.allSettled(pending)
     }

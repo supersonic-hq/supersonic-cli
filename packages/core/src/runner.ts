@@ -323,24 +323,6 @@ export class AutonomousQueueRunner {
     return this.workerId
   }
 
-  updateWatchedBoards(boards: readonly WatchedBoardRunnerConfig[]): void {
-    this.watchedBoards.clear()
-    for (const board of boards) {
-      if (Object.keys(board.roles).length === 0) {
-        continue
-      }
-      this.watchedBoards.set(board.boardId, {
-        boardId: board.boardId,
-        ...(board.boardKey ? { boardKey: board.boardKey } : {}),
-        ...(board.boardName ? { boardName: board.boardName } : {}),
-        roles: { ...board.roles },
-      })
-    }
-    this.fsmConfig = this.buildFsmConfig()
-    this.notifyStateChange()
-    void this.listenerPresence.syncNow()
-  }
-
   private computeActiveWatchedRolesByBoard(): ActiveWatchedRolesSnapshot {
     const currentTime = this.now()
     const tripped = getTrippedCircuitBreakers(this.state, currentTime)

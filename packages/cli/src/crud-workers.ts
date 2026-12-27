@@ -1,10 +1,4 @@
-import {
-  SupersonicRestClient,
-  loadCredential,
-  resolveConfigDir,
-  resolveServerUrl,
-  type BoardListener,
-} from '@supersonic/core'
+import { formatListenerSourceLabel, type BoardListener } from '@supersonic/core'
 import {
   CliInputError,
   formatGroupHelp,
@@ -15,6 +9,7 @@ import {
 } from './crud-spec'
 import {
   createAuthenticatedMcpClient,
+  createAuthenticatedRestClient,
   formatErrorResult,
   getCommonClientOptions,
   isPlainRecord,
@@ -24,33 +19,6 @@ import {
 } from './crud-shared'
 import { resolveProjectAndBoard } from './project-resolution'
 import { isInteractiveTty } from './runner-wizard'
-
-function createAuthenticatedRestClient(
-  ctx: CrudRuntimeContext,
-  options: { serverOverride?: string },
-): { client: SupersonicRestClient; serverUrl: string } {
-  const configDir = ctx.configDir ?? resolveConfigDir(ctx.env)
-  const serverUrl = resolveServerUrl({
-    ...(options.serverOverride ? { serverUrl: options.serverOverride } : {}),
-    cwd: ctx.cwd,
-    configDir,
-    env: ctx.env,
-  })
-  const cred = loadCredential(configDir, serverUrl)
-  if (!cred) {
-    throw new CliInputError(
-      'not_authenticated',
-      `Not signed in to ${serverUrl}. Run "supersonic login" first.`,
-    )
-  }
-  return {
-    client: new SupersonicRestClient({
-      serverUrl,
-      token: cred.access_token,
-    }),
-    serverUrl,
-  }
-}
 
 function parseRoleValues(rawRoles: readonly string[] | undefined): string[] {
   if (!rawRoles || rawRoles.length === 0) {
@@ -71,8 +39,7 @@ function parseRoleValues(rawRoles: readonly string[] | undefined): string[] {
 }
 
 function formatListenerLine(listener: BoardListener): string {
-  const sourceLabel =
-    listener.source === 'tui' ? 'TUI' : listener.source === 'skill' ? 'Skill' : 'Stream'
+  const sourceLabel = formatListenerSourceLabel(listener.source, false)
   const modeLabel =
     listener.mode === 'poll' && listener.poll_interval_seconds !== null
       ? `poll/${String(listener.poll_interval_seconds)}s`
@@ -102,12 +69,8 @@ export async function runWorkersCommand(
     const projectIdArg = parsed.strings.get('--project')
     const boardIdArg = parsed.strings.get('--board')
 
-    if (split.subcommand.name === 'list') {
-      const { client, serverUrl } = createAuthenticatedRestClient(
-        ctx,
-        serverOverride ? { serverOverride } : {},
-      )
-      const resolved = await resolveProjectAndBoard({
+    const resolveBoardTarget = (client: Parameters<typeof resolveProjectAndBoard>[0]['client']) =>
+      resolveProjectAndBoard({
         client,
         cwd: ctx.cwd,
         ...(projectIdArg ? { projectIdArg } : {}),
@@ -118,6 +81,13 @@ export async function runWorkersCommand(
         output: ctx.stdout,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
+
+    if (split.subcommand.name === 'list') {
+      const { client, serverUrl } = createAuthenticatedRestClient(
+        ctx,
+        serverOverride ? { serverOverride } : {},
+      )
+      const resolved = await resolveBoardTarget(client)
       const result = await client.listBoardListeners(
         resolved.projectId,
         resolved.boardId,
@@ -195,17 +165,7 @@ export async function runWorkersCommand(
         )
       }
 
-      const resolved = await resolveProjectAndBoard({
-        client,
-        cwd: ctx.cwd,
-        ...(projectIdArg ? { projectIdArg } : {}),
-        ...(boardIdArg ? { boardIdArg } : {}),
-        interactive,
-        jsonMode,
-        input: ctx.stdin,
-        output: ctx.stdout,
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      })
+      const resolved = await resolveBoardTarget(client)
 
       const payload: Record<string, unknown> = {
         action: 'heartbeat',
@@ -243,17 +203,7 @@ export async function runWorkersCommand(
           'Usage: supersonic workers stop --worker-id <id> [--project <id>] [--board <id>]',
         )
       }
-      const resolved = await resolveProjectAndBoard({
-        client,
-        cwd: ctx.cwd,
-        ...(projectIdArg ? { projectIdArg } : {}),
-        ...(boardIdArg ? { boardIdArg } : {}),
-        interactive,
-        jsonMode,
-        input: ctx.stdin,
-        output: ctx.stdout,
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      })
+      const resolved = await resolveBoardTarget(client)
       const result = await client.callTool(
         'worker_heartbeat',
         {

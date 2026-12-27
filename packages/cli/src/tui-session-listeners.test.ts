@@ -9,16 +9,37 @@ import {
   type BoardSnapshot,
   type CockpitState,
 } from '@supersonic/core'
+import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import { createTestServer } from '@supersonic/core/testing/msw'
 import { createTuiSessionListenersController } from './tui-session-listeners'
 import type { TuiSessionRuntime } from './tui-session-types'
 
 const SERVER_URL = 'https://tui-listeners.supersonic.test'
+const MCP_ENDPOINT = `${SERVER_URL}/mcp`
 const PROJECT_ID = 'p-1'
 const BOARD_A = 'b-1'
 const BOARD_B = 'b-2'
 
 const server = createTestServer()
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return
+    }
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for condition`)
+}
+
+function createGate(): { promise: Promise<void>; resolve: () => void } {
+  let resolveGate: (() => void) | undefined
+  const promise = new Promise<void>((res) => {
+    resolveGate = res
+  })
+  return { promise, resolve: () => resolveGate?.() }
+}
 
 beforeAll(() => {
   server.listen({ onUnhandledFrame: 'error' })
@@ -71,7 +92,7 @@ function makeRuntime(opts?: { listenersPollMs?: number; initialListeners?: Board
     options: {
       initialState,
       client,
-      endpoint: `${SERVER_URL}/mcp`,
+      endpoint: MCP_ENDPOINT,
       token: 'tok',
       projectId: PROJECT_ID,
       boardId: BOARD_A,
@@ -85,7 +106,7 @@ function makeRuntime(opts?: { listenersPollMs?: number; initialListeners?: Board
       ...(opts?.listenersPollMs !== undefined ? { listenersPollMs: opts.listenersPollMs } : {}),
     },
     client,
-    endpoint: `${SERVER_URL}/mcp`,
+    endpoint: MCP_ENDPOINT,
     token: 'tok',
     projectId: PROJECT_ID,
     cwd: '/tmp',
@@ -146,68 +167,206 @@ function makeRuntime(opts?: { listenersPollMs?: number; initialListeners?: Board
 }
 
 describe('tui-session-listeners', () => {
-  it('fetches board listeners via REST v1 and prunes locally when expires_at elapses', async () => {
-    const shortExpiryIso = new Date(Date.now() + 80).toISOString()
-    const longExpiryIso = new Date(Date.now() + 60_000).toISOString()
+  it('fetches board listeners from FakeBoard via REST v1 and prunes locally when expires_at elapses', async () => {
+    let fakeNow = Date.parse('2026-12-27T16:00:00.000Z')
+    const now = () => fakeNow
 
-    server.use(
-      http.get(
-        `${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/:boardId/listeners`,
-        ({ params }) => {
-          const boardId = String(params['boardId'])
-          if (boardId === BOARD_A) {
-            return HttpResponse.json({
-              board_id: BOARD_A,
-              as_of: new Date().toISOString(),
-              role_counts: { developer: 1, reviewer: 1 },
-              listeners: [
-                {
-                  worker_id: 'skill:short',
-                  source: 'skill',
-                  mode: 'poll',
-                  roles: ['developer'],
-                  poll_interval_seconds: 60,
-                  account_id: 'acc-1',
-                  owner_handle: 'alice',
-                  last_seen_at: new Date().toISOString(),
-                  expires_at: shortExpiryIso,
-                },
-                {
-                  worker_id: 'tui:long',
-                  source: 'tui',
-                  mode: 'live',
-                  roles: ['reviewer'],
-                  poll_interval_seconds: null,
-                  account_id: 'acc-2',
-                  owner_handle: 'victor',
-                  last_seen_at: new Date().toISOString(),
-                  expires_at: longExpiryIso,
-                },
-              ],
-            })
-          }
-          return HttpResponse.json({
-            board_id: boardId,
-            as_of: new Date().toISOString(),
-            role_counts: {},
-            listeners: [],
-          })
-        },
-      ),
-    )
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      now,
+    })
+    const boardB = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_B,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      now,
+    })
+
+    // Seed short-lived (40ms) and long-lived (60s) listeners against the deterministic clock
+    boardA.heartbeatListener({
+      worker_id: 'skill:short',
+      source: 'skill',
+      mode: 'poll',
+      poll_interval_seconds: 60,
+      roles: ['developer'],
+      owner_handle: 'alice',
+      ttl_seconds: 0.04,
+      nowMs: fakeNow,
+    })
+    boardA.heartbeatListener({
+      worker_id: 'tui:long',
+      source: 'tui',
+      mode: 'live',
+      roles: ['reviewer'],
+      owner_handle: 'victor',
+      ttl_seconds: 60,
+      nowMs: fakeNow,
+    })
+
+    const project = new FakeProject({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boards: [boardA, boardB],
+    })
+    server.use(...project.createHandlers())
 
     const { runtime, getState, getRedraws } = makeRuntime({ listenersPollMs: 0 })
-    const ctrl = createTuiSessionListenersController(runtime)
+    const ctrl = createTuiSessionListenersController(runtime, { now })
 
     await ctrl.refreshBoardListeners({ allBoards: true })
     expect(getState().boardListeners?.map((l) => l.worker_id)).toEqual(['skill:short', 'tui:long'])
     expect(getState().boardListenersByBoardId?.[BOARD_B]).toEqual([])
     const redrawsBeforeExpiry = getRedraws()
 
-    // Wait for local expires_at timer to prune 'skill:short' without another network call
-    await new Promise((r) => setTimeout(r, 140))
-    expect(getState().boardListeners?.map((l) => l.worker_id)).toEqual(['tui:long'])
+    // Advance deterministic clock past skill:short's expires_at; local timer prunes without another fetch
+    fakeNow += 100
+    await waitFor(
+      () =>
+        getState()
+          .boardListeners?.map((l) => l.worker_id)
+          .join(',') === 'tui:long',
+    )
     expect(getRedraws()).toBeGreaterThan(redrawsBeforeExpiry)
+
+    ctrl.stopListenersPolling()
+    runtime.controller.abort()
+  })
+
+  it('coalesces overlapping refreshBoardListeners calls instead of dropping concurrent refreshes', async () => {
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+    })
+    const boardB = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_B,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+    })
+    boardA.heartbeatListener({
+      worker_id: 'tui:initial',
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer'],
+      ttl_seconds: 120,
+    })
+
+    const firstFetchRelease = createGate()
+    const firstFetchEntered = createGate()
+    let boardARequests = 0
+
+    const project = new FakeProject({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boards: [boardA, boardB],
+    })
+
+    server.use(
+      http.get(
+        `${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_A}/listeners`,
+        async () => {
+          boardARequests += 1
+          if (boardARequests === 1) {
+            firstFetchEntered.resolve()
+            await firstFetchRelease.promise
+          }
+          return HttpResponse.json(boardA.listListeners())
+        },
+      ),
+      ...project.createHandlers(),
+    )
+
+    const { runtime, getState } = makeRuntime({ listenersPollMs: 0 })
+    const ctrl = createTuiSessionListenersController(runtime)
+
+    // Kick off first fetch (Board A only) and wait until it is in flight
+    const p1 = ctrl.refreshBoardListeners({ boardIds: [BOARD_A] })
+    await firstFetchEntered.promise
+
+    // While p1 is in flight, mutate listeners on both boards and trigger overlapping refreshes
+    boardA.heartbeatListener({
+      worker_id: 'skill:new-a',
+      source: 'skill',
+      mode: 'live',
+      roles: ['reviewer'],
+      ttl_seconds: 120,
+    })
+    boardB.heartbeatListener({
+      worker_id: 'tui:new-b',
+      source: 'tui',
+      mode: 'live',
+      roles: ['writer'],
+      ttl_seconds: 120,
+    })
+
+    const p2 = ctrl.refreshBoardListeners({ boardIds: [BOARD_B] })
+    const p3 = ctrl.refreshBoardListeners({ allBoards: true })
+
+    firstFetchRelease.resolve()
+    await Promise.all([p1, p2, p3])
+
+    expect(boardARequests).toBe(2)
+    expect(getState().boardListeners?.map((l) => l.worker_id)).toEqual([
+      'tui:initial',
+      'skill:new-a',
+    ])
+    expect(getState().boardListenersByBoardId?.[BOARD_B]?.map((l) => l.worker_id)).toEqual([
+      'tui:new-b',
+    ])
+
+    ctrl.stopListenersPolling()
+    runtime.controller.abort()
+  })
+
+  it('keeps working when one board returns an error and supports periodic polling start/stop', async () => {
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      roles: ['developer'],
+    })
+    boardA.heartbeatListener({
+      worker_id: 'tui:a-1',
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer'],
+      ttl_seconds: 120,
+    })
+
+    let pollCount = 0
+    server.use(
+      http.get(`${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_A}/listeners`, () => {
+        pollCount += 1
+        return HttpResponse.json(boardA.listListeners())
+      }),
+      http.get(`${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_B}/listeners`, () =>
+        HttpResponse.json({ error: 'internal_error' }, { status: 500 }),
+      ),
+    )
+
+    const { runtime, getState } = makeRuntime({ listenersPollMs: 50 })
+    const ctrl = createTuiSessionListenersController(runtime)
+
+    await ctrl.refreshBoardListeners({ allBoards: true })
+    expect(getState().boardListeners?.map((l) => l.worker_id)).toEqual(['tui:a-1'])
+
+    const countBeforePoll = pollCount
+    ctrl.startListenersPolling()
+    await waitFor(() => pollCount > countBeforePoll)
 
     ctrl.stopListenersPolling()
     runtime.controller.abort()

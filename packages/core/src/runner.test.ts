@@ -5316,29 +5316,40 @@ describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit break
       return active.length === 1 && active[0]?.roles.join(',') === 'developer'
     })
 
-    // 7. Reconfigure watched roles -> immediately updates heartbeat roles
-    expect(runner.resumeRole('reviewer')).toBe(true)
-    runner.updateWatchedBoards([
-      {
-        boardId: board.boardId,
-        boardKey: board.boardKey,
-        roles: {
-          reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
-        },
-      },
-    ])
-    await waitFor(() => {
-      const active = board.listListeners().listeners
-      return active.length === 1 && active[0]?.roles.join(',') === 'reviewer'
-    })
-
-    // 8. Clean shutdown deregisters listener cleanly
+    // 7. Clean shutdown deregisters runner 1 cleanly
     const stopsBeforeShutdown = board.listenerStops.length
     controller.abort()
     board.closeStreams()
     await runPromise
 
     expect(board.listenerStops.length).toBeGreaterThan(stopsBeforeShutdown)
+    expect(board.listListeners().listeners).toHaveLength(0)
+
+    // 8. Reconfigured runner starts with updated watched roles and deregisters cleanly on exit
+    const controller2 = new AbortController()
+    const runner2 = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      roles: {
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      },
+      repoRoot: '/tmp/repo-listeners',
+      cooldownMs: 10,
+      listenerHeartbeatIntervalMs: 45,
+      listenerTtlSeconds: 120,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+    })
+    const runPromise2 = runner2.run(controller2.signal)
+    await waitFor(() => {
+      const active = board.listListeners().listeners
+      return active.length === 1 && active[0]?.roles.join(',') === 'reviewer'
+    })
+    controller2.abort()
+    board.closeStreams()
+    await runPromise2
     expect(board.listListeners().listeners).toHaveLength(0)
   })
 })

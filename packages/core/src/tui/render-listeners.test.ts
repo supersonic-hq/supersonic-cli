@@ -166,7 +166,7 @@ describe('tui/render-listeners', () => {
     expect(filteredData.entries).toHaveLength(1)
     expect(filteredData.entries[0]?.boardKey).toBe('CNT')
 
-    for (const width of [60, 90, 140]) {
+    for (const width of [0, 1, 2, 60, 90, 140]) {
       for (const color of ['none', 'truecolor'] as const) {
         const palette = createTuiPalette(color, 'dark')
         for (const entry of allData.entries) {
@@ -181,5 +181,16 @@ describe('tui/render-listeners', () => {
         }
       }
     }
+
+    // Switching to an uncached board with boardListeners omitted returns null instead of leaking another board's listeners
+    const uncachedBoardState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-3',
+      snapshot: makeSnapshot(),
+      boardListenersByBoardId: {
+        'b-1': [makeListener({ worker_id: 'tui:local-1', roles: ['developer'] })],
+      },
+    })
+    expect(getActiveListenersForBoard(uncachedBoardState, nowMs)).toBeNull()
   })
 })

@@ -216,7 +216,11 @@ export class RunnerListenerPresenceManager {
     const { rolesByBoard, nextBackoffExpiryMs } = this.getActiveRolesByBoard()
     this.scheduleBackoffRefresh(nextBackoffExpiryMs)
 
-    const allBoardIds = new Set<string>([...this.registeredBoards.keys(), ...rolesByBoard.keys()])
+    const allBoardIds = new Set<string>([
+      ...this.registeredBoards.keys(),
+      ...this.attemptedBoards,
+      ...rolesByBoard.keys(),
+    ])
     let changed = false
 
     for (const boardId of allBoardIds) {
@@ -251,7 +255,7 @@ export class RunnerListenerPresenceManager {
             this.onLog?.(`Listener heartbeat failed for board ${boardId}: ${msg}`)
           }
         }
-      } else if (this.registeredBoards.has(boardId)) {
+      } else if (this.registeredBoards.has(boardId) || this.attemptedBoards.has(boardId)) {
         try {
           await this.client.stopBoardListener(
             this.projectId,

@@ -60,6 +60,7 @@ export function createTuiSessionRunnerController(
   const retiredRunners = new Set<AutonomousQueueRunner>()
   let activeRunnerAbort: AbortController | null = null
   let activeRunnerTask: Promise<void> | null = null
+  const pendingRunnerTasks = new Set<Promise<void>>()
 
   const resolveWatchedRunnerBoards = (
     cfg: ResolvedWorkspaceConfig,
@@ -405,7 +406,11 @@ export function createTuiSessionRunnerController(
           }
         }
       })
-    activeRunnerTask = task
+    const trackedTask = task.finally(() => {
+      pendingRunnerTasks.delete(trackedTask)
+    })
+    pendingRunnerTasks.add(trackedTask)
+    activeRunnerTask = trackedTask
   }
 
   const openNativeRunnerSetup = (opts?: { initialNotice?: string }) => {
@@ -661,6 +666,7 @@ export function createTuiSessionRunnerController(
     saveNativeRunnerSetup,
     triggerRunnerToggle,
     getActiveRunnerTask: () => activeRunnerTask,
+    getPendingRunnerTasks: () => [...pendingRunnerTasks],
     getActiveWorkerId: () =>
       activeRunner && !activeRunner.isStopped() ? activeRunner.getWorkerId() : null,
   }

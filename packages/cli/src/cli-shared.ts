@@ -148,6 +148,7 @@ export const TOP_LEVEL_COMMANDS = new Set([
   'events',
   'recurring',
   'attachments',
+  'workers',
   'agent',
   'login',
   'open',

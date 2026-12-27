@@ -15,13 +15,19 @@ export interface TuiSessionListenersController {
 
 export function createTuiSessionListenersController(
   runtime: TuiSessionRuntime,
+  deps: { now?: () => number } = {},
 ): TuiSessionListenersController {
   const { client, projectId, controller, activeBoardsList, options } = runtime
+  const now = deps.now ?? Date.now
 
   const listenersByBoardId = new Map<string, BoardListener[]>()
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let expiryTimer: ReturnType<typeof setTimeout> | null = null
-  let refreshInFlight = false
+  let refreshInFlight: Promise<void> | null = null
+  let pendingRefresh = false
+  let pendingAllBoards = false
+  let pendingCurrentBoard = false
+  const pendingBoardIds = new Set<string>()
 
   const clearExpiryTimer = () => {
     if (expiryTimer !== null) {
@@ -30,7 +36,7 @@ export function createTuiSessionListenersController(
     }
   }
 
-  const applyListenersToState = (nowMs = Date.now()) => {
+  const applyListenersToState = (nowMs = now()) => {
     if (controller.signal.aborted || runtime.isCleanedUp()) {
       return
     }
@@ -55,7 +61,7 @@ export function createTuiSessionListenersController(
     runtime.redraw()
   }
 
-  const scheduleExpiryRedraw = (listeners: readonly BoardListener[], nowMs = Date.now()) => {
+  const scheduleExpiryRedraw = (listeners: readonly BoardListener[], nowMs = now()) => {
     clearExpiryTimer()
     if (controller.signal.aborted || runtime.isCleanedUp()) {
       return
@@ -67,7 +73,7 @@ export function createTuiSessionListenersController(
     const delayMs = Math.max(25, nextExpiryMs + 25)
     expiryTimer = setTimeout(() => {
       expiryTimer = null
-      applyListenersToState(Date.now())
+      applyListenersToState(now())
     }, delayMs)
     if (typeof expiryTimer.unref === 'function') {
       expiryTimer.unref()
@@ -88,53 +94,86 @@ export function createTuiSessionListenersController(
     }
   }
 
-  const refreshBoardListeners = async (
+  const refreshBoardListeners = (
     opts: { boardIds?: readonly string[]; allBoards?: boolean } = {},
   ): Promise<void> => {
-    if (
-      !client.listBoardListeners ||
-      controller.signal.aborted ||
-      runtime.isCleanedUp() ||
-      refreshInFlight
-    ) {
-      return
+    if (!client.listBoardListeners || controller.signal.aborted || runtime.isCleanedUp()) {
+      return Promise.resolve()
     }
 
-    const currentBoardId = runtime.getCurrentBoardId()
-    const targetIds = opts.boardIds
-      ? [...new Set(opts.boardIds)]
-      : opts.allBoards
-        ? [...new Set([currentBoardId, ...activeBoardsList.map((b) => b.id)])]
-        : [currentBoardId]
-
-    if (targetIds.length === 0) {
-      return
-    }
-
-    refreshInFlight = true
-    try {
-      const results = await Promise.allSettled(
-        targetIds.map(async (bId) => {
-          const res = await client.listBoardListeners!(projectId, bId, controller.signal)
-          return { boardId: bId, listeners: res.listeners }
-        }),
-      )
-      if (controller.signal.aborted || runtime.isCleanedUp()) {
-        return
+    pendingRefresh = true
+    if (opts.boardIds) {
+      for (const id of opts.boardIds) {
+        pendingBoardIds.add(id)
       }
-      let updatedAny = false
-      for (const outcome of results) {
-        if (outcome.status === 'fulfilled') {
-          listenersByBoardId.set(outcome.value.boardId, outcome.value.listeners)
-          updatedAny = true
+    } else if (opts.allBoards) {
+      pendingAllBoards = true
+    } else {
+      pendingCurrentBoard = true
+    }
+
+    if (refreshInFlight) {
+      return refreshInFlight
+    }
+
+    const runLoop = (async () => {
+      try {
+        while (pendingRefresh && !controller.signal.aborted && !runtime.isCleanedUp()) {
+          pendingRefresh = false
+          const fetchAll = pendingAllBoards
+          const fetchCurrent = pendingCurrentBoard
+          const explicitIds = [...pendingBoardIds]
+          pendingAllBoards = false
+          pendingCurrentBoard = false
+          pendingBoardIds.clear()
+
+          const currentBoardId = runtime.getCurrentBoardId()
+          const targetSet = new Set<string>(explicitIds)
+          if (fetchAll) {
+            targetSet.add(currentBoardId)
+            for (const board of activeBoardsList) {
+              targetSet.add(board.id)
+            }
+          } else if (fetchCurrent) {
+            targetSet.add(currentBoardId)
+          }
+
+          const targetIds = [...targetSet]
+          if (targetIds.length === 0) {
+            continue
+          }
+
+          const results = await Promise.allSettled(
+            targetIds.map(async (bId) => {
+              const res = await client.listBoardListeners!(projectId, bId, controller.signal)
+              return { boardId: bId, listeners: res.listeners }
+            }),
+          )
+          if (controller.signal.aborted || runtime.isCleanedUp()) {
+            return
+          }
+          let updatedAny = false
+          for (const outcome of results) {
+            if (outcome.status === 'fulfilled') {
+              listenersByBoardId.set(outcome.value.boardId, outcome.value.listeners)
+              updatedAny = true
+            }
+          }
+          if (updatedAny) {
+            applyListenersToState(now())
+          }
         }
+      } finally {
+        refreshInFlight = null
+        pendingRefresh = false
+        pendingAllBoards = false
+        pendingCurrentBoard = false
+        pendingBoardIds.clear()
       }
-      if (updatedAny) {
-        applyListenersToState(Date.now())
-      }
-    } finally {
-      refreshInFlight = false
-    }
+    })()
+
+    refreshInFlight = runLoop
+    return runLoop
   }
 
   const stopListenersPolling = () => {
@@ -155,7 +194,7 @@ export function createTuiSessionListenersController(
       seededAll.push(...list)
     }
     if (seededAll.length > 0) {
-      scheduleExpiryRedraw(seededAll, Date.now())
+      scheduleExpiryRedraw(seededAll, now())
     }
 
     const intervalMs = options.listenersPollMs ?? DEFAULT_LISTENERS_POLL_MS

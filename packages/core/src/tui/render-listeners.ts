@@ -168,6 +168,9 @@ export function renderBoardListenerRow(params: {
   showBoardPrefix?: boolean
 }): string {
   const { entry, width, palette, showBoardPrefix = false } = params
+  if (width <= 0) {
+    return ''
+  }
   const nowMs = params.nowMs ?? Date.now()
   const { listener, isLocal } = entry
   const compact = width < 64
@@ -215,5 +218,9 @@ export function renderBoardListenerRow(params: {
     return `${leftCore}${' '.repeat(gap)}${palette.slate(expiryPlain)}${' '.repeat(rightPad)}`
   }
 
-  return padRightVisible(`  ${truncateText(bodyCore, Math.max(0, width - 2))}`, width)
+  if (width < 2) {
+    return padRightVisible(truncateText(bodyCore, width), width)
+  }
+
+  return padRightVisible(`  ${truncateText(bodyCore, width - 2)}`, width)
 }

@@ -290,5 +290,102 @@ describe('supersonic workers CLI parity commands', () => {
     })
     expect(missingStopId.exitCode).toBe(1)
     expect(JSON.parse(missingStopId.stderr).error.code).toBe('missing_worker_id')
+
+    // Verify --readonly routes to /mcp/readonly with X-MCP-Readonly: true and rejects heartbeat & stop
+    const readonlyEndpoint = `${SERVER_URL}/mcp/readonly`
+    const readonlyRequests: Array<{ url: string; header: string | null; tool: string }> = []
+    server.use(
+      createMcpHandler((body, request) => {
+        if (body.method !== 'tools/call') {
+          return {}
+        }
+        const name = z.string().parse(body.params?.['name'])
+        readonlyRequests.push({
+          url: request.url,
+          header: request.headers.get('x-mcp-readonly'),
+          tool: name,
+        })
+        if (name === 'list_projects') {
+          return { structuredContent: { projects: [{ id: PROJECT_ID, name: 'Supersonic' }] } }
+        }
+        if (name === 'get_project_context') {
+          return {
+            structuredContent: {
+              project_id: PROJECT_ID,
+              boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG', archived: false }],
+              archived_boards: [],
+            },
+          }
+        }
+        if (name === 'worker_heartbeat') {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'readonly_mode',
+                  message:
+                    'This MCP connection is read-only; write and destructive tools are disabled.',
+                }),
+              },
+            ],
+            structuredContent: {
+              error: 'readonly_mode',
+              message:
+                'This MCP connection is read-only; write and destructive tools are disabled.',
+            },
+          }
+        }
+        return {}
+      }, readonlyEndpoint),
+    )
+
+    const readonlyHeartbeat = await runCli(
+      [
+        'workers',
+        'heartbeat',
+        '--readonly',
+        '--project',
+        PROJECT_ID,
+        '--board',
+        BOARD_ID,
+        '--worker-id',
+        'skill:ro-1',
+        '--role',
+        'developer',
+        '--json',
+      ],
+      { cwd, configDir, ...makeStreams() },
+    )
+    expect(readonlyHeartbeat.exitCode).toBe(1)
+    expect(JSON.parse(readonlyHeartbeat.stderr)).toMatchObject({
+      error: { code: 'readonly_mode' },
+    })
+
+    const readonlyStop = await runCli(
+      [
+        '--readonly',
+        'workers',
+        'stop',
+        'skill:ro-1',
+        '--project',
+        PROJECT_ID,
+        '--board',
+        BOARD_ID,
+        '--json',
+      ],
+      { cwd, configDir, ...makeStreams() },
+    )
+    expect(readonlyStop.exitCode).toBe(1)
+    expect(JSON.parse(readonlyStop.stderr)).toMatchObject({
+      error: { code: 'readonly_mode' },
+    })
+
+    const heartbeatCalls = readonlyRequests.filter((r) => r.tool === 'worker_heartbeat')
+    expect(heartbeatCalls).toHaveLength(2)
+    expect(heartbeatCalls.every((r) => r.url === readonlyEndpoint && r.header === 'true')).toBe(
+      true,
+    )
   })
 })
