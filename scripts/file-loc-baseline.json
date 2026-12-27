@@ -1,8 +1,4 @@
 {
-  "packages/cli/src/cli.ts": 3589,
-  "packages/cli/src/crud-commands.ts": 2966,
-  "packages/cli/src/crud-spec.ts": 2479,
-  "packages/cli/src/prompt-ui.ts": 1361,
   "packages/cli/src/tui-session.ts": 3683,
   "packages/core/src/runner-state.ts": 1607,
   "packages/core/src/runner.ts": 2090,
