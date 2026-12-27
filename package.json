@@ -12,8 +12,10 @@
   "scripts": {
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
-    "lint": "oxlint --type-aware --deny-warnings . && bun run validate:manifests",
-    "test:lint": "node tools/test-lint.mjs",
+    "lint": "oxlint --type-aware --deny-warnings . && bun run validate:manifests && bun run lint:loc",
+    "lint:loc": "node scripts/check-file-loc.mjs",
+    "lint:loc:tighten": "node scripts/check-file-loc.mjs --tighten",
+    "test:lint": "node tools/test-lint.mjs && node --test scripts/check-file-loc.test.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
