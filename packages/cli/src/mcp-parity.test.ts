@@ -444,6 +444,32 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
             },
           }
         }
+        if (name === 'worker_heartbeat') {
+          if (args['action'] === 'stop') {
+            return {
+              structuredContent: {
+                board_id: BOARD_ID,
+                worker_id: String(args['worker_id']),
+                stopped: true,
+              },
+            }
+          }
+          return {
+            structuredContent: {
+              board_id: BOARD_ID,
+              worker_id: String(args['worker_id']),
+              source: typeof args['source'] === 'string' ? args['source'] : 'skill',
+              mode: typeof args['mode'] === 'string' ? args['mode'] : 'live',
+              roles: Array.isArray(args['roles']) ? args['roles'] : ['developer'],
+              poll_interval_seconds:
+                args['mode'] === 'poll' ? Number(args['poll_interval_seconds'] ?? 300) : null,
+              account_id: ACCOUNT_ID,
+              owner_handle: 'alice',
+              last_seen_at: '2026-12-27T16:00:00.000Z',
+              expires_at: '2026-12-27T16:02:00.000Z',
+            },
+          }
+        }
         return {}
       }, MCP_ENDPOINT),
       http.put(STORAGE_PUT_URL, () => new HttpResponse(null, { status: 200 })),
@@ -751,6 +777,41 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
       ['attachments', 'read', ATTACHMENT_ID, '--json'],
       ['attachments', 'upload', sampleFile, '--json'],
       ['attachments', 'upload', sampleFile, '--mode', 'inline', '--json'],
+      [
+        'workers',
+        'heartbeat',
+        '--worker-id',
+        'tui:parity-live',
+        '--role',
+        'developer',
+        '--source',
+        'tui',
+        '--mode',
+        'live',
+        '--ttl-seconds',
+        '120',
+        '--json',
+      ],
+      [
+        'workers',
+        'heartbeat',
+        '--worker-id',
+        'skill:parity-1',
+        '--role',
+        'developer',
+        '--role',
+        'reviewer',
+        '--source',
+        'skill',
+        '--mode',
+        'poll',
+        '--poll-interval-seconds',
+        '300',
+        '--ttl-seconds',
+        '420',
+        '--json',
+      ],
+      ['workers', 'stop', '--worker-id', 'skill:parity-1', '--json'],
     ]
 
     for (const argv of commands) {

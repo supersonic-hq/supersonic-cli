@@ -8,6 +8,7 @@ export {
 
 export {
   INFINITE_SCROLL_THRESHOLD,
+  type BoardListenerDisplayEntry,
   type CockpitAction,
   type CockpitBoardOption,
   type CockpitBoardSwitcherState,
@@ -89,5 +90,14 @@ export {
   SUPERSONIC_JET_GRID_FULL,
   renderHalfBlockPixelArt,
 } from './tui/brand'
+
+export {
+  formatListenerModeLabel,
+  formatListenerSourceLabel,
+  getActiveListenersForBoard,
+  getFilteredBoardListenerEntries,
+  renderBoardListenerRow,
+  renderBoardListenersStrip,
+} from './tui/render-listeners'
 
 export { renderCockpit, renderCockpitFrame, renderCockpitLines } from './tui/render-frame'

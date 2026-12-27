@@ -340,9 +340,15 @@ export function createTuiSessionDataController(
         nextShowDetail = foundIdx !== -1
       }
 
+      const currentState = runtime.getState()
+      const cachedBoardListeners =
+        currentState.boardListenersByBoardId?.[targetBoardId] ??
+        (targetBoardId === prevBoardId ? currentState.boardListeners : undefined)
+      const { boardListeners: _prevBoardListeners, ...stateWithoutBoardListeners } = currentState
       const maxCol = snap.board.stage_order.length
       runtime.setState({
-        ...runtime.getState(),
+        ...stateWithoutBoardListeners,
+        ...(cachedBoardListeners !== undefined ? { boardListeners: cachedBoardListeners } : {}),
         boardId: targetBoardId,
         activeView: 'board',
         boardSwitcher: null,
@@ -362,6 +368,7 @@ export function createTuiSessionDataController(
     }
 
     runtime.setCurrentBoardId(targetBoardId)
+    void runtime.refreshBoardListeners?.({ boardIds: [targetBoardId] })
     if (opts.persistLastBoard !== false) {
       try {
         saveLastAccessedBoardId(cacheDir, runtime.getState().serverUrl, projectId, targetBoardId)

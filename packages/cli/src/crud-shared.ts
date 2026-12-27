@@ -5,6 +5,7 @@ import {
   McpRpcError,
   McpToolError,
   RestApiError,
+  SupersonicRestClient,
   loadCredential,
   mcpEndpointForServer,
   resolveConfigDir,
@@ -142,13 +143,13 @@ export function formatErrorResult(err: unknown, jsonMode: boolean): CrudCommandR
   return { exitCode: 1, stdout: '', stderr: `${message}\n` }
 }
 
-export function createAuthenticatedMcpClient(
+function resolveAuthenticatedServer(
   ctx: CrudRuntimeContext,
-  options: { serverOverride?: string; readonly?: boolean },
-): { client: McpClient; serverUrl: string } {
+  serverOverride?: string,
+): { serverUrl: string; accessToken: string } {
   const configDir = ctx.configDir ?? resolveConfigDir(ctx.env)
   const serverUrl = resolveServerUrl({
-    ...(options.serverOverride ? { serverUrl: options.serverOverride } : {}),
+    ...(serverOverride ? { serverUrl: serverOverride } : {}),
     cwd: ctx.cwd,
     configDir,
     env: ctx.env,
@@ -160,12 +161,34 @@ export function createAuthenticatedMcpClient(
       `Not signed in to ${serverUrl}. Run "supersonic login" first.`,
     )
   }
+  return { serverUrl, accessToken: cred.access_token }
+}
+
+export function createAuthenticatedMcpClient(
+  ctx: CrudRuntimeContext,
+  options: { serverOverride?: string; readonly?: boolean },
+): { client: McpClient; serverUrl: string } {
+  const { serverUrl, accessToken } = resolveAuthenticatedServer(ctx, options.serverOverride)
   const readonly = options.readonly === true
   return {
     client: new McpClient({
       endpoint: mcpEndpointForServer(serverUrl),
-      token: cred.access_token,
+      token: accessToken,
       readonly,
+    }),
+    serverUrl,
+  }
+}
+
+export function createAuthenticatedRestClient(
+  ctx: CrudRuntimeContext,
+  options: { serverOverride?: string } = {},
+): { client: SupersonicRestClient; serverUrl: string } {
+  const { serverUrl, accessToken } = resolveAuthenticatedServer(ctx, options.serverOverride)
+  return {
+    client: new SupersonicRestClient({
+      serverUrl,
+      token: accessToken,
     }),
     serverUrl,
   }

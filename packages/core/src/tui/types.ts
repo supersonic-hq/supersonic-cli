@@ -1,4 +1,5 @@
 import type { AgentPermissionMode, CustomAgentTemplate } from '../config'
+import type { BoardListener } from '../listeners'
 import type { BoardSnapshot, BoardTaskSummary, TaskHistoryEntry } from '../mcp-client'
 import type { AgentSpawner, RunnerPausedRole } from '../runner'
 import type { Osc7501Metadata, Osc7501State } from '../terminal'
@@ -99,6 +100,13 @@ export interface CockpitRoleConcurrency {
   max: number
 }
 
+export interface BoardListenerDisplayEntry {
+  readonly boardId: string
+  readonly boardKey?: string
+  readonly listener: BoardListener
+  readonly isLocal: boolean
+}
+
 export interface CockpitRunnerActivityEntry {
   timestamp: string
   level: 'info' | 'warn' | 'error' | 'success'
@@ -176,6 +184,9 @@ export interface CockpitState {
   recentWorkers?: CockpitWorkerItem[]
   pausedRoles: CockpitPausedRoleItem[]
   roleSlots: CockpitRoleConcurrency[]
+  boardListeners?: BoardListener[]
+  boardListenersByBoardId?: Record<string, BoardListener[]>
+  localWorkerId?: string | null
   runnerActivity: CockpitRunnerActivityEntry[]
   selectedWorkerIndex: number
   activityLogScroll: number

@@ -1,4 +1,5 @@
 import { DEFAULT_SERVER_URL, normalizeServerUrl } from '../config'
+import type { BoardListener } from '../listeners'
 import type { BoardSnapshot, BoardTaskSummary } from '../mcp-client'
 import { mergeDedupeById } from '../rest-client'
 import {
@@ -331,6 +332,9 @@ export function createInitialCockpitState(params: {
   runnerConfigured?: boolean
   globalMaxConcurrency?: number | null
   roleSlots?: CockpitRoleConcurrency[]
+  boardListeners?: BoardListener[]
+  boardListenersByBoardId?: Record<string, BoardListener[]>
+  localWorkerId?: string | null
   updateNotice?: CockpitUpdateNotice | null
   runnerSetup?: RunnerSetupState | null
 }): CockpitState {
@@ -369,6 +373,11 @@ export function createInitialCockpitState(params: {
     recentWorkers: [],
     pausedRoles: [],
     roleSlots: params.roleSlots ?? [],
+    ...(params.boardListeners !== undefined ? { boardListeners: params.boardListeners } : {}),
+    ...(params.boardListenersByBoardId !== undefined
+      ? { boardListenersByBoardId: params.boardListenersByBoardId }
+      : {}),
+    ...(params.localWorkerId !== undefined ? { localWorkerId: params.localWorkerId } : {}),
     runnerActivity: [],
     selectedWorkerIndex: 0,
     activityLogScroll: 0,

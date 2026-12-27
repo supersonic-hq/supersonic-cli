@@ -222,6 +222,7 @@ export function createTuiSessionWorkersController(
       recentWorkers: recentWorkersList,
       pausedRoles,
       roleSlots,
+      localWorkerId: runner.getActiveWorkerId(),
       activeWorkerLog,
     })
   }

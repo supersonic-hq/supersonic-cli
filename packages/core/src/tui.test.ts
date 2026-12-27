@@ -6481,4 +6481,87 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(launched.sessionId).toBe(launched.runId)
     expect(launched.worktreePath).toBe(repoRoot)
   })
+
+  it('renders Board (1) header role listener indicators and Workers (4) Board listeners section across 60/90/140 and NO_COLOR with local expiry pruning (ENG-388)', () => {
+    const nowMs = Date.parse('2026-12-27T16:01:00.000Z')
+    const baseState = createInitialCockpitState({
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      localWorkerId: 'tui:local-1',
+      boardListeners: [
+        {
+          worker_id: 'tui:local-1',
+          source: 'tui',
+          mode: 'live',
+          roles: ['developer'],
+          poll_interval_seconds: null,
+          account_id: 'acc-1',
+          owner_handle: 'victor',
+          last_seen_at: '2026-12-27T16:00:30.000Z',
+          expires_at: '2026-12-27T16:02:30.000Z',
+        },
+        {
+          worker_id: 'skill:worker-1',
+          source: 'skill',
+          mode: 'poll',
+          roles: ['developer'],
+          poll_interval_seconds: 300,
+          account_id: 'acc-2',
+          owner_handle: 'alice',
+          last_seen_at: '2026-12-27T16:00:00.000Z',
+          expires_at: '2026-12-27T16:06:00.000Z',
+        },
+        {
+          worker_id: 'stream:expired-1',
+          source: 'stream',
+          mode: 'live',
+          roles: ['reviewer'],
+          poll_interval_seconds: null,
+          account_id: 'acc-3',
+          owner_handle: 'bob',
+          last_seen_at: '2026-12-27T15:58:00.000Z',
+          expires_at: '2026-12-27T16:00:59.000Z',
+        },
+      ],
+    })
+
+    for (const width of [60, 90, 140]) {
+      for (const color of ['none', 'truecolor'] as const) {
+        const boardRendered = renderCockpit(baseState, {
+          width,
+          height: 28,
+          color,
+          interactive: true,
+          nowMs,
+        })
+        assertFitsViewport(boardRendered, width, 28)
+        const boardPlain = stripAnsi(boardRendered)
+        expect(boardPlain).toContain('Listeners')
+        if (width >= 90) {
+          expect(boardPlain).toContain('developer 2')
+          expect(boardPlain).toContain('reviewer 0')
+        } else {
+          expect(boardPlain).toContain('1/2 roles live')
+        }
+
+        const workersRendered = renderCockpit(
+          { ...baseState, activeView: 'workers', runnerEnabled: true },
+          {
+            width,
+            height: 28,
+            color,
+            interactive: true,
+            nowMs,
+          },
+        )
+        assertFitsViewport(workersRendered, width, 28)
+        const workersPlain = stripAnsi(workersRendered)
+        expect(workersPlain).toContain('Board listeners')
+        expect(workersPlain).toContain('TUI (local)')
+        expect(workersPlain).toContain('Skill')
+        expect(workersPlain).not.toContain('@bob')
+      }
+    }
+  })
 })

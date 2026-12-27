@@ -225,6 +225,19 @@ export interface SubscribeEventsOptions {
   arguments?: EventFilterArguments
   cursor?: string | null
   heartbeatMs?: number
+  /**
+   * Optional SEP-3415 listener presence flag (`presence` on `events/stream`).
+   * Set to `false` for browse-only streams or runners managing explicit heartbeats.
+   */
+  presence?: boolean
+  /**
+   * Optional stable non-secret `worker_id` forwarded on `events/stream` for server-side deduplication.
+   */
+  workerId?: string
+  /**
+   * Optional watched role list forwarded on `events/stream`.
+   */
+  roles?: readonly string[]
   readTimeoutMs?: number
   reconnectMinMs?: number
   reconnectMaxMs?: number
@@ -828,6 +841,9 @@ async function runSseStream(
             ...(options.arguments ? { arguments: options.arguments } : {}),
             ...(callbacks.getCursor() !== null ? { cursor: callbacks.getCursor() } : {}),
             ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
+            ...(options.presence !== undefined ? { presence: options.presence } : {}),
+            ...(options.workerId !== undefined ? { worker_id: options.workerId } : {}),
+            ...(options.roles && options.roles.length > 0 ? { roles: [...options.roles] } : {}),
           },
         }),
         signal: attemptController.signal,

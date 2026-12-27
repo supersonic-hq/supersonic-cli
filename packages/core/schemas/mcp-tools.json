@@ -1406,6 +1406,79 @@
         "type": "object"
       },
       "name": "upload_attachment"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Register or refresh standing role listener presence (action=heartbeat: worker_id, roles, optional source/mode/poll_interval_seconds/ttl_seconds) or deregister (action=stop: worker_id).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "heartbeat",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "live",
+              "poll"
+            ],
+            "type": "string"
+          },
+          "poll_interval_seconds": {
+            "maximum": 4200,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "tui",
+              "skill",
+              "stream"
+            ],
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "maximum": 4200,
+            "minimum": 30,
+            "type": "integer"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "name": "worker_heartbeat"
     }
   ]
 }

@@ -35,6 +35,8 @@ import {
 } from '@supersonic/core'
 import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
+  createDefaultListenerRestHandlers,
+  createGate,
   createRestHandlers,
   createTestServer,
   McpJsonRpcBodySchema,
@@ -59,6 +61,16 @@ import {
   type InteractiveTakeoverFn,
   type TtyWritable,
 } from './tui-session'
+
+async function waitUntilCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition')
+    }
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
 
 function assertBalancedOsc8(frame: string): void {
   let i = 0
@@ -110,7 +122,9 @@ class FakeBackgroundChild extends EventEmitter implements BackgroundChildProcess
 
 const TEST_SERVER = 'https://tui-session.supersonic.test'
 const TEST_MCP = `${TEST_SERVER}/mcp`
-const server = createTestServer()
+const server = createTestServer(
+  ...createRestHandlers(createDefaultListenerRestHandlers(), TEST_SERVER),
+)
 const tempDirs: string[] = []
 
 function makeTempDir(): string {
@@ -6548,5 +6562,478 @@ sys.stdout.buffer.write(b''.join(chunks))
 
     input.write('q')
     await sessionPromise
+  })
+
+  it('stays silent in browse-only TUI while displaying remote listeners, and heartbeats/deregisters cleanly when runner is active (ENG-388)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+    const board = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [],
+    })
+    // Seed a remote /supersonic-worker Skill listener + an events/stream listener
+    board.heartbeatListener({
+      worker_id: 'skill:remote-1',
+      source: 'skill',
+      mode: 'poll',
+      poll_interval_seconds: 300,
+      roles: ['reviewer'],
+      owner_handle: 'alice',
+      ttl_seconds: 600,
+    })
+    board.heartbeatListener({
+      worker_id: 'stream:remote-2',
+      source: 'stream',
+      mode: 'live',
+      roles: ['developer'],
+      owner_handle: 'bob',
+      ttl_seconds: 120,
+    })
+
+    server.use(...board.createHandlers())
+
+    // Save local runner config so R can start the runner on demand
+    saveProjectConfig(repoDir, { project_id: projectId, board_id: boardId })
+    saveLocalConfig(repoDir, {
+      runner: {
+        boards: {
+          [boardId]: {
+            enabled: true,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId,
+      snapshot: {
+        board: board.getBoardMetadata(),
+        tasks: [],
+      },
+      runnerConfigured: true,
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId,
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      listenersPollMs: 0,
+      input,
+      output,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      signalTarget: new EventEmitter(),
+    })
+
+    // Wait for browse-only startup fetch + SSE stream open
+    await waitUntilCondition(() => board.streamRequests.length >= 1)
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('developer 1'))
+
+    // 1. Browse-only silence: ZERO tui heartbeats sent and events/stream opted out (`presence: false`)
+    expect(board.streamRequests[0]?.presence).toBe(false)
+    expect(board.listenerHeartbeats.filter((h) => h.source === 'tui')).toHaveLength(0)
+    expect(board.listListeners().listeners.map((l) => l.worker_id)).toEqual([
+      'skill:remote-1',
+      'stream:remote-2',
+    ])
+
+    // Board (1) header shows remote listeners
+    const boardPlain = stripAnsi(output.allText())
+    expect(boardPlain).toContain('Listeners')
+    expect(boardPlain).toContain('developer 1')
+    expect(boardPlain).toContain('reviewer 1')
+
+    // Switch to Workers (4) -> shows remote Skill + Stream listeners
+    const beforeWorkers = output.allText().length
+    input.write('4')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeWorkers)).includes('Board listeners'),
+    )
+    const workersPlain = stripAnsi(output.allText().slice(beforeWorkers))
+    expect(workersPlain).toContain('Skill')
+    expect(workersPlain).toContain('Poll · 5m')
+    expect(workersPlain).toContain('@alice')
+    expect(workersPlain).toContain('Stream')
+    expect(workersPlain).toContain('@bob')
+
+    // 2. Press R to toggle runner ON -> emits explicit TUI heartbeat and renders TUI (local)
+    const beforeRun = output.allText().length
+    input.write('R')
+    await waitUntilCondition(
+      () => board.listenerHeartbeats.filter((h) => h.source === 'tui').length >= 1,
+    )
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeRun)).includes('TUI (local)'),
+    )
+
+    const tuiHeartbeat = board.listenerHeartbeats.find((h) => h.source === 'tui')
+    expect(tuiHeartbeat).toMatchObject({
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer'],
+      ttl_seconds: 120,
+    })
+    expect(board.listListeners().role_counts).toEqual({ developer: 2, reviewer: 1 })
+
+    // 3. Quit TUI -> runner deregisters its TUI listener cleanly, leaving only remote listeners
+    input.write('q')
+    await sessionPromise
+
+    expect(board.listenerStops).toContain(tuiHeartbeat!.worker_id)
+    expect(board.listListeners().listeners.map((l) => l.worker_id)).toEqual([
+      'skill:remote-1',
+      'stream:remote-2',
+    ])
+  })
+
+  it('clears stale listeners on board switch, refreshes listeners on Calendar jump, and refreshes on SSE resync (ENG-388)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardAId = '22222222-2222-4222-8222-222222222222'
+    const boardBId = '33333333-3333-4333-8333-333333333333'
+
+    const boardA = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: boardAId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [
+        {
+          id: 'task-eng-1',
+          key: 'ENG-1',
+          title: 'Calendar linked task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const boardB = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: boardBId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [],
+    })
+
+    boardA.heartbeatListener({
+      worker_id: 'skill:eng-1',
+      source: 'skill',
+      mode: 'live',
+      roles: ['developer'],
+      owner_handle: 'alice',
+      ttl_seconds: 600,
+    })
+    boardB.heartbeatListener({
+      worker_id: 'skill:cnt-1',
+      source: 'skill',
+      mode: 'live',
+      roles: ['writer'],
+      owner_handle: 'bob',
+      ttl_seconds: 600,
+    })
+
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [boardA, boardB],
+    })
+
+    const boardBListenersGate = createGate()
+    let boardBListenersRequested = 0
+    let boardAListenersRequested = 0
+
+    server.use(
+      http.get(
+        `${TEST_SERVER}/api/v1/projects/${projectId}/boards/${boardBId}/listeners`,
+        async () => {
+          boardBListenersRequested += 1
+          if (boardBListenersRequested === 1) {
+            await boardBListenersGate.promise
+          }
+          return HttpResponse.json(boardB.listListeners())
+        },
+      ),
+      http.get(`${TEST_SERVER}/api/v1/projects/${projectId}/boards/${boardAId}/listeners`, () => {
+        boardAListenersRequested += 1
+        return HttpResponse.json(boardA.listListeners())
+      }),
+      http.get(`${TEST_SERVER}/api/v1/projects/${projectId}/calendar/events`, () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: 'ev-1',
+              title: 'Ship ENG-1',
+              starts_at: '2099-12-28T10:00:00.000Z',
+              ends_at: '2099-12-28T11:00:00.000Z',
+              document_id: null,
+              task_ids: ['task-eng-1'],
+            },
+          ],
+          next: null,
+        }),
+      ),
+      http.get(`${TEST_SERVER}/api/v1/projects/${projectId}/pages`, () =>
+        HttpResponse.json({ items: [], next: null }),
+      ),
+      ...project.createHandlers(),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId: boardAId,
+      snapshot: {
+        board: boardA.getBoardMetadata(),
+        tasks: boardA.listTasks().items,
+      },
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId: boardAId,
+      watchedBoardMeta: [
+        { id: boardAId, key: 'ENG', name: 'Engineering' },
+        { id: boardBId, key: 'CNT', name: 'Content' },
+      ],
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      listenersPollMs: 0,
+      eventStreamOptions: { reconnectMinMs: 20, reconnectMaxMs: 40 },
+      input,
+      output,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      signalTarget: new EventEmitter(),
+    })
+
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('developer 1'))
+    expect(boardAListenersRequested).toBeGreaterThanOrEqual(1)
+
+    // 1. Switch to Board B via switcher (`b`, Down, Enter) while Board B listeners fetch is held
+    const beforeSwitch = output.allText().length
+    input.write('b')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeSwitch)).includes('Content'),
+    )
+    const afterPicker = output.allText().length
+    input.write('\u001b[B\r')
+    await waitUntilCondition(() => boardBListenersRequested >= 1)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(afterPicker)).includes('Switched board to Content'),
+    )
+    // While Board B listeners are still loading, Board A's `developer 1` MUST NOT leak onto Board B
+    const switchedMidFlight = stripAnsi(output.allText().slice(afterPicker))
+    const contentFrameStart = switchedMidFlight.lastIndexOf('Content · CNT')
+    expect(contentFrameStart).toBeGreaterThanOrEqual(0)
+    expect(switchedMidFlight.slice(contentFrameStart)).not.toContain('developer 1')
+
+    // Release Board B listeners -> displays Board B's writer listener
+    const beforeBoardBReady = output.allText().length
+    boardBListenersGate.resolve()
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeBoardBReady)).includes('writer 1'),
+    )
+
+    // 2. Switch to Calendar (`3`) and press `g` to jump to ENG-1 on Board A -> triggers listener refresh for Board A
+    const boardACountBeforeJump = boardAListenersRequested
+    boardA.heartbeatListener({
+      worker_id: 'skill:eng-2',
+      source: 'skill',
+      mode: 'live',
+      roles: ['reviewer'],
+      owner_handle: 'carol',
+      ttl_seconds: 600,
+    })
+    const beforeCalendar = output.allText().length
+    input.write('3')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeCalendar)).includes('Ship ENG-1'),
+    )
+    const beforeJump = output.allText().length
+    input.write('g')
+    await waitUntilCondition(() => boardAListenersRequested > boardACountBeforeJump)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeJump)).includes('reviewer 1'),
+    )
+
+    // 3. Drop SSE stream to force reconnect + onResync -> fetches updated listeners on Board A
+    const boardACountBeforeResync = boardAListenersRequested
+    boardA.heartbeatListener({
+      worker_id: 'skill:eng-3',
+      source: 'skill',
+      mode: 'live',
+      roles: ['developer'],
+      owner_handle: 'dave',
+      ttl_seconds: 600,
+    })
+    const beforeResync = output.allText().length
+    project.closeStreams()
+    await waitUntilCondition(() => boardAListenersRequested > boardACountBeforeResync)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeResync)).includes('developer 2'),
+    )
+
+    input.write('q')
+    await sessionPromise
+  })
+
+  it('awaits prior retired runner stopAll() deregistration when quitting immediately after runner reconfigure (ENG-388)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = '22222222-2222-4222-8222-222222222222'
+    const board = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      tasks: [],
+    })
+
+    saveProjectConfig(repoDir, { project_id: projectId, board_id: boardId })
+    saveLocalConfig(repoDir, {
+      runner: {
+        boards: {
+          [boardId]: {
+            enabled: true,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+            },
+          },
+        },
+      },
+    })
+
+    let firstWorkerId: string | null = null
+    const firstStopGate = createGate()
+    let firstStopStarted = false
+    let firstStopFinished = false
+
+    server.use(
+      http.delete(
+        `${TEST_SERVER}/api/v1/projects/${projectId}/boards/${boardId}/listeners/:workerId`,
+        async ({ params }) => {
+          const workerId = decodeURIComponent(String(params['workerId'] ?? ''))
+          if (firstWorkerId && workerId === firstWorkerId && !firstStopFinished) {
+            firstStopStarted = true
+            await firstStopGate.promise
+            firstStopFinished = true
+          }
+          return HttpResponse.json(board.stopListener(workerId))
+        },
+      ),
+      ...board.createHandlers(),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId,
+      boardId,
+      snapshot: {
+        board: board.getBoardMetadata(),
+        tasks: [],
+      },
+      runnerConfigured: true,
+    })
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 32)
+    let sessionSettled = false
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId,
+      boardId,
+      cwd: repoDir,
+      configDir,
+      env: { COLORTERM: 'truecolor' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      autoStartRunner: true,
+      listenersPollMs: 0,
+      isBinaryInstalled: () => true,
+      input,
+      output,
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+      signalTarget: new EventEmitter(),
+    }).finally(() => {
+      sessionSettled = true
+    })
+
+    // 1. Wait for runner 1 to register its heartbeat
+    await waitUntilCondition(() => board.listenerHeartbeats.length >= 1)
+    firstWorkerId = board.listenerHeartbeats[0]!.worker_id
+
+    // 2. Open runner setup (`C`) and press Enter (Save & Start) -> retires runner 1 and starts runner 2
+    const beforeSetup = output.allText().length
+    input.write('C')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(beforeSetup)).includes('Runner Setup'),
+    )
+    input.write('\r')
+
+    await waitUntilCondition(() => firstStopStarted)
+    await waitUntilCondition(() =>
+      board.listenerHeartbeats.some((h) => h.worker_id !== firstWorkerId),
+    )
+    const secondWorkerId = board.listenerHeartbeats.find(
+      (h) => h.worker_id !== firstWorkerId,
+    )!.worker_id
+
+    // 3. Immediately press `q` while runner 1's DELETE is still pending
+    input.write('q')
+    await waitUntilCondition(() => board.listenerStops.includes(secondWorkerId))
+    // Session MUST still be waiting on runner 1's stopAll() before exiting
+    expect(sessionSettled).toBe(false)
+
+    // Release runner 1's DELETE -> session finishes with BOTH workers cleanly deregistered
+    firstStopGate.resolve()
+    await sessionPromise
+
+    expect(firstStopFinished).toBe(true)
+    expect(board.listenerStops).toContain(firstWorkerId)
+    expect(board.listenerStops).toContain(secondWorkerId)
+    expect(board.listListeners().listeners).toHaveLength(0)
   })
 })

@@ -34,6 +34,7 @@ import {
   renderTaskRow,
 } from './render-board'
 import { renderKeyHintsBar } from './render-key-hints'
+import { renderBoardListenersStrip } from './render-listeners'
 import {
   renderBoardSwitcherOverlay,
   renderConfirmStopBanner,
@@ -131,6 +132,12 @@ export function renderInteractiveCockpitFrame(
     const strip = renderTabStripWithLayout(state, innerWidth, palette, stageY)
     lines.push(strip.line)
     stageTabs = strip.tabs
+    if (safeHeight >= 14) {
+      const listenersStrip = renderBoardListenersStrip(state, innerWidth, palette, nowMs)
+      if (listenersStrip) {
+        lines.push(listenersStrip)
+      }
+    }
   }
 
   const hasTopBodySpacer = safeHeight >= TUI_TOP_BODY_SPACER_MIN_HEIGHT
@@ -652,6 +659,10 @@ export function renderSnapshotCockpit(
   }
 
   lines.push(renderTabStrip(state, safeWidth, palette))
+  const snapshotListenersStrip = renderBoardListenersStrip(state, safeWidth, palette, nowMs)
+  if (snapshotListenersStrip) {
+    lines.push(snapshotListenersStrip)
+  }
   lines.push(renderRule(safeWidth, palette))
 
   // Human-gated attention list

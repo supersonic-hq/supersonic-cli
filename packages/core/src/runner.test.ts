@@ -5198,4 +5198,158 @@ describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit break
     expect(board.getTask('t-gen-rev')?.status).toBe('Done')
     expect(board.getTask('t-gen-human')?.status).toBe('Waiting for human')
   })
+
+  it('manages board role-listener presence lifecycle: startup heartbeat, periodic renewal, pause/resume/circuit-breaker/reconfig updates, deduplication, and clean shutdown deregister (ENG-388)', async () => {
+    const board = new FakeBoard({
+      roles: ['developer', 'reviewer'],
+      tasks: [],
+    })
+    server.use(...board.createHandlers())
+
+    const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+    const controller = new AbortController()
+
+    const runner = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      roles: {
+        developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      },
+      repoRoot: '/tmp/repo-listeners',
+      cooldownMs: 10,
+      listenerHeartbeatIntervalMs: 45,
+      listenerTtlSeconds: 120,
+      circuitBreakerMaxNoProgress: 1,
+      circuitBreakerBackoffMs: 90,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: (spec) => {
+        const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+        const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+        return {
+          waitForExit: async () => {
+            if (taskId === 't-crash-dev' || taskId === 't-crash-rev') {
+              await workerClient.claimTask(board.projectId, board.boardId, taskId, runId)
+              return { exitCode: 1, stderr: 'fatal crash' }
+            }
+            // No-op exit without claiming/advancing -> trips circuit breaker (maxNoProgress=1)
+            return { exitCode: 0 }
+          },
+        }
+      },
+    })
+
+    const workerId = runner.getWorkerId()
+    expect(workerId).toMatch(/^tui:[0-9a-f-]{36}$/i)
+
+    const runPromise = runner.run(controller.signal)
+
+    // 1. Startup heartbeat & events/stream coordination (no duplicate implicit stream listener)
+    await waitFor(() => board.listenerHeartbeats.length >= 1 && board.streamRequests.length >= 1)
+    expect(board.streamRequests[0]?.presence).toBe(false)
+    expect(board.streamRequests[0]?.worker_id).toBe(workerId)
+    expect(board.listenerHeartbeats[0]).toEqual({
+      worker_id: workerId,
+      source: 'tui',
+      mode: 'live',
+      roles: ['developer', 'reviewer'],
+      poll_interval_seconds: null,
+      ttl_seconds: 120,
+    })
+    expect(board.listListeners().listeners).toHaveLength(1)
+    expect(board.listListeners().role_counts).toEqual({ developer: 1, reviewer: 1 })
+
+    // 2. Periodic renewal fires without duplicating listeners
+    const initialCount = board.listenerHeartbeats.length
+    await waitFor(() => board.listenerHeartbeats.length > initialCount)
+    expect(board.listListeners().listeners).toHaveLength(1)
+
+    // 3. Pause `developer` via crash without handoff -> immediately drops developer, keeping reviewer
+    const crashDev = board.addTask({
+      id: 't-crash-dev',
+      key: 'ENG-301',
+      title: 'Crash dev',
+      status: 'Ready',
+      role: 'developer',
+    })
+    board.emitTaskClaimable(crashDev)
+    await waitFor(() => {
+      const active = board.listListeners().listeners
+      return active.length === 1 && active[0]?.roles.join(',') === 'reviewer'
+    })
+    expect(board.listListeners().role_counts).toEqual({ developer: 0, reviewer: 1 })
+
+    // 4. Pause `reviewer` too -> 0 active roles left -> immediately stops listener on board
+    const crashRev = board.addTask({
+      id: 't-crash-rev',
+      key: 'ENG-302',
+      title: 'Crash rev',
+      status: 'In review',
+      role: 'reviewer',
+    })
+    board.emitTaskClaimable(crashRev)
+    await waitFor(() => board.listListeners().listeners.length === 0)
+    expect(board.listenerStops).toContain(workerId)
+
+    // 5. Resume `developer` -> immediately restores heartbeat for developer only
+    expect(runner.resumeRole('developer')).toBe(true)
+    await waitFor(() => {
+      const active = board.listListeners().listeners
+      return active.length === 1 && active[0]?.roles.join(',') === 'developer'
+    })
+
+    // 6. Circuit breaker trips on `developer` (no-op exit) -> immediately stops listener while backed off,
+    //    then automatically restores once circuitBreakerBackoffMs (90ms) elapses!
+    const noopDev = board.addTask({
+      id: 't-noop-dev',
+      key: 'ENG-303',
+      title: 'Noop dev',
+      status: 'Ready',
+      role: 'developer',
+    })
+    board.emitTaskClaimable(noopDev)
+    await waitFor(() => board.listListeners().listeners.length === 0)
+    await waitFor(() => {
+      const active = board.listListeners().listeners
+      return active.length === 1 && active[0]?.roles.join(',') === 'developer'
+    })
+
+    // 7. Clean shutdown deregisters runner 1 cleanly
+    const stopsBeforeShutdown = board.listenerStops.length
+    controller.abort()
+    board.closeStreams()
+    await runPromise
+
+    expect(board.listenerStops.length).toBeGreaterThan(stopsBeforeShutdown)
+    expect(board.listListeners().listeners).toHaveLength(0)
+
+    // 8. Reconfigured runner starts with updated watched roles and deregisters cleanly on exit
+    const controller2 = new AbortController()
+    const runner2 = new AutonomousQueueRunner({
+      endpoint: DEFAULT_MCP_ENDPOINT,
+      token: 'tok',
+      projectId: board.projectId,
+      boardId: board.boardId,
+      roles: {
+        reviewer: { agent: 'claude-code', max_concurrency: 1, worktree: false },
+      },
+      repoRoot: '/tmp/repo-listeners',
+      cooldownMs: 10,
+      listenerHeartbeatIntervalMs: 45,
+      listenerTtlSeconds: 120,
+      worktreeProvider: makeMemoryWorktreeProvider(true),
+      spawner: () => ({ waitForExit: async () => ({ exitCode: 0 }) }),
+    })
+    const runPromise2 = runner2.run(controller2.signal)
+    await waitFor(() => {
+      const active = board.listListeners().listeners
+      return active.length === 1 && active[0]?.roles.join(',') === 'reviewer'
+    })
+    controller2.abort()
+    board.closeStreams()
+    await runPromise2
+    expect(board.listListeners().listeners).toHaveLength(0)
+  })
 })
