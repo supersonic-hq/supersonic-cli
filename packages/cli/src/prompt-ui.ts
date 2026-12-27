@@ -171,7 +171,7 @@ export function renderOnboardingHeader(options: OnboardingHeaderOptions): string
   const rule = palette.border('─'.repeat(contentWidth))
 
   if (options.width >= EMBLEM_MIN_WIDTH) {
-    const wordmark = palette.boldOrange('S U P E R S O N I C')
+    const wordmark = palette.boldItalicOrange('S U P E R S O N I C')
     const titleText = title ? `  ${palette.boldPaper(title)}` : ''
     const jetRows = palette.enabled
       ? renderHalfBlockPixelArt(SUPERSONIC_JET_GRID_COMPACT2, palette.depth, palette.theme)
@@ -185,7 +185,7 @@ export function renderOnboardingHeader(options: OnboardingHeaderOptions): string
     ]
   }
 
-  const compactWordmark = palette.boldOrange('SUPERSONIC')
+  const compactWordmark = palette.boldItalicOrange('SUPERSONIC')
   const compactTitle = title ? ` ${palette.border('·')} ${palette.boldPaper(title)}` : ''
   const headerLine = joinLeftRight(`${compactWordmark}${compactTitle}`, stepBadge, contentWidth)
   const lines = [clampLine(headerLine, options.width)]

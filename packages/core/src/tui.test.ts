@@ -827,9 +827,12 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       expect(top3.startsWith(w >= 100 ? ' ▀' : '▀')).toBe(true)
       expect(rule4).toMatch(expectedRuleRe)
 
-      // Vertically centered wordmark + metadata on rows 1 & 2
-      expect(top1).toContain(w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC')
+      // Vertically centered bold-italic wordmark + metadata on rows 1 & 2 with right-aligned board badge
+      const expectedWordmark = w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC'
+      expect(top1).toContain(expectedWordmark)
+      expect(lines[1]).toContain(`\u001b[1;3;38;2;243;239;230m${expectedWordmark}\u001b[0m`)
       expect(top1).toContain('ENG')
+      expect(top1.trimEnd().endsWith('ENG')).toBe(true)
       expect(top2).toContain('● stream')
       expect(top2).toContain('Runner:ON')
       expect(top2).toContain('▲ 3 gates')
@@ -862,10 +865,17 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         interactive: true,
       })
       const compactWideLines = assertFitsViewport(compactWide, w, h)
+      const expectedCompactWordmark = w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC'
       expect(stripAnsi(compactWideLines[0] ?? '')).toMatch(/[▀▄█]/)
-      expect(stripAnsi(compactWideLines[0] ?? '')).toContain(
-        w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC',
+      expect(stripAnsi(compactWideLines[0] ?? '')).toContain(expectedCompactWordmark)
+      expect(compactWideLines[0]).toContain(
+        `\u001b[1;3;38;2;243;239;230m${expectedCompactWordmark}\u001b[0m`,
       )
+      expect(
+        stripAnsi(compactWideLines[0] ?? '')
+          .trimEnd()
+          .endsWith('ENG'),
+      ).toBe(true)
       expect(stripAnsi(compactWideLines[1] ?? '')).toMatch(/[▀▄█]/)
       expect(stripAnsi(compactWideLines[1] ?? '')).toContain('● stream')
       expect(stripAnsi(compactWideLines[2] ?? '')).toMatch(/^─+$/)
@@ -880,6 +890,12 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const compact3Lines = assertFitsViewport(compact3Wide, 80, 27)
     expect(stripAnsi(compact3Lines[0] ?? '')).toMatch(/[▀▄█]/)
+    expect(compact3Lines[0]).toContain('\u001b[1;3;38;2;243;239;230mSUPERSONIC\u001b[0m')
+    expect(
+      stripAnsi(compact3Lines[0] ?? '')
+        .trimEnd()
+        .endsWith('ENG'),
+    ).toBe(true)
     expect(stripAnsi(compact3Lines[2] ?? '')).toMatch(/[▀▄█]/)
     expect(stripAnsi(compact3Lines[3] ?? '')).toMatch(/^─+$/)
 
@@ -901,10 +917,12 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       const rule1 = stripAnsi(lines[1] ?? '')
       expect(top0).not.toMatch(/[▀▄█]/)
       expect(top0).not.toContain('//>>')
+      expect(lines[0]).toContain('\u001b[1;3;38;2;243;239;230mSUPERSONIC\u001b[0m')
       expect(top0.startsWith('SUPERSONIC · ENG')).toBe(true)
       expect(top0).toContain('● stream')
       expect(top0).toContain('R:ON')
       expect(top0).toContain('▲3')
+      expect(top0.endsWith('▲3')).toBe(true)
       expect(rule1).toMatch(/^─+$/)
       if (h >= 16) {
         expect(stripAnsi(narrowSingle)).toContain('[O]')
@@ -962,6 +980,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const compactKeyLines = assertFitsViewport(compactKeyFrame, 30, 16)
     expect(stripAnsi(compactKeyLines[0] ?? '')).not.toMatch(/[▀▄█]/)
+    expect(compactKeyLines[0]).toContain('\u001b[1;3;38;2;243;239;230mSUPERSONIC\u001b[0m')
     expect(stripAnsi(compactKeyLines[0] ?? '').startsWith('SUPERSONIC PLATFORM')).toBe(true)
 
     const veryLongKeyState = {
@@ -1029,6 +1048,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const ansi256Lines = assertFitsViewport(ansi256, 90, 28)
     expect(stripAnsi(ansi256Lines[0] ?? '')).toMatch(/[▀▄█]/)
+    expect(ansi256Lines[1]).toContain('\u001b[1;3;38;5;255mS U P E R S O N I C\u001b[0m')
     expect(ansi256).toContain('\u001b[38;5;')
     expect(ansi256).toContain('48;5;')
     expect(ansi256).not.toContain('38;2;')
@@ -1042,6 +1062,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     })
     const ansi16Lines = assertFitsViewport(ansi16, 90, 28)
     expect(stripAnsi(ansi16Lines[0] ?? '')).toMatch(/[▀▄█]/)
+    expect(ansi16Lines[1]).toContain('\u001b[1;3;39mS U P E R S O N I C\u001b[0m')
     expect(ansi16).toContain('\u001b[')
     expect(ansi16).not.toContain('38;2;')
     expect(ansi16).not.toContain('38;5;')
@@ -1088,7 +1109,10 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         theme: 'light',
         interactive: true,
       })
-      assertFitsViewport(lightFrame, w, h)
+      const lightLines = assertFitsViewport(lightFrame, w, h)
+      const expectedLightWordmark = w >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC'
+      expect(lightFrame).toContain(`\u001b[1;3;38;2;17;34;58m${expectedLightWordmark}\u001b[0m`)
+      expect(stripAnsi(lightLines[w >= 80 ? 1 : 0] ?? '')).toContain(expectedLightWordmark)
       expect(lightFrame).toContain('\u001b[1;38;2;17;34;58m') // Light Deep Navy #11223a
       expect(lightFrame).toContain('\u001b[38;2;70;86;107m') // Light Slate #46566b
       expect(lightFrame).toContain('\u001b[1;38;2;173;54;23m') // Light Deep Orange #ad3617

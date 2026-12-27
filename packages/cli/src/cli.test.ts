@@ -31,6 +31,7 @@ import {
   saveProjectConfig,
   saveUpdateState,
   stripAnsi,
+  visibleWidth,
   SUPERSONIC_VERSION,
   type AgentLaunchSpec,
   type BackgroundUpdateSpawnSpec,
@@ -1805,6 +1806,8 @@ describe('runCli', () => {
 
     // TTY tui --once theme resolution across 60, 90, 140 columns (--theme light/dark, SUPERSONIC_THEME, COLORFGBG, NO_COLOR)
     for (const cols of [60, 90, 140]) {
+      const expectedWordmark = cols >= 88 ? 'S U P E R S O N I C' : 'SUPERSONIC'
+
       const lightTty = makeMockTty(cols, 28)
       const lightRes = await runCli(['tui', '--once', '--theme', 'light'], {
         configDir,
@@ -1813,8 +1816,22 @@ describe('runCli', () => {
         stdout: lightTty.ttyOut,
       })
       expect(lightRes.exitCode).toBe(0)
+      expect(lightRes.stdout).toContain(`\u001b[1;3;38;2;17;34;58m${expectedWordmark}\u001b[0m`)
       expect(lightRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
       expect(lightRes.stdout).not.toContain('38;2;243;239;230')
+      const lightLines = lightRes.stdout.trimEnd().split('\n')
+      for (const line of lightLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(cols)
+      }
+      const lightMastheadLine = lightLines.find((line) =>
+        stripAnsi(line).includes(expectedWordmark),
+      )
+      expect(lightMastheadLine).toBeDefined()
+      expect(
+        stripAnsi(lightMastheadLine ?? '')
+          .trimEnd()
+          .endsWith(cols >= 80 ? 'ENG' : 'R:OFF'),
+      ).toBe(true)
 
       const darkTty = makeMockTty(cols, 28)
       const darkRes = await runCli(['tui', '--once', '--theme', 'dark'], {
@@ -1824,7 +1841,13 @@ describe('runCli', () => {
         stdout: darkTty.ttyOut,
       })
       expect(darkRes.exitCode).toBe(0)
+      expect(darkRes.stdout).toContain(`\u001b[1;3;38;2;243;239;230m${expectedWordmark}\u001b[0m`)
       expect(darkRes.stdout).toContain('\u001b[1;38;2;243;239;230m')
+      const darkMastheadLine = darkRes.stdout
+        .trimEnd()
+        .split('\n')
+        .find((line) => stripAnsi(line).includes(expectedWordmark))
+      expect(visibleWidth(darkMastheadLine ?? '')).toBe(visibleWidth(lightMastheadLine ?? ''))
 
       const envLightTty = makeMockTty(cols, 28)
       const envLightRes = await runCli(['tui', '--once'], {
@@ -1834,7 +1857,7 @@ describe('runCli', () => {
         stdout: envLightTty.ttyOut,
       })
       expect(envLightRes.exitCode).toBe(0)
-      expect(envLightRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
+      expect(envLightRes.stdout).toContain(`\u001b[1;3;38;2;17;34;58m${expectedWordmark}\u001b[0m`)
 
       const fgbgTty = makeMockTty(cols, 28)
       const fgbgRes = await runCli(['tui', '--once'], {
@@ -1844,7 +1867,7 @@ describe('runCli', () => {
         stdout: fgbgTty.ttyOut,
       })
       expect(fgbgRes.exitCode).toBe(0)
-      expect(fgbgRes.stdout).toContain('\u001b[1;38;2;17;34;58m')
+      expect(fgbgRes.stdout).toContain(`\u001b[1;3;38;2;17;34;58m${expectedWordmark}\u001b[0m`)
 
       const noColorTty = makeMockTty(cols, 28)
       const noColorRes = await runCli(['tui', '--once', '--theme', 'light'], {
@@ -1855,6 +1878,7 @@ describe('runCli', () => {
       })
       expect(noColorRes.exitCode).toBe(0)
       expect(noColorRes.stdout).not.toContain('\u001b')
+      expect(noColorRes.stdout).toContain(expectedWordmark)
     }
 
     const badThemeRes = await runCli(['tui', '--once', '--theme', 'sepia'], {
