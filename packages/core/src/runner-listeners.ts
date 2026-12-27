@@ -1,7 +1,12 @@
 import { DEFAULT_LISTENER_HEARTBEAT_INTERVAL_MS, DEFAULT_LISTENER_TTL_SECONDS } from './listeners'
-import type { SupersonicRestClient } from './rest-client'
+import { RestApiError, type SupersonicRestClient } from './rest-client'
 
 export const DEFAULT_LISTENER_STOP_TIMEOUT_MS = 5_000
+const PERMANENT_LISTENER_STOP_STATUSES = new Set([401, 403, 404, 409])
+
+function isPermanentListenerStopError(err: unknown): boolean {
+  return err instanceof RestApiError && PERMANENT_LISTENER_STOP_STATUSES.has(err.status)
+}
 
 export interface ActiveWatchedRolesSnapshot {
   readonly rolesByBoard: ReadonlyMap<string, readonly string[]>
@@ -268,7 +273,9 @@ export class RunnerListenerPresenceManager {
           changed = true
         } catch (err) {
           this.registeredBoards.delete(boardId)
-          this.attemptedBoards.delete(boardId)
+          if (isPermanentListenerStopError(err)) {
+            this.attemptedBoards.delete(boardId)
+          }
           if (!this.stopped && !isAbortError(err)) {
             const msg = err instanceof Error ? err.message : String(err)
             this.onLog?.(`Listener stop failed for board ${boardId}: ${msg}`)

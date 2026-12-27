@@ -4,20 +4,12 @@ import { z } from 'zod'
 import { SupersonicRestClient } from './rest-client'
 import { RunnerListenerPresenceManager } from './runner-listeners'
 import { FakeBoard, FakeProject } from './testing/fake-board'
-import { createTestServer } from './testing/msw'
+import { createGate, createTestServer, waitFor } from './testing/msw'
 
 const HeartbeatBodySchema = z.object({
   worker_id: z.string(),
   roles: z.array(z.string()),
 })
-
-function createGate(): { promise: Promise<void>; resolve: () => void } {
-  let resolveGate: (() => void) | undefined
-  const promise = new Promise<void>((res) => {
-    resolveGate = res
-  })
-  return { promise, resolve: () => resolveGate?.() }
-}
 
 const SERVER_URL = 'https://runner-listeners.supersonic.test'
 const MCP_ENDPOINT = `${SERVER_URL}/mcp`
@@ -26,17 +18,6 @@ const BOARD_A = 'b-1'
 const BOARD_B = 'b-2'
 
 const server = createTestServer()
-
-async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) {
-      return
-    }
-    await new Promise((r) => setTimeout(r, 15))
-  }
-  throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for condition`)
-}
 
 beforeAll(() => {
   server.listen({ onUnhandledFrame: 'error' })
@@ -344,5 +325,166 @@ describe('RunnerListenerPresenceManager', () => {
     expect(deleteAborted).toBe(true)
     expect(Date.now() - startedAt).toBeLessThan(2_000)
     expect(logs).toEqual([])
+  })
+
+  it('retains attemptedBoards and completes shutdown DELETE when stopAll aborts an in-flight pause-all DELETE', async () => {
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      roles: ['developer'],
+    })
+    const logs: string[] = []
+    const firstDeleteEntered = createGate()
+    let deleteAttempts = 0
+    let firstDeleteAborted = false
+
+    server.use(
+      http.delete(
+        `${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_A}/listeners/:workerId`,
+        async ({ params, request }) => {
+          deleteAttempts += 1
+          if (deleteAttempts === 1) {
+            firstDeleteEntered.resolve()
+            await new Promise<void>((resolve) => {
+              if (request.signal.aborted) {
+                firstDeleteAborted = true
+                resolve()
+                return
+              }
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  firstDeleteAborted = true
+                  resolve()
+                },
+                { once: true },
+              )
+            })
+            return HttpResponse.json({ error: 'aborted' }, { status: 499 })
+          }
+          return HttpResponse.json(boardA.stopListener(String(params['workerId'] ?? '')))
+        },
+      ),
+      ...boardA.createHandlers(),
+    )
+
+    let activeRoles = new Map<string, string[]>([[BOARD_A, ['developer']]])
+    const client = new SupersonicRestClient({ serverUrl: SERVER_URL, token: 'tok' })
+    const manager = new RunnerListenerPresenceManager({
+      client,
+      projectId: PROJECT_ID,
+      workerId: 'tui:abort-race-worker',
+      heartbeatIntervalMs: 30_000,
+      getActiveRolesByBoard: () => ({ rolesByBoard: activeRoles, nextBackoffExpiryMs: null }),
+      onLog: (msg) => logs.push(msg),
+    })
+
+    await manager.start()
+    expect(boardA.listListeners().listeners).toHaveLength(1)
+
+    // Pause all roles -> starts in-flight DELETE, then immediately call stopAll() to abort it
+    activeRoles = new Map<string, string[]>([[BOARD_A, []]])
+    const pauseSync = manager.syncNow()
+    await firstDeleteEntered.promise
+
+    await manager.stopAll()
+    await pauseSync
+
+    expect(firstDeleteAborted).toBe(true)
+    expect(deleteAttempts).toBe(2)
+    expect(boardA.listenerStops).toEqual(['tui:abort-race-worker'])
+    expect(boardA.listListeners().listeners).toHaveLength(0)
+    expect(logs).toEqual([])
+  })
+
+  it('retries pause-all DELETE after transient 5xx failures but stops retrying on permanent 404', async () => {
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+    })
+    const boardB = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_B,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+    })
+    const project = new FakeProject({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boards: [boardA, boardB],
+    })
+
+    const logs: string[] = []
+    let boardADeleteCount = 0
+    let boardBDeleteCount = 0
+
+    server.use(
+      http.delete(
+        `${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_A}/listeners/:workerId`,
+        ({ params }) => {
+          boardADeleteCount += 1
+          if (boardADeleteCount === 1) {
+            return HttpResponse.json({ error: 'service_unavailable' }, { status: 503 })
+          }
+          return HttpResponse.json(boardA.stopListener(String(params['workerId'] ?? '')))
+        },
+      ),
+      http.delete(
+        `${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_B}/listeners/:workerId`,
+        () => {
+          boardBDeleteCount += 1
+          return HttpResponse.json({ error: 'not_found' }, { status: 404 })
+        },
+      ),
+      ...project.createHandlers(),
+    )
+
+    let activeRoles = new Map<string, string[]>([
+      [BOARD_A, ['developer']],
+      [BOARD_B, ['writer']],
+    ])
+    const client = new SupersonicRestClient({ serverUrl: SERVER_URL, token: 'tok' })
+    const manager = new RunnerListenerPresenceManager({
+      client,
+      projectId: PROJECT_ID,
+      workerId: 'tui:retry-worker',
+      heartbeatIntervalMs: 30_000,
+      getActiveRolesByBoard: () => ({ rolesByBoard: activeRoles, nextBackoffExpiryMs: null }),
+      onLog: (msg) => logs.push(msg),
+    })
+
+    await manager.start()
+    expect(boardA.listListeners().listeners).toHaveLength(1)
+    expect(boardB.listListeners().listeners).toHaveLength(1)
+
+    // Pause all roles on both boards: BOARD_A hits transient 503, BOARD_B hits permanent 404
+    activeRoles = new Map<string, string[]>([
+      [BOARD_A, []],
+      [BOARD_B, []],
+    ])
+    await manager.syncNow()
+    expect(boardADeleteCount).toBe(1)
+    expect(boardBDeleteCount).toBe(1)
+    expect(boardA.listListeners().listeners).toHaveLength(1)
+    expect(logs.filter((l) => l.includes('Listener stop failed'))).toHaveLength(2)
+
+    // Next sync retries BOARD_A (clearing it cleanly) but does not spin on permanently-404 BOARD_B
+    await manager.syncNow()
+    expect(boardADeleteCount).toBe(2)
+    expect(boardBDeleteCount).toBe(1)
+    expect(boardA.listenerStops).toEqual(['tui:retry-worker'])
+    expect(boardA.listListeners().listeners).toHaveLength(0)
+
+    // Shutdown does not resend DELETE for already-cleared boards
+    await manager.stopAll()
+    expect(boardADeleteCount).toBe(2)
+    expect(boardBDeleteCount).toBe(1)
   })
 })

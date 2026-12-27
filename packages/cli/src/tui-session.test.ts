@@ -35,6 +35,8 @@ import {
 } from '@supersonic/core'
 import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
+  createDefaultListenerRestHandlers,
+  createGate,
   createRestHandlers,
   createTestServer,
   McpJsonRpcBodySchema,
@@ -121,35 +123,7 @@ class FakeBackgroundChild extends EventEmitter implements BackgroundChildProcess
 const TEST_SERVER = 'https://tui-session.supersonic.test'
 const TEST_MCP = `${TEST_SERVER}/mcp`
 const server = createTestServer(
-  ...createRestHandlers(
-    {
-      listBoardListeners: (_projectId, boardId) => ({
-        board_id: boardId,
-        as_of: new Date().toISOString(),
-        role_counts: {},
-        listeners: [],
-      }),
-      heartbeatBoardListeners: (_projectId, boardId, body) => ({
-        board_id: boardId,
-        worker_id: typeof body['worker_id'] === 'string' ? body['worker_id'] : 'tui:test',
-        source: typeof body['source'] === 'string' ? body['source'] : 'tui',
-        mode: typeof body['mode'] === 'string' ? body['mode'] : 'live',
-        roles: Array.isArray(body['roles']) ? body['roles'].map(String) : ['developer'],
-        poll_interval_seconds:
-          typeof body['poll_interval_seconds'] === 'number' ? body['poll_interval_seconds'] : null,
-        account_id: 'acc-test',
-        owner_handle: 'tester',
-        last_seen_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + 120_000).toISOString(),
-      }),
-      stopBoardListener: (_projectId, boardId, workerId) => ({
-        board_id: boardId,
-        worker_id: workerId,
-        stopped: true,
-      }),
-    },
-    TEST_SERVER,
-  ),
+  ...createRestHandlers(createDefaultListenerRestHandlers(), TEST_SERVER),
 )
 const tempDirs: string[] = []
 
@@ -157,14 +131,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-tui-session-'))
   tempDirs.push(dir)
   return dir
-}
-
-function createGate(): { promise: Promise<void>; resolve: () => void } {
-  let resolveGate: (() => void) | undefined
-  const promise = new Promise<void>((res) => {
-    resolveGate = res
-  })
-  return { promise, resolve: () => resolveGate?.() }
 }
 
 function makeGitTempDir(): string {

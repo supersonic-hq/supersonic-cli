@@ -50,11 +50,14 @@ export function createTuiSessionListenersController(
       allActive.push(...active)
     }
 
-    const currentBoardListeners = nextByBoard[currentBoardId] ?? []
-    const currentState = runtime.getState()
+    const currentBoardListeners = Object.hasOwn(nextByBoard, currentBoardId)
+      ? nextByBoard[currentBoardId]
+      : undefined
+    const { boardListeners: _prevBoardListeners, ...stateWithoutBoardListeners } =
+      runtime.getState()
     runtime.setState({
-      ...currentState,
-      boardListeners: currentBoardListeners,
+      ...stateWithoutBoardListeners,
+      ...(currentBoardListeners !== undefined ? { boardListeners: currentBoardListeners } : {}),
       boardListenersByBoardId: nextByBoard,
     })
     scheduleExpiryRedraw(allActive, nowMs)

@@ -713,36 +713,62 @@ export function createSupersonicHandlers(
             },
             req,
           ),
-        listBoardListeners: (_projectId, boardId) => ({
-          board_id: boardId,
-          as_of: new Date().toISOString(),
-          role_counts: {},
-          listeners: [],
-        }),
-        heartbeatBoardListeners: (_projectId, boardId, body) => ({
-          board_id: boardId,
-          worker_id: typeof body['worker_id'] === 'string' ? body['worker_id'] : 'tui:test',
-          source: typeof body['source'] === 'string' ? body['source'] : 'tui',
-          mode: typeof body['mode'] === 'string' ? body['mode'] : 'live',
-          roles: Array.isArray(body['roles']) ? body['roles'].map(String) : ['developer'],
-          poll_interval_seconds:
-            typeof body['poll_interval_seconds'] === 'number'
-              ? body['poll_interval_seconds']
-              : null,
-          account_id: 'acc-test',
-          owner_handle: 'tester',
-          last_seen_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 120_000).toISOString(),
-        }),
-        stopBoardListener: (_projectId, boardId, workerId) => ({
-          board_id: boardId,
-          worker_id: workerId,
-          stopped: true,
-        }),
+        ...createDefaultListenerRestHandlers(),
       },
       endpoint,
     ),
   ]
+}
+
+export function createDefaultListenerRestHandlers(): Pick<
+  RestV1HandlerMap,
+  'listBoardListeners' | 'heartbeatBoardListeners' | 'stopBoardListener'
+> {
+  return {
+    listBoardListeners: (_projectId, boardId) => ({
+      board_id: boardId,
+      as_of: new Date().toISOString(),
+      role_counts: {},
+      listeners: [],
+    }),
+    heartbeatBoardListeners: (_projectId, boardId, body) => ({
+      board_id: boardId,
+      worker_id: typeof body['worker_id'] === 'string' ? body['worker_id'] : 'tui:test',
+      source: typeof body['source'] === 'string' ? body['source'] : 'tui',
+      mode: typeof body['mode'] === 'string' ? body['mode'] : 'live',
+      roles: Array.isArray(body['roles']) ? body['roles'].map(String) : ['developer'],
+      poll_interval_seconds:
+        typeof body['poll_interval_seconds'] === 'number' ? body['poll_interval_seconds'] : null,
+      account_id: 'acc-test',
+      owner_handle: 'tester',
+      last_seen_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 120_000).toISOString(),
+    }),
+    stopBoardListener: (_projectId, boardId, workerId) => ({
+      board_id: boardId,
+      worker_id: workerId,
+      stopped: true,
+    }),
+  }
+}
+
+export function createGate(): { promise: Promise<void>; resolve: () => void } {
+  let resolveGate: (() => void) | undefined
+  const promise = new Promise<void>((res) => {
+    resolveGate = res
+  })
+  return { promise, resolve: () => resolveGate?.() }
+}
+
+export async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return
+    }
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for condition`)
 }
 
 export function createTestServer(...handlers: RequestHandler[]): SetupServer {

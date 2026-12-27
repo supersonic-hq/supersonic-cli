@@ -5,12 +5,13 @@ import {
   SupersonicRestClient,
   createInitialCockpitState,
   detectTerminalEnvironment,
+  getActiveListenersForBoard,
   type BoardListener,
   type BoardSnapshot,
   type CockpitState,
 } from '@supersonic/core'
 import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
-import { createTestServer } from '@supersonic/core/testing/msw'
+import { createGate, createTestServer, waitFor } from '@supersonic/core/testing/msw'
 import { createTuiSessionListenersController } from './tui-session-listeners'
 import type { TuiSessionRuntime } from './tui-session-types'
 
@@ -21,25 +22,6 @@ const BOARD_A = 'b-1'
 const BOARD_B = 'b-2'
 
 const server = createTestServer()
-
-async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) {
-      return
-    }
-    await new Promise((r) => setTimeout(r, 15))
-  }
-  throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for condition`)
-}
-
-function createGate(): { promise: Promise<void>; resolve: () => void } {
-  let resolveGate: (() => void) | undefined
-  const promise = new Promise<void>((res) => {
-    resolveGate = res
-  })
-  return { promise, resolve: () => resolveGate?.() }
-}
 
 beforeAll(() => {
   server.listen({ onUnhandledFrame: 'error' })
@@ -367,6 +349,90 @@ describe('tui-session-listeners', () => {
     const countBeforePoll = pollCount
     ctrl.startListenersPolling()
     await waitFor(() => pollCount > countBeforePoll)
+
+    ctrl.stopListenersPolling()
+    runtime.controller.abort()
+  })
+
+  it('keeps boardListeners omitted on an uncached board when another board expires or refreshes', async () => {
+    let fakeNow = Date.parse('2026-12-27T16:00:00.000Z')
+    const now = () => fakeNow
+
+    const boardA = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_A,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer', 'reviewer'],
+      now,
+    })
+    const boardB = new FakeBoard({
+      endpoint: MCP_ENDPOINT,
+      projectId: PROJECT_ID,
+      boardId: BOARD_B,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      now,
+    })
+
+    boardA.heartbeatListener({
+      worker_id: 'skill:short-a',
+      source: 'skill',
+      mode: 'poll',
+      poll_interval_seconds: 60,
+      roles: ['developer'],
+      ttl_seconds: 0.04,
+      nowMs: fakeNow,
+    })
+
+    let failBoardB = true
+    server.use(
+      http.get(`${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_A}/listeners`, () =>
+        HttpResponse.json(boardA.listListeners()),
+      ),
+      http.get(`${SERVER_URL}/api/v1/projects/${PROJECT_ID}/boards/${BOARD_B}/listeners`, () => {
+        if (failBoardB) {
+          return HttpResponse.json({ error: 'internal_error' }, { status: 500 })
+        }
+        return HttpResponse.json(boardB.listListeners())
+      }),
+    )
+
+    const { runtime, getState } = makeRuntime({ listenersPollMs: 0 })
+    const ctrl = createTuiSessionListenersController(runtime, { now })
+
+    // Fetch Board A only (Board B remains uncached)
+    await ctrl.refreshBoardListeners({ boardIds: [BOARD_A] })
+    expect(getState().boardListeners?.map((l) => l.worker_id)).toEqual(['skill:short-a'])
+
+    // Simulate switchToBoard(BOARD_B) where Board B is uncached so boardListeners is omitted
+    runtime.setCurrentBoardId(BOARD_B)
+    const { boardListeners: _omitted, ...stateWithoutBoardListeners } = runtime.getState()
+    runtime.setState({
+      ...stateWithoutBoardListeners,
+      boardId: BOARD_B,
+    })
+    expect(getState().boardListeners).toBeUndefined()
+    expect(getActiveListenersForBoard(getState(), fakeNow)).toBeNull()
+
+    // Advance deterministic clock past Board A's expiry so applyListenersToState fires from expiryTimer
+    fakeNow += 100
+    await waitFor(() => getState().boardListenersByBoardId?.[BOARD_A]?.length === 0)
+    expect(getState().boardListeners).toBeUndefined()
+    expect(getActiveListenersForBoard(getState(), fakeNow)).toBeNull()
+
+    // A refresh where Board A succeeds while uncached Board B fails must still leave boardListeners omitted
+    await ctrl.refreshBoardListeners({ allBoards: true })
+    expect(getState().boardListeners).toBeUndefined()
+    expect(getActiveListenersForBoard(getState(), fakeNow)).toBeNull()
+
+    // Once Board B actually fetches (even empty), boardListeners becomes []
+    failBoardB = false
+    await ctrl.refreshBoardListeners({ boardIds: [BOARD_B] })
+    expect(getState().boardListeners).toEqual([])
+    expect(getActiveListenersForBoard(getState(), fakeNow)).toEqual([])
 
     ctrl.stopListenersPolling()
     runtime.controller.abort()
