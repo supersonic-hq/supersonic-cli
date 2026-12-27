@@ -298,7 +298,6 @@ export {
   abortDispatch,
   beginRoleDrain,
   boardRoleKey,
-  classifyActiveSlotObservation,
   consumePendingRoleRedrain,
   countBoardRoleActiveSlots,
   countRoleActiveSlots,
@@ -311,19 +310,14 @@ export {
   getConfigBoardIds,
   getRoundRobinBoardOrder,
   getTrippedCircuitBreakers,
-  hasConfirmedHandoff,
   hasGlobalCapacity,
   hasRoleCapacity,
-  hasTaskAdvanced,
-  isConfirmedSlotLeaseExpired,
-  isConfirmedSlotPostHandoff,
   isTaskClaimable,
   markRunnerActive,
   markRunnerStopped,
   markSlotOperatorStopped,
   normalizeCursor,
   resolveConfigDefaultBoardId,
-  resolveSlotExit,
   resumePausedRole,
   taskBoardRoleKey,
   taskRoleKey,
@@ -345,6 +339,15 @@ export {
   type SlotExitResolution,
   type SlotExitTaskObservation,
 } from './runner-state'
+
+export {
+  classifyActiveSlotObservation,
+  hasConfirmedHandoff,
+  hasTaskAdvanced,
+  isConfirmedSlotLeaseExpired,
+  isConfirmedSlotPostHandoff,
+  resolveSlotExit,
+} from './runner-exit'
 
 export {
   DEFAULT_KILL_GRACE_MS,
