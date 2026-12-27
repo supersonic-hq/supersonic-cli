@@ -8,6 +8,5 @@
   "packages/core/src/runner.ts": 2090,
   "packages/core/src/tui-runner-setup.ts": 3105,
   "packages/core/src/tui-workspace.ts": 1904,
-  "packages/core/src/tui.ts": 9065,
   "packages/core/src/updater.ts": 1512
 }
