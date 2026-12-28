@@ -1722,7 +1722,7 @@ describe('runInteractiveTuiSession', () => {
               },
             })
           }
-          if (name === 'manage_events') {
+          if (name === 'list_events') {
             const items = [
               {
                 id: 'ev-1',

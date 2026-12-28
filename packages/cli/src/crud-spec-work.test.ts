@@ -10,6 +10,14 @@ describe('crud-spec-work', () => {
       'tasks',
     ])
 
+    const projects = WORK_CRUD_COMMAND_GROUPS.find((g) => g.name === 'projects')
+    expect(projects?.subcommands?.map((s) => s.name)).toEqual([
+      'list',
+      'create',
+      'rename',
+      'context',
+    ])
+
     const tasks = WORK_CRUD_COMMAND_GROUPS.find((g) => g.name === 'tasks')
     expect(tasks?.subcommands?.map((s) => s.name)).toEqual(
       expect.arrayContaining([

@@ -785,23 +785,19 @@ export class McpClient {
   }
 
   async listEvents(projectId: string, signal?: AbortSignal): Promise<CalendarEvent[]> {
-    const firstRaw = await this.callTool(
-      'manage_events',
-      { action: 'list', project_id: projectId },
-      signal,
-    )
+    const firstRaw = await this.callTool('list_events', { project_id: projectId }, signal)
     let page = ListEventsResponseSchema.parse(firstRaw)
     const items: CalendarEvent[] = [...page.items]
     const seenCursors = new Set<string>()
 
     while (page.next) {
       if (seenCursors.has(page.next)) {
-        throw new Error('Pagination cursor loop detected in manage_events')
+        throw new Error('Pagination cursor loop detected in list_events')
       }
       seenCursors.add(page.next)
       const nextRaw = await this.callTool(
-        'manage_events',
-        { action: 'list', project_id: projectId, cursor: page.next },
+        'list_events',
+        { project_id: projectId, cursor: page.next },
         signal,
       )
       page = ListEventsResponseSchema.parse(nextRaw)

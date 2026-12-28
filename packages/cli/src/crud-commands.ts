@@ -111,6 +111,40 @@ export async function runProjectsCommand(
       return { exitCode: 0, stdout: `Created project "${createdName}" (${id})\n`, stderr: '' }
     }
 
+    if (split.subcommand.name === 'rename') {
+      const name = parsed.strings.get('--name')?.trim()
+      if (!name) {
+        throw new CliInputError(
+          'missing_name',
+          'Missing required --name flag for "supersonic projects rename".',
+        )
+      }
+      const projectIdArg = parsed.strings.get('--project')
+      const resolved = await resolveProjectOnly({
+        client,
+        cwd: ctx.cwd,
+        ...(projectIdArg ? { projectIdArg } : {}),
+        interactive,
+        jsonMode,
+        input: ctx.stdin,
+        output: ctx.stdout,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      })
+      const result = await client.callTool(
+        'rename_project',
+        { project_id: resolved.projectId, name },
+        ctx.signal,
+      )
+      if (jsonMode) {
+        return { exitCode: 0, stdout: `${JSON.stringify(result, null, 2)}\n`, stderr: '' }
+      }
+      const rec = isPlainRecord(result) ? result : {}
+      const projectRec = isPlainRecord(rec['project']) ? rec['project'] : rec
+      const id = strField(projectRec, 'id', resolved.projectId)
+      const renamedName = strField(projectRec, 'name', name)
+      return { exitCode: 0, stdout: `Renamed project "${renamedName}" (${id})\n`, stderr: '' }
+    }
+
     if (split.subcommand.name === 'context') {
       const projectIdArg = parsed.strings.get('--project')
       const resolved = await resolveProjectOnly({

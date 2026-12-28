@@ -160,7 +160,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Claim the next eligible task for a role (pass role) or a specific eligible task (pass task_id); retain lease_id. Returns fresh role_guidance.",
+      "description": "Claim next eligible task by role or a specific task by task_id; returns lease_id and role_guidance.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -202,7 +202,10 @@
         "properties": {
           "parent_id": {
             "format": "uuid",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project_id": {
             "format": "uuid",
@@ -305,7 +308,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create one or more tasks atomically. Pass tasks (batch array) or flat top-level title + status (single task), with optional due_date, prerequisite_ids, and evidence_id.",
+      "description": "Create 1-50 tasks atomically via tasks array or flat single-task fields (title + status).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -459,7 +462,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read project overview: active boards with stage-kind counts, active members (account_id, handle), active leases, recent documents, and recent activity.",
+      "description": "Read project overview: active boards with stage-kind counts, active members, leases, recent documents, and activity.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -551,6 +554,29 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "List project calendar events.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_events"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "List project pages with IDs, parent IDs, and sibling order.",
       "inputSchema": {
         "additionalProperties": false,
@@ -592,7 +618,34 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List non-archived board tasks in queue order (defaults to incomplete tasks in compact format).",
+      "description": "List board recurring schedules (times in UTC).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "board_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_recurring_tasks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List non-archived board tasks in queue order (defaults: incomplete, compact).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -648,7 +701,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a board (action=create: name, optional key/workflow/role_guidance), rename/rekey (action=rename: board_id, name/key), or update workflow/guidance (action=update_workflow: base_revision from open_board, workflow, optional role_guidance/role_replacements/stage_replacements).",
+      "description": "Create, rename/rekey, or update workflow/role_guidance (needs base_revision from open_board) on a board.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -769,20 +822,16 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "List, create (title, starts_at, ends_at), update (event_id, title, starts_at, ends_at, document_id, task_ids), or delete (event_id) project calendar events.",
+      "description": "Create, update, or delete a project calendar event.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "action": {
             "enum": [
-              "list",
               "create",
               "update",
               "delete"
             ],
-            "type": "string"
-          },
-          "cursor": {
             "type": "string"
           },
           "document_id": {
@@ -830,13 +879,12 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "List, create (title, status, cadence, time_of_day), update (recurring_task_id), or delete (recurring_task_id) board recurring schedules (times in UTC).",
+      "description": "Create, update, or delete a board recurring schedule (UTC times).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "action": {
             "enum": [
-              "list",
               "create",
               "update",
               "delete"
@@ -873,9 +921,6 @@
               "weekly",
               "monthly"
             ],
-            "type": "string"
-          },
-          "cursor": {
             "type": "string"
           },
           "day_of_month": {
@@ -956,7 +1001,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read board metadata, workflow (roles, stage_order, statuses), role_guidance, and workflow_revision.",
+      "description": "Read board metadata, workflow, role_guidance, and workflow_revision.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1056,7 +1101,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read full Markdown and revision, or 1-based inclusive lines when start_line and end_line are set.",
+      "description": "Read full Markdown and revision, or 1-based inclusive start_line..end_line passage.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1090,7 +1135,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read a task. mode=detail (default) returns task, board, prerequisites, and history; mode=resume returns checkpoint, role_guidance, prerequisite handoffs, evidence outline, and catch_up cursor.",
+      "description": "Read a task: mode=detail (default) for task/history, or mode=resume for checkpoint, role_guidance, prerequisites, evidence, and catch_up cursor.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1123,6 +1168,31 @@
         "type": "object"
       },
       "name": "read_task"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Rename a project (owners only).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "rename_project"
     },
     {
       "annotations": {
@@ -1204,7 +1274,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Rename (base_title, title), move (base_location, optional parent_id/before_id), archive (optional confirmed subtree IDs), or restore a page.",
+      "description": "Rename, move, archive (optional confirmed subtree IDs), or restore a page.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1225,7 +1295,10 @@
           },
           "before_id": {
             "format": "uuid",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "confirmed": {
             "items": {
@@ -1241,7 +1314,10 @@
           },
           "parent_id": {
             "format": "uuid",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project_id": {
             "format": "uuid",
@@ -1268,7 +1344,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update an unleased task: edit fields/routing/stage/due_date, reorder (before_id or null for last), add/remove prerequisites, or link evidence_id.",
+      "description": "Update an unleased task: fields/routing/stage/due_date, reorder (before_id/null), prerequisites, or evidence_id.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1368,7 +1444,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Upload an attachment: mode=inline (default, base64 <=2 MB), mode=presign (filename, content_type, byte_size), or mode=complete (attachment_id).",
+      "description": "Upload an attachment via mode=inline (base64 <=2 MB), mode=presign, or mode=complete.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1413,7 +1489,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Register or refresh standing role listener presence (action=heartbeat: worker_id, roles, optional source/mode/poll_interval_seconds/ttl_seconds) or deregister (action=stop: worker_id).",
+      "description": "Register/refresh (action=heartbeat) or deregister (action=stop) standing role listener presence.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

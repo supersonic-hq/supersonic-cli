@@ -8,7 +8,7 @@ import {
 export const WORK_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
   {
     name: 'projects',
-    summary: 'List, create, and inspect project context',
+    summary: 'List, create, rename, and inspect project context',
     subcommands: [
       {
         name: 'list',
@@ -43,6 +43,29 @@ export const WORK_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
             params: {
               name: 'flag:--name',
               workflow: 'flag:--workflow',
+            },
+          },
+        ],
+      },
+      {
+        name: 'rename',
+        summary: 'Rename an active project (owners only)',
+        flags: [
+          {
+            name: '--name',
+            type: 'string',
+            valueName: 'NAME',
+            required: true,
+            description: 'New project name',
+          },
+        ],
+        common: { project: true },
+        mcpMappings: [
+          {
+            tool: 'rename_project',
+            params: {
+              project_id: 'resolved:project_id',
+              name: 'flag:--name',
             },
           },
         ],

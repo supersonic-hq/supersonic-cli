@@ -86,7 +86,7 @@ describe('crud-workspace handlers (events, recurring, attachments)', () => {
             },
           }
         }
-        if (name === 'manage_events') {
+        if (name === 'list_events') {
           return {
             structuredContent: {
               items: [{ id: EVENT_ID, title: 'Sprint review', starts_at: '2026-12-28T10:00:00Z' }],
@@ -94,7 +94,7 @@ describe('crud-workspace handlers (events, recurring, attachments)', () => {
             },
           }
         }
-        if (name === 'manage_recurring_tasks') {
+        if (name === 'list_recurring_tasks') {
           return {
             structuredContent: {
               items: [{ id: RECURRING_ID, title: 'Weekly triage', cadence: 'weekly' }],
