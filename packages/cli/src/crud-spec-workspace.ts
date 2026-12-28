@@ -371,10 +371,8 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
         common: { project: true },
         mcpMappings: [
           {
-            tool: 'manage_events',
-            action: 'list',
+            tool: 'list_events',
             params: {
-              action: 'derived',
               project_id: 'resolved:project_id',
               cursor: 'flag:--cursor',
             },
@@ -545,10 +543,8 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
         common: { project: true, board: true },
         mcpMappings: [
           {
-            tool: 'manage_recurring_tasks',
-            action: 'list',
+            tool: 'list_recurring_tasks',
             params: {
-              action: 'derived',
               project_id: 'resolved:project_id',
               board_id: 'resolved:board_id',
               cursor: 'flag:--cursor',

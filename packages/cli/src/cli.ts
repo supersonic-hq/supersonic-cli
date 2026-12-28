@@ -71,7 +71,7 @@ Usage:
 
 Commands:
   tui          Open the unified Supersonic TUI app (default in interactive TTY; --run, --configure-runner, --once, --json, --open-human-gates)
-  projects     List, create, and inspect project context (list|create|context [--json] [--readonly])
+  projects     List, create, rename, and inspect project context (list|create|rename|context [--json] [--readonly])
   members      List active project members (list [--json] [--readonly])
   boards       List, open, create, rename, and update board workflows (list|open|create|rename|update-workflow [--json] [--readonly])
   tasks        Task CRUD, dependencies, reordering, catch-up, and lease lifecycle (list|read|catch-up|create|update|depend|undepend|reorder|claim|renew|checkpoint|handoff|archive [--json] [--readonly])

@@ -118,6 +118,9 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
         if (name === 'create_project') {
           return { structuredContent: { id: PROJECT_ID_2, name: args['name'] } }
         }
+        if (name === 'rename_project') {
+          return { structuredContent: { id: args['project_id'], name: args['name'], owner: true } }
+        }
         if (name === 'get_project_context') {
           return {
             structuredContent: {
@@ -169,6 +172,39 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
     )
     expect(projCreate.exitCode).toBe(0)
     expect(JSON.parse(projCreate.stdout)).toMatchObject({ id: PROJECT_ID_2, name: 'New App' })
+
+    const projRenameJson = await runCli(
+      ['projects', 'rename', '--name', 'Supersonic Renamed', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(projRenameJson.exitCode).toBe(0)
+    expect(JSON.parse(projRenameJson.stdout)).toMatchObject({
+      id: PROJECT_ID,
+      name: 'Supersonic Renamed',
+      owner: true,
+    })
+    expect(calls.find((c) => c.name === 'rename_project')?.args).toEqual({
+      project_id: PROJECT_ID,
+      name: 'Supersonic Renamed',
+    })
+
+    const projRenameHuman = await runCli(['projects', 'rename', '--name', 'Supersonic v2'], {
+      cwd,
+      configDir,
+      ...makeNonTtyStreams(),
+    })
+    expect(projRenameHuman.exitCode).toBe(0)
+    expect(projRenameHuman.stdout).toBe(`Renamed project "Supersonic v2" (${PROJECT_ID})\n`)
+
+    const projRenameMissingName = await runCli(['projects', 'rename', '--json'], {
+      cwd,
+      configDir,
+      ...makeNonTtyStreams(),
+    })
+    expect(projRenameMissingName.exitCode).toBe(1)
+    expect(JSON.parse(projRenameMissingName.stderr)).toMatchObject({
+      error: { code: 'missing_name' },
+    })
 
     const projCtx = await runCli(['projects', 'context', '--json'], {
       cwd,
@@ -564,42 +600,44 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
             },
           }
         }
-        if (name === 'manage_events') {
-          if (args['action'] === 'list') {
-            return {
-              structuredContent: {
-                items: [
-                  {
-                    id: EVENT_ID,
-                    title: 'Design Review',
-                    starts_at: '2026-12-25T15:00:00Z',
-                    ends_at: '2026-12-25T16:00:00Z',
-                    document_id: DOC_ID,
-                    task_ids: [TASK_ID, TASK_ID_2],
-                  },
-                ],
-                next: null,
-              },
-            }
+        if (name === 'list_events') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: EVENT_ID,
+                  title: 'Design Review',
+                  starts_at: '2026-12-25T15:00:00Z',
+                  ends_at: '2026-12-25T16:00:00Z',
+                  document_id: DOC_ID,
+                  task_ids: [TASK_ID, TASK_ID_2],
+                },
+              ],
+              next: null,
+            },
           }
+        }
+        if (name === 'manage_events') {
+          expect(args['action']).not.toBe('list')
           if (args['action'] === 'update') {
             eventUpdates.push(args)
             return { structuredContent: { id: EVENT_ID, ...args } }
           }
           return { structuredContent: { id: EVENT_ID, ok: true } }
         }
-        if (name === 'manage_recurring_tasks') {
-          recurringCalls.push(args)
-          if (args['action'] === 'list') {
-            return {
-              structuredContent: {
-                items: [
-                  { id: RECURRING_ID, title: 'Triage', cadence: 'weekly', time_of_day: '09:00' },
-                ],
-                next: null,
-              },
-            }
+        if (name === 'list_recurring_tasks') {
+          return {
+            structuredContent: {
+              items: [
+                { id: RECURRING_ID, title: 'Triage', cadence: 'weekly', time_of_day: '09:00' },
+              ],
+              next: null,
+            },
           }
+        }
+        if (name === 'manage_recurring_tasks') {
+          expect(args['action']).not.toBe('list')
+          recurringCalls.push(args)
           return { structuredContent: { id: RECURRING_ID, title: args['title'] ?? 'Triage' } }
         }
         if (name === 'backlinks') {
@@ -814,12 +852,15 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
 
     let seenReadonlyHeader: string | null = null
     let seenUrl = ''
+    const readonlyCalls: Array<{ name: string; args: Record<string, unknown> }> = []
 
     server.use(
       createMcpHandler((body, request) => {
         seenReadonlyHeader = request.headers.get('x-mcp-readonly')
         seenUrl = request.url
         const name = z.string().parse(body.params?.['name'])
+        const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'] ?? {})
+        readonlyCalls.push({ name, args })
         if (name === 'list_projects') {
           return { structuredContent: { projects: [{ id: PROJECT_ID, name: 'Supersonic' }] } }
         }
@@ -830,7 +871,52 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
             },
           }
         }
-        if (name === 'archive_task') {
+        if (name === 'list_events') {
+          if (args['cursor'] === 'ev-2') {
+            return {
+              structuredContent: {
+                items: [
+                  {
+                    id: EVENT_ID,
+                    title: 'Page 2 Event',
+                    starts_at: '2026-12-29T10:00:00Z',
+                    ends_at: '2026-12-29T11:00:00Z',
+                  },
+                ],
+                next: null,
+              },
+            }
+          }
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: EVENT_ID,
+                  title: 'Readonly Sync',
+                  starts_at: '2026-12-28T10:00:00Z',
+                  ends_at: '2026-12-28T11:00:00Z',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        if (name === 'list_recurring_tasks') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: RECURRING_ID,
+                  title: 'Readonly Triage',
+                  cadence: 'weekly',
+                  time_of_day: '09:00',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        if (name === 'archive_task' || name === 'rename_project') {
           return {
             isError: true,
             content: [
@@ -869,6 +955,54 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
         message: 'This MCP connection is read-only; write and destructive tools are disabled.',
       },
     })
+
+    // projects rename is rejected cleanly under --readonly
+    const roRenameRes = await runCli(
+      ['projects', 'rename', '--name', 'Cannot Rename', '--readonly', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(roRenameRes.exitCode).toBe(1)
+    expect(JSON.parse(roRenameRes.stderr)).toMatchObject({
+      error: { code: 'readonly_mode' },
+    })
+
+    // events list & recurring list work natively under --readonly via list_events / list_recurring_tasks
+    const roEventsRes = await runCli(['events', 'list', '--readonly', '--json'], {
+      cwd,
+      configDir,
+      ...makeNonTtyStreams(),
+    })
+    expect(roEventsRes.exitCode).toBe(0)
+    expect(JSON.parse(roEventsRes.stdout)).toMatchObject({
+      project_id: PROJECT_ID,
+      items: [{ id: EVENT_ID, title: 'Readonly Sync' }],
+      next: null,
+    })
+
+    const roEventsCursorRes = await runCli(
+      ['events', 'list', '--cursor', 'ev-2', '--readonly', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(roEventsCursorRes.exitCode).toBe(0)
+    expect(JSON.parse(roEventsCursorRes.stdout)).toMatchObject({
+      items: [{ id: EVENT_ID, title: 'Page 2 Event' }],
+    })
+
+    const roRecurringRes = await runCli(['recurring', 'list', '--readonly', '--json'], {
+      cwd,
+      configDir,
+      ...makeNonTtyStreams(),
+    })
+    expect(roRecurringRes.exitCode).toBe(0)
+    expect(JSON.parse(roRecurringRes.stdout)).toMatchObject({
+      project_id: PROJECT_ID,
+      board_id: BOARD_ID,
+      items: [{ id: RECURRING_ID, title: 'Readonly Triage' }],
+      next: null,
+    })
+    expect(readonlyCalls.some((c) => c.name === 'list_events')).toBe(true)
+    expect(readonlyCalls.some((c) => c.name === 'list_recurring_tasks')).toBe(true)
+    expect(readonlyCalls.some((c) => c.name === 'rename_project')).toBe(true)
 
     // Unknown flag rejection produces structured unknown_flag JSON error
     const typoRes = await runCli(['tasks', 'list', '--stages', 'Ready', '--json'], {

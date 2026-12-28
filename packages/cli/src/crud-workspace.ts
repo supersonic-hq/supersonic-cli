@@ -97,11 +97,10 @@ export async function runEventsCommand(
     if (subName === 'list') {
       const cursor = parsed.strings.get('--cursor')
       const baseArgs: Record<string, unknown> = {
-        action: 'list',
         project_id: resolved.projectId,
       }
       if (cursor !== undefined) {
-        const raw = await client.callTool('manage_events', { ...baseArgs, cursor }, ctx.signal)
+        const raw = await client.callTool('list_events', { ...baseArgs, cursor }, ctx.signal)
         const page = isPlainRecord(raw) ? raw : {}
         const items = extractRecordItems(page['items'])
         if (jsonMode) {
@@ -131,7 +130,7 @@ export async function runEventsCommand(
         }
       }
 
-      const { items } = await drainPaginatedTool(client, 'manage_events', baseArgs, ctx.signal)
+      const { items } = await drainPaginatedTool(client, 'list_events', baseArgs, ctx.signal)
       if (jsonMode) {
         return {
           exitCode: 0,
@@ -246,8 +245,8 @@ export async function runEventsCommand(
       if (needsExisting) {
         const { items } = await drainPaginatedTool(
           client,
-          'manage_events',
-          { action: 'list', project_id: resolved.projectId },
+          'list_events',
+          { project_id: resolved.projectId },
           ctx.signal,
         )
         existing = items.find((item) => item['id'] === eventId)
@@ -402,13 +401,12 @@ export async function runRecurringCommand(
     if (subName === 'list') {
       const cursor = parsed.strings.get('--cursor')
       const baseArgs: Record<string, unknown> = {
-        action: 'list',
         project_id: resolved.projectId,
         board_id: resolved.boardId,
       }
       if (cursor !== undefined) {
         const raw = await client.callTool(
-          'manage_recurring_tasks',
+          'list_recurring_tasks',
           { ...baseArgs, cursor },
           ctx.signal,
         )
@@ -444,7 +442,7 @@ export async function runRecurringCommand(
 
       const { items } = await drainPaginatedTool(
         client,
-        'manage_recurring_tasks',
+        'list_recurring_tasks',
         baseArgs,
         ctx.signal,
       )

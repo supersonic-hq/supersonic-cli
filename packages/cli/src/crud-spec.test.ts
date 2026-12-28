@@ -156,4 +156,50 @@ describe('declarative CRUD command spec & parser', () => {
     expect(parseNullableStringValue('')).toBeNull()
     expect(parseNullableStringValue('2026-12-31')).toBe('2026-12-31')
   })
+
+  it('declares projects rename, readonly list_events, and readonly list_recurring_tasks mappings cleanly', () => {
+    const projectsGroup = getCommandGroupSpec('projects')
+    const renameSub = projectsGroup.subcommands?.find((s) => s.name === 'rename')
+    expect(renameSub).toBeDefined()
+    expect(renameSub?.common?.project).toBe(true)
+    expect(renameSub?.mcpMappings).toEqual([
+      {
+        tool: 'rename_project',
+        params: {
+          project_id: 'resolved:project_id',
+          name: 'flag:--name',
+        },
+      },
+    ])
+    const renameHelp = formatSubcommandHelp(projectsGroup, renameSub!)
+    expect(renameHelp).toContain('supersonic projects rename [options]')
+    expect(renameHelp).toContain('--name NAME')
+    expect(renameHelp).toContain('--project')
+    expect(renameHelp).toContain('--readonly')
+
+    const eventsListSub = getCommandGroupSpec('events').subcommands?.find((s) => s.name === 'list')
+    expect(eventsListSub?.mcpMappings).toEqual([
+      {
+        tool: 'list_events',
+        params: {
+          project_id: 'resolved:project_id',
+          cursor: 'flag:--cursor',
+        },
+      },
+    ])
+
+    const recurringListSub = getCommandGroupSpec('recurring').subcommands?.find(
+      (s) => s.name === 'list',
+    )
+    expect(recurringListSub?.mcpMappings).toEqual([
+      {
+        tool: 'list_recurring_tasks',
+        params: {
+          project_id: 'resolved:project_id',
+          board_id: 'resolved:board_id',
+          cursor: 'flag:--cursor',
+        },
+      },
+    ])
+  })
 })

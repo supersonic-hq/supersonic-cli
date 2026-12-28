@@ -22,6 +22,13 @@ import {
 const McpToolSchemaEntrySchema = z.object({
   name: z.string(),
   description: z.string(),
+  annotations: z
+    .object({
+      readOnlyHint: z.boolean().optional(),
+      destructiveHint: z.boolean().optional(),
+      openWorldHint: z.boolean().optional(),
+    })
+    .optional(),
   inputSchema: z.object({
     type: z.literal('object'),
     additionalProperties: z.boolean().optional(),
@@ -40,6 +47,7 @@ const CATALOG = McpToolsCatalogSchema.parse(JSON.parse(readFileSync(CONTRACT_PAT
 
 const SERVER_URL = 'https://parity.supersonic.test'
 const MCP_ENDPOINT = `${SERVER_URL}/mcp`
+const MCP_READONLY_ENDPOINT = `${SERVER_URL}/mcp/readonly`
 const STORAGE_PUT_URL = 'https://storage.supersonic.test/upload/att-1'
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const BOARD_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -141,7 +149,7 @@ afterAll(() => {
 describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools.json)', () => {
   it('maps 100% of non-UI MCP tools and every action/mode enum variant in CRUD_COMMAND_GROUPS', () => {
     expect(CATALOG.schema_version).toBe(1)
-    expect(CATALOG.tools.length).toBeGreaterThanOrEqual(26)
+    expect(CATALOG.tools.length).toBeGreaterThanOrEqual(30)
 
     const allMappings = collectAllMappings()
     const toolNamesInContract = new Set(CATALOG.tools.map((t) => t.name))
@@ -265,7 +273,7 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
     }
   })
 
-  it('validates every CLI -> /mcp JSON-RPC payload across all 26 tools against mcp-tools.json via Ajv', async () => {
+  it('validates every CLI -> /mcp JSON-RPC payload across all 30 tools against mcp-tools.json via Ajv', async () => {
     const { cwd, configDir, dir } = makeEnv()
     const sampleFile = join(dir, 'diagram.png')
     writeFileSync(sampleFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
@@ -303,6 +311,9 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
         }
         if (name === 'create_project') {
           return { structuredContent: { id: PROJECT_ID, name: String(args['name']) } }
+        }
+        if (name === 'rename_project') {
+          return { structuredContent: { id: PROJECT_ID, name: String(args['name']), owner: true } }
         }
         if (name === 'get_project_context') {
           return {
@@ -383,30 +394,30 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
         if (name === 'search_workspace' || name === 'backlinks') {
           return { structuredContent: { items: [], next: null } }
         }
-        if (name === 'manage_events') {
-          if (args['action'] === 'list') {
-            return {
-              structuredContent: {
-                items: [
-                  {
-                    id: EVENT_ID,
-                    title: 'Sync',
-                    starts_at: '2026-12-25T10:00:00Z',
-                    ends_at: '2026-12-25T11:00:00Z',
-                    document_id: DOC_ID,
-                    task_ids: [TASK_ID],
-                  },
-                ],
-                next: null,
-              },
-            }
+        if (name === 'list_events') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: EVENT_ID,
+                  title: 'Sync',
+                  starts_at: '2026-12-25T10:00:00Z',
+                  ends_at: '2026-12-25T11:00:00Z',
+                  document_id: DOC_ID,
+                  task_ids: [TASK_ID],
+                },
+              ],
+              next: null,
+            },
           }
+        }
+        if (name === 'manage_events') {
           return { structuredContent: { id: EVENT_ID, ok: true } }
         }
+        if (name === 'list_recurring_tasks') {
+          return { structuredContent: { items: [], next: null } }
+        }
         if (name === 'manage_recurring_tasks') {
-          if (args['action'] === 'list') {
-            return { structuredContent: { items: [], next: null } }
-          }
           return { structuredContent: { id: RECURRING_ID, ok: true } }
         }
         if (name === 'read_attachment') {
@@ -490,6 +501,7 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
     const commands: string[][] = [
       ['projects', 'list', '--json'],
       ['projects', 'create', '--name', 'Demo', '--workflow', workflowJson, '--json'],
+      ['projects', 'rename', '--name', 'Demo Renamed', '--json'],
       ['projects', 'context', '--json'],
       ['members', 'list', '--json'],
       ['boards', 'list', '--json'],
@@ -847,5 +859,133 @@ describe('deterministic MCP <-> CLI parity gate (packages/core/schemas/mcp-tools
     }
 
     expect(capturedCalls.length).toBeGreaterThanOrEqual(40)
+  })
+
+  it('validates readonly events list, readonly recurring list, and projects rename readonly rejection against mcp-tools.json via Ajv', async () => {
+    const { cwd, configDir } = makeEnv()
+    const ajv = createContractAjv()
+    const validators = new Map(CATALOG.tools.map((t) => [t.name, ajv.compile(t.inputSchema)]))
+    const readonlyToolNames = new Set(
+      CATALOG.tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name),
+    )
+    const calls: Array<{ name: string; args: Record<string, unknown>; header: string | null }> = []
+
+    server.use(
+      createMcpHandler((body, request) => {
+        if (body.method !== 'tools/call') return {}
+        const name = z.string().parse(body.params?.['name'])
+        const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'] ?? {})
+        const validator = validators.get(name)
+        expect(validator, `No Ajv validator for tool "${name}"`).toBeDefined()
+        expect(
+          validator!(args),
+          `Readonly payload for "${name}" failed schema validation: ${JSON.stringify(validator!.errors)}`,
+        ).toBe(true)
+
+        calls.push({ name, args, header: request.headers.get('x-mcp-readonly') })
+
+        if (!readonlyToolNames.has(name)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'readonly_mode',
+                  message:
+                    'This MCP connection is read-only; write and destructive tools are disabled.',
+                }),
+              },
+            ],
+            structuredContent: {
+              error: 'readonly_mode',
+              message:
+                'This MCP connection is read-only; write and destructive tools are disabled.',
+            },
+          }
+        }
+        if (name === 'list_projects') {
+          return { structuredContent: { projects: [{ id: PROJECT_ID, name: 'Supersonic' }] } }
+        }
+        if (name === 'get_project_context') {
+          return {
+            structuredContent: {
+              project_id: PROJECT_ID,
+              boards: [{ id: BOARD_ID, name: 'Engineering', key: 'ENG', archived: false }],
+            },
+          }
+        }
+        if (name === 'list_events') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: EVENT_ID,
+                  title: 'Weekly Sync',
+                  starts_at: '2026-12-28T10:00:00Z',
+                  ends_at: '2026-12-28T11:00:00Z',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        if (name === 'list_recurring_tasks') {
+          return {
+            structuredContent: {
+              items: [
+                {
+                  id: RECURRING_ID,
+                  title: 'Weekly Audit',
+                  cadence: 'weekly',
+                  time_of_day: '01:00',
+                },
+              ],
+              next: null,
+            },
+          }
+        }
+        return {}
+      }, MCP_READONLY_ENDPOINT),
+    )
+
+    const eventsRes = await runCli(['events', 'list', '--readonly', '--json'], {
+      cwd,
+      configDir,
+      ...makeStreams(),
+    })
+    expect(eventsRes.exitCode, eventsRes.stderr).toBe(0)
+    expect(JSON.parse(eventsRes.stdout)).toMatchObject({
+      project_id: PROJECT_ID,
+      items: [{ id: EVENT_ID, title: 'Weekly Sync' }],
+      next: null,
+    })
+
+    const recurringRes = await runCli(['recurring', 'list', '--readonly', '--json'], {
+      cwd,
+      configDir,
+      ...makeStreams(),
+    })
+    expect(recurringRes.exitCode, recurringRes.stderr).toBe(0)
+    expect(JSON.parse(recurringRes.stdout)).toMatchObject({
+      project_id: PROJECT_ID,
+      board_id: BOARD_ID,
+      items: [{ id: RECURRING_ID, title: 'Weekly Audit' }],
+      next: null,
+    })
+
+    const renameRes = await runCli(
+      ['projects', 'rename', '--name', 'Blocked Rename', '--readonly', '--json'],
+      { cwd, configDir, ...makeStreams() },
+    )
+    expect(renameRes.exitCode).toBe(1)
+    expect(JSON.parse(renameRes.stderr)).toMatchObject({
+      error: { code: 'readonly_mode' },
+    })
+
+    expect(calls.every((c) => c.header === 'true')).toBe(true)
+    expect(calls.some((c) => c.name === 'list_events')).toBe(true)
+    expect(calls.some((c) => c.name === 'list_recurring_tasks')).toBe(true)
+    expect(calls.some((c) => c.name === 'rename_project')).toBe(true)
   })
 })

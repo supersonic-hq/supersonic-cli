@@ -524,7 +524,7 @@ describe('McpClient', () => {
           }
         }
 
-        if (name === 'manage_events') {
+        if (name === 'list_events') {
           const cursor = typeof args['cursor'] === 'string' ? args['cursor'] : undefined
           seenEventCursors.push(cursor)
           if (!cursor) {
