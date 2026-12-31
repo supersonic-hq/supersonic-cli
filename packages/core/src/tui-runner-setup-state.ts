@@ -852,6 +852,14 @@ export function hydrateRunnerSetupState(
     }
   }
 
+  const resolveHydratedPickerRoleIndex = (prevRoleIndex: number): number => {
+    if (activeBoardHydratedFromFallback) {
+      const prevRoleName = currentSetup.roles[prevRoleIndex]?.role
+      return prevRoleName ? activeBoard.roles.findIndex((r) => r.role === prevRoleName) : -1
+    }
+    return Math.min(nextRolesLen - 1, Math.max(0, prevRoleIndex))
+  }
+
   let nextAgentPicker: RunnerSetupAgentPickerState | null = null
   if (currentSetup.agentPicker && nextRolesLen > 0 && nextAgentChoices.length > 0) {
     const picker = currentSetup.agentPicker
@@ -860,27 +868,47 @@ export function hydrateRunnerSetupState(
       Math.max(0, nextAgentChoices.length - 1),
       Math.max(0, picker.scrollOffset),
     )
-    if (activeBoardHydratedFromFallback) {
-      const prevRoleName = currentSetup.roles[picker.roleIndex]?.role
-      const matchedRoleIdx = prevRoleName
-        ? activeBoard.roles.findIndex((r) => r.role === prevRoleName)
-        : -1
-      if (matchedRoleIdx >= 0) {
-        nextAgentPicker = {
-          ...picker,
-          boardIndex: activeIdx,
-          roleIndex: matchedRoleIdx,
-          selectedIndex: clampedSelected,
-          scrollOffset: clampedScroll,
-        }
-      } else {
-        nextAgentPicker = null
-      }
-    } else {
+    const matchedRoleIdx = resolveHydratedPickerRoleIndex(picker.roleIndex)
+    if (matchedRoleIdx >= 0) {
       nextAgentPicker = {
         ...picker,
         boardIndex: activeIdx,
-        roleIndex: Math.min(nextRolesLen - 1, Math.max(0, picker.roleIndex)),
+        roleIndex: matchedRoleIdx,
+        selectedIndex: clampedSelected,
+        scrollOffset: clampedScroll,
+      }
+    }
+  }
+
+  let nextModelPicker: RunnerSetupModelPickerState | null = null
+  if (currentSetup.modelPicker && nextRolesLen > 0) {
+    const picker = currentSetup.modelPicker
+    const matchedRoleIdx = resolveHydratedPickerRoleIndex(picker.roleIndex)
+    const matchedRole = matchedRoleIdx >= 0 ? activeBoard.roles[matchedRoleIdx] : undefined
+    if (matchedRole && matchedRole.agent !== null && matchedRole.agent === picker.agent) {
+      nextModelPicker = {
+        ...picker,
+        boardIndex: activeIdx,
+        roleIndex: matchedRoleIdx,
+      }
+    }
+  }
+
+  let nextThinkingPicker: RunnerSetupThinkingPickerState | null = null
+  if (currentSetup.thinkingPicker && nextRolesLen > 0) {
+    const picker = currentSetup.thinkingPicker
+    const matchedRoleIdx = resolveHydratedPickerRoleIndex(picker.roleIndex)
+    const matchedRole = matchedRoleIdx >= 0 ? activeBoard.roles[matchedRoleIdx] : undefined
+    if (matchedRole && matchedRole.agent !== null && matchedRole.agent === picker.agent) {
+      const choices = getThinkingChoicesForRole(picker.agent)
+      const clampedSelected =
+        choices.length > 0 ? Math.min(choices.length - 1, Math.max(0, picker.selectedIndex)) : 0
+      const clampedScroll =
+        choices.length > 0 ? Math.min(choices.length - 1, Math.max(0, picker.scrollOffset)) : 0
+      nextThinkingPicker = {
+        ...picker,
+        boardIndex: activeIdx,
+        roleIndex: matchedRoleIdx,
         selectedIndex: clampedSelected,
         scrollOffset: clampedScroll,
       }
@@ -903,27 +931,8 @@ export function hydrateRunnerSetupState(
     focusedCol: nextFocusedCol,
     scrollOffset: nextScrollOffset,
     agentPicker: nextAgentPicker,
-    modelPicker: currentSetup.modelPicker
-      ? nextRolesLen > 0
-        ? {
-            ...currentSetup.modelPicker,
-            boardIndex: activeIdx,
-            roleIndex: Math.min(nextRolesLen - 1, Math.max(0, currentSetup.modelPicker.roleIndex)),
-          }
-        : null
-      : null,
-    thinkingPicker: currentSetup.thinkingPicker
-      ? nextRolesLen > 0
-        ? {
-            ...currentSetup.thinkingPicker,
-            boardIndex: activeIdx,
-            roleIndex: Math.min(
-              nextRolesLen - 1,
-              Math.max(0, currentSetup.thinkingPicker.roleIndex),
-            ),
-          }
-        : null
-      : null,
+    modelPicker: nextModelPicker,
+    thinkingPicker: nextThinkingPicker,
     modelCatalogs: {
       ...refreshed.modelCatalogs,
       ...currentSetup.modelCatalogs,

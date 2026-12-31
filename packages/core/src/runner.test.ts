@@ -5352,4 +5352,227 @@ describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit break
     await runPromise2
     expect(board.listListeners().listeners).toHaveLength(0)
   })
+
+  it('propagates per-role model and thinking through dispatch, active slots, launch specs, persisted worker manifests, and multi-step FakeBoard handoffs (ENG-406)', async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-runner-model-thinking-'))
+    try {
+      const board = new FakeBoard({
+        roles: ['developer', 'reviewer'],
+        tasks: [
+          {
+            id: 't-model-406',
+            key: 'ENG-406',
+            title: 'Propagate model and thinking end-to-end',
+            status: 'Ready',
+            role: 'developer',
+          },
+        ],
+      })
+      server.use(...board.createHandlers())
+
+      const wt = makeMemoryWorktreeProvider(true)
+      const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+      const launchedSpecs: AgentLaunchSpec[] = []
+      const observedActiveSlots: Array<{
+        role: string
+        agent: string
+        model?: string
+        thinking?: string
+      }> = []
+      const observedRunningManifests: WorkerRunManifest[] = []
+      const finishedManifests: WorkerRunManifest[] = []
+      const logs: string[] = []
+      const controller = new AbortController()
+      let resolveAllDone!: () => void
+      const allDone = new Promise<void>((resolve) => {
+        resolveAllDone = resolve
+      })
+
+      let runnerRef: AutonomousQueueRunner | null = null
+      const runner = new AutonomousQueueRunner({
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok',
+        projectId: board.projectId,
+        boardId: board.boardId,
+        repoRoot,
+        roles: {
+          developer: {
+            agent: 'codex',
+            model: 'gpt-6.1-sol',
+            thinking: 'high',
+            max_concurrency: 1,
+            worktree: true,
+          },
+          reviewer: {
+            agent: 'claude-code',
+            model: 'opus',
+            thinking: 'xhigh',
+            max_concurrency: 1,
+            worktree: true,
+          },
+        },
+        cooldownMs: 30_000,
+        worktreeProvider: wt,
+        onLog: (msg) => {
+          logs.push(msg)
+        },
+        onRunFinished: (manifest) => {
+          finishedManifests.push(manifest)
+          if (finishedManifests.length >= 2) {
+            resolveAllDone()
+          }
+        },
+        spawner: (spec) => {
+          launchedSpecs.push(spec)
+          const taskId = spec.env['SUPERSONIC_TASK_ID'] ?? ''
+          const runId = spec.env['SUPERSONIC_RUN_ID'] ?? ''
+          const role = spec.prompt.match(/- role:\s*(\S+)/)?.[1] ?? ''
+          return {
+            pid: 60_000 + launchedSpecs.length,
+            waitForExit: async () => {
+              // Allow runner to register active slot & persist running manifest before finishing
+              await waitFor(() =>
+                Boolean(runnerRef?.getActiveSlots().some((slot) => slot.runId === runId)),
+              )
+              const activeSlot = runnerRef?.getActiveSlots().find((slot) => slot.runId === runId)
+              if (activeSlot) {
+                observedActiveSlots.push({
+                  role: activeSlot.role,
+                  agent: activeSlot.agent,
+                  ...(activeSlot.model ? { model: activeSlot.model } : {}),
+                  ...(activeSlot.thinking ? { thinking: activeSlot.thinking } : {}),
+                })
+              }
+              await waitFor(() =>
+                listWorkerRunManifests(repoRoot).some(
+                  (entry) => entry.manifest.runId === runId && entry.manifest.status === 'running',
+                ),
+              )
+              const runningManifest = listWorkerRunManifests(repoRoot).find(
+                (entry) => entry.manifest.runId === runId,
+              )?.manifest
+              if (runningManifest) {
+                observedRunningManifests.push(runningManifest)
+              }
+
+              const claimed = await workerClient.claimTask(
+                board.projectId,
+                board.boardId,
+                taskId,
+                runId,
+              )
+              expect(claimed.outcome).toBe('claimed')
+
+              if (role === 'developer') {
+                await workerClient.callTool('handoff', {
+                  project_id: board.projectId,
+                  board_id: board.boardId,
+                  task_id: taskId,
+                  lease_id: claimed.lease_id!,
+                  run_id: runId,
+                  status: 'In review',
+                  role: 'reviewer',
+                  checkpoint: 'Implemented with codex high',
+                })
+              } else {
+                await workerClient.callTool('handoff', {
+                  project_id: board.projectId,
+                  board_id: board.boardId,
+                  task_id: taskId,
+                  lease_id: claimed.lease_id!,
+                  run_id: runId,
+                  status: 'Done',
+                  role: 'reviewer',
+                  checkpoint: 'Reviewed with claude-code xhigh',
+                })
+              }
+              return { exitCode: 0 }
+            },
+          }
+        },
+      })
+      runnerRef = runner
+
+      const runPromise = runner.run(controller.signal)
+      await allDone
+      await runner.waitForIdle()
+      controller.abort()
+      board.closeStreams()
+      await runPromise
+
+      // 1. Launch specs carry exact upstream CLI flags for both roles
+      expect(launchedSpecs).toHaveLength(2)
+      expect(launchedSpecs[0]?.command).toBe('codex')
+      expect(launchedSpecs[0]?.args).toContain('--model')
+      expect(launchedSpecs[0]?.args).toContain('gpt-6.1-sol')
+      expect(launchedSpecs[0]?.args).toContain('-c')
+      expect(launchedSpecs[0]?.args).toContain('model_reasoning_effort=high')
+
+      expect(launchedSpecs[1]?.command).toBe('claude')
+      expect(launchedSpecs[1]?.args).toContain('--model')
+      expect(launchedSpecs[1]?.args).toContain('opus')
+      expect(launchedSpecs[1]?.args).toContain('--effort')
+      expect(launchedSpecs[1]?.args).toContain('xhigh')
+
+      // 2. Active slots & dispatch logs carried model + thinking
+      expect(observedActiveSlots).toEqual([
+        { role: 'developer', agent: 'codex', model: 'gpt-6.1-sol', thinking: 'high' },
+        { role: 'reviewer', agent: 'claude-code', model: 'opus', thinking: 'xhigh' },
+      ])
+      expect(logs.some((line) => line.includes('codex · gpt-6.1-sol · high'))).toBe(true)
+      expect(logs.some((line) => line.includes('claude-code · opus · xhigh'))).toBe(true)
+
+      // 3. Running and finished persisted manifests preserve model + thinking
+      expect(observedRunningManifests).toHaveLength(2)
+      expect(observedRunningManifests[0]).toMatchObject({
+        role: 'developer',
+        agent: 'codex',
+        model: 'gpt-6.1-sol',
+        thinking: 'high',
+        status: 'running',
+      })
+      expect(observedRunningManifests[1]).toMatchObject({
+        role: 'reviewer',
+        agent: 'claude-code',
+        model: 'opus',
+        thinking: 'xhigh',
+        status: 'running',
+      })
+
+      expect(finishedManifests).toHaveLength(2)
+      expect(finishedManifests[0]).toMatchObject({
+        role: 'developer',
+        agent: 'codex',
+        model: 'gpt-6.1-sol',
+        thinking: 'high',
+        status: 'completed',
+      })
+      expect(finishedManifests[1]).toMatchObject({
+        role: 'reviewer',
+        agent: 'claude-code',
+        model: 'opus',
+        thinking: 'xhigh',
+        status: 'completed',
+      })
+
+      const diskManifests = listWorkerRunManifests(repoRoot).map((entry) => entry.manifest)
+      expect(diskManifests.find((m) => m.role === 'developer')).toMatchObject({
+        agent: 'codex',
+        model: 'gpt-6.1-sol',
+        thinking: 'high',
+        status: 'completed',
+      })
+      expect(diskManifests.find((m) => m.role === 'reviewer')).toMatchObject({
+        agent: 'claude-code',
+        model: 'opus',
+        thinking: 'xhigh',
+        status: 'completed',
+      })
+      expect(board.getTask('t-model-406')?.status).toBe('Done')
+      expect(runner.getActiveSlots()).toHaveLength(0)
+      expect(runner.getPausedRoles()).toHaveLength(0)
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
 })

@@ -1,7 +1,7 @@
-import { decodePrintableKey, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
+import { decodePrintableKey, visibleWidth } from '@earendil-works/pi-tui'
 import { isThinkingLevelValidForAgent } from './agent-models'
 import { TUI_AGENT_PICKER_DIALOG_MAX_WIDTH, computeFloatingDialogLayout } from './tui-layout'
-import { clampLine, padVisible, truncateSafe } from './tui-runner-setup-chrome'
+import { padVisible, renderFloatingDialogTopBorder, truncateSafe } from './tui-runner-setup-chrome'
 import {
   buildModelPickerItems,
   getThinkingChoicesForRole,
@@ -18,13 +18,14 @@ export function updateRoleWithAgentChange(
   nextAgent: string | null,
 ): { nextRole: RunnerSetupRoleDraft; notice: string | null } {
   if (nextAgent === null) {
+    const { model: _oldModel, thinking: _oldThinking, ...rest } = role
     return {
-      nextRole: { ...role, agent: null, enabled: false },
+      nextRole: { ...rest, agent: null, enabled: false },
       notice: null,
     }
   }
   const prevAgent = role.agent
-  const switchedDifferentAgent = prevAgent !== null && prevAgent !== nextAgent
+  const switchedDifferentAgent = prevAgent !== nextAgent
   let nextModel = role.model
   let nextThinking = role.thinking
   let notice: string | null = null
@@ -348,21 +349,25 @@ export function renderModelPickerOverlay(
   })
   const { innerWidth, leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } =
     layout
-  const listBudget = Math.max(1, layout.visibleContentRows - headerOverhead)
+  const showInputRow = layout.visibleContentRows >= 1
+  const showStatusHint = Boolean(statusHint) && layout.visibleContentRows > headerOverhead
+  const renderedHeaderRows = (showInputRow ? 1 : 0) + (showStatusHint ? 1 : 0)
+  const listBudget = Math.max(0, layout.visibleContentRows - renderedHeaderRows)
   const leftPad = ' '.repeat(leftMargin)
   const rightPad = ' '.repeat(rightMargin)
 
   let start = picker.scrollOffset
-  if (picker.selectedIndex < start) {
-    start = picker.selectedIndex
-  } else if (picker.selectedIndex >= start + listBudget) {
-    start = picker.selectedIndex - listBudget + 1
+  if (listBudget > 0) {
+    if (picker.selectedIndex < start) {
+      start = picker.selectedIndex
+    } else if (picker.selectedIndex >= start + listBudget) {
+      start = picker.selectedIndex - listBudget + 1
+    }
+    start = Math.max(0, Math.min(Math.max(0, items.length - listBudget), start))
   }
-  start = Math.max(0, Math.min(Math.max(0, items.length - listBudget), start))
 
   const title = `Select Model · ${roleName} (${picker.agent})`
   const hint = innerWidth >= 54 ? 'Type custom · ↑/↓ · Enter · Esc' : 'Enter/Esc'
-  const showHint = innerWidth >= visibleWidth(title) + visibleWidth(hint) + 8
   const lines: string[] = []
   const pickerRows: Array<{ itemIndex: number; rect: RunnerSetupRect }> = []
 
@@ -370,24 +375,17 @@ export function renderModelPickerOverlay(
     lines.push(' '.repeat(width))
   }
 
-  if (showHint) {
-    const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
-        width,
-      ),
-    )
-  } else {
-    const clipped = truncateToWidth(title, Math.max(4, innerWidth - 4), '…')
-    const fill = Math.max(0, innerWidth - visibleWidth(clipped) - 3)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
-        width,
-      ),
-    )
-  }
+  lines.push(
+    renderFloatingDialogTopBorder({
+      title,
+      hint,
+      innerWidth,
+      width,
+      leftPad,
+      rightPad,
+      palette,
+    }),
+  )
 
   const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
   if (innerPadY > 0) {
@@ -395,14 +393,16 @@ export function renderModelPickerOverlay(
   }
 
   // Input / filter row
-  const promptPrefix = ` ${palette.slate('Model:')} `
-  const inputVal = picker.query
-    ? `${palette.boldPaper(picker.query)}${palette.boldOrange('▏')}`
-    : palette.slate('type to filter or enter custom model ID')
-  const inputLine = padVisible(`${promptPrefix}${inputVal}`, innerWidth)
-  lines.push(`${leftPad}${palette.border('│')}${inputLine}${palette.border('│')}${rightPad}`)
+  if (showInputRow) {
+    const promptPrefix = ` ${palette.slate('Model:')} `
+    const inputVal = picker.query
+      ? `${palette.boldPaper(picker.query)}${palette.boldOrange('▏')}`
+      : palette.slate('type to filter or enter custom model ID')
+    const inputLine = padVisible(`${promptPrefix}${inputVal}`, innerWidth)
+    lines.push(`${leftPad}${palette.border('│')}${inputLine}${palette.border('│')}${rightPad}`)
+  }
 
-  if (statusHint && layout.visibleContentRows >= 2) {
+  if (showStatusHint && statusHint) {
     const statusStyled =
       catalog?.status === 'error'
         ? palette.amber(` ${truncateSafe(statusHint, Math.max(1, innerWidth - 2))}`)
@@ -504,21 +504,24 @@ export function renderThinkingPickerOverlay(
   })
   const { innerWidth, leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } =
     layout
-  const listBudget = Math.max(1, layout.visibleContentRows - headerOverhead)
+  const showNote = Boolean(opencodeNoModelNote) && layout.visibleContentRows > headerOverhead
+  const renderedHeaderRows = showNote ? 1 : 0
+  const listBudget = Math.max(0, layout.visibleContentRows - renderedHeaderRows)
   const leftPad = ' '.repeat(leftMargin)
   const rightPad = ' '.repeat(rightMargin)
 
   let start = picker.scrollOffset
-  if (picker.selectedIndex < start) {
-    start = picker.selectedIndex
-  } else if (picker.selectedIndex >= start + listBudget) {
-    start = picker.selectedIndex - listBudget + 1
+  if (listBudget > 0) {
+    if (picker.selectedIndex < start) {
+      start = picker.selectedIndex
+    } else if (picker.selectedIndex >= start + listBudget) {
+      start = picker.selectedIndex - listBudget + 1
+    }
+    start = Math.max(0, Math.min(Math.max(0, choices.length - listBudget), start))
   }
-  start = Math.max(0, Math.min(Math.max(0, choices.length - listBudget), start))
 
   const title = `Select Thinking · ${roleName} (${picker.agent})`
   const hint = innerWidth >= 48 ? 'Enter pick · Esc back' : 'Enter/Esc'
-  const showHint = innerWidth >= visibleWidth(title) + visibleWidth(hint) + 8
   const lines: string[] = []
   const pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> = []
 
@@ -526,31 +529,24 @@ export function renderThinkingPickerOverlay(
     lines.push(' '.repeat(width))
   }
 
-  if (showHint) {
-    const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
-        width,
-      ),
-    )
-  } else {
-    const clipped = truncateToWidth(title, Math.max(4, innerWidth - 4), '…')
-    const fill = Math.max(0, innerWidth - visibleWidth(clipped) - 3)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
-        width,
-      ),
-    )
-  }
+  lines.push(
+    renderFloatingDialogTopBorder({
+      title,
+      hint,
+      innerWidth,
+      width,
+      leftPad,
+      rightPad,
+      palette,
+    }),
+  )
 
   const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
   if (innerPadY > 0) {
     lines.push(innerBlankRow)
   }
 
-  if (opencodeNoModelNote && layout.visibleContentRows >= 2) {
+  if (showNote && opencodeNoModelNote) {
     const noteStyled = palette.amber(
       ` ${truncateSafe(opencodeNoModelNote, Math.max(1, innerWidth - 2))}`,
     )

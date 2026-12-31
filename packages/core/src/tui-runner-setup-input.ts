@@ -266,10 +266,23 @@ function toggleRoleEnabled(setup: RunnerSetupState, roleIdx: number): RunnerSetu
     return setup
   }
   const nextEnabled = !target.enabled
-  const fallbackAgent =
-    nextEnabled && target.agent === null
-      ? (setup.agentChoices.find((choice): choice is string => choice !== null) ?? null)
-      : target.agent
+  if (nextEnabled && target.agent === null) {
+    const fallbackAgent =
+      setup.agentChoices.find((choice): choice is string => choice !== null) ?? null
+    const changed = updateRoleWithAgentChange(target, fallbackAgent)
+    return updateActiveBoardDraft(
+      {
+        ...setup,
+        validationNotice: changed.notice,
+      },
+      (board) => ({
+        ...board,
+        roles: board.roles.map((r, i) =>
+          i === roleIdx ? { ...changed.nextRole, enabled: fallbackAgent !== null } : r,
+        ),
+      }),
+    )
+  }
   return updateActiveBoardDraft(
     {
       ...setup,
@@ -277,9 +290,7 @@ function toggleRoleEnabled(setup: RunnerSetupState, roleIdx: number): RunnerSetu
     },
     (board) => ({
       ...board,
-      roles: board.roles.map((r, i) =>
-        i === roleIdx ? { ...r, enabled: nextEnabled, agent: fallbackAgent } : r,
-      ),
+      roles: board.roles.map((r, i) => (i === roleIdx ? { ...r, enabled: nextEnabled } : r)),
     }),
   )
 }

@@ -426,6 +426,32 @@ export function renderHeaderLines(
   return { lines, boardTabs }
 }
 
+export function renderFloatingDialogTopBorder(options: {
+  title: string
+  hint: string
+  innerWidth: number
+  width: number
+  leftPad: string
+  rightPad: string
+  palette: TuiPalette
+}): string {
+  const { title, hint, innerWidth, width, leftPad, rightPad, palette } = options
+  const showHint = innerWidth >= visibleWidth(title) + visibleWidth(hint) + 8
+  if (showHint) {
+    const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
+    return clampLine(
+      `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
+      width,
+    )
+  }
+  const clipped = truncateToWidth(title, Math.max(4, innerWidth - 4), '…')
+  const fill = Math.max(0, innerWidth - visibleWidth(clipped) - 3)
+  return clampLine(
+    `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
+    width,
+  )
+}
+
 export function renderAgentPickerOverlay(
   setup: RunnerSetupState,
   width: number,
@@ -450,21 +476,22 @@ export function renderAgentPickerOverlay(
   })
   const { innerWidth, leftMargin, rightMargin, topMargin, bottomMargin, innerPadY, boxHeight } =
     layout
-  const listBudget = Math.max(1, layout.visibleContentRows)
+  const listBudget = Math.max(0, layout.visibleContentRows)
   const leftPad = ' '.repeat(leftMargin)
   const rightPad = ' '.repeat(rightMargin)
 
   let start = picker.scrollOffset
-  if (picker.selectedIndex < start) {
-    start = picker.selectedIndex
-  } else if (picker.selectedIndex >= start + listBudget) {
-    start = picker.selectedIndex - listBudget + 1
+  if (listBudget > 0) {
+    if (picker.selectedIndex < start) {
+      start = picker.selectedIndex
+    } else if (picker.selectedIndex >= start + listBudget) {
+      start = picker.selectedIndex - listBudget + 1
+    }
+    start = Math.max(0, Math.min(Math.max(0, setup.agentChoices.length - listBudget), start))
   }
-  start = Math.max(0, Math.min(Math.max(0, setup.agentChoices.length - listBudget), start))
 
   const title = `Select Agent · ${roleName}`
   const hint = innerWidth >= 46 ? 'Enter pick · Esc back' : 'Enter/Esc'
-  const showHint = innerWidth >= visibleWidth(title) + visibleWidth(hint) + 8
   const lines: string[] = []
   const pickerRows: Array<{ choiceIndex: number; rect: RunnerSetupRect }> = []
 
@@ -472,24 +499,17 @@ export function renderAgentPickerOverlay(
     lines.push(' '.repeat(width))
   }
 
-  if (showHint) {
-    const fill = Math.max(1, innerWidth - visibleWidth(title) - visibleWidth(hint) - 6)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(title)}${palette.border(` ${'─'.repeat(fill)} `)}${palette.slate(hint)}${palette.border(' ─┐')}${rightPad}`,
-        width,
-      ),
-    )
-  } else {
-    const clipped = truncateToWidth(title, Math.max(4, innerWidth - 4), '…')
-    const fill = Math.max(0, innerWidth - visibleWidth(clipped) - 3)
-    lines.push(
-      clampLine(
-        `${leftPad}${palette.border('┌─ ')}${palette.boldOrange(clipped)}${palette.border(` ${'─'.repeat(fill)}┐`)}${rightPad}`,
-        width,
-      ),
-    )
-  }
+  lines.push(
+    renderFloatingDialogTopBorder({
+      title,
+      hint,
+      innerWidth,
+      width,
+      leftPad,
+      rightPad,
+      palette,
+    }),
+  )
 
   const innerBlankRow = `${leftPad}${palette.border('│')}${' '.repeat(innerWidth)}${palette.border('│')}${rightPad}`
   if (innerPadY > 0) {

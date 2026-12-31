@@ -572,8 +572,15 @@ export function createTuiSessionWorkersController(
       worker.boardId && worker.role
         ? latestConfig.runner.boards[worker.boardId]?.roles[worker.role]
         : undefined
-    const resumeModel = worker.model ?? resumeRoleCfg?.model?.trim() ?? undefined
-    const resumeThinking = worker.thinking ?? resumeRoleCfg?.thinking?.trim() ?? undefined
+    const resumeRoleMatchesAgent =
+      resumeRoleCfg !== undefined &&
+      (resumeRoleCfg.agent ?? latestConfig.default_agent) === worker.agent
+    const resumeModel =
+      worker.model?.trim() ||
+      (resumeRoleMatchesAgent ? resumeRoleCfg.model?.trim() || undefined : undefined)
+    const resumeThinking =
+      worker.thinking?.trim() ||
+      (resumeRoleMatchesAgent ? resumeRoleCfg.thinking?.trim() || undefined : undefined)
 
     const resumeSpec = buildAgentResumeSpec({
       agent: worker.agent,

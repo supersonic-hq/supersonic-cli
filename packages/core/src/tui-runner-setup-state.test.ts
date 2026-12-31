@@ -145,4 +145,110 @@ describe('tui-runner-setup-state', () => {
     expect(resolvedConfig.runner.boards['board-eng']?.roles['developer']?.max_concurrency).toBe(2)
     expect(resolvedConfig.runner.boards['board-eng']?.roles['developer']?.worktree).toBe(false)
   })
+
+  it('reconciles open modelPicker and thinkingPicker by role name and agent match on fallback hydration', () => {
+    const resolved = mergeWorkspaceConfigs(undefined, undefined)
+    const fallbackState = createRunnerSetupState({
+      board: { id: 'board-eng', name: 'Engineering', key: 'ENG', roles: [], statuses: {} },
+      workspaceConfig: resolved,
+      agents: SAMPLE_AGENTS,
+    })
+    expect(fallbackState.usedFallbackRoles).toBe(true)
+    expect(fallbackState.roles.map((r) => r.role)).toEqual(['developer', 'reviewer'])
+
+    // 1. Role shifts from index 1 -> index 2 with matching agent -> remaps roleIndex cleanly
+    const reorderedBoard = {
+      ...SAMPLE_BOARD,
+      roles: ['architect', 'developer', 'reviewer'],
+    }
+    const refreshedReordered = createRunnerSetupState({
+      board: reorderedBoard,
+      workspaceConfig: resolved,
+      agents: SAMPLE_AGENTS,
+    })
+    const withModelPicker = {
+      ...fallbackState,
+      modelPicker: {
+        boardIndex: 0,
+        roleIndex: 1,
+        agent: 'claude-code',
+        query: 'sonnet',
+        selectedIndex: 0,
+        scrollOffset: 0,
+      },
+    }
+    const hydratedModel = hydrateRunnerSetupState(withModelPicker, refreshedReordered)
+    expect(hydratedModel.modelPicker).toMatchObject({
+      boardIndex: 0,
+      roleIndex: 2,
+      agent: 'claude-code',
+      query: 'sonnet',
+    })
+
+    const withThinkingPicker = {
+      ...fallbackState,
+      thinkingPicker: {
+        boardIndex: 0,
+        roleIndex: 1,
+        agent: 'claude-code',
+        selectedIndex: 2,
+        scrollOffset: 0,
+      },
+    }
+    const hydratedThinking = hydrateRunnerSetupState(withThinkingPicker, refreshedReordered)
+    expect(hydratedThinking.thinkingPicker).toMatchObject({
+      boardIndex: 0,
+      roleIndex: 2,
+      agent: 'claude-code',
+      selectedIndex: 2,
+    })
+
+    // 2. Hydrated board removes the role -> closes both pickers
+    const refreshedRemoved = createRunnerSetupState({
+      board: { ...SAMPLE_BOARD, roles: ['architect', 'developer'] },
+      workspaceConfig: resolved,
+      agents: SAMPLE_AGENTS,
+    })
+    expect(hydrateRunnerSetupState(withModelPicker, refreshedRemoved).modelPicker).toBeNull()
+    expect(hydrateRunnerSetupState(withThinkingPicker, refreshedRemoved).thinkingPicker).toBeNull()
+
+    // 3. Hydrated role has a different agent or null agent -> closes both pickers
+    const codexConfig = mergeWorkspaceConfigs(
+      {
+        project_id: '11111111-1111-4111-8111-111111111111',
+        runner: {
+          boards: {
+            'board-eng': {
+              enabled: true,
+              roles: {
+                reviewer: { agent: 'codex' },
+              },
+            },
+          },
+        },
+      },
+      undefined,
+    )
+    const refreshedDifferentAgent = createRunnerSetupState({
+      board: reorderedBoard,
+      workspaceConfig: codexConfig,
+      agents: SAMPLE_AGENTS,
+    })
+    expect(hydrateRunnerSetupState(withModelPicker, refreshedDifferentAgent).modelPicker).toBeNull()
+    expect(
+      hydrateRunnerSetupState(withThinkingPicker, refreshedDifferentAgent).thinkingPicker,
+    ).toBeNull()
+
+    const refreshedNullAgent = {
+      ...refreshedReordered,
+      boards: refreshedReordered.boards.map((b) => ({
+        ...b,
+        roles: b.roles.map((r) => (r.role === 'reviewer' ? { ...r, agent: null } : r)),
+      })),
+    }
+    expect(hydrateRunnerSetupState(withModelPicker, refreshedNullAgent).modelPicker).toBeNull()
+    expect(
+      hydrateRunnerSetupState(withThinkingPicker, refreshedNullAgent).thinkingPicker,
+    ).toBeNull()
+  })
 })

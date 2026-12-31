@@ -724,4 +724,72 @@ describe('runRunnerSetupWizard', () => {
     expect(rendered).toContain('[installed, CLI+Skills]')
     expect(rendered).toContain('[installed — run "supersonic agent setup"]')
   })
+
+  it('preserves explicit local model: null and thinking: null clears over shared team defaults', async () => {
+    const workspaceDir = makeTempDir('supersonic-ws-')
+    const homeDir = makeTempDir('supersonic-home-')
+
+    saveProjectConfig(workspaceDir, {
+      project_id: '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+      board_id: sampleBoard.id,
+      default_agent: 'claude-code',
+      runner: {
+        boards: {
+          [sampleBoard.id]: {
+            name: 'Supersonic / ENG',
+            roles: {
+              developer: {
+                agent: 'claude-code',
+                model: 'claude-opus-4-6',
+                thinking: 'high',
+              },
+            },
+          },
+        },
+      },
+    })
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        boards: {
+          [sampleBoard.id]: {
+            roles: {
+              developer: {
+                model: null,
+                thinking: null,
+              },
+            },
+          },
+        },
+      },
+    })
+
+    const { input, output } = makeTtyStreams()
+    // developer: Enter (claude-code), Enter (1), Enter (Y)
+    // reviewer: skip
+    // permissions: Enter
+    // save: Enter (Y)
+    // start runner: n
+    input.end('\n\n\nskip\n\n\nn\n')
+
+    const result = await runRunnerSetupWizard({
+      board: sampleBoard,
+      projectName: 'Supersonic',
+      workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      input,
+      output,
+      isBinaryInstalled: (bin) => bin === 'claude',
+    })
+
+    expect(result.status).toBe('saved')
+    const loaded = loadWorkspaceConfig(workspaceDir)
+    expect(loaded.local?.runner?.boards?.[sampleBoard.id]?.roles?.['developer']).toMatchObject({
+      model: null,
+      thinking: null,
+    })
+    const resolvedRoles = resolveBoardRunnerRoles(loaded.config, sampleBoard.id)
+    expect(resolvedRoles['developer']?.model).toBeUndefined()
+    expect(resolvedRoles['developer']?.thinking).toBeUndefined()
+  })
 })

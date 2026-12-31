@@ -109,6 +109,24 @@ describe('tui-runner-setup-pickers', () => {
     const toSkip = updateRoleWithAgentChange(role, null)
     expect(toSkip.nextRole.agent).toBeNull()
     expect(toSkip.nextRole.enabled).toBe(false)
+    expect(toSkip.nextRole.model).toBeUndefined()
+    expect(toSkip.nextRole.thinking).toBeUndefined()
+
+    // Re-entering a new agent from null with stale model/thinking still clears model & invalid thinking
+    const staleNullRole: RunnerSetupRoleDraft = {
+      role: 'developer',
+      enabled: false,
+      agent: null,
+      model: 'openai-codex/gpt-6.1-sol',
+      thinking: 'off',
+      maxConcurrency: 1,
+      worktree: true,
+    }
+    const fromNullToClaude = updateRoleWithAgentChange(staleNullRole, 'claude-code')
+    expect(fromNullToClaude.nextRole.agent).toBe('claude-code')
+    expect(fromNullToClaude.nextRole.model).toBeUndefined()
+    expect(fromNullToClaude.nextRole.thinking).toBeUndefined()
+    expect(fromNullToClaude.notice).toContain('not supported by claude-code')
   })
 
   it('supports Model Picker filtering, custom model ID entry, and overlay rendering across widths', () => {
@@ -172,11 +190,23 @@ describe('tui-runner-setup-pickers', () => {
     setup = openThinkingPickerForRole(setup, 0)
     expect(setup.thinkingPicker?.agent).toBe('opencode')
 
-    const palette = createTuiPalette('truecolor', 'dark')
-    const rendered = renderThinkingPickerOverlay(setup, 90, 18, palette, 4, 90)
-    const plain = rendered.lines.map(stripAnsi).join('\n')
-    expect(plain).toContain('OpenCode applies #<variant>')
-    expect(rendered.lines.every((l) => visibleWidth(l) <= 90)).toBe(true)
+    const sgrEscapeRe = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`)
+    for (const width of [60, 90, 140]) {
+      for (const color of ['truecolor', 'none'] as const) {
+        const palette = createTuiPalette(color, 'dark')
+        const rendered = renderThinkingPickerOverlay(setup, width, 18, palette, 4, width)
+        expect(rendered.lines.length).toBe(18)
+        expect(rendered.lines.every((l) => visibleWidth(l) <= width)).toBe(true)
+        if (color === 'none') {
+          expect(rendered.lines.some((l) => sgrEscapeRe.test(l))).toBe(false)
+        }
+        const plain = rendered.lines.map(stripAnsi).join('\n')
+        expect(plain).toContain('Select Thinking')
+        expect(plain).toContain('(default)')
+        expect(plain).toContain('OpenCode applies #<variant>')
+        expect(rendered.pickerRows.length).toBeGreaterThan(0)
+      }
+    }
 
     // Move down to 'none', then 'minimal', then 'low', then 'medium', then 'high' (index 5)
     for (let i = 0; i < 5; i++) {
@@ -193,5 +223,65 @@ describe('tui-runner-setup-pickers', () => {
     expect(setup.validationNotice).toBeNull()
     setup = applyRoleThinking(setup, 0, null)
     expect(setup.roles[0]?.thinking).toBeUndefined()
+  })
+
+  it('never clips bottom borders on short viewports even when optional picker hints are active', () => {
+    let setup = createRunnerSetupState({
+      board: BOARD,
+      workspaceConfig: mergeWorkspaceConfigs(undefined, undefined),
+      agents: AGENTS,
+    })
+    setup = {
+      ...setup,
+      boards: setup.boards.map((b) => ({
+        ...b,
+        roles: b.roles.map((r, i) => (i === 0 ? { ...r, agent: 'opencode' } : r)),
+      })),
+      modelCatalogs: {
+        ...setup.modelCatalogs,
+        opencode: {
+          agent: 'opencode',
+          status: 'error',
+          models: [],
+          error: 'opencode not found',
+        },
+      },
+    }
+    setup = { ...setup, roles: setup.boards[0]!.roles }
+
+    const modelSetup = openModelPickerForRole(setup, 0)
+    const thinkingSetup = openThinkingPickerForRole(setup, 0)
+    const palette = createTuiPalette('none', 'dark')
+
+    for (const width of [60, 90, 140]) {
+      for (const height of [2, 3, 4, 5, 6, 7]) {
+        const modelRendered = renderModelPickerOverlay(modelSetup, width, height, palette, 2, width)
+        expect(modelRendered.lines.length).toBe(height)
+        expect(modelRendered.lines.every((l) => visibleWidth(l) <= width)).toBe(true)
+        const modelPlain = modelRendered.lines.map(stripAnsi)
+        expect(modelPlain.some((l) => l.includes('┌─'))).toBe(true)
+        expect(modelPlain.some((l) => l.includes('└') && l.includes('┘'))).toBe(true)
+        if (height >= 4) {
+          expect(modelRendered.pickerRows.length).toBeGreaterThanOrEqual(1)
+        }
+
+        const thinkingRendered = renderThinkingPickerOverlay(
+          thinkingSetup,
+          width,
+          height,
+          palette,
+          2,
+          width,
+        )
+        expect(thinkingRendered.lines.length).toBe(height)
+        expect(thinkingRendered.lines.every((l) => visibleWidth(l) <= width)).toBe(true)
+        const thinkingPlain = thinkingRendered.lines.map(stripAnsi)
+        expect(thinkingPlain.some((l) => l.includes('┌─'))).toBe(true)
+        expect(thinkingPlain.some((l) => l.includes('└') && l.includes('┘'))).toBe(true)
+        if (height >= 3) {
+          expect(thinkingRendered.pickerRows.length).toBeGreaterThanOrEqual(1)
+        }
+      }
+    }
   })
 })

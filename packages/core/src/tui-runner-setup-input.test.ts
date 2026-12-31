@@ -155,4 +155,94 @@ describe('tui-runner-setup-input', () => {
     )
     expect(afterGlobalInc.state.globalMaxConcurrency).toBe(1)
   })
+
+  it('clears model and incompatible thinking across skip (null) agent cycles and toggleRoleEnabled re-enable', () => {
+    const agentsWithPi: DetectedAgentOption[] = [
+      ...AGENTS,
+      {
+        id: 'pi',
+        displayName: 'Pi',
+        binary: 'pi',
+        installed: true,
+        mcpConfigured: false,
+        isCustom: false,
+      },
+    ]
+
+    let state = createRunnerSetupState({
+      board: BOARDS[0]!,
+      workspaceConfig: mergeWorkspaceConfigs(
+        {
+          project_id: '11111111-1111-4111-8111-111111111111',
+          runner: {
+            boards: {
+              'board-eng': {
+                enabled: true,
+                roles: {
+                  developer: {
+                    agent: 'pi',
+                    model: 'openai-codex/gpt-6.1-sol',
+                    thinking: 'off',
+                  },
+                },
+              },
+            },
+          },
+        },
+        undefined,
+      ),
+      agents: agentsWithPi,
+    })
+
+    // agentChoices order for installed=[claude-code, pi], missing=[codex]: ['claude-code', 'pi', null, 'codex']
+    expect(state.agentChoices).toEqual(['claude-code', 'pi', null, 'codex'])
+    expect(state.roles[0]?.agent).toBe('pi')
+    expect(state.roles[0]?.model).toBe('openai-codex/gpt-6.1-sol')
+    expect(state.roles[0]?.thinking).toBe('off')
+
+    // Move focus to agent column on developer row and cycle right: pi -> null (skip) -> codex -> claude-code
+    state = { ...state, focusedRow: 0, focusedCol: 'agent' }
+    state = handleRunnerSetupKey(state, '\u001b[C').state // pi -> null (skip)
+    expect(state.roles[0]?.agent).toBeNull()
+    expect(state.roles[0]?.model).toBeUndefined()
+    expect(state.roles[0]?.thinking).toBeUndefined()
+
+    state = handleRunnerSetupKey(state, '\u001b[C').state // null -> codex
+    state = handleRunnerSetupKey(state, '\u001b[C').state // codex -> claude-code
+    expect(state.roles[0]?.agent).toBe('claude-code')
+    expect(state.roles[0]?.model).toBeUndefined()
+    expect(state.roles[0]?.thinking).toBeUndefined()
+
+    // Re-enabling a skipped role (agent: null) via Space on enabled routes through updateRoleWithAgentChange
+    const staleSkippedState = {
+      ...state,
+      focusedRow: 0,
+      focusedCol: 'enabled' as const,
+      boards: state.boards.map((b, idx) =>
+        idx === 0
+          ? {
+              ...b,
+              roles: b.roles.map((r, rIdx) =>
+                rIdx === 0
+                  ? {
+                      ...r,
+                      enabled: false,
+                      agent: null,
+                      model: 'stale/model',
+                      thinking: 'off',
+                    }
+                  : r,
+              ),
+            }
+          : b,
+      ),
+    }
+    const syncedStale = { ...staleSkippedState, roles: staleSkippedState.boards[0]!.roles }
+    const reenabled = handleRunnerSetupKey(syncedStale, ' ').state
+    expect(reenabled.roles[0]?.enabled).toBe(true)
+    expect(reenabled.roles[0]?.agent).toBe('claude-code')
+    expect(reenabled.roles[0]?.model).toBeUndefined()
+    expect(reenabled.roles[0]?.thinking).toBeUndefined()
+    expect(reenabled.validationNotice).toContain('not supported by claude-code')
+  })
 })
