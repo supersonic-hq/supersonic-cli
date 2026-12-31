@@ -7036,4 +7036,287 @@ sys.stdout.buffer.write(b''.join(chunks))
     expect(board.listenerStops).toContain(secondWorkerId)
     expect(board.listListeners().listeners).toHaveLength(0)
   })
+
+  it('refreshes visible Done/All-with-Done and invalidates hidden Done on live SSE board.updated events without redundant fetches (ENG-407)', async () => {
+    const repoDir = makeTempDir()
+    const configDir = makeTempDir()
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(100, 26)
+    const signalTarget = new EventEmitter()
+
+    const board = {
+      id: 'b-1',
+      name: 'Engineering',
+      key: 'ENG',
+      roles: ['developer', 'reviewer'],
+      stage_order: ['Ready', 'In progress', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable' as const, role: null },
+        'In progress': { kind: 'working' as const, role: null },
+        Done: { kind: 'completed' as const, role: null },
+      },
+    }
+
+    const activeTasks = [
+      {
+        id: 't-active-1',
+        key: 'ENG-1',
+        title: 'Active task 1',
+        status: 'Ready',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        leased: false,
+        blockers: [] as string[],
+        prerequisites: [] as string[],
+      },
+    ]
+
+    const buildDonePageItems = (start: number, count: number, label: string) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `done-${String(start + idx)}`,
+        key: `${board.key}-${String(200 + start + idx)}`,
+        title: `${label} ${String(start + idx)}`,
+        status: 'Done',
+        role: 'developer',
+        assignee_kind: 'role' as const,
+        leased: false,
+        blockers: [] as string[],
+        prerequisites: [] as string[],
+      }))
+
+    let serverDoneTotal = 9
+    let serverDonePage1 = buildDonePageItems(1, 9, 'Done initial')
+    let serverDoneNext: string | null = null
+    let serverDonePage2 = buildDonePageItems(11, 10, 'Done page2')
+    const doneRequests: Array<{ cursor: string | null }> = []
+    let activeRefreshes = 0
+
+    let pushSseEvent: ((ev: { eventId: string; payload: Record<string, unknown> }) => void) | null =
+      null
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          const encoder = new TextEncoder()
+          const stream = new ReadableStream<Uint8Array>({
+            start(streamCtrl) {
+              streamCtrl.enqueue(encoder.encode('event: open\ndata: {"cursor":"cur-0"}\n\n'))
+              let cursorIdx = 0
+              pushSseEvent = ({ eventId, payload }) => {
+                cursorIdx += 1
+                streamCtrl.enqueue(
+                  encoder.encode(
+                    [
+                      'event: message',
+                      `id: cur-${String(cursorIdx)}`,
+                      `data: ${JSON.stringify({
+                        jsonrpc: '2.0',
+                        method: 'notifications/events/event',
+                        params: {
+                          event: 'board.updated',
+                          eventId,
+                          occurredAt: '2026-12-31T04:00:00Z',
+                          payload,
+                        },
+                      })}`,
+                      '',
+                      '',
+                    ].join('\n'),
+                  ),
+                )
+              }
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    streamCtrl.close()
+                  } catch {
+                    // Already closed
+                  }
+                },
+                { once: true },
+              )
+            },
+          })
+          return new HttpResponse(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+        return HttpResponse.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      }),
+      ...createRestHandlers(
+        {
+          listTasks: (_projectId, url) => {
+            const stage = url.searchParams.get('stage')
+            const cursor = url.searchParams.get('cursor')
+            const stageCounts = { Ready: 1, 'In progress': 0, Done: serverDoneTotal }
+            if (stage === 'Done') {
+              doneRequests.push({ cursor })
+              if (cursor === 'done-p2') {
+                return {
+                  board,
+                  items: serverDonePage2,
+                  next: null,
+                  total: serverDoneTotal,
+                  stage_counts: stageCounts,
+                }
+              }
+              return {
+                board,
+                items: serverDonePage1,
+                next: serverDoneNext,
+                total: serverDoneTotal,
+                stage_counts: stageCounts,
+              }
+            }
+            activeRefreshes += 1
+            return {
+              board,
+              items: activeTasks,
+              next: null,
+              total: activeTasks.length,
+              stage_counts: stageCounts,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const initialState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: {
+        board,
+        tasks: activeTasks,
+        stage_counts: { Ready: 1, 'In progress': 0, Done: 9 },
+      },
+    })
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState,
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd: repoDir,
+      configDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      listenersPollMs: 0,
+      input,
+      output,
+      signalTarget,
+    })
+
+    await waitUntilCondition(() => pushSseEvent !== null)
+
+    // 1. Switch to Done tab (All -> Ready -> In progress -> Done) -> loads 9 items, nextCursor: null
+    input.write('lll')
+    await waitUntilCondition(() => doneRequests.length === 1)
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('Done initial 1'))
+
+    // 2. Emit unrelated active-stage board.updated (Ready only, Done count stays 9) -> NO extra Done fetch
+    const refreshesBeforeUnrelated = activeRefreshes
+    pushSseEvent!({
+      eventId: 'ev-ready-only',
+      payload: { board_id: 'b-1', affected_stages: ['Ready'] },
+    })
+    await waitUntilCondition(() => activeRefreshes > refreshesBeforeUnrelated)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(doneRequests).toHaveLength(1)
+
+    // 3. Emit live board.updated with stage_counts.Done = 22 while Done tab is active -> reloads Done + regains nextCursor
+    serverDoneTotal = 22
+    serverDonePage1 = buildDonePageItems(1, 10, 'Done live22')
+    serverDoneNext = 'done-p2'
+    const markBeforeLive22 = output.allText().length
+    pushSseEvent!({
+      eventId: 'ev-done-22',
+      payload: { board_id: 'b-1', affected_stages: ['In progress', 'Done'] },
+    })
+    await waitUntilCondition(() => doneRequests.length === 2)
+    await waitUntilCondition(() => {
+      const text = stripAnsi(output.allText().slice(markBeforeLive22))
+      return text.includes('Done live22 1') && text.includes('1/10+')
+    })
+
+    // Scrolling to bottom (G) triggers infinite scroll via regained nextCursor ('done-p2')
+    const markBeforePage2 = output.allText().length
+    input.write('G')
+    await waitUntilCondition(
+      () => doneRequests.length === 3 && doneRequests[2]?.cursor === 'done-p2',
+    )
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(markBeforePage2)).includes('Done page2 11'),
+    )
+
+    // 4. Switch away to Ready (`hh`), emit board.updated with Done = 25 -> ZERO Done fetches while hidden
+    input.write('hh')
+    await new Promise((r) => setTimeout(r, 20))
+    serverDoneTotal = 25
+    serverDonePage1 = buildDonePageItems(1, 10, 'Done hidden25')
+    serverDoneNext = 'done-p2'
+    const refreshesBeforeHidden = activeRefreshes
+    pushSseEvent!({
+      eventId: 'ev-done-25',
+      payload: { board_id: 'b-1', affected_stages: ['Done'] },
+    })
+    await waitUntilCondition(() => activeRefreshes > refreshesBeforeHidden)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(doneRequests).toHaveLength(3)
+
+    // Switching back to Done (`ll`) immediately fetches fresh page 1 instead of stale cached items
+    const markBeforeReturn = output.allText().length
+    input.write('ll')
+    await waitUntilCondition(() => doneRequests.length === 4 && doneRequests[3]?.cursor === null)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(markBeforeReturn)).includes('Done hidden25 1'),
+    )
+
+    // 5. Switch to All (`a`), toggle `d` on (includeDoneInAll: true) -> live update refreshes Done immediately
+    input.write('ad')
+    await new Promise((r) => setTimeout(r, 30))
+    serverDoneTotal = 26
+    serverDonePage1 = buildDonePageItems(1, 10, 'Done all-visible26')
+    const markBeforeAllVisible = output.allText().length
+    pushSseEvent!({
+      eventId: 'ev-done-26',
+      payload: { board_id: 'b-1', affected_stages: ['Done'] },
+    })
+    await waitUntilCondition(() => doneRequests.length === 5)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(markBeforeAllVisible)).includes('Done all-visible26 1'),
+    )
+
+    // 6. Toggle `d` off (includeDoneInAll: false) -> live update invalidates without fetching, then `d` on fetches fresh
+    input.write('d')
+    await new Promise((r) => setTimeout(r, 20))
+    serverDoneTotal = 27
+    serverDonePage1 = buildDonePageItems(1, 10, 'Done all-toggle27')
+    const refreshesBeforeToggleOff = activeRefreshes
+    pushSseEvent!({
+      eventId: 'ev-done-27',
+      payload: { board_id: 'b-1', affected_stages: ['Done'] },
+    })
+    await waitUntilCondition(() => activeRefreshes > refreshesBeforeToggleOff)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(doneRequests).toHaveLength(5)
+
+    const markBeforeToggleOn = output.allText().length
+    input.write('d')
+    await waitUntilCondition(() => doneRequests.length === 6)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(markBeforeToggleOn)).includes('Done all-toggle27 1'),
+    )
+
+    input.write('q')
+    await sessionPromise
+  })
 })

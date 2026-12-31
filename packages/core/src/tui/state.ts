@@ -161,6 +161,188 @@ export function getActiveBoardStage(state: CockpitState): string | null {
   return activeTab.stage
 }
 
+export interface LiveBoardRefreshReconciliation {
+  readonly state: CockpitState
+  readonly staleStages: readonly string[]
+  readonly stagesToRefresh: readonly string[]
+}
+
+export function extractAffectedStages(payload: Record<string, unknown> | undefined): string[] {
+  const raw = payload?.['affected_stages']
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<string>()
+  const stages: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
+      seen.add(item)
+      stages.push(item)
+    }
+  }
+  return stages
+}
+
+export function detectStaleCompletedStages(
+  prevSnapshot: BoardSnapshot | undefined,
+  nextSnapshot: BoardSnapshot,
+  options?: {
+    affectedStages?: readonly string[]
+    fullResync?: boolean
+    stagePagination?: Record<string, PaginationCursorState>
+  },
+): string[] {
+  const completedStages = getCompletedStages(nextSnapshot)
+  if (completedStages.length === 0) {
+    return []
+  }
+  if (options?.fullResync) {
+    return completedStages
+  }
+  const affectedSet = new Set(options?.affectedStages ?? [])
+  if (affectedSet.has('*')) {
+    return completedStages
+  }
+  const stale: string[] = []
+  for (const stage of completedStages) {
+    if (affectedSet.has(stage)) {
+      stale.push(stage)
+      continue
+    }
+    if (!prevSnapshot) {
+      continue
+    }
+    if (prevSnapshot.stage_counts !== undefined && nextSnapshot.stage_counts !== undefined) {
+      const prevCount = prevSnapshot.stage_counts[stage] ?? 0
+      const nextCount = nextSnapshot.stage_counts[stage] ?? 0
+      if (prevCount !== nextCount) {
+        stale.push(stage)
+      }
+    } else if (prevSnapshot.stage_counts === undefined && nextSnapshot.stage_counts !== undefined) {
+      const nextCount = nextSnapshot.stage_counts[stage] ?? 0
+      const pageState = options?.stagePagination?.[stage]
+      if (pageState?.loaded) {
+        const prevKnownCount = pageState.total ?? getColumnTasks(prevSnapshot, stage).length
+        if (prevKnownCount !== nextCount) {
+          stale.push(stage)
+        }
+      } else {
+        const prevLoadedCount = getColumnTasks(prevSnapshot, stage).length
+        if (prevLoadedCount > 0 && prevLoadedCount !== nextCount) {
+          stale.push(stage)
+        }
+      }
+    }
+  }
+  return stale
+}
+
+export function getVisibleCompletedStages(state: CockpitState): string[] {
+  if (state.activeView !== 'board') {
+    return []
+  }
+  const activeStage = getActiveBoardStage(state)
+  if (activeStage) {
+    return isCompletedStage(state.snapshot, activeStage) ? [activeStage] : []
+  }
+  if (state.selectedColumnIndex === 0 && state.includeDoneInAll) {
+    return getCompletedStages(state.snapshot)
+  }
+  return []
+}
+
+export function invalidateStagePagination(
+  stagePagination: Record<string, PaginationCursorState> | undefined,
+  stages: readonly string[],
+): Record<string, PaginationCursorState> | undefined {
+  if (!stagePagination || stages.length === 0) {
+    return stagePagination
+  }
+  let changed = false
+  const next: Record<string, PaginationCursorState> = { ...stagePagination }
+  for (const stage of stages) {
+    const existing = next[stage]
+    if (!existing) {
+      continue
+    }
+    if (
+      existing.loaded ||
+      existing.loadingMore ||
+      existing.nextCursor !== null ||
+      existing.error !== null ||
+      existing.total !== undefined
+    ) {
+      changed = true
+      next[stage] = {
+        loaded: false,
+        loading: existing.loading,
+        loadingMore: false,
+        nextCursor: null,
+        error: null,
+      }
+    }
+  }
+  return changed ? next : stagePagination
+}
+
+export function invalidateBackgroundStagePagination(
+  stagePagination: Record<string, PaginationCursorState> | undefined,
+  options?: { affectedStages?: readonly string[]; fullResync?: boolean },
+): Record<string, PaginationCursorState> | undefined {
+  if (!stagePagination) {
+    return stagePagination
+  }
+  const cachedStages = Object.keys(stagePagination)
+  if (cachedStages.length === 0) {
+    return stagePagination
+  }
+  if (options?.fullResync) {
+    return invalidateStagePagination(stagePagination, cachedStages)
+  }
+  const affected = options?.affectedStages ?? []
+  if (affected.length === 0) {
+    return stagePagination
+  }
+  if (affected.includes('*')) {
+    return invalidateStagePagination(stagePagination, cachedStages)
+  }
+  const matching = cachedStages.filter((stage) => affected.includes(stage))
+  return invalidateStagePagination(stagePagination, matching)
+}
+
+export function reconcileLiveBoardRefresh(
+  prevState: CockpitState,
+  incoming: BoardSnapshot,
+  options?: {
+    affectedStages?: readonly string[]
+    fullResync?: boolean
+  },
+): LiveBoardRefreshReconciliation {
+  const staleStages = detectStaleCompletedStages(prevState.snapshot, incoming, {
+    ...(options?.affectedStages ? { affectedStages: options.affectedStages } : {}),
+    ...(options?.fullResync ? { fullResync: options.fullResync } : {}),
+    ...(prevState.stagePagination ? { stagePagination: prevState.stagePagination } : {}),
+  })
+  let nextState = mergeBoardSnapshotPreservingCompleted(prevState, incoming)
+  if (staleStages.length === 0) {
+    return { state: nextState, staleStages: [], stagesToRefresh: [] }
+  }
+  const nextPagination = invalidateStagePagination(nextState.stagePagination, staleStages)
+  if (nextPagination !== nextState.stagePagination) {
+    nextState = {
+      ...nextState,
+      ...(nextPagination ? { stagePagination: nextPagination } : {}),
+    }
+  }
+  const visibleCompleted = new Set(getVisibleCompletedStages(nextState))
+  const stagesToRefresh = staleStages.filter((stage) => visibleCompleted.has(stage))
+  return {
+    state: nextState,
+    staleStages,
+    stagesToRefresh,
+  }
+}
+
 export function mergeBoardSnapshotPreservingCompleted(
   state: CockpitState,
   incoming: BoardSnapshot,

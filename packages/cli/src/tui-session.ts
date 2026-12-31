@@ -9,6 +9,7 @@ import {
   emitOsc7501,
   encodeOsc7501,
   encodeOscWindowTitle,
+  extractAffectedStages,
   handleCockpitKey,
   handleCockpitMouse,
   isGitRepository,
@@ -426,7 +427,9 @@ export async function runInteractiveTuiSession(
         return
       }
       redraw()
-      if (action.view === 'calendar') {
+      if (action.view === 'board') {
+        data.ensureVisibleCompletedStagesLoaded()
+      } else if (action.view === 'calendar') {
         if (!state.calendar.loaded && !state.calendar.loading) {
           void data.refreshCalendarEvents()
         }
@@ -761,7 +764,12 @@ export async function runInteractiveTuiSession(
         }
       },
       onResync: () => {
-        data.scheduleBoardRefresh()
+        data.scheduleBoardRefresh({ fullResync: true })
+        for (const board of activeBoardsList) {
+          if (board.id !== currentBoardId) {
+            data.invalidateBackgroundBoardCompletedStages(board.id, { fullResync: true })
+          }
+        }
         void listeners.refreshBoardListeners({
           allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
         })
@@ -788,10 +796,26 @@ export async function runInteractiveTuiSession(
         }
         const evBoardId =
           typeof ev.payload['board_id'] === 'string' ? ev.payload['board_id'] : undefined
+        const hasAffectedStagesField = Array.isArray(ev.payload['affected_stages'])
+        const affectedStages = extractAffectedStages(ev.payload)
+        const backgroundOpts = {
+          ...(affectedStages.length > 0 ? { affectedStages } : {}),
+          ...(!hasAffectedStagesField && ev.event === 'board.updated' ? { fullResync: true } : {}),
+        }
         if (!evBoardId || evBoardId === currentBoardId) {
-          data.scheduleBoardRefresh()
-        } else if (state.boardSwitcher || state.activeView === 'calendar') {
-          void data.refreshOtherBoardsSnapshots({ force: true })
+          data.scheduleBoardRefresh(affectedStages.length > 0 ? { affectedStages } : {})
+          if (!evBoardId) {
+            for (const board of activeBoardsList) {
+              if (board.id !== currentBoardId) {
+                data.invalidateBackgroundBoardCompletedStages(board.id, backgroundOpts)
+              }
+            }
+          }
+        } else {
+          data.invalidateBackgroundBoardCompletedStages(evBoardId, backgroundOpts)
+          if (state.boardSwitcher || state.activeView === 'calendar') {
+            void data.refreshOtherBoardsSnapshots({ force: true })
+          }
         }
       },
       onFallbackTick: () => {

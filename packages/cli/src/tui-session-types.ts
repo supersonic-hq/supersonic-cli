@@ -218,8 +218,19 @@ export interface TuiSessionRuntime {
   resumeTuiAfterTakeover(): void
 }
 
+export interface BoardRefreshOptions {
+  reportStatus?: boolean
+  affectedStages?: readonly string[]
+  fullResync?: boolean
+}
+
 export interface TuiSessionDataController {
-  scheduleBoardRefresh(opts?: { reportStatus?: boolean }): void
+  scheduleBoardRefresh(opts?: BoardRefreshOptions): void
+  invalidateBackgroundBoardCompletedStages(
+    boardId: string,
+    opts?: { affectedStages?: readonly string[]; fullResync?: boolean },
+  ): void
+  ensureVisibleCompletedStagesLoaded(): void
   refreshOtherBoardsSnapshots(opts?: { force?: boolean }): Promise<void>
   prefetchBoardMetadata(): Promise<void>
   switchToBoard(

@@ -1,23 +1,27 @@
 import {
-  buildDocsTreeNodes,
   dedupeById,
+  detectStaleCompletedStages,
   encodeOscWindowTitle,
   getActiveBoardStage,
   getAllOrderedTasks,
   getCompletedStages,
   getSelectedTask,
+  getVisibleCompletedStages,
+  invalidateBackgroundStagePagination,
+  invalidateStagePagination,
   isCompletedStage,
-  mergeBoardSnapshotPreservingCompleted,
   mergeDedupeById,
+  reconcileLiveBoardRefresh,
   saveLastAccessedBoardId,
   updateCockpitSnapshot,
   type BoardSnapshot,
 } from '@supersonic/core'
 import {
-  DEFAULT_DOC_LOAD_DEBOUNCE_MS,
+  type BoardRefreshOptions,
   type TuiSessionDataController,
   type TuiSessionRuntime,
 } from './tui-session-types'
+import { createTuiSessionWorkspaceDataController } from './tui-session-workspace-data'
 
 export function createTuiSessionDataController(
   runtime: TuiSessionRuntime,
@@ -36,16 +40,64 @@ export function createTuiSessionDataController(
     boardViewTabById,
   } = runtime
 
+  const recordBoardMetadata = (board: BoardSnapshot['board']) => {
+    boardMetadataById.set(board.id, {
+      id: board.id,
+      name: board.name,
+      key: board.key,
+      roles: [...board.roles],
+      stage_order: [...board.stage_order],
+      statuses: { ...board.statuses },
+    })
+  }
+
+  const stageInvalidationGen = new Map<string, number>()
+  const bumpStageInvalidationGen = (targetBoardId: string, stage: string) => {
+    const key = `${targetBoardId}:${stage}`
+    stageInvalidationGen.set(key, (stageInvalidationGen.get(key) ?? 0) + 1)
+  }
+  const getStageInvalidationGen = (targetBoardId: string, stage: string) =>
+    stageInvalidationGen.get(`${targetBoardId}:${stage}`) ?? 0
+
+  const invalidateBackgroundBoardCompletedStages = (
+    targetBoardId: string,
+    opts: { affectedStages?: readonly string[]; fullResync?: boolean } = {},
+  ) => {
+    if (targetBoardId === runtime.getCurrentBoardId()) {
+      return
+    }
+    const existing = boardStagePaginationById.get(targetBoardId)
+    const updated = invalidateBackgroundStagePagination(existing, opts)
+    if (updated && updated !== existing) {
+      boardStagePaginationById.set(targetBoardId, updated)
+      for (const stage of Object.keys(updated)) {
+        if (existing?.[stage]?.loaded && !updated[stage]?.loaded) {
+          bumpStageInvalidationGen(targetBoardId, stage)
+        }
+      }
+    }
+  }
+
   let refreshInFlight = false
   let refreshDirty = false
   let refreshReportStatus = false
+  let refreshFullResync = false
+  const pendingAffectedStages = new Set<string>()
 
-  const scheduleBoardRefresh = (opts: { reportStatus?: boolean } = {}) => {
+  const scheduleBoardRefresh = (opts: BoardRefreshOptions = {}) => {
     if (controller.signal.aborted) {
       return
     }
     if (opts.reportStatus) {
       refreshReportStatus = true
+    }
+    if (opts.fullResync) {
+      refreshFullResync = true
+    }
+    if (opts.affectedStages) {
+      for (const stage of opts.affectedStages) {
+        pendingAffectedStages.add(stage)
+      }
     }
     if (refreshInFlight) {
       refreshDirty = true
@@ -58,6 +110,10 @@ export function createTuiSessionDataController(
           refreshDirty = false
           const shouldReportStatus = refreshReportStatus
           refreshReportStatus = false
+          const isFullResync = refreshFullResync
+          refreshFullResync = false
+          const affectedStages = [...pendingAffectedStages]
+          pendingAffectedStages.clear()
           const targetBoardId = runtime.getCurrentBoardId()
           try {
             const updated = await client.listTasks(projectId, targetBoardId, {
@@ -67,23 +123,32 @@ export function createTuiSessionDataController(
             if (controller.signal.aborted) {
               return
             }
-            boardSnapshotsById.set(targetBoardId, updated)
-            boardMetadataById.set(updated.board.id, {
-              id: updated.board.id,
-              name: updated.board.name,
-              key: updated.board.key,
-              roles: [...updated.board.roles],
-              stage_order: [...updated.board.stage_order],
-              statuses: { ...updated.board.statuses },
-            })
+            recordBoardMetadata(updated.board)
             if (targetBoardId !== runtime.getCurrentBoardId()) {
+              const prevCachedSnap = boardSnapshotsById.get(targetBoardId)
+              const cachedPagination = boardStagePaginationById.get(targetBoardId)
+              const stale = detectStaleCompletedStages(prevCachedSnap, updated, {
+                affectedStages,
+                fullResync: isFullResync,
+                ...(cachedPagination ? { stagePagination: cachedPagination } : {}),
+              })
+              boardSnapshotsById.set(targetBoardId, updated)
+              if (stale.length > 0) {
+                invalidateBackgroundBoardCompletedStages(targetBoardId, { affectedStages: stale })
+              }
               runtime.syncWorkersState()
               runtime.redraw()
               continue
             }
-            const nextState = runtime.refreshPassiveUpdateNotice(
-              mergeBoardSnapshotPreservingCompleted(runtime.getState(), updated),
-            )
+            const reconciled = reconcileLiveBoardRefresh(runtime.getState(), updated, {
+              affectedStages,
+              fullResync: isFullResync,
+            })
+            for (const stage of reconciled.staleStages) {
+              bumpStageInvalidationGen(targetBoardId, stage)
+            }
+            const nextState = runtime.refreshPassiveUpdateNotice(reconciled.state)
+            boardSnapshotsById.set(targetBoardId, nextState.snapshot)
             runtime.setState(
               shouldReportStatus
                 ? {
@@ -94,6 +159,9 @@ export function createTuiSessionDataController(
             )
             runtime.syncWorkersState()
             runtime.redraw()
+            for (const stage of reconciled.stagesToRefresh) {
+              void loadCompletedStagePage(stage, null)
+            }
           } catch (err: unknown) {
             if (controller.signal.aborted) {
               return
@@ -133,15 +201,18 @@ export function createTuiSessionDataController(
             if (controller.signal.aborted) {
               return
             }
+            const prevSnap = boardSnapshotsById.get(b.id)
+            const cachedPagination = boardStagePaginationById.get(b.id)
+            const stale = detectStaleCompletedStages(
+              prevSnap,
+              snap,
+              cachedPagination ? { stagePagination: cachedPagination } : undefined,
+            )
             boardSnapshotsById.set(b.id, snap)
-            boardMetadataById.set(snap.board.id, {
-              id: snap.board.id,
-              name: snap.board.name,
-              key: snap.board.key,
-              roles: [...snap.board.roles],
-              stage_order: [...snap.board.stage_order],
-              statuses: { ...snap.board.statuses },
-            })
+            recordBoardMetadata(snap.board)
+            if (stale.length > 0) {
+              invalidateBackgroundBoardCompletedStages(b.id, { affectedStages: stale })
+            }
           } catch {
             // Best-effort summary fetch for non-active boards
           }
@@ -180,14 +251,7 @@ export function createTuiSessionDataController(
           })
           if (!controller.signal.aborted) {
             boardSnapshotsById.set(b.id, snap)
-            boardMetadataById.set(snap.board.id, {
-              id: snap.board.id,
-              name: snap.board.name,
-              key: snap.board.key,
-              roles: [...snap.board.roles],
-              stage_order: [...snap.board.stage_order],
-              statuses: { ...snap.board.statuses },
-            })
+            recordBoardMetadata(snap.board)
           }
         } catch {
           // Best-effort metadata prefetch
@@ -309,6 +373,7 @@ export function createTuiSessionDataController(
     const prevBoardId = runtime.getCurrentBoardId()
     const prevState = runtime.getState()
 
+    boardSnapshotsById.set(prevBoardId, prevState.snapshot)
     if (prevState.stagePagination) {
       boardStagePaginationById.set(prevBoardId, prevState.stagePagination)
     }
@@ -396,6 +461,7 @@ export function createTuiSessionDataController(
       if (controller.signal.aborted || seq !== boardSwitchSeq) {
         return
       }
+      let fetchedCompleted = false
       if (opts.selectTaskId && !fresh.tasks.some((t) => t.id === opts.selectTaskId)) {
         try {
           const withCompleted = await client.listTasks(projectId, targetBoardId, {
@@ -406,29 +472,53 @@ export function createTuiSessionDataController(
             return
           }
           fresh = withCompleted
+          fetchedCompleted = true
         } catch {
           // Keep active snapshot if completed fetch fails
         }
       }
-      boardSnapshotsById.set(targetBoardId, fresh)
-      boardMetadataById.set(fresh.board.id, {
-        id: fresh.board.id,
-        name: fresh.board.name,
-        key: fresh.board.key,
-        roles: [...fresh.board.roles],
-        stage_order: [...fresh.board.stage_order],
-        statuses: { ...fresh.board.statuses },
-      })
+      const savedPagination = boardStagePaginationById.get(targetBoardId)
+      const stale = detectStaleCompletedStages(
+        cachedSnap,
+        fresh,
+        savedPagination ? { stagePagination: savedPagination } : undefined,
+      )
+      if (stale.length > 0 && savedPagination) {
+        const nextPagination = invalidateStagePagination(savedPagination, stale)
+        if (nextPagination) {
+          boardStagePaginationById.set(targetBoardId, nextPagination)
+        }
+        for (const stage of stale) {
+          bumpStageInvalidationGen(targetBoardId, stage)
+        }
+      }
+      let effectiveFresh = fresh
+      if (!fetchedCompleted && cachedSnap) {
+        const activePagination = boardStagePaginationById.get(targetBoardId)
+        const freshIds = new Set(fresh.tasks.map((t) => t.id))
+        const preserved = cachedSnap.tasks.filter(
+          (t) =>
+            !freshIds.has(t.id) &&
+            isCompletedStage(fresh, t.status) &&
+            Boolean(activePagination?.[t.status]?.loaded),
+        )
+        if (preserved.length > 0) {
+          effectiveFresh = { ...fresh, tasks: mergeDedupeById(fresh.tasks, preserved) }
+        }
+      }
+      boardSnapshotsById.set(targetBoardId, effectiveFresh)
+      recordBoardMetadata(effectiveFresh.board)
       const targetTask = opts.selectTaskId
-        ? fresh.tasks.find((t) => t.id === opts.selectTaskId)
+        ? effectiveFresh.tasks.find((t) => t.id === opts.selectTaskId)
         : undefined
       applyBoardSnapshot(
-        fresh,
+        effectiveFresh,
         targetTask
-          ? `Jumped to ${targetTask.key} on ${fresh.board.name} (${fresh.board.key}).`
-          : `Switched board to ${fresh.board.name} (${fresh.board.key}).`,
+          ? `Jumped to ${targetTask.key} on ${effectiveFresh.board.name} (${effectiveFresh.board.key}).`
+          : `Switched board to ${effectiveFresh.board.name} (${effectiveFresh.board.key}).`,
         opts.selectTaskId,
       )
+      ensureVisibleCompletedStagesLoaded()
       if (useAltScreen) {
         try {
           output.write(encodeOscWindowTitle(runtime.getWindowTitle()))
@@ -507,6 +597,7 @@ export function createTuiSessionDataController(
   }
 
   const stagePageInFlight = new Set<string>()
+  const stagePageDirty = new Set<string>()
   const loadCompletedStagePage = async (stage: string, cursor: string | null = null) => {
     if (controller.signal.aborted) {
       return
@@ -514,567 +605,200 @@ export function createTuiSessionDataController(
     const targetBoardId = runtime.getCurrentBoardId()
     const flightKey = `${targetBoardId}:${stage}:${cursor ?? '__initial__'}`
     if (stagePageInFlight.has(flightKey)) {
+      if (!cursor) {
+        stagePageDirty.add(flightKey)
+      }
       return
     }
     stagePageInFlight.add(flightKey)
 
-    const beforeState = runtime.getState()
-    const prevPage = beforeState.stagePagination?.[stage]
-    runtime.setState({
-      ...beforeState,
-      stagePagination: {
-        ...beforeState.stagePagination,
-        [stage]: {
-          loaded: prevPage?.loaded ?? false,
-          loading: !cursor,
-          loadingMore: Boolean(cursor),
-          nextCursor: prevPage?.nextCursor ?? null,
-          error: null,
-          ...(prevPage?.total !== undefined ? { total: prevPage.total } : {}),
-        },
-      },
-    })
-    runtime.redraw()
-
     try {
-      const page = client.listTasksPage
-        ? await client.listTasksPage(projectId, targetBoardId, {
-            stage,
-            includeCompleted: true,
-            ...(cursor ? { cursor } : {}),
-            signal: controller.signal,
-          })
-        : await client
-            .listTasks(projectId, targetBoardId, {
-              stage,
-              includeCompleted: true,
-              signal: controller.signal,
-            })
-            .then((snap) => ({
-              board: snap.board,
-              items: snap.tasks,
-              next: null as string | null,
-              total: snap.tasks.length,
-              stage_counts: snap.stage_counts,
-            }))
-
-      if (controller.signal.aborted || targetBoardId !== runtime.getCurrentBoardId()) {
-        return
-      }
-
-      const stageItems = page.items.filter((task) => task.status === stage)
-      const serverFilteredStage = stageItems.length === page.items.length
-      const effectiveTotal = serverFilteredStage
-        ? page.total
-        : !cursor && !page.next
-          ? stageItems.length
-          : undefined
-
-      const currentState = runtime.getState()
-      const nextTasks = cursor
-        ? mergeDedupeById(currentState.snapshot.tasks, stageItems)
-        : mergeDedupeById(
-            currentState.snapshot.tasks.filter((task) => task.status !== stage),
-            stageItems,
-          )
-      const nextStageCounts = page.stage_counts ?? currentState.snapshot.stage_counts
-
-      const updatedState = updateCockpitSnapshot(currentState, {
-        board: page.board,
-        tasks: nextTasks,
-        ...(nextStageCounts !== undefined ? { stage_counts: nextStageCounts } : {}),
-      })
-
-      runtime.setState({
-        ...updatedState,
-        stagePagination: {
-          ...updatedState.stagePagination,
-          [stage]: {
-            loaded: true,
-            loading: false,
-            loadingMore: false,
-            nextCursor: page.next ?? null,
-            error: null,
-            ...(effectiveTotal !== undefined ? { total: effectiveTotal } : {}),
-          },
-        },
-      })
-      runtime.syncWorkersState()
-      runtime.redraw()
-
-      const latestState = runtime.getState()
-      if (
-        !cursor &&
-        stageItems.length === 0 &&
-        latestState.selectedColumnIndex === 0 &&
-        latestState.includeDoneInAll
-      ) {
-        const nextUnloaded = getCompletedStages(latestState.snapshot).find((s) => {
-          const ps = latestState.stagePagination?.[s]
-          return !ps || (!ps.loaded && !ps.loading)
-        })
-        if (nextUnloaded) {
-          void loadCompletedStagePage(nextUnloaded, null)
-        }
-      }
-    } catch (err: unknown) {
-      if (controller.signal.aborted) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const latestState = runtime.getState()
-      const latestPage = latestState.stagePagination?.[stage]
-      runtime.setState({
-        ...latestState,
-        stagePagination: {
-          ...latestState.stagePagination,
-          [stage]: {
-            loaded: latestPage?.loaded ?? Boolean(cursor),
-            loading: false,
-            loadingMore: false,
-            nextCursor: latestPage?.nextCursor ?? cursor,
-            error: `Failed to load ${stage}: ${msg}`,
-            ...(latestPage?.total !== undefined ? { total: latestPage.total } : {}),
-          },
-        },
-        statusMessage: `Failed to load ${stage}: ${msg}`,
-      })
-      runtime.redraw()
-    } finally {
-      stagePageInFlight.delete(flightKey)
-    }
-  }
-
-  let latestDocRequestId = 0
-  const docLoadDebounceMs = Math.max(
-    0,
-    runtime.options.docLoadDebounceMs ?? DEFAULT_DOC_LOAD_DEBOUNCE_MS,
-  )
-  let docLoadDebounceTimer: ReturnType<typeof setTimeout> | null = null
-  const clearPendingDocLoadTimer = () => {
-    if (docLoadDebounceTimer !== null) {
-      clearTimeout(docLoadDebounceTimer)
-      docLoadDebounceTimer = null
-    }
-  }
-
-  const loadDocumentById = async (documentId: string, opts: { silent?: boolean } = {}) => {
-    clearPendingDocLoadTimer()
-    if (controller.signal.aborted) {
-      return
-    }
-    const reqId = ++latestDocRequestId
-    if (!opts.silent) {
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          activeDocumentId: documentId,
-          documentLoading: true,
-          documentError: null,
-        },
-      })
-      runtime.redraw()
-    }
-    try {
-      const doc = await client.readDocument(projectId, documentId, controller.signal)
-      if (controller.signal.aborted || reqId !== latestDocRequestId) {
-        return
-      }
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          activeDocument: doc,
-          activeDocumentId: doc.id,
-          documentLoading: false,
-          documentError: null,
-        },
-      })
-      runtime.redraw()
-    } catch (err: unknown) {
-      if (controller.signal.aborted || reqId !== latestDocRequestId) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          documentLoading: false,
-          documentError: `Failed to load document: ${msg}`,
-        },
-        statusMessage: `Doc load failed: ${msg}`,
-      })
-      runtime.redraw()
-    }
-  }
-
-  const scheduleDebouncedDocumentLoad = (documentId: string) => {
-    clearPendingDocLoadTimer()
-    if (controller.signal.aborted || runtime.isCleanedUp()) {
-      return
-    }
-    const current = runtime.getState()
-    if (current.docs.activeDocument?.id === documentId && !current.docs.documentError) {
-      if (current.docs.documentLoading) {
+      do {
+        stagePageDirty.delete(flightKey)
+        const startGen = getStageInvalidationGen(targetBoardId, stage)
+        const beforeState = runtime.getState()
+        const prevPage = beforeState.stagePagination?.[stage]
         runtime.setState({
-          ...current,
-          docs: {
-            ...current.docs,
-            activeDocumentId: documentId,
-            documentLoading: false,
+          ...beforeState,
+          stagePagination: {
+            ...beforeState.stagePagination,
+            [stage]: {
+              loaded: prevPage?.loaded ?? false,
+              loading: !cursor,
+              loadingMore: Boolean(cursor),
+              nextCursor: prevPage?.nextCursor ?? null,
+              error: null,
+              ...(prevPage?.total !== undefined ? { total: prevPage.total } : {}),
+            },
           },
         })
         runtime.redraw()
-      }
-      return
-    }
-    if (docLoadDebounceMs === 0) {
-      void loadDocumentById(documentId)
-      return
-    }
-    docLoadDebounceTimer = setTimeout(() => {
-      docLoadDebounceTimer = null
-      if (controller.signal.aborted || runtime.isCleanedUp()) {
-        return
-      }
-      if (runtime.getState().docs.activeDocumentId !== documentId) {
-        return
-      }
-      void loadDocumentById(documentId)
-    }, docLoadDebounceMs)
-  }
 
-  const refreshDocsPages = async (
-    opts: { reportStatus?: boolean; reloadActiveDoc?: boolean } = {},
-  ) => {
-    if (controller.signal.aborted) {
-      return
-    }
-    const initial = runtime.getState()
-    if (!initial.docs.loaded) {
-      runtime.setState({ ...initial, docs: { ...initial.docs, loading: true, error: null } })
-      runtime.redraw()
-    }
-    try {
-      const pages = await client.listPages(projectId, controller.signal)
-      if (controller.signal.aborted) {
-        return
-      }
-      const current = runtime.getState()
-      const nodes = buildDocsTreeNodes(pages, current.docs.collapsedIds)
-      const nextIdx = Math.max(
-        0,
-        Math.min(Math.max(0, nodes.length - 1), current.docs.selectedPageIndex),
-      )
-      const fallbackDocId = nodes[nextIdx]?.page.id ?? null
-      const targetDocId = current.docs.activeDocumentId ?? fallbackDocId
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          pages,
-          loaded: true,
-          loading: false,
-          error: null,
-          selectedPageIndex: nextIdx,
-          activeDocumentId: targetDocId,
-        },
-        ...(opts.reportStatus
-          ? {
-              statusMessage: `Documents refreshed (${String(pages.length)} ${pages.length === 1 ? 'page' : 'pages'}).`,
+        try {
+          const page = client.listTasksPage
+            ? await client.listTasksPage(projectId, targetBoardId, {
+                stage,
+                includeCompleted: true,
+                ...(cursor ? { cursor } : {}),
+                signal: controller.signal,
+              })
+            : await client
+                .listTasks(projectId, targetBoardId, {
+                  stage,
+                  includeCompleted: true,
+                  signal: controller.signal,
+                })
+                .then((snap) => ({
+                  board: snap.board,
+                  items: snap.tasks,
+                  next: null as string | null,
+                  total: snap.tasks.length,
+                  stage_counts: snap.stage_counts,
+                }))
+
+          if (controller.signal.aborted || targetBoardId !== runtime.getCurrentBoardId()) {
+            return
+          }
+
+          if (getStageInvalidationGen(targetBoardId, stage) !== startGen) {
+            const currentState = runtime.getState()
+            if (!cursor) {
+              if (getVisibleCompletedStages(currentState).includes(stage)) {
+                stagePageDirty.add(flightKey)
+                continue
+              }
+              runtime.setState({
+                ...currentState,
+                stagePagination: {
+                  ...currentState.stagePagination,
+                  [stage]: {
+                    loaded: false,
+                    loading: false,
+                    loadingMore: false,
+                    nextCursor: null,
+                    error: null,
+                  },
+                },
+              })
+              runtime.redraw()
+            } else if (currentState.stagePagination?.[stage]?.loadingMore) {
+              runtime.setState({
+                ...currentState,
+                stagePagination: {
+                  ...currentState.stagePagination,
+                  [stage]: {
+                    ...currentState.stagePagination[stage],
+                    loadingMore: false,
+                  },
+                },
+              })
+              runtime.redraw()
             }
-          : {}),
-      })
-      runtime.redraw()
-      const after = runtime.getState()
-      if (targetDocId && (opts.reloadActiveDoc || after.docs.activeDocument?.id !== targetDocId)) {
-        await loadDocumentById(targetDocId, {
-          silent: after.docs.activeDocument?.id === targetDocId,
-        })
-      }
-    } catch (err: unknown) {
-      if (controller.signal.aborted) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          loading: false,
-          error: `Failed to load pages: ${msg}`,
-        },
-        statusMessage: `Docs refresh failed: ${msg}`,
-      })
-      runtime.redraw()
-    }
-  }
+            return
+          }
 
-  let docsSearchGeneration = 0
-  const docsSearchPageInFlight = new Set<string>()
+          const stageItems = page.items.filter((task) => task.status === stage)
+          const serverFilteredStage = stageItems.length === page.items.length
+          const effectiveTotal = serverFilteredStage
+            ? page.total
+            : !cursor && !page.next
+              ? stageItems.length
+              : undefined
 
-  const searchDocsByQuery = async (query: string) => {
-    if (controller.signal.aborted) {
-      return
-    }
-    const gen = ++docsSearchGeneration
-    docsSearchPageInFlight.clear()
-    try {
-      const page = client.searchLinksPage
-        ? await client.searchLinksPage(projectId, query, {
-            kind: 'document',
-            signal: controller.signal,
+          const currentState = runtime.getState()
+          const nextTasks = cursor
+            ? mergeDedupeById(currentState.snapshot.tasks, stageItems)
+            : mergeDedupeById(
+                currentState.snapshot.tasks.filter((task) => task.status !== stage),
+                stageItems,
+              )
+          const nextStageCounts = page.stage_counts ?? currentState.snapshot.stage_counts
+
+          const updatedState = updateCockpitSnapshot(currentState, {
+            board: page.board,
+            tasks: nextTasks,
+            ...(nextStageCounts !== undefined ? { stage_counts: nextStageCounts } : {}),
           })
-        : await client
-            .searchLinks(projectId, query, 'document', controller.signal)
-            .then((items) => ({ items, next: null as string | null }))
-      if (controller.signal.aborted || gen !== docsSearchGeneration) {
-        return
-      }
-      const results = dedupeById(page.items)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          searchResults: results,
-          searchLoading: false,
-          searchError: null,
-          searchNextCursor: page.next ?? null,
-          searchLoadingMore: false,
-          searchLoadMoreError: null,
-          selectedSearchIndex: 0,
-        },
-        statusMessage: `Found ${String(results.length)}${page.next ? '+' : ''} ${results.length === 1 ? 'document' : 'documents'} matching "${query}".`,
-      })
-      runtime.redraw()
-      const first = results[0]
-      if (first) {
-        await loadDocumentById(first.id)
-      }
-    } catch (err: unknown) {
-      if (controller.signal.aborted || gen !== docsSearchGeneration) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          searchResults: [],
-          searchLoading: false,
-          searchError: `Search failed: ${msg}`,
-          searchNextCursor: null,
-          searchLoadingMore: false,
-          searchLoadMoreError: null,
-        },
-        statusMessage: `Docs search failed: ${msg}`,
-      })
-      runtime.redraw()
-    }
-  }
 
-  const loadMoreDocsSearch = async (query: string, cursor: string) => {
-    if (controller.signal.aborted || !client.searchLinksPage) {
-      return
-    }
-    const flightKey = `${query}:${cursor}`
-    if (docsSearchPageInFlight.has(flightKey)) {
-      return
-    }
-    docsSearchPageInFlight.add(flightKey)
-    const gen = docsSearchGeneration
+          runtime.setState({
+            ...updatedState,
+            stagePagination: {
+              ...updatedState.stagePagination,
+              [stage]: {
+                loaded: true,
+                loading: false,
+                loadingMore: false,
+                nextCursor: page.next ?? null,
+                error: null,
+                ...(effectiveTotal !== undefined ? { total: effectiveTotal } : {}),
+              },
+            },
+          })
+          boardSnapshotsById.set(targetBoardId, runtime.getState().snapshot)
+          runtime.syncWorkersState()
+          runtime.redraw()
 
-    const before = runtime.getState()
-    runtime.setState({
-      ...before,
-      docs: {
-        ...before.docs,
-        searchLoadingMore: true,
-        searchLoadMoreError: null,
-      },
-    })
-    runtime.redraw()
-
-    try {
-      const page = await client.searchLinksPage(projectId, query, {
-        kind: 'document',
-        cursor,
-        signal: controller.signal,
-      })
-      const current = runtime.getState()
-      if (
-        controller.signal.aborted ||
-        gen !== docsSearchGeneration ||
-        current.docs.searchResults === null
-      ) {
-        return
-      }
-      const merged = mergeDedupeById(current.docs.searchResults, page.items)
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          searchResults: merged,
-          searchNextCursor: page.next ?? null,
-          searchLoadingMore: false,
-          searchLoadMoreError: null,
-        },
-      })
-      runtime.redraw()
-    } catch (err: unknown) {
-      const current = runtime.getState()
-      if (
-        controller.signal.aborted ||
-        gen !== docsSearchGeneration ||
-        current.docs.searchResults === null
-      ) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      runtime.setState({
-        ...current,
-        docs: {
-          ...current.docs,
-          searchLoadingMore: false,
-          searchLoadMoreError: msg,
-        },
-        statusMessage: `Docs search load more failed: ${msg}`,
-      })
-      runtime.redraw()
-    } finally {
-      docsSearchPageInFlight.delete(flightKey)
-    }
-  }
-
-  const calendarPageInFlight = new Set<string>()
-
-  const refreshCalendarEvents = async (opts: { reportStatus?: boolean } = {}) => {
-    if (controller.signal.aborted) {
-      return
-    }
-    const before = runtime.getState()
-    if (!before.calendar.loaded) {
-      runtime.setState({ ...before, calendar: { ...before.calendar, loading: true, error: null } })
-      runtime.redraw()
-    }
-    try {
-      const page = client.listEventsPage
-        ? await client.listEventsPage(projectId, { signal: controller.signal })
-        : await client
-            .listEvents(projectId, controller.signal)
-            .then((items) => ({ items, next: null as string | null }))
-      if (controller.signal.aborted) {
-        return
-      }
-      const events = dedupeById(page.items)
-      calendarPageInFlight.clear()
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        calendar: {
-          ...current.calendar,
-          events,
-          loaded: true,
-          loading: false,
-          error: null,
-          nextCursor: page.next ?? null,
-          loadingMore: false,
-          loadMoreError: null,
-        },
-        ...(opts.reportStatus
-          ? {
-              statusMessage: `Calendar refreshed (${String(events.length)}${page.next ? '+' : ''} ${events.length === 1 ? 'event' : 'events'}).`,
+          const latestState = runtime.getState()
+          if (
+            !cursor &&
+            stageItems.length === 0 &&
+            latestState.selectedColumnIndex === 0 &&
+            latestState.includeDoneInAll
+          ) {
+            const nextUnloaded = getCompletedStages(latestState.snapshot).find((s) => {
+              const ps = latestState.stagePagination?.[s]
+              return !ps || (!ps.loaded && !ps.loading)
+            })
+            if (nextUnloaded) {
+              void loadCompletedStagePage(nextUnloaded, null)
             }
-          : {}),
-      })
-      runtime.redraw()
-    } catch (err: unknown) {
-      if (controller.signal.aborted) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        calendar: {
-          ...current.calendar,
-          loading: false,
-          error: `Failed to load calendar events: ${msg}`,
-        },
-        statusMessage: `Calendar refresh failed: ${msg}`,
-      })
-      runtime.redraw()
-    }
-  }
-
-  const loadMoreCalendarEvents = async (cursor: string) => {
-    if (controller.signal.aborted || !client.listEventsPage) {
-      return
-    }
-    if (calendarPageInFlight.has(cursor)) {
-      return
-    }
-    calendarPageInFlight.add(cursor)
-    const before = runtime.getState()
-    runtime.setState({
-      ...before,
-      calendar: {
-        ...before.calendar,
-        loadingMore: true,
-        loadMoreError: null,
-      },
-    })
-    runtime.redraw()
-
-    try {
-      const page = await client.listEventsPage(projectId, {
-        cursor,
-        signal: controller.signal,
-      })
-      if (controller.signal.aborted) {
-        return
-      }
-      const current = runtime.getState()
-      const merged = mergeDedupeById(current.calendar.events, page.items)
-      runtime.setState({
-        ...current,
-        calendar: {
-          ...current.calendar,
-          events: merged,
-          nextCursor: page.next ?? null,
-          loadingMore: false,
-          loadMoreError: null,
-        },
-      })
-      runtime.redraw()
-    } catch (err: unknown) {
-      if (controller.signal.aborted) {
-        return
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const current = runtime.getState()
-      runtime.setState({
-        ...current,
-        calendar: {
-          ...current.calendar,
-          loadingMore: false,
-          loadMoreError: msg,
-        },
-        statusMessage: `Calendar load more failed: ${msg}`,
-      })
-      runtime.redraw()
+          }
+        } catch (err: unknown) {
+          if (controller.signal.aborted) {
+            return
+          }
+          const msg = err instanceof Error ? err.message : String(err)
+          const latestState = runtime.getState()
+          const latestPage = latestState.stagePagination?.[stage]
+          runtime.setState({
+            ...latestState,
+            stagePagination: {
+              ...latestState.stagePagination,
+              [stage]: {
+                loaded: latestPage?.loaded ?? Boolean(cursor),
+                loading: false,
+                loadingMore: false,
+                nextCursor: latestPage?.nextCursor ?? cursor,
+                error: `Failed to load ${stage}: ${msg}`,
+                ...(latestPage?.total !== undefined ? { total: latestPage.total } : {}),
+              },
+            },
+            statusMessage: `Failed to load ${stage}: ${msg}`,
+          })
+          runtime.redraw()
+          return
+        }
+      } while (stagePageDirty.has(flightKey) && !controller.signal.aborted)
     } finally {
-      calendarPageInFlight.delete(cursor)
+      stagePageInFlight.delete(flightKey)
+      stagePageDirty.delete(flightKey)
     }
   }
+
+  const ensureVisibleCompletedStagesLoaded = () => {
+    if (controller.signal.aborted || runtime.isCleanedUp()) {
+      return
+    }
+    const currentState = runtime.getState()
+    for (const stage of getVisibleCompletedStages(currentState)) {
+      const pageState = currentState.stagePagination?.[stage]
+      if (!pageState || (!pageState.loaded && !pageState.loading)) {
+        void loadCompletedStagePage(stage, null)
+      }
+    }
+  }
+
+  const workspaceData = createTuiSessionWorkspaceDataController(runtime)
 
   const triggerRefresh = () => {
     const state = runtime.getState()
@@ -1084,18 +808,21 @@ export function createTuiSessionDataController(
         state.docs.searchLoadMoreError &&
         state.docs.searchNextCursor
       ) {
-        void loadMoreDocsSearch(state.docs.searchQuery.trim(), state.docs.searchNextCursor)
+        void workspaceData.loadMoreDocsSearch(
+          state.docs.searchQuery.trim(),
+          state.docs.searchNextCursor,
+        )
         return
       }
-      void refreshDocsPages({ reportStatus: true, reloadActiveDoc: true })
+      void workspaceData.refreshDocsPages({ reportStatus: true, reloadActiveDoc: true })
       return
     }
     if (state.activeView === 'calendar') {
       if (state.calendar.loadMoreError && state.calendar.nextCursor) {
-        void loadMoreCalendarEvents(state.calendar.nextCursor)
+        void workspaceData.loadMoreCalendarEvents(state.calendar.nextCursor)
         return
       }
-      void refreshCalendarEvents({ reportStatus: true })
+      void workspaceData.refreshCalendarEvents({ reportStatus: true })
       scheduleBoardRefresh()
       return
     }
@@ -1133,20 +860,15 @@ export function createTuiSessionDataController(
 
   return {
     scheduleBoardRefresh,
+    invalidateBackgroundBoardCompletedStages,
+    ensureVisibleCompletedStagesLoaded,
     refreshOtherBoardsSnapshots,
     prefetchBoardMetadata,
     switchToBoard,
     jumpToCalendarTask,
     loadCompletedStagePage,
     loadTaskHistory,
-    clearPendingDocLoadTimer,
-    loadDocumentById,
-    scheduleDebouncedDocumentLoad,
-    refreshDocsPages,
-    searchDocsByQuery,
-    loadMoreDocsSearch,
-    refreshCalendarEvents,
-    loadMoreCalendarEvents,
+    ...workspaceData,
     triggerRefresh,
   }
 }
