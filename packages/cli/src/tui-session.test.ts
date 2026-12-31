@@ -7316,6 +7316,27 @@ sys.stdout.buffer.write(b''.join(chunks))
       stripAnsi(output.allText().slice(markBeforeToggleOn)).includes('Done all-toggle27 1'),
     )
 
+    // 7. All (includeDoneInAll: true) -> switch to Ready (`l`) -> live invalidation -> switch back to All (`h`) reloads Done
+    input.write('l')
+    await new Promise((r) => setTimeout(r, 20))
+    serverDoneTotal = 28
+    serverDonePage1 = buildDonePageItems(1, 10, 'Done all-return28')
+    const refreshesBeforeAllReturn = activeRefreshes
+    pushSseEvent!({
+      eventId: 'ev-done-28',
+      payload: { board_id: 'b-1', affected_stages: ['Done'] },
+    })
+    await waitUntilCondition(() => activeRefreshes > refreshesBeforeAllReturn)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(doneRequests).toHaveLength(6)
+
+    const markBeforeBackToAll = output.allText().length
+    input.write('h')
+    await waitUntilCondition(() => doneRequests.length === 7 && doneRequests[6]?.cursor === null)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText().slice(markBeforeBackToAll)).includes('Done all-return28 1'),
+    )
+
     input.write('q')
     await sessionPromise
   })

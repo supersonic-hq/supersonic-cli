@@ -161,6 +161,11 @@ export function getActiveBoardStage(state: CockpitState): string | null {
   return activeTab.stage
 }
 
+export interface CompletedStageInvalidationOptions {
+  readonly affectedStages?: readonly string[]
+  readonly fullResync?: boolean
+}
+
 export interface LiveBoardRefreshReconciliation {
   readonly state: CockpitState
   readonly staleStages: readonly string[]
@@ -186,10 +191,8 @@ export function extractAffectedStages(payload: Record<string, unknown> | undefin
 export function detectStaleCompletedStages(
   prevSnapshot: BoardSnapshot | undefined,
   nextSnapshot: BoardSnapshot,
-  options?: {
-    affectedStages?: readonly string[]
-    fullResync?: boolean
-    stagePagination?: Record<string, PaginationCursorState>
+  options?: CompletedStageInvalidationOptions & {
+    readonly stagePagination?: Record<string, PaginationCursorState>
   },
 ): string[] {
   const completedStages = getCompletedStages(nextSnapshot)
@@ -287,7 +290,7 @@ export function invalidateStagePagination(
 
 export function invalidateBackgroundStagePagination(
   stagePagination: Record<string, PaginationCursorState> | undefined,
-  options?: { affectedStages?: readonly string[]; fullResync?: boolean },
+  options?: CompletedStageInvalidationOptions,
 ): Record<string, PaginationCursorState> | undefined {
   if (!stagePagination) {
     return stagePagination
@@ -313,10 +316,7 @@ export function invalidateBackgroundStagePagination(
 export function reconcileLiveBoardRefresh(
   prevState: CockpitState,
   incoming: BoardSnapshot,
-  options?: {
-    affectedStages?: readonly string[]
-    fullResync?: boolean
-  },
+  options?: CompletedStageInvalidationOptions,
 ): LiveBoardRefreshReconciliation {
   const staleStages = detectStaleCompletedStages(prevState.snapshot, incoming, {
     ...(options?.affectedStages ? { affectedStages: options.affectedStages } : {}),

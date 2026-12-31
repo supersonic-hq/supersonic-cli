@@ -565,6 +565,7 @@ export {
   type CockpitWorkersBoardFilterHitTarget,
   type ColorDepth,
   type ColorSupportOptions,
+  type CompletedStageInvalidationOptions,
   type HandleCockpitKeyOptions,
   type HumanGatedItem,
   type LaunchTaskFromCockpitOptions,

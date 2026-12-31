@@ -486,6 +486,14 @@ export async function runInteractiveTuiSession(
     if (action.type === 'load_stage_page') {
       redraw()
       void data.loadCompletedStagePage(action.stage, action.cursor ?? null)
+      if (
+        !action.cursor &&
+        state.activeView === 'board' &&
+        state.selectedColumnIndex === 0 &&
+        state.includeDoneInAll
+      ) {
+        data.ensureVisibleCompletedStagesLoaded()
+      }
       return
     }
 
@@ -578,6 +586,7 @@ export async function runInteractiveTuiSession(
     if (takeoverInProgress || cleanedUp) {
       return
     }
+    const prevView = state.activeView
     const pageSize = Math.max(1, terminal.rows - 8)
     const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap })
     state = next.state
@@ -585,6 +594,14 @@ export async function runInteractiveTuiSession(
       workers.stopWorkerOutputPolling()
     }
     applyCockpitAction(next.action)
+    if (
+      prevView !== 'board' &&
+      state.activeView === 'board' &&
+      next.action.type !== 'switch_board' &&
+      next.action.type !== 'switch_view'
+    ) {
+      data.ensureVisibleCompletedStagesLoaded()
+    }
   }
 
   const handleMouse = (
@@ -594,6 +611,7 @@ export async function runInteractiveTuiSession(
     if (takeoverInProgress || cleanedUp || !hitMap) {
       return undefined
     }
+    const prevView = state.activeView
     const next = handleCockpitMouse(state, event, hitMap)
     if (!next.handled) {
       return undefined
@@ -603,6 +621,14 @@ export async function runInteractiveTuiSession(
       workers.stopWorkerOutputPolling()
     }
     applyCockpitAction(next.action)
+    if (
+      prevView !== 'board' &&
+      state.activeView === 'board' &&
+      next.action.type !== 'switch_board' &&
+      next.action.type !== 'switch_view'
+    ) {
+      data.ensureVisibleCompletedStagesLoaded()
+    }
     return { handled: true }
   }
 
@@ -765,11 +791,7 @@ export async function runInteractiveTuiSession(
       },
       onResync: () => {
         data.scheduleBoardRefresh({ fullResync: true })
-        for (const board of activeBoardsList) {
-          if (board.id !== currentBoardId) {
-            data.invalidateBackgroundBoardCompletedStages(board.id, { fullResync: true })
-          }
-        }
+        data.invalidateBackgroundBoardCompletedStages(undefined, { fullResync: true })
         void listeners.refreshBoardListeners({
           allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
         })
@@ -805,11 +827,7 @@ export async function runInteractiveTuiSession(
         if (!evBoardId || evBoardId === currentBoardId) {
           data.scheduleBoardRefresh(affectedStages.length > 0 ? { affectedStages } : {})
           if (!evBoardId) {
-            for (const board of activeBoardsList) {
-              if (board.id !== currentBoardId) {
-                data.invalidateBackgroundBoardCompletedStages(board.id, backgroundOpts)
-              }
-            }
+            data.invalidateBackgroundBoardCompletedStages(undefined, backgroundOpts)
           }
         } else {
           data.invalidateBackgroundBoardCompletedStages(evBoardId, backgroundOpts)

@@ -4,6 +4,7 @@ import {
   getCockpitTabs,
   getCompletedStages,
   getSelectedTask,
+  getVisibleCompletedStages,
   getVisibleTasks,
   isCompletedStage,
 } from './state'
@@ -155,7 +156,8 @@ export function handleBoardSwitcherKey(
           boardSwitcher: null,
           statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
         },
-        action: { type: 'none' },
+        action:
+          state.activeView !== 'board' ? { type: 'switch_view', view: 'board' } : { type: 'none' },
       }
     }
     return {
@@ -222,13 +224,11 @@ export function switchTab(state: CockpitState, nextCol: number): CockpitState {
 }
 
 export function resolveSwitchTabAction(nextState: CockpitState): CockpitAction {
-  const activeStage = getActiveBoardStage(nextState)
-  if (!isCompletedStage(nextState.snapshot, activeStage) || !activeStage) {
-    return { type: 'none' }
-  }
-  const pageState = nextState.stagePagination?.[activeStage]
-  if (!pageState || (!pageState.loaded && !pageState.loading)) {
-    return { type: 'load_stage_page', stage: activeStage }
+  for (const stage of getVisibleCompletedStages(nextState)) {
+    const pageState = nextState.stagePagination?.[stage]
+    if (!pageState || (!pageState.loaded && !pageState.loading)) {
+      return { type: 'load_stage_page', stage }
+    }
   }
   return { type: 'none' }
 }

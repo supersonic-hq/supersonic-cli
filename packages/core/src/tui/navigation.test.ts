@@ -188,4 +188,116 @@ describe('tui/navigation', () => {
     expect(switched.activeView).toBe('board')
     expect(switched.docs.searchActive).toBe(false)
   })
+
+  it('reloads unloaded completed stages when switching back to All with includeDoneInAll enabled and returns switch_view from board switcher on current board', () => {
+    const multiCompletedSnapshot: BoardSnapshot = {
+      board: {
+        id: 'b1',
+        name: 'Engineering',
+        key: 'ENG',
+        roles: ['developer'],
+        stage_order: ['Ready', 'Done', 'Cancelled'],
+        statuses: {
+          Ready: { kind: 'claimable', role: null },
+          Done: { kind: 'completed', role: null },
+          Cancelled: { kind: 'completed', role: null },
+        },
+        archived: false,
+      },
+      tasks: makeSnapshot().tasks,
+    }
+    const base = createInitialCockpitState({
+      projectId: 'p1',
+      boardId: 'b1',
+      snapshot: multiCompletedSnapshot,
+      boards: [
+        { id: 'b1', name: 'Engineering', key: 'ENG', runnerWatched: true },
+        { id: 'b2', name: 'Content', key: 'CNT', runnerWatched: false },
+      ],
+    })
+
+    // On All with includeDoneInAll: false -> does not fetch completed stages
+    expect(
+      resolveSwitchTabAction({ ...base, selectedColumnIndex: 0, includeDoneInAll: false }),
+    ).toEqual({ type: 'none' })
+
+    // On All with includeDoneInAll: true and invalidated Done -> triggers load_stage_page for Done
+    const backToAllInvalidated = switchTab(
+      {
+        ...base,
+        selectedColumnIndex: 1,
+        includeDoneInAll: true,
+        stagePagination: {
+          Done: {
+            loaded: false,
+            loading: false,
+            loadingMore: false,
+            nextCursor: null,
+            error: null,
+          },
+        },
+      },
+      0,
+    )
+    expect(resolveSwitchTabAction(backToAllInvalidated)).toEqual({
+      type: 'load_stage_page',
+      stage: 'Done',
+    })
+
+    // When Done is already loaded on a multi-completed-stage board, loads the next unloaded completed stage
+    const nextUnloadedCompleted = switchTab(
+      {
+        ...base,
+        selectedColumnIndex: 1,
+        includeDoneInAll: true,
+        stagePagination: {
+          Done: { loaded: true, loading: false, loadingMore: false, nextCursor: null, error: null },
+          Cancelled: {
+            loaded: false,
+            loading: false,
+            loadingMore: false,
+            nextCursor: null,
+            error: null,
+          },
+        },
+      },
+      0,
+    )
+    expect(resolveSwitchTabAction(nextUnloadedCompleted)).toEqual({
+      type: 'load_stage_page',
+      stage: 'Cancelled',
+    })
+
+    // When all completed stages are already loaded, switching back to All is a no-op
+    const allLoaded = switchTab(
+      {
+        ...base,
+        selectedColumnIndex: 1,
+        includeDoneInAll: true,
+        stagePagination: {
+          Done: { loaded: true, loading: false, loadingMore: false, nextCursor: null, error: null },
+          Cancelled: {
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+            nextCursor: null,
+            error: null,
+          },
+        },
+      },
+      0,
+    )
+    expect(resolveSwitchTabAction(allLoaded)).toEqual({ type: 'none' })
+
+    // Selecting current board from board switcher while on a non-board view emits switch_view: board
+    const fromWorkers = openBoardSwitcher({ ...base, activeView: 'workers' })
+    const returnToBoard = handleBoardSwitcherKey(fromWorkers.state, '\r')
+    expect(returnToBoard.state.activeView).toBe('board')
+    expect(returnToBoard.action).toEqual({ type: 'switch_view', view: 'board' })
+
+    // Selecting current board while already on board view stays a no-op
+    const fromBoard = openBoardSwitcher(base)
+    const stayOnBoard = handleBoardSwitcherKey(fromBoard.state, '\r')
+    expect(stayOnBoard.action).toEqual({ type: 'none' })
+  })
 })

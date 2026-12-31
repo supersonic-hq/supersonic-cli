@@ -20,6 +20,7 @@ import {
   type CockpitRoleConcurrency,
   type CockpitState,
   type CockpitWorkerItem,
+  type CompletedStageInvalidationOptions,
   type HeadlessSpawner,
   type InstallChannel,
   type OpenWebUrlResult,
@@ -218,17 +219,15 @@ export interface TuiSessionRuntime {
   resumeTuiAfterTakeover(): void
 }
 
-export interface BoardRefreshOptions {
+export interface BoardRefreshOptions extends CompletedStageInvalidationOptions {
   reportStatus?: boolean
-  affectedStages?: readonly string[]
-  fullResync?: boolean
 }
 
 export interface TuiSessionDataController {
   scheduleBoardRefresh(opts?: BoardRefreshOptions): void
   invalidateBackgroundBoardCompletedStages(
-    boardId: string,
-    opts?: { affectedStages?: readonly string[]; fullResync?: boolean },
+    boardId?: string,
+    opts?: CompletedStageInvalidationOptions,
   ): void
   ensureVisibleCompletedStagesLoaded(): void
   refreshOtherBoardsSnapshots(opts?: { force?: boolean }): Promise<void>

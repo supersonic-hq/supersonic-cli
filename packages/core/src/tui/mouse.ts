@@ -333,7 +333,10 @@ export function handleCockpitMouse(
               boardSwitcher: null,
               statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
             },
-            action: { type: 'none' },
+            action:
+              state.activeView !== 'board'
+                ? { type: 'switch_view', view: 'board' }
+                : { type: 'none' },
             handled: true,
           }
         }

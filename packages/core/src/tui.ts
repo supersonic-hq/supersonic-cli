@@ -73,6 +73,7 @@ export {
   reconcileLiveBoardRefresh,
   taskDeepLinkUrl,
   updateCockpitSnapshot,
+  type CompletedStageInvalidationOptions,
   type LiveBoardRefreshReconciliation,
 } from './tui/state'
 

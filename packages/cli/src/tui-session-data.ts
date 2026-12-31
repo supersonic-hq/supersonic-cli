@@ -15,6 +15,7 @@ import {
   saveLastAccessedBoardId,
   updateCockpitSnapshot,
   type BoardSnapshot,
+  type CompletedStageInvalidationOptions,
 } from '@supersonic/core'
 import {
   type BoardRefreshOptions,
@@ -59,9 +60,25 @@ export function createTuiSessionDataController(
   const getStageInvalidationGen = (targetBoardId: string, stage: string) =>
     stageInvalidationGen.get(`${targetBoardId}:${stage}`) ?? 0
 
-  const invalidateBackgroundBoardCompletedStages = (
+  const clearCachedStageLoading = (targetBoardId: string, stage: string) => {
+    const cached = boardStagePaginationById.get(targetBoardId)
+    const page = cached?.[stage]
+    if (!cached || !page || (!page.loading && !page.loadingMore)) {
+      return
+    }
+    boardStagePaginationById.set(targetBoardId, {
+      ...cached,
+      [stage]: {
+        ...page,
+        loading: false,
+        loadingMore: false,
+      },
+    })
+  }
+
+  const invalidateOneBackgroundBoard = (
     targetBoardId: string,
-    opts: { affectedStages?: readonly string[]; fullResync?: boolean } = {},
+    opts: CompletedStageInvalidationOptions,
   ) => {
     if (targetBoardId === runtime.getCurrentBoardId()) {
       return
@@ -76,6 +93,74 @@ export function createTuiSessionDataController(
         }
       }
     }
+  }
+
+  const invalidateBackgroundBoardCompletedStages = (
+    targetBoardId?: string,
+    opts: CompletedStageInvalidationOptions = {},
+  ) => {
+    if (targetBoardId !== undefined) {
+      invalidateOneBackgroundBoard(targetBoardId, opts)
+      return
+    }
+    const seen = new Set<string>()
+    for (const board of activeBoardsList) {
+      seen.add(board.id)
+      invalidateOneBackgroundBoard(board.id, opts)
+    }
+    for (const cachedBoardId of boardStagePaginationById.keys()) {
+      if (!seen.has(cachedBoardId)) {
+        invalidateOneBackgroundBoard(cachedBoardId, opts)
+      }
+    }
+  }
+
+  const reconcileCachedBoardSnapshot = (
+    targetBoardId: string,
+    incoming: BoardSnapshot,
+    opts: CompletedStageInvalidationOptions & {
+      prevSnapshot?: BoardSnapshot
+      preserveLoadedCompleted?: boolean
+    } = {},
+  ): BoardSnapshot => {
+    const prevSnap = opts.prevSnapshot ?? boardSnapshotsById.get(targetBoardId)
+    const cachedPagination = boardStagePaginationById.get(targetBoardId)
+    const stale = detectStaleCompletedStages(prevSnap, incoming, {
+      ...(opts.affectedStages ? { affectedStages: opts.affectedStages } : {}),
+      ...(opts.fullResync ? { fullResync: opts.fullResync } : {}),
+      ...(cachedPagination ? { stagePagination: cachedPagination } : {}),
+    })
+    if (stale.length > 0) {
+      if (cachedPagination) {
+        const nextPagination = invalidateStagePagination(cachedPagination, stale)
+        if (nextPagination && nextPagination !== cachedPagination) {
+          boardStagePaginationById.set(targetBoardId, nextPagination)
+        }
+      }
+      for (const stage of stale) {
+        bumpStageInvalidationGen(targetBoardId, stage)
+      }
+    }
+    let effectiveSnap = incoming
+    if (opts.preserveLoadedCompleted !== false && prevSnap) {
+      const activePagination = boardStagePaginationById.get(targetBoardId)
+      const incomingIds = new Set(incoming.tasks.map((t) => t.id))
+      const preserved = prevSnap.tasks.filter(
+        (t) =>
+          !incomingIds.has(t.id) &&
+          isCompletedStage(incoming, t.status) &&
+          Boolean(activePagination?.[t.status]?.loaded),
+      )
+      if (preserved.length > 0) {
+        effectiveSnap = {
+          ...incoming,
+          tasks: mergeDedupeById(incoming.tasks, preserved),
+        }
+      }
+    }
+    boardSnapshotsById.set(targetBoardId, effectiveSnap)
+    recordBoardMetadata(effectiveSnap.board)
+    return effectiveSnap
   }
 
   let refreshInFlight = false
@@ -125,17 +210,10 @@ export function createTuiSessionDataController(
             }
             recordBoardMetadata(updated.board)
             if (targetBoardId !== runtime.getCurrentBoardId()) {
-              const prevCachedSnap = boardSnapshotsById.get(targetBoardId)
-              const cachedPagination = boardStagePaginationById.get(targetBoardId)
-              const stale = detectStaleCompletedStages(prevCachedSnap, updated, {
+              reconcileCachedBoardSnapshot(targetBoardId, updated, {
                 affectedStages,
                 fullResync: isFullResync,
-                ...(cachedPagination ? { stagePagination: cachedPagination } : {}),
               })
-              boardSnapshotsById.set(targetBoardId, updated)
-              if (stale.length > 0) {
-                invalidateBackgroundBoardCompletedStages(targetBoardId, { affectedStages: stale })
-              }
               runtime.syncWorkersState()
               runtime.redraw()
               continue
@@ -198,21 +276,10 @@ export function createTuiSessionDataController(
               includeCompleted: false,
               signal: controller.signal,
             })
-            if (controller.signal.aborted) {
+            if (controller.signal.aborted || b.id === runtime.getCurrentBoardId()) {
               return
             }
-            const prevSnap = boardSnapshotsById.get(b.id)
-            const cachedPagination = boardStagePaginationById.get(b.id)
-            const stale = detectStaleCompletedStages(
-              prevSnap,
-              snap,
-              cachedPagination ? { stagePagination: cachedPagination } : undefined,
-            )
-            boardSnapshotsById.set(b.id, snap)
-            recordBoardMetadata(snap.board)
-            if (stale.length > 0) {
-              invalidateBackgroundBoardCompletedStages(b.id, { affectedStages: stale })
-            }
+            reconcileCachedBoardSnapshot(b.id, snap)
           } catch {
             // Best-effort summary fetch for non-active boards
           }
@@ -250,8 +317,11 @@ export function createTuiSessionDataController(
             signal: controller.signal,
           })
           if (!controller.signal.aborted) {
-            boardSnapshotsById.set(b.id, snap)
-            recordBoardMetadata(snap.board)
+            if (b.id !== runtime.getCurrentBoardId()) {
+              reconcileCachedBoardSnapshot(b.id, snap)
+            } else {
+              recordBoardMetadata(snap.board)
+            }
           }
         } catch {
           // Best-effort metadata prefetch
@@ -477,37 +547,17 @@ export function createTuiSessionDataController(
           // Keep active snapshot if completed fetch fails
         }
       }
-      const savedPagination = boardStagePaginationById.get(targetBoardId)
-      const stale = detectStaleCompletedStages(
-        cachedSnap,
-        fresh,
-        savedPagination ? { stagePagination: savedPagination } : undefined,
-      )
-      if (stale.length > 0 && savedPagination) {
-        const nextPagination = invalidateStagePagination(savedPagination, stale)
-        if (nextPagination) {
-          boardStagePaginationById.set(targetBoardId, nextPagination)
-        }
-        for (const stage of stale) {
-          bumpStageInvalidationGen(targetBoardId, stage)
-        }
+      const currentStateForTarget = runtime.getState()
+      if (
+        currentStateForTarget.boardId === targetBoardId &&
+        currentStateForTarget.stagePagination
+      ) {
+        boardStagePaginationById.set(targetBoardId, currentStateForTarget.stagePagination)
       }
-      let effectiveFresh = fresh
-      if (!fetchedCompleted && cachedSnap) {
-        const activePagination = boardStagePaginationById.get(targetBoardId)
-        const freshIds = new Set(fresh.tasks.map((t) => t.id))
-        const preserved = cachedSnap.tasks.filter(
-          (t) =>
-            !freshIds.has(t.id) &&
-            isCompletedStage(fresh, t.status) &&
-            Boolean(activePagination?.[t.status]?.loaded),
-        )
-        if (preserved.length > 0) {
-          effectiveFresh = { ...fresh, tasks: mergeDedupeById(fresh.tasks, preserved) }
-        }
-      }
-      boardSnapshotsById.set(targetBoardId, effectiveFresh)
-      recordBoardMetadata(effectiveFresh.board)
+      const effectiveFresh = reconcileCachedBoardSnapshot(targetBoardId, fresh, {
+        ...(cachedSnap ? { prevSnapshot: cachedSnap } : {}),
+        preserveLoadedCompleted: !fetchedCompleted,
+      })
       const targetTask = opts.selectTaskId
         ? effectiveFresh.tasks.find((t) => t.id === opts.selectTaskId)
         : undefined
@@ -614,6 +664,10 @@ export function createTuiSessionDataController(
 
     try {
       do {
+        if (targetBoardId !== runtime.getCurrentBoardId()) {
+          clearCachedStageLoading(targetBoardId, stage)
+          return
+        }
         stagePageDirty.delete(flightKey)
         const startGen = getStageInvalidationGen(targetBoardId, stage)
         const beforeState = runtime.getState()
@@ -656,7 +710,11 @@ export function createTuiSessionDataController(
                   stage_counts: snap.stage_counts,
                 }))
 
-          if (controller.signal.aborted || targetBoardId !== runtime.getCurrentBoardId()) {
+          if (controller.signal.aborted) {
+            return
+          }
+          if (targetBoardId !== runtime.getCurrentBoardId()) {
+            clearCachedStageLoading(targetBoardId, stage)
             return
           }
 
@@ -755,6 +813,10 @@ export function createTuiSessionDataController(
           }
         } catch (err: unknown) {
           if (controller.signal.aborted) {
+            return
+          }
+          if (targetBoardId !== runtime.getCurrentBoardId()) {
+            clearCachedStageLoading(targetBoardId, stage)
             return
           }
           const msg = err instanceof Error ? err.message : String(err)

@@ -69,6 +69,7 @@ function createTestRuntime(params: {
   initialSnapshot: BoardSnapshot
   boardId: string
   cwd: string
+  extraBoards?: ReadonlyArray<{ id: string; key: string; name: string }>
 }): { runtime: TuiSessionRuntime; getRedraws: () => number } {
   const controller = new AbortController()
   let state: CockpitState = createInitialCockpitState({
@@ -86,6 +87,7 @@ function createTestRuntime(params: {
       key: params.initialSnapshot.board.key,
       name: params.initialSnapshot.board.name,
     },
+    ...(params.extraBoards ?? []),
   ]
   const boardKeyById = new Map(activeBoardsList.map((b) => [b.id, b.key]))
   const boardSnapshotsById = new Map<string, BoardSnapshot>([
@@ -591,5 +593,418 @@ describe('tui-session-data', () => {
     expect(runtime.getState().snapshot.tasks.some((t) => t.id === 'd-old')).toBe(false)
     expect(runtime.getState().stagePagination?.['Done']?.loaded).toBe(true)
     expect(runtime.getState().stagePagination?.['Done']?.nextCursor).toBe('done-p2')
+  })
+
+  it('reloads invalidated completed stages when switching tabs back to All with includeDoneInAll enabled', async () => {
+    const dir = makeTempDir()
+    const readyTask: BoardTaskSummary = {
+      id: 't-ready',
+      key: 'ENG-1',
+      title: 'Active task',
+      status: 'Ready',
+      role: 'developer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+    let serverDoneCount = 3
+    let serverDonePrefix = 'Done initial'
+    let doneFetches = 0
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: (_projectId, url) => {
+            const stage = url.searchParams.get('stage')
+            const stageCounts = { Ready: 1, 'In progress': 0, Done: serverDoneCount }
+            if (stage === 'Done') {
+              doneFetches += 1
+              return {
+                board: SAMPLE_BOARD,
+                items: makeDoneTasks(serverDoneCount, serverDonePrefix),
+                next: null,
+                total: serverDoneCount,
+                stage_counts: stageCounts,
+              }
+            }
+            return {
+              board: SAMPLE_BOARD,
+              items: [readyTask],
+              next: null,
+              total: 1,
+              stage_counts: stageCounts,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    const { runtime } = createTestRuntime({
+      client,
+      initialSnapshot,
+      boardId: 'b-1',
+      cwd: dir,
+    })
+    const data = createTuiSessionDataController(runtime)
+
+    // Enable includeDoneInAll on All tab and load initial Done items
+    const enabled = handleCockpitKey(runtime.getState(), 'd')
+    expect(enabled.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+    runtime.setState(enabled.state)
+    await data.loadCompletedStagePage('Done', null)
+    expect(doneFetches).toBe(1)
+
+    // Switch to Ready tab -> live update invalidates Done without fetching
+    const toReady = handleCockpitKey(runtime.getState(), 'l')
+    runtime.setState(toReady.state)
+    serverDoneCount = 5
+    serverDonePrefix = 'Done fresh'
+    data.scheduleBoardRefresh({ affectedStages: ['Done'] })
+    await waitUntil(() => runtime.getState().snapshot.stage_counts?.['Done'] === 5)
+    expect(doneFetches).toBe(1)
+    expect(runtime.getState().stagePagination?.['Done']?.loaded).toBe(false)
+
+    // Switch back to All (`h`) -> emits load_stage_page for Done and loads updated items
+    const backToAll = handleCockpitKey(runtime.getState(), 'h')
+    expect(backToAll.state.selectedColumnIndex).toBe(0)
+    expect(backToAll.state.includeDoneInAll).toBe(true)
+    expect(backToAll.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+    runtime.setState(backToAll.state)
+    await data.loadCompletedStagePage('Done', null)
+
+    expect(doneFetches).toBe(2)
+    expect(runtime.getState().snapshot.tasks.filter((t) => t.status === 'Done')).toHaveLength(5)
+    expect(runtime.getState().snapshot.tasks.some((t) => t.title === 'Done fresh 5')).toBe(true)
+  })
+
+  it('preserves non-stale cached completed tasks across background board refreshes and off-board scheduleBoardRefresh', async () => {
+    const dir = makeTempDir()
+    const boardB: BoardSnapshot['board'] = {
+      id: 'b-2',
+      key: 'CNT',
+      name: 'Content',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const readyA: BoardTaskSummary = {
+      id: 'a-ready',
+      key: 'ENG-1',
+      title: 'Board A ready',
+      status: 'Ready',
+      role: 'developer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+    const readyB: BoardTaskSummary = {
+      id: 'b-ready',
+      key: 'CNT-1',
+      title: 'Board B ready',
+      status: 'Ready',
+      role: 'writer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+
+    let boardADoneCount = 3
+    let boardADonePrefix = 'Board A done'
+    let boardADoneFetches = 0
+    let holdNextBoardAActiveFetch = false
+    const releaseHeldBoardAFetch: { resolve: (() => void) | null } = { resolve: null }
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: async (_projectId, url) => {
+            const bId = url.searchParams.get('board_id')
+            const stage = url.searchParams.get('stage')
+            if (bId === 'b-2') {
+              return {
+                board: boardB,
+                items: [readyB],
+                next: null,
+                total: 1,
+                stage_counts: { Ready: 1, Done: 0 },
+              }
+            }
+            const countsA = { Ready: 1, 'In progress': 0, Done: boardADoneCount }
+            if (stage === 'Done') {
+              boardADoneFetches += 1
+              return {
+                board: SAMPLE_BOARD,
+                items: makeDoneTasks(boardADoneCount, boardADonePrefix),
+                next: null,
+                total: boardADoneCount,
+                stage_counts: countsA,
+              }
+            }
+            if (holdNextBoardAActiveFetch) {
+              holdNextBoardAActiveFetch = false
+              await new Promise<void>((resolve) => {
+                releaseHeldBoardAFetch.resolve = resolve
+              })
+            }
+            return {
+              board: SAMPLE_BOARD,
+              items: [readyA],
+              next: null,
+              total: 1,
+              stage_counts: countsA,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    const { runtime } = createTestRuntime({
+      client,
+      initialSnapshot,
+      boardId: 'b-1',
+      cwd: dir,
+      extraBoards: [{ id: 'b-2', key: 'CNT', name: 'Content' }],
+    })
+    const data = createTuiSessionDataController(runtime)
+
+    // 1. Load Done on board A (3 items, loaded: true)
+    runtime.setState({ ...runtime.getState(), selectedColumnIndex: 3 })
+    await data.loadCompletedStagePage('Done', null)
+    expect(boardADoneFetches).toBe(1)
+    expect(runtime.getState().snapshot.tasks.filter((t) => t.status === 'Done')).toHaveLength(3)
+
+    // 2. Start a board A active refresh that resolves AFTER switching to board B (off-board branch of scheduleBoardRefresh)
+    holdNextBoardAActiveFetch = true
+    data.scheduleBoardRefresh()
+    await waitUntil(() => releaseHeldBoardAFetch.resolve !== null)
+    await data.switchToBoard('b-2', { persistLastBoard: false })
+    expect(runtime.getCurrentBoardId()).toBe('b-2')
+    releaseHeldBoardAFetch.resolve?.()
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Board A's cached snapshot MUST preserve its 3 loaded Done tasks while Done count is unchanged
+    expect(
+      runtime.boardSnapshotsById.get('b-1')?.tasks.filter((t) => t.status === 'Done'),
+    ).toHaveLength(3)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(true)
+
+    // 3. Trigger refreshOtherBoardsSnapshots({ force: true }) while on board B with board A's Done count still 3
+    await data.refreshOtherBoardsSnapshots({ force: true })
+    expect(
+      runtime.boardSnapshotsById.get('b-1')?.tasks.filter((t) => t.status === 'Done'),
+    ).toHaveLength(3)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(true)
+
+    // 4. Switch back to board A -> cached Done tasks remain intact without needing a refetch
+    await data.switchToBoard('b-1', { persistLastBoard: false })
+    expect(runtime.getState().snapshot.tasks.filter((t) => t.status === 'Done')).toHaveLength(3)
+    expect(runtime.getState().stagePagination?.['Done']?.loaded).toBe(true)
+    expect(boardADoneFetches).toBe(1)
+
+    // 5. Switch to board B, change board A's Done count to 5, refreshOtherBoardsSnapshots -> invalidates and reloads on switch back
+    await data.switchToBoard('b-2', { persistLastBoard: false })
+    boardADoneCount = 5
+    boardADonePrefix = 'Board A refreshed'
+    await data.refreshOtherBoardsSnapshots({ force: true })
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(false)
+    expect(
+      runtime.boardSnapshotsById.get('b-1')?.tasks.filter((t) => t.status === 'Done'),
+    ).toHaveLength(0)
+
+    await data.switchToBoard('b-1', { persistLastBoard: false })
+    await waitUntil(
+      () =>
+        boardADoneFetches === 2 &&
+        runtime.getState().snapshot.tasks.filter((t) => t.status === 'Done').length === 5,
+    )
+    expect(runtime.getState().snapshot.tasks.some((t) => t.title === 'Board A refreshed 5')).toBe(
+      true,
+    )
+  })
+
+  it('clears cached loading state and guards catch on board switch during in-flight loadCompletedStagePage', async () => {
+    const dir = makeTempDir()
+    const boardB: BoardSnapshot['board'] = {
+      id: 'b-2',
+      key: 'CNT',
+      name: 'Content',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const readyA: BoardTaskSummary = {
+      id: 'a-ready',
+      key: 'ENG-1',
+      title: 'Board A ready',
+      status: 'Ready',
+      role: 'developer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+    const readyB: BoardTaskSummary = {
+      id: 'b-ready',
+      key: 'CNT-1',
+      title: 'Board B ready',
+      status: 'Ready',
+      role: 'writer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+
+    let boardADoneCalls = 0
+    const releaseDone1: { resolve: (() => void) | null } = { resolve: null }
+    const releaseDoneError: { resolve: (() => void) | null } = { resolve: null }
+    let failNextBoardADone = false
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: async (_projectId, url) => {
+            const bId = url.searchParams.get('board_id')
+            const stage = url.searchParams.get('stage')
+            if (bId === 'b-2') {
+              return {
+                board: boardB,
+                items: [readyB],
+                next: null,
+                total: 1,
+                stage_counts: { Ready: 1, Done: 0 },
+              }
+            }
+            if (stage === 'Done') {
+              boardADoneCalls += 1
+              if (boardADoneCalls === 1) {
+                await new Promise<void>((resolve) => {
+                  releaseDone1.resolve = resolve
+                })
+                return {
+                  board: SAMPLE_BOARD,
+                  items: makeDoneTasks(2, 'Aborted board A done'),
+                  next: null,
+                  total: 2,
+                  stage_counts: { Ready: 1, 'In progress': 0, Done: 2 },
+                }
+              }
+              if (failNextBoardADone) {
+                failNextBoardADone = false
+                await new Promise<void>((resolve) => {
+                  releaseDoneError.resolve = resolve
+                })
+                throw new Error('simulated transient 500')
+              }
+              return {
+                board: SAMPLE_BOARD,
+                items: makeDoneTasks(2, 'Recovered board A done'),
+                next: null,
+                total: 2,
+                stage_counts: { Ready: 1, 'In progress': 0, Done: 2 },
+              }
+            }
+            return {
+              board: SAMPLE_BOARD,
+              items: [readyA],
+              next: null,
+              total: 1,
+              stage_counts: { Ready: 1, 'In progress': 0, Done: 2 },
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    const { runtime } = createTestRuntime({
+      client,
+      initialSnapshot,
+      boardId: 'b-1',
+      cwd: dir,
+      extraBoards: [{ id: 'b-2', key: 'CNT', name: 'Content' }],
+    })
+    const data = createTuiSessionDataController(runtime)
+
+    // 1. Success path during board switch: start Done load on board A, switch to board B before it settles
+    runtime.setState({ ...runtime.getState(), selectedColumnIndex: 3 })
+    const firstLoad = data.loadCompletedStagePage('Done', null)
+    await waitUntil(() => releaseDone1.resolve !== null)
+    expect(runtime.getState().stagePagination?.['Done']?.loading).toBe(true)
+
+    await data.switchToBoard('b-2', { persistLastBoard: false })
+    expect(runtime.getCurrentBoardId()).toBe('b-2')
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loading).toBe(true)
+
+    // Resolve board A's in-flight request while board B is active -> clears cached loading flag cleanly
+    releaseDone1.resolve?.()
+    await firstLoad
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loading).toBe(false)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loadingMore).toBe(false)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(false)
+    expect(runtime.getState().boardId).toBe('b-2')
+
+    // Switching back to board A auto-loads Done (not permanently stuck with loading: true)
+    await data.switchToBoard('b-1', { persistLastBoard: false })
+    await waitUntil(
+      () =>
+        boardADoneCalls === 2 &&
+        runtime.getState().stagePagination?.['Done']?.loaded === true &&
+        runtime.getState().snapshot.tasks.some((t) => t.title === 'Recovered board A done 1'),
+    )
+
+    // 2. Error path during board switch: start failing Done load on board A, switch to board B before rejection
+    failNextBoardADone = true
+    runtime.setState({
+      ...runtime.getState(),
+      stagePagination: {
+        Done: { loaded: false, loading: false, loadingMore: false, nextCursor: null, error: null },
+      },
+    })
+    const failingLoad = data.loadCompletedStagePage('Done', null)
+    await waitUntil(() => releaseDoneError.resolve !== null)
+
+    await data.switchToBoard('b-2', { persistLastBoard: false })
+    const boardBStatusBeforeError = runtime.getState().statusMessage
+    releaseDoneError.resolve?.()
+    await failingLoad
+
+    // Active board B must NOT be polluted by board A's error, and board A's loading flag must be cleared
+    expect(runtime.getState().boardId).toBe('b-2')
+    expect(runtime.getState().statusMessage).toBe(boardBStatusBeforeError)
+    expect(runtime.getState().stagePagination?.['Done']).toBeUndefined()
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loading).toBe(false)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loadingMore).toBe(false)
+
+    // Switching back to board A triggers a clean reload once server recovers
+    await data.switchToBoard('b-1', { persistLastBoard: false })
+    await waitUntil(
+      () => boardADoneCalls === 4 && runtime.getState().stagePagination?.['Done']?.loaded === true,
+    )
+    expect(
+      runtime.getState().snapshot.tasks.some((t) => t.title === 'Recovered board A done 2'),
+    ).toBe(true)
   })
 })
