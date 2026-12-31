@@ -160,6 +160,8 @@ export function createTuiSessionWorkersController(
       taskKey: worker.taskKey,
       role: worker.role,
       agent: worker.agent,
+      ...(worker.model ? { model: worker.model } : {}),
+      ...(worker.thinking ? { thinking: worker.thinking } : {}),
       worktreePath: worker.worktreePath,
       logPath,
       startedAt: worker.startedAt,
@@ -566,8 +568,24 @@ export function createTuiSessionWorkersController(
       currentState.snapshot.tasks.find((t) => t.id === worker.taskId) ??
       currentState.projectTasks?.find((t) => t.id === worker.taskId)
 
+    const resumeRoleCfg =
+      worker.boardId && worker.role
+        ? latestConfig.runner.boards[worker.boardId]?.roles[worker.role]
+        : undefined
+    const resumeRoleMatchesAgent =
+      resumeRoleCfg !== undefined &&
+      (resumeRoleCfg.agent ?? latestConfig.default_agent) === worker.agent
+    const resumeModel =
+      worker.model?.trim() ||
+      (resumeRoleMatchesAgent ? resumeRoleCfg.model?.trim() || undefined : undefined)
+    const resumeThinking =
+      worker.thinking?.trim() ||
+      (resumeRoleMatchesAgent ? resumeRoleCfg.thinking?.trim() || undefined : undefined)
+
     const resumeSpec = buildAgentResumeSpec({
       agent: worker.agent,
+      ...(resumeModel ? { model: resumeModel } : {}),
+      ...(resumeThinking ? { thinking: resumeThinking } : {}),
       worktreePath: worker.worktreePath,
       permissions: latestConfig.runner.permissions,
       env,
@@ -871,6 +889,7 @@ export function createTuiSessionWorkersController(
       : undefined
     const resolvedAgent = configuredRole?.agent ?? latestConfig.default_agent ?? 'claude-code'
     const resolvedModel = configuredRole?.model?.trim() || undefined
+    const resolvedThinking = configuredRole?.thinking?.trim() || undefined
     const resolvedPermissions = latestConfig.runner.permissions
     const preLaunchStatus = taskToLaunch.status
     const preLaunchStageKind = state.snapshot.board.statuses[preLaunchStatus]?.kind
@@ -885,6 +904,7 @@ export function createTuiSessionWorkersController(
       task: taskToLaunch,
       agent: resolvedAgent,
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
       ...(resolvedPermissions ? { permissions: resolvedPermissions } : {}),
       repoRoot: cwd,
       inPlace: !resolvedWorktree,
@@ -911,6 +931,8 @@ export function createTuiSessionWorkersController(
           ...(launchBoardKey ? { boardKey: launchBoardKey } : {}),
           role: taskToLaunch.role ?? 'worker',
           agent: resolvedAgent,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
           runId: res.runId,
           ...(res.sessionId ? { sessionId: res.sessionId } : {}),
           worktreePath: res.worktreePath,
@@ -933,6 +955,8 @@ export function createTuiSessionWorkersController(
           taskKey: taskToLaunch.key,
           role: workerEntry.role,
           agent: resolvedAgent,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
           worktreePath: res.worktreePath,
           logPath,
           startedAt,

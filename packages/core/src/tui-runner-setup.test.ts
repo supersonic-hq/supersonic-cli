@@ -21,6 +21,7 @@ import {
   RUNNER_SETUP_MAX_CONCURRENCY,
   RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY,
   RUNNER_SETUP_MIN_CONCURRENCY,
+  applyModelCatalogToRunnerSetup,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   handleRunnerSetupKey,
@@ -278,7 +279,11 @@ describe('tui-runner-setup', () => {
     setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state
     expect(setup.roles[0]?.agent).toBe('pi')
 
-    // Tab moves to concurrency, + / → adjusts concurrency up to 8 and - down to 1
+    // Tab moves to model, then thinking, then concurrency
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state
+    expect(setup.focusedCol).toBe('model')
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state
+    expect(setup.focusedCol).toBe('thinking')
     setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state
     expect(setup.focusedCol).toBe('concurrency')
     for (let i = 0; i < 10; i++) {
@@ -339,19 +344,23 @@ describe('tui-runner-setup', () => {
     expect(cancel.action).toEqual({ type: 'cancel' })
   })
 
-  it('steps through stacked fields sequentially with j/k on narrow phone widths (< 72 cols)', () => {
+  it('steps through stacked fields sequentially with j/k on narrow phone widths (< 88 cols)', () => {
     let setup = createRunnerSetupState({
       board: SAMPLE_BOARD,
       workspaceConfig: EMPTY_WORKSPACE_CONFIG,
       agents: SAMPLE_AGENTS,
     })
 
-    // Start on board_enabled (-1) -> row 0 enabled -> agent -> concurrency -> worktree -> row 1 enabled
+    // Start on board_enabled (-1) -> row 0 enabled -> agent -> model -> thinking -> concurrency -> worktree -> row 1 enabled
     expect(setup.focusedRow).toBe(RUNNER_SETUP_BOARD_ENABLED_ROW)
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'enabled' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'agent' })
+    setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
+    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'model' })
+    setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
+    expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'thinking' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
     expect({ row: setup.focusedRow, col: setup.focusedCol }).toEqual({ row: 0, col: 'concurrency' })
     setup = handleRunnerSetupKey(setup, 'j', { width: 42 }).state
@@ -649,10 +658,10 @@ describe('tui-runner-setup', () => {
       agents: SAMPLE_AGENTS,
     })
     const viewports = [
-      { width: 120, height: 36, mode: 'desktop' },
-      { width: 72, height: 24, mode: 'desktop' },
-      { width: 52, height: 24, mode: 'narrow' },
-      { width: 42, height: 24, mode: 'narrow' },
+      { width: 140, height: 36, mode: 'desktop' },
+      { width: 90, height: 28, mode: 'desktop' },
+      { width: 60, height: 28, mode: 'narrow' },
+      { width: 42, height: 28, mode: 'narrow' },
     ] as const
     const palettes: Array<{ depth: ColorDepth; theme: TuiTheme }> = [
       { depth: 'truecolor', theme: 'dark' },
@@ -684,12 +693,16 @@ describe('tui-runner-setup', () => {
         expect(plain).toContain('Permissions')
 
         if (vp.mode === 'desktop') {
-          expect(plain).toContain('Concurrency')
+          expect(plain).toContain('Model')
+          expect(plain).toContain('Thinking')
+          expect(plain).toContain('Slots')
           expect(plain).toContain('Worktree')
           expect(plain).toContain('Runner defaults')
           expect(plain).toContain('Global max concurrency')
         } else {
           expect(plain).toContain('Agent:')
+          expect(plain).toContain('Model:')
+          expect(plain).toContain('Thinking:')
           expect(plain).toContain('Slots:')
         }
         expect(stripAnsi(hintsLine)).toContain('[Enter] Save & Start')
@@ -970,10 +983,10 @@ describe('tui-runner-setup', () => {
     expect(toggledBoard.handled).toBe(true)
     expect(toggledBoard.state.runnerSetup?.boards[0]?.enabled).toBe(true)
 
-    // 2. Narrow (42x24): spacer after Enabled toggle + spacer & labeled `Runner defaults` rule before Permissions
+    // 2. Narrow (42x28): spacer after Enabled toggle + spacer & labeled `Runner defaults` rule before Permissions
     const narrowFrame = renderCockpitFrame(baseState, {
       width: 42,
-      height: 24,
+      height: 28,
       color: 'none',
     })
     const narrowPlain = narrowFrame.lines.map(stripAnsi)
@@ -1105,7 +1118,7 @@ describe('tui-runner-setup', () => {
     expect(resolvedAll['researcher']?.model).toBe('grok-4')
   })
 
-  it('displays configured model as a subtle inline suffix (e.g. pi · grok-4) with clean truncation and column alignment at 60, 90, and 140 cols + NO_COLOR', () => {
+  it('displays configured model and thinking in dedicated editable columns with clean truncation and alignment at 60, 90, and 140 cols + NO_COLOR', () => {
     const contentBoard: BoardSnapshot['board'] = {
       id: 'board-cnt',
       name: 'Content',
@@ -1123,10 +1136,17 @@ describe('tui-runner-setup', () => {
           'board-cnt': {
             enabled: true,
             roles: {
-              researcher: { agent: 'pi', model: 'grok-4', max_concurrency: 1, worktree: false },
+              researcher: {
+                agent: 'pi',
+                model: 'grok-4',
+                thinking: 'medium',
+                max_concurrency: 1,
+                worktree: false,
+              },
               writer: {
                 agent: 'claude-code',
                 model: 'anthropic/claude-sonnet-4-5-20250929-extended',
+                thinking: 'high',
                 max_concurrency: 2,
                 worktree: true,
               },
@@ -1168,27 +1188,30 @@ describe('tui-runner-setup', () => {
         const plainLines = lines.map(stripAnsi)
         const plain = plainLines.join('\n')
 
-        // Short model displays verbatim next to agent name across all widths
-        expect(plain).toContain('pi · grok-4')
-        // Unset model does not render a stray middot suffix
+        expect(plain).toContain('◀ grok-4 ▶')
+        expect(plain).toContain('◀ medium ▶')
+        expect(plain).toContain('◀ high ▶')
         expect(plain).toContain('◀ codex ▶')
-        expect(plain).not.toContain('codex ·')
+        expect(plain).toContain('◀ (default) ▶')
 
         if (width >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
           const headerIdx = plainLines.findIndex(
-            (l) => l.includes('Role') && l.includes('Concurrency') && l.includes('Worktree'),
+            (l) =>
+              l.includes('Role') &&
+              l.includes('Model') &&
+              l.includes('Thinking') &&
+              l.includes('Slots') &&
+              l.includes('Worktree'),
           )
           expect(headerIdx).toBeGreaterThanOrEqual(0)
-          const concColPos = plainLines[headerIdx]!.indexOf('Concurrency')
+          const concColPos = plainLines[headerIdx]!.indexOf('Slots')
           const wtColPos = plainLines[headerIdx]!.indexOf('Worktree')
 
           const researcherRow = plainLines.find((l) => l.includes('researcher'))!
           const writerRow = plainLines.find((l) => l.includes('writer'))!
           const editorRow = plainLines.find((l) => l.includes('editor'))!
 
-          // Long model truncates cleanly inside `◀ ... ▶` without clipping closing `▶` or shifting columns
-          expect(writerRow).toContain('◀ claude-code ·')
-          expect(writerRow).toContain('▶')
+          expect(writerRow).toContain('◀ anthropic/')
           expect(researcherRow.slice(concColPos)).toMatch(/^◀ 1 ▶/)
           expect(writerRow.slice(concColPos)).toMatch(/^◀ 2 ▶/)
           expect(editorRow.slice(concColPos)).toMatch(/^◀ 1 ▶/)
@@ -1196,12 +1219,11 @@ describe('tui-runner-setup', () => {
           expect(writerRow.slice(wtColPos)).toMatch(/^\[✓\] Isolated/)
           expect(editorRow.slice(wtColPos)).toMatch(/^\[✓\] Isolated/)
         } else {
-          // Narrow (60 cols): card layout keeps `Agent: ◀ ... ▶` intact even for long models
-          const writerAgentLine = plainLines.find(
-            (l) => l.includes('Agent:') && l.includes('claude-code'),
+          // Narrow (60 cols): card layout shows Model and Thinking cleanly
+          const writerModelLine = plainLines.find(
+            (l) => l.includes('Model:') && l.includes('anthropic/'),
           )!
-          expect(writerAgentLine).toContain('◀ claude-code ·')
-          expect(writerAgentLine).toContain('▶')
+          expect(writerModelLine).toContain('Thinking: ◀ high ▶')
         }
       }
     }
@@ -1226,6 +1248,10 @@ describe('tui-runner-setup', () => {
     expect(s.focusedCol).toBe('enabled')
     s = handleRunnerSetupKey(s, '\t').state
     expect(s.focusedCol).toBe('agent')
+    s = handleRunnerSetupKey(s, '\t').state
+    expect(s.focusedCol).toBe('model')
+    s = handleRunnerSetupKey(s, '\t').state
+    expect(s.focusedCol).toBe('thinking')
     s = handleRunnerSetupKey(s, '\t').state
     expect(s.focusedCol).toBe('concurrency')
     s = handleRunnerSetupKey(s, '\t').state
@@ -1825,5 +1851,185 @@ describe('tui-runner-setup', () => {
       narrowFrame.hitMap,
     ).state
     expect(narrowDecGlobal.runnerSetup?.globalMaxConcurrency).toBe(2)
+  })
+
+  it('edits and clears model and thinking via keyboard and mouse across multiple boards, validates agent switches, and persists sparsely with null-clearing', () => {
+    const shared = {
+      project_id: 'proj-1',
+      default_agent: 'claude-code',
+      runner: {
+        boards: {
+          'board-eng': {
+            name: 'Engineering',
+            enabled: true,
+            roles: {
+              developer: { agent: 'pi', model: 'openai-codex/gpt-6.1-sol', thinking: 'off' },
+              reviewer: { agent: 'claude-code', model: 'opus', thinking: 'high' },
+            },
+          },
+          'board-cnt': {
+            name: 'Content',
+            enabled: true,
+            roles: {
+              writer: { agent: 'antigravity', model: 'gemini-4-neon-high', thinking: 'medium' },
+            },
+          },
+        },
+      },
+    }
+    const loaded: LoadedWorkspaceConfig = {
+      rootDir: '/tmp/repo',
+      shared,
+      config: mergeWorkspaceConfigs(shared, undefined),
+    }
+
+    let setup = createRunnerSetupState({
+      board: SAMPLE_BOARD,
+      boards: [SAMPLE_BOARD, SAMPLE_CONTENT_BOARD],
+      workspaceConfig: loaded.config,
+      agents: SAMPLE_AGENTS,
+    })
+
+    // Simulate async model discovery landing for antigravity and pi
+    setup = applyModelCatalogToRunnerSetup(setup, {
+      agent: 'pi',
+      status: 'ready',
+      models: [
+        { id: 'openai-codex/gpt-6.1-sol', label: 'openai-codex/gpt-6.1-sol', source: 'discovered' },
+        { id: 'openai-codex/gpt-6.2-sol', label: 'openai-codex/gpt-6.2-sol', source: 'discovered' },
+      ],
+    })
+    setup = applyModelCatalogToRunnerSetup(setup, {
+      agent: 'antigravity',
+      status: 'ready',
+      models: [
+        { id: 'gemini-4-neon-high', label: 'gemini-4-neon-high', source: 'discovered' },
+        { id: 'gemini-4-neon-xhigh', label: 'gemini-4-neon-xhigh', source: 'discovered' },
+      ],
+    })
+
+    // 1. Agent-switch validation: switching developer from pi (thinking: 'off') -> antigravity resets model & incompatible 'off'
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state // agent col on developer
+    expect(setup.focusedCol).toBe('agent')
+    setup = handleRunnerSetupKey(setup, '\u001b[D', { width: 120 }).state // pi -> antigravity
+    expect(setup.roles[0]?.agent).toBe('antigravity')
+    expect(setup.roles[0]?.model).toBeUndefined()
+    expect(setup.roles[0]?.thinking).toBeUndefined()
+    expect(setup.validationNotice).toContain('not supported by antigravity')
+
+    // 2. Keyboard edit of Model (→ cycles discovered model) and Thinking (→ cycles valid antigravity levels)
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state // model col
+    expect(setup.focusedCol).toBe('model')
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // (default) -> gemini-4-neon-high
+    expect(setup.roles[0]?.model).toBe('gemini-4-neon-high')
+    setup = handleRunnerSetupKey(setup, '\t', { width: 120 }).state // thinking col
+    expect(setup.focusedCol).toBe('thinking')
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // (default) -> none
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // low
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // medium
+    setup = handleRunnerSetupKey(setup, '\u001b[C', { width: 120 }).state // high
+    expect(setup.roles[0]?.thinking).toBe('high')
+
+    // 3. Quick-clear reviewer's shared model and thinking back to (default) with Backspace
+    setup = handleRunnerSetupKey(setup, 'j', { width: 120 }).state // reviewer row, thinking col
+    expect(setup.focusedRow).toBe(1)
+    expect(setup.focusedCol).toBe('thinking')
+    setup = handleRunnerSetupKey(setup, '\u007f', { width: 120 }).state // clear thinking
+    expect(setup.roles[1]?.thinking).toBeUndefined()
+    setup = handleRunnerSetupKey(setup, '\u001b[Z', { width: 120 }).state // Shift+Tab -> model col
+    expect(setup.focusedCol).toBe('model')
+    setup = handleRunnerSetupKey(setup, '\u007f', { width: 120 }).state // clear model
+    expect(setup.roles[1]?.model).toBeUndefined()
+
+    // 4. Switch to Content board and edit writer's model & thinking via mouse click pickers!
+    setup = handleRunnerSetupKey(setup, ']', { width: 120 }).state
+    expect(setup.boardKey).toBe('CNT')
+    const palette = createTuiPalette('none', 'dark')
+    const rendered = renderRunnerSetupViewWithLayout(setup, { width: 120, height: 24, palette })
+    const writerHit = rendered.hitMap.roleRows.find((r) => r.roleIndex === 0)!
+    expect(writerHit.modelRect).toBeDefined()
+    expect(writerHit.thinkingRect).toBeDefined()
+
+    // Click Model cell -> opens Model Picker -> click 3rd item (gemini-4-neon-xhigh)
+    setup = handleRunnerSetupMouse(
+      setup,
+      makeMouseClick(writerHit.modelRect!.x + 1, writerHit.modelRect!.y),
+      rendered.hitMap,
+    ).state
+    expect(setup.modelPicker?.agent).toBe('antigravity')
+    const modelPickerFrame = renderRunnerSetupViewWithLayout(setup, {
+      width: 120,
+      height: 24,
+      palette,
+    })
+    const xhighRow = modelPickerFrame.hitMap.modelPickerRows![2]! // 0=(default), 1=neon-high, 2=neon-xhigh
+    setup = handleRunnerSetupMouse(
+      setup,
+      makeMouseClick(xhighRow.rect.x + 1, xhighRow.rect.y),
+      modelPickerFrame.hitMap,
+    ).state
+    expect(setup.modelPicker).toBeNull()
+    expect(setup.roles[0]?.model).toBe('gemini-4-neon-xhigh')
+
+    // Click Thinking cell -> opens Thinking Picker -> click 'xhigh'
+    const afterModelFrame = renderRunnerSetupViewWithLayout(setup, {
+      width: 120,
+      height: 24,
+      palette,
+    })
+    const writerHit2 = afterModelFrame.hitMap.roleRows.find((r) => r.roleIndex === 0)!
+    setup = handleRunnerSetupMouse(
+      setup,
+      makeMouseClick(writerHit2.thinkingRect!.x + 1, writerHit2.thinkingRect!.y),
+      afterModelFrame.hitMap,
+    ).state
+    expect(setup.thinkingPicker?.agent).toBe('antigravity')
+    const thinkingPickerFrame = renderRunnerSetupViewWithLayout(setup, {
+      width: 120,
+      height: 24,
+      palette,
+    })
+    // antigravity choices: 0=(default), 1=none, 2=low, 3=medium, 4=high, 5=xhigh
+    const xhighThinkRow = thinkingPickerFrame.hitMap.thinkingPickerRows![5]!
+    setup = handleRunnerSetupMouse(
+      setup,
+      makeMouseClick(xhighThinkRow.rect.x + 1, xhighThinkRow.rect.y),
+      thinkingPickerFrame.hitMap,
+    ).state
+    expect(setup.thinkingPicker).toBeNull()
+    expect(setup.roles[0]?.thinking).toBe('xhigh')
+
+    // 5. Sparse config.local.json persistence & explicit null-clearing of shared defaults
+    const { localConfig, resolvedConfig } = buildRunnerSetupLocalConfig(setup, loaded)
+    expect(localConfig.runner?.boards?.['board-eng']?.roles?.['developer']).toMatchObject({
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      thinking: 'high',
+    })
+    // Reviewer cleared shared model & thinking -> written as explicit null in local config!
+    expect(localConfig.runner?.boards?.['board-eng']?.roles?.['reviewer']).toMatchObject({
+      model: null,
+      thinking: null,
+    })
+    expect(localConfig.runner?.boards?.['board-cnt']?.roles?.['writer']).toMatchObject({
+      model: 'gemini-4-neon-xhigh',
+      thinking: 'xhigh',
+    })
+
+    // Resolved config matches exact final selections
+    const engResolved = resolveBoardRunnerRoles(resolvedConfig, 'board-eng')
+    expect(engResolved['developer']).toMatchObject({
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      thinking: 'high',
+    })
+    expect(engResolved['reviewer']?.model).toBeUndefined()
+    expect(engResolved['reviewer']?.thinking).toBeUndefined()
+    const cntResolved = resolveBoardRunnerRoles(resolvedConfig, 'board-cnt')
+    expect(cntResolved['writer']).toMatchObject({
+      agent: 'antigravity',
+      model: 'gemini-4-neon-xhigh',
+      thinking: 'xhigh',
+    })
   })
 })

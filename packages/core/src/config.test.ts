@@ -771,4 +771,82 @@ describe('server URL, env dirs, gitignore, and directory walking', () => {
       }),
     ).toThrow(/not a Git repository.*board Content \/ CNT.*explicitly sets "worktree": true/i)
   })
+
+  it('parses per-role thinking with strict validation and supports local overrides and null-clearing', () => {
+    const shared = parseSupersonicProjectConfig(
+      JSON.stringify({
+        project_id: PROJECT_ID,
+        default_agent: 'claude-code',
+        runner: {
+          boards: {
+            [BOARD_ENG_ID]: {
+              name: 'Engineering',
+              roles: {
+                developer: { model: 'opus', thinking: 'high', max_concurrency: 2 },
+                reviewer: { agent: 'codex', model: 'gpt-5.4', thinking: 'xhigh' },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    // Strict schema rejects empty/whitespace thinking and unknown typos
+    expect(() =>
+      parseSupersonicProjectConfig(
+        JSON.stringify({
+          project_id: PROJECT_ID,
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: { roles: { developer: { thinking: '   ' } } },
+            },
+          },
+        }),
+      ),
+    ).toThrow()
+    expect(() =>
+      parseSupersonicLocalConfig(
+        JSON.stringify({
+          runner: {
+            boards: {
+              [BOARD_ENG_ID]: { roles: { developer: { thinkng: 'high' } } },
+            },
+          },
+        }),
+      ),
+    ).toThrow()
+
+    // Local config overrides one role's thinking and clears shared model & thinking with null
+    const local = parseSupersonicLocalConfig(
+      JSON.stringify({
+        runner: {
+          boards: {
+            [BOARD_ENG_ID]: {
+              roles: {
+                developer: { model: null, thinking: 'medium' },
+                reviewer: { thinking: null },
+              },
+            },
+          },
+        },
+      }),
+    )
+
+    const merged = mergeWorkspaceConfigs(shared, local)
+    const resolved = resolveBoardRunnerRoles(merged, BOARD_ENG_ID)
+    expect(resolved['developer']).toEqual({
+      agent: 'claude-code',
+      thinking: 'medium',
+      max_concurrency: 2,
+      worktree: true,
+    })
+    expect(resolved['developer']?.model).toBeUndefined()
+    expect(resolved['reviewer']).toEqual({
+      agent: 'codex',
+      model: 'gpt-5.4',
+      max_concurrency: 1,
+      worktree: true,
+    })
+    expect(resolved['reviewer']?.thinking).toBeUndefined()
+  })
 })

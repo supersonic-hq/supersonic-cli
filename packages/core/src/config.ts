@@ -37,6 +37,7 @@ export const RoleRunnerConfigSchema = z
     enabled: z.boolean().optional(),
     agent: z.string().min(1).optional(),
     model: z.string().trim().min(1).optional(),
+    thinking: z.string().trim().min(1).optional(),
     max_concurrency: z.number().int().positive().optional(),
     worktree: z.boolean().optional(),
   })
@@ -44,9 +45,23 @@ export const RoleRunnerConfigSchema = z
 
 export type RoleRunnerConfig = z.infer<typeof RoleRunnerConfigSchema>
 
+export const LocalRoleRunnerConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    agent: z.string().min(1).optional(),
+    model: z.string().trim().min(1).nullable().optional(),
+    thinking: z.string().trim().min(1).nullable().optional(),
+    max_concurrency: z.number().int().positive().optional(),
+    worktree: z.boolean().optional(),
+  })
+  .strict()
+
+export type LocalRoleRunnerConfig = z.infer<typeof LocalRoleRunnerConfigSchema>
+
 export interface ResolvedRoleRunnerConfig {
   agent: string
   model?: string
+  thinking?: string
   max_concurrency: number
   worktree: boolean
 }
@@ -79,7 +94,7 @@ export const LocalBoardRunnerConfigSchema = z
     name: z.string().min(1).optional(),
     enabled: z.boolean().optional(),
     worktree: z.boolean().optional(),
-    roles: z.record(z.string(), RoleRunnerConfigSchema.nullable()).optional(),
+    roles: z.record(z.string(), LocalRoleRunnerConfigSchema.nullable()).optional(),
   })
   .strict()
 
@@ -373,10 +388,30 @@ export function mergeWorkspaceConfigs(
       if (localRoleCfg === null) {
         delete roles[role]
       } else {
-        roles[role] = {
-          ...roles[role],
-          ...localRoleCfg,
+        const mergedRole: RoleRunnerConfig = { ...roles[role] }
+        if (localRoleCfg.enabled !== undefined) {
+          mergedRole.enabled = localRoleCfg.enabled
         }
+        if (localRoleCfg.agent !== undefined) {
+          mergedRole.agent = localRoleCfg.agent
+        }
+        if (localRoleCfg.model === null) {
+          delete mergedRole.model
+        } else if (localRoleCfg.model !== undefined) {
+          mergedRole.model = localRoleCfg.model
+        }
+        if (localRoleCfg.thinking === null) {
+          delete mergedRole.thinking
+        } else if (localRoleCfg.thinking !== undefined) {
+          mergedRole.thinking = localRoleCfg.thinking
+        }
+        if (localRoleCfg.max_concurrency !== undefined) {
+          mergedRole.max_concurrency = localRoleCfg.max_concurrency
+        }
+        if (localRoleCfg.worktree !== undefined) {
+          mergedRole.worktree = localRoleCfg.worktree
+        }
+        roles[role] = mergedRole
       }
     }
     const name = localBoardCfg.name ?? existing?.name
@@ -480,9 +515,11 @@ export function resolveBoardRunnerRoles(
       )
     }
     const normalizedModel = roleCfg.model?.trim()
+    const normalizedThinking = roleCfg.thinking?.trim()
     resolved[role] = {
       agent,
       ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
       max_concurrency: roleCfg.max_concurrency ?? 1,
       worktree: resolveWorktreeForBoardRole(config, boardId, role, options),
     }

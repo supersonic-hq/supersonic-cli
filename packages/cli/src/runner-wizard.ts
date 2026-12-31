@@ -23,10 +23,10 @@ import {
   type ColorDepth,
   type DetectedAgentOption,
   type LocalBoardRunnerConfig,
+  type LocalRoleRunnerConfig,
   type LocalRunnerConfig,
   type ResolvedRoleRunnerConfig,
   type ResolvedWorkspaceConfig,
-  type RoleRunnerConfig,
   type SupersonicLocalConfig,
   type SupersonicLocalConfigInput,
   type TuiPalette,
@@ -579,7 +579,7 @@ export async function runRunnerSetupWizard(
 
       const sharedBoard = loaded.shared?.runner?.boards?.[board.id]
       const existingLocalBoard = loaded.local?.runner?.boards?.[board.id]
-      const nextLocalBoardRoles: Record<string, RoleRunnerConfig | null> = {
+      const nextLocalBoardRoles: Record<string, LocalRoleRunnerConfig | null> = {
         ...(existingLocalBoard ? (existingLocalBoard.roles ?? {}) : {}),
       }
 
@@ -588,23 +588,64 @@ export async function runRunnerSetupWizard(
         const sharedRole = sharedBoard?.roles?.[role]
         const existingLocalRole = existingLocalBoard?.roles?.[role]
         if (nextRoleConfig) {
-          const sparseRole: RoleRunnerConfig = {}
+          const sparseRole: LocalRoleRunnerConfig = {}
           if (
             nextRoleConfig.agent !== effectiveDefaultAgent ||
             (sharedRole?.agent !== undefined && sharedRole.agent !== nextRoleConfig.agent)
           ) {
             sparseRole.agent = nextRoleConfig.agent
           }
-          const preservedModel =
-            nextRoleConfig.model?.trim() ||
-            existingLocalRole?.model?.trim() ||
-            existingBoardRoles[role]?.model?.trim() ||
-            undefined
-          if (
-            preservedModel &&
-            (sharedRole?.model !== preservedModel || existingLocalRole?.model !== undefined)
-          ) {
-            sparseRole.model = preservedModel
+          const localModelCleared =
+            !nextRoleConfig.model?.trim() &&
+            existingLocalRole !== null &&
+            existingLocalRole !== undefined &&
+            existingLocalRole.model === null &&
+            sharedRole?.model !== undefined
+          if (localModelCleared) {
+            sparseRole.model = null
+          } else {
+            const preservedModel =
+              nextRoleConfig.model?.trim() ||
+              (existingLocalRole && existingLocalRole !== null
+                ? existingLocalRole.model?.trim()
+                : undefined) ||
+              existingBoardRoles[role]?.model?.trim() ||
+              undefined
+            if (
+              preservedModel &&
+              (sharedRole?.model !== preservedModel ||
+                (existingLocalRole &&
+                  existingLocalRole !== null &&
+                  existingLocalRole.model !== undefined))
+            ) {
+              sparseRole.model = preservedModel
+            }
+          }
+          const localThinkingCleared =
+            !nextRoleConfig.thinking?.trim() &&
+            existingLocalRole !== null &&
+            existingLocalRole !== undefined &&
+            existingLocalRole.thinking === null &&
+            sharedRole?.thinking !== undefined
+          if (localThinkingCleared) {
+            sparseRole.thinking = null
+          } else {
+            const preservedThinking =
+              nextRoleConfig.thinking?.trim() ||
+              (existingLocalRole && existingLocalRole !== null
+                ? existingLocalRole.thinking?.trim()
+                : undefined) ||
+              existingBoardRoles[role]?.thinking?.trim() ||
+              undefined
+            if (
+              preservedThinking &&
+              (sharedRole?.thinking !== preservedThinking ||
+                (existingLocalRole &&
+                  existingLocalRole !== null &&
+                  existingLocalRole.thinking !== undefined))
+            ) {
+              sparseRole.thinking = preservedThinking
+            }
           }
           if (
             nextRoleConfig.max_concurrency !== 1 ||

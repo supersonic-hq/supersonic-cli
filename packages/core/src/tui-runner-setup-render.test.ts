@@ -64,7 +64,9 @@ describe('tui-runner-setup-render', () => {
       height: 20,
       palette: plainPalette,
     }).join('\n')
-    expect(desktopText).toContain('Concurrency')
+    expect(desktopText).toContain('Model')
+    expect(desktopText).toContain('Thinking')
+    expect(desktopText).toContain('Slots')
     expect(desktopText).toContain('Worktree')
   })
 

@@ -843,4 +843,263 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(promptText).toContain('ENG-345: Safe interactive takeover')
     expect(promptText).toContain('mode: "resume"')
   })
+
+  it('assembles verified model and thinking/effort CLI flags for all 5 official agents on run and resume', () => {
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const task = {
+      projectId: 'proj-1',
+      boardId: 'board-1',
+      taskId: 'task-1',
+      taskKey: 'ENG-406',
+      taskTitle: 'Model & thinking selection',
+      role: 'developer',
+      runId: '11111111-1111-4111-8111-111111111111',
+      worktreePath: '/tmp/wt/ENG-406',
+    }
+
+    // 1. Claude Code: --model <m> --effort <level>
+    const claudeRun = buildAgentLaunchSpec({
+      agent: 'claude-code',
+      model: 'opus',
+      thinking: 'xhigh',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(claudeRun.model).toBe('opus')
+    expect(claudeRun.thinking).toBe('xhigh')
+    expect(claudeRun.args.slice(0, 8)).toEqual([
+      '--dangerously-skip-permissions',
+      '--session-id',
+      task.runId,
+      '--model',
+      'opus',
+      '--effort',
+      'xhigh',
+      '--print',
+    ])
+    const claudeResume = buildAgentResumeSpec({
+      agent: 'claude-code',
+      model: 'opus',
+      thinking: 'xhigh',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+      sessionId: task.runId,
+    })
+    expect(claudeResume.args).toEqual([
+      '--dangerously-skip-permissions',
+      '--model',
+      'opus',
+      '--effort',
+      'xhigh',
+      '--resume',
+      task.runId,
+    ])
+
+    // 2. Codex: --model <m> -c model_reasoning_effort=<level>
+    const codexRun = buildAgentLaunchSpec({
+      agent: 'codex',
+      model: 'gpt-5.4',
+      thinking: 'high',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(codexRun.args.slice(0, 6)).toEqual([
+      'exec',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--model',
+      'gpt-5.4',
+      '-c',
+      'model_reasoning_effort=high',
+    ])
+    const codexThinkingOnly = buildAgentLaunchSpec({
+      agent: 'codex',
+      thinking: 'low',
+      task,
+      permissions: 'prompt',
+      homeDir,
+      workspaceDir,
+    })
+    expect(codexThinkingOnly.args.slice(0, 5)).toEqual([
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      '-c',
+      'model_reasoning_effort=low',
+    ])
+    const codexResume = buildAgentResumeSpec({
+      agent: 'codex',
+      model: 'gpt-5.4',
+      thinking: 'high',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+    })
+    expect(codexResume.args).toEqual([
+      'resume',
+      '--model',
+      'gpt-5.4',
+      '-c',
+      'model_reasoning_effort=high',
+      '--last',
+    ])
+
+    // 3. Antigravity: --model <m> --effort <level>
+    const agyRun = buildAgentLaunchSpec({
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      thinking: 'high',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(agyRun.args.slice(0, 8)).toEqual([
+      '--dangerously-skip-permissions',
+      '--mode',
+      'auto',
+      '--model',
+      'gemini-4-neon-high',
+      '--effort',
+      'high',
+      '--print',
+    ])
+    const agyFallback = buildAgentResumeSpec({
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      thinking: 'max',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+      safeFallback: true,
+    })
+    expect(agyFallback.args.slice(0, 8)).toEqual([
+      '--dangerously-skip-permissions',
+      '--mode',
+      'auto',
+      '--model',
+      'gemini-4-neon-high',
+      '--effort',
+      'max',
+      '--prompt-interactive',
+    ])
+
+    // 4. Pi: --model <pattern> --thinking <level>
+    const piRun = buildAgentLaunchSpec({
+      agent: 'pi',
+      model: 'openai-codex/gpt-6.1-sol',
+      thinking: 'xhigh',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(piRun.args.slice(0, 9)).toEqual([
+      '--approve',
+      '--session-id',
+      task.runId,
+      '--model',
+      'openai-codex/gpt-6.1-sol',
+      '--thinking',
+      'xhigh',
+      '-p',
+      '--',
+    ])
+    const piResume = buildAgentResumeSpec({
+      agent: 'pi',
+      model: 'openai-codex/gpt-6.1-sol',
+      thinking: 'off',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+    })
+    expect(piResume.args).toEqual([
+      '--approve',
+      '--model',
+      'openai-codex/gpt-6.1-sol',
+      '--thinking',
+      'off',
+      '--continue',
+    ])
+
+    // 5. OpenCode: --model provider/model#variant on run only (omits bare #variant if model unset; avoids double #; omits on root resume)
+    const opencodeRun = buildAgentLaunchSpec({
+      agent: 'opencode',
+      model: 'openai/gpt-6.1-sol',
+      thinking: 'high',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(opencodeRun.args.slice(0, 3)).toEqual(['run', '--model', 'openai/gpt-6.1-sol#high'])
+
+    const opencodeExplicitHash = buildAgentLaunchSpec({
+      agent: 'opencode',
+      model: 'openai/gpt-6.1-sol#max',
+      thinking: 'low',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(opencodeExplicitHash.args.slice(0, 3)).toEqual([
+      'run',
+      '--model',
+      'openai/gpt-6.1-sol#max',
+    ])
+
+    const opencodeThinkingNoModel = buildAgentLaunchSpec({
+      agent: 'opencode',
+      thinking: 'high',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(opencodeThinkingNoModel.args[0]).toBe('run')
+    expect(opencodeThinkingNoModel.args).not.toContain('--model')
+
+    const opencodeResume = buildAgentResumeSpec({
+      agent: 'opencode',
+      model: 'openai/gpt-6.1-sol',
+      thinking: 'high',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+    })
+    expect(opencodeResume.args).toEqual(['--continue'])
+
+    // 6. Custom templates expand {{model}} and {{thinking}} cleanly (and no-op when omitted)
+    const customRun = buildAgentLaunchSpec({
+      agent: 'my-bot',
+      model: 'custom-m',
+      thinking: 'high',
+      task,
+      homeDir,
+      workspaceDir,
+      customTemplates: {
+        'my-bot': {
+          command: 'my-bot',
+          args: ['--m', '{{model}}', '--think', '{{thinking}}', '{{prompt}}'],
+          resume: ['my-bot', '--resume', '--m', '{{model}}', '--think', '{{thinking}}'],
+        },
+      },
+    })
+    expect(customRun.args.slice(0, 4)).toEqual(['--m', 'custom-m', '--think', 'high'])
+    const customResume = buildAgentResumeSpec({
+      agent: 'my-bot',
+      model: 'custom-m',
+      thinking: 'high',
+      worktreePath: task.worktreePath,
+      customTemplates: {
+        'my-bot': {
+          command: 'my-bot',
+          args: ['--prompt', '{{prompt}}'],
+          resume: ['my-bot', '--resume', '--m', '{{model}}', '--think', '{{thinking}}'],
+        },
+      },
+    })
+    expect(customResume.args).toEqual(['--resume', '--m', 'custom-m', '--think', 'high'])
+  })
 })

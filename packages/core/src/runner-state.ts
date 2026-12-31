@@ -27,6 +27,8 @@ export interface RunnerSlot {
   boardKey?: string
   role: string
   agent: string
+  model?: string
+  thinking?: string
   taskId: string
   taskKey: string
   runId: string
@@ -77,6 +79,8 @@ export interface TaskCircuitBreakerEntry {
 
 export interface RunnerRoleLimitConfig {
   agent: string
+  model?: string
+  thinking?: string
   max_concurrency: number
   worktree?: boolean
 }
@@ -834,6 +838,8 @@ export function tryBeginDispatch(
     ...(boardKey ? { boardKey } : {}),
     role,
     agent: roleConfig.agent,
+    ...(roleConfig.model ? { model: roleConfig.model } : {}),
+    ...(roleConfig.thinking ? { thinking: roleConfig.thinking } : {}),
     taskId,
     taskKey,
     runId,

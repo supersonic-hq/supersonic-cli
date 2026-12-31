@@ -125,4 +125,69 @@ describe('cli-account commands and parsers', () => {
       project: { project_id: projectId, board_id: boardId },
     })
   })
+
+  it('surfaces configured per-role model and thinking in supersonic status human and --json output', async () => {
+    const dir = makeTempDir()
+    const cwd = join(dir, 'repo')
+    const configDir = join(dir, 'cfg')
+    const cacheDir = join(dir, 'cache')
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const boardId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+    saveProjectConfig(cwd, {
+      project_id: projectId,
+      board_id: boardId,
+      default_agent: 'claude-code',
+      runner: {
+        boards: {
+          [boardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: {
+              developer: { enabled: true, model: 'opus', thinking: 'high', max_concurrency: 2 },
+              reviewer: { enabled: true, agent: 'codex', thinking: 'xhigh', max_concurrency: 1 },
+            },
+          },
+        },
+      },
+    })
+
+    const { result: humanRes } = await runStatusCommand([], {
+      cwd,
+      configDir,
+      cacheDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+    })
+    expect(humanRes.exitCode).toBe(0)
+    expect(humanRes.stdout).toContain('developer (opus · high)')
+    expect(humanRes.stdout).toContain('reviewer (xhigh)')
+
+    const { result: jsonRes } = await runStatusCommand(['--json'], {
+      cwd,
+      configDir,
+      cacheDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+    })
+    expect(jsonRes.exitCode).toBe(0)
+    expect(JSON.parse(jsonRes.stdout)).toMatchObject({
+      runner: {
+        boards: [
+          {
+            roles: {
+              developer: {
+                agent: 'claude-code',
+                model: 'opus',
+                thinking: 'high',
+              },
+              reviewer: {
+                agent: 'codex',
+                model: null,
+                thinking: 'xhigh',
+              },
+            },
+          },
+        ],
+      },
+    })
+  })
 })

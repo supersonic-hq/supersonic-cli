@@ -1654,6 +1654,10 @@ describe('runCli', () => {
     await new Promise((r) => setTimeout(r, 15))
     ttyIn2.write('\u001b[D') // codex -> claude-code
     await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\t') // model col
+    await new Promise((r) => setTimeout(r, 15))
+    ttyIn2.write('\t') // thinking col
+    await new Promise((r) => setTimeout(r, 15))
     ttyIn2.write('\t') // concurrency col
     await new Promise((r) => setTimeout(r, 15))
     ttyIn2.write('\t') // worktree col

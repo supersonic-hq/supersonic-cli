@@ -77,6 +77,7 @@ export async function launchWorkerForSlot(
   const launchSpec = buildAgentLaunchSpec({
     agent: roleConfig.agent,
     ...(roleConfig.model ? { model: roleConfig.model } : {}),
+    ...(roleConfig.thinking ? { thinking: roleConfig.thinking } : {}),
     permissions,
     task: {
       projectId,

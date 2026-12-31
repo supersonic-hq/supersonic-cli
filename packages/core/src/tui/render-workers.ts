@@ -70,8 +70,14 @@ export function renderRunnerHeaderStrip(
       const isPaused =
         pausedCompositeSet.has(`${slot.boardId ?? ''}:${slot.role}`) ||
         (!slot.boardId && state.pausedRoles.some((p) => p.role === slot.role))
-      const roleLabel =
+      const baseRoleLabel =
         isMultiBoard && slot.boardKey ? `${slot.boardKey} · ${slot.role}` : slot.role
+      const slotMeta =
+        width >= 100
+          ? [slot.model?.trim(), slot.thinking?.trim()].filter((v): v is string => Boolean(v))
+          : []
+      const roleLabel =
+        slotMeta.length > 0 ? `${baseRoleLabel} (${slotMeta.join('/')})` : baseRoleLabel
       const ratio = `${String(effectiveActive)}/${String(slot.max)}`
       if (!palette.enabled) {
         return isPaused ? `${roleLabel} ${ratio} [PAUSED]` : `${roleLabel} ${ratio}`
@@ -314,7 +320,11 @@ export function renderActiveWorkerRow(params: {
       : worker.summary && worker.state !== 'working'
         ? worker.summary
         : undefined
-  const roleAgent = compact ? worker.role : `${worker.role} · ${worker.agent}`
+  const roleAgent = compact
+    ? worker.role
+    : [worker.role, worker.agent, worker.model?.trim(), worker.thinking?.trim()]
+        .filter((part): part is string => Boolean(part))
+        .join(' · ')
   const repeatPlain = repeatCount > 1 ? ` ×${String(repeatCount)}` : ''
   const repeatStyled = repeatPlain
     ? badge.kind === 'attention'

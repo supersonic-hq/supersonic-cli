@@ -1,6 +1,15 @@
 import type { TuiMouseEvent } from '@earendil-works/pi-tui'
 import type { AgentPermissionMode } from './config'
 import {
+  applyRoleModel,
+  applyRoleThinking,
+  handleModelPickerKey,
+  handleThinkingPickerKey,
+  openModelPickerForRole,
+  openThinkingPickerForRole,
+  updateRoleWithAgentChange,
+} from './tui-runner-setup-pickers'
+import {
   NO_ENABLED_BOARDS_NOTICE,
   RUNNER_SETUP_BOARD_ENABLED_ROW,
   RUNNER_SETUP_BOARD_TABS_ROW,
@@ -8,9 +17,12 @@ import {
   RUNNER_SETUP_MAX_CONCURRENCY,
   RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY,
   RUNNER_SETUP_MIN_CONCURRENCY,
+  buildModelPickerItems,
   getGlobalConcurrencyRow,
   getMinRow,
+  getModelOptionsForAgent,
   getPermissionsRow,
+  getThinkingChoicesForRole,
   syncActiveBoardFields,
   updateActiveBoardDraft,
   type RunnerSetupAction,
@@ -37,6 +49,8 @@ function buildFocusStops(setup: RunnerSetupState): FocusStop[] {
     stops.push({ row: i, col: 'enabled' })
     stops.push({ row: i, col: 'agent' })
     if (role.agent !== null) {
+      stops.push({ row: i, col: 'model' })
+      stops.push({ row: i, col: 'thinking' })
       stops.push({ row: i, col: 'concurrency' })
       if (setup.isGitRepo) {
         stops.push({ row: i, col: 'worktree' })
@@ -130,6 +144,8 @@ function switchBoardTab(setup: RunnerSetupState, nextIndex: number): RunnerSetup
     focusedRow: nextRow,
     focusedCol: nextCol,
     agentPicker: null,
+    modelPicker: null,
+    thinkingPicker: null,
   })
 }
 
@@ -250,10 +266,23 @@ function toggleRoleEnabled(setup: RunnerSetupState, roleIdx: number): RunnerSetu
     return setup
   }
   const nextEnabled = !target.enabled
-  const fallbackAgent =
-    nextEnabled && target.agent === null
-      ? (setup.agentChoices.find((choice): choice is string => choice !== null) ?? null)
-      : target.agent
+  if (nextEnabled && target.agent === null) {
+    const fallbackAgent =
+      setup.agentChoices.find((choice): choice is string => choice !== null) ?? null
+    const changed = updateRoleWithAgentChange(target, fallbackAgent)
+    return updateActiveBoardDraft(
+      {
+        ...setup,
+        validationNotice: changed.notice,
+      },
+      (board) => ({
+        ...board,
+        roles: board.roles.map((r, i) =>
+          i === roleIdx ? { ...changed.nextRole, enabled: fallbackAgent !== null } : r,
+        ),
+      }),
+    )
+  }
   return updateActiveBoardDraft(
     {
       ...setup,
@@ -261,9 +290,7 @@ function toggleRoleEnabled(setup: RunnerSetupState, roleIdx: number): RunnerSetu
     },
     (board) => ({
       ...board,
-      roles: board.roles.map((r, i) =>
-        i === roleIdx ? { ...r, enabled: nextEnabled, agent: fallbackAgent } : r,
-      ),
+      roles: board.roles.map((r, i) => (i === roleIdx ? { ...r, enabled: nextEnabled } : r)),
     }),
   )
 }
@@ -343,24 +370,34 @@ export function handleRunnerSetupKey(
     }
     if (key === '\r' || key === '\n' || key === ' ') {
       const chosen = setup.agentChoices[picker.selectedIndex] ?? null
+      const currentRoleDraft = setup.roles[picker.roleIndex]
+      const changed = currentRoleDraft ? updateRoleWithAgentChange(currentRoleDraft, chosen) : null
       const nextState = updateActiveBoardDraft(
         {
           ...setup,
           agentPicker: null,
-          validationNotice: null,
+          validationNotice: changed?.notice ?? null,
         },
         (board) => ({
           ...board,
           roles: board.roles.map((r, i) =>
-            i === picker.roleIndex
-              ? { ...r, agent: chosen, ...(chosen === null ? { enabled: false } : {}) }
-              : r,
+            i === picker.roleIndex && changed ? changed.nextRole : r,
           ),
         }),
       )
       return { state: nextState, action: { type: 'none' } }
     }
     return { state: setup, action: { type: 'none' } }
+  }
+
+  // 2b. Inline model picker overlay (supports filter + direct custom model ID entry)
+  if (setup.modelPicker) {
+    return handleModelPickerKey(setup, key)
+  }
+
+  // 2c. Inline thinking / effort picker overlay
+  if (setup.thinkingPicker) {
+    return handleThinkingPickerKey(setup, key)
   }
 
   // 3. Cancel without writing
@@ -440,6 +477,20 @@ export function handleRunnerSetupKey(
     }
   }
 
+  // 7b. Quick-clear Backspace/Delete on model or thinking column
+  if (
+    (key === '\u007f' || key === '\b' || key === '\u001b[3~') &&
+    currentRole &&
+    currentRole.agent !== null
+  ) {
+    if (setup.focusedCol === 'model') {
+      return { state: applyRoleModel(setup, setup.focusedRow, null), action: { type: 'none' } }
+    }
+    if (setup.focusedCol === 'thinking') {
+      return { state: applyRoleThinking(setup, setup.focusedRow, null), action: { type: 'none' } }
+    }
+  }
+
   // 8. Value editing: Left/Right (and h/l)
   const isLeft = key === '\u001b[D' || key === '\u001bOD' || key === 'h'
   const isRight = key === '\u001b[C' || key === '\u001bOC' || key === 'l'
@@ -492,22 +543,42 @@ export function handleRunnerSetupKey(
       const curIdx = choices.indexOf(currentRole.agent)
       const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + choices.length) % choices.length
       const nextAgent = choices[nextIdx] ?? null
+      const changed = updateRoleWithAgentChange(currentRole, nextAgent)
       const nextState = updateActiveBoardDraft(
         {
           ...setup,
           focusedCol: nextAgent === null ? 'agent' : setup.focusedCol,
-          validationNotice: null,
+          validationNotice: changed.notice,
         },
         (board) => ({
           ...board,
-          roles: board.roles.map((r, i) =>
-            i === setup.focusedRow
-              ? { ...r, agent: nextAgent, ...(nextAgent === null ? { enabled: false } : {}) }
-              : r,
-          ),
+          roles: board.roles.map((r, i) => (i === setup.focusedRow ? changed.nextRole : r)),
         }),
       )
       return { state: nextState, action: { type: 'none' } }
+    }
+
+    if (setup.focusedCol === 'model' && currentRole.agent !== null) {
+      const modelOptions = getModelOptionsForAgent(setup, currentRole.agent, currentRole.model)
+      const choices: Array<string | null> = [null, ...modelOptions.map((opt) => opt.id)]
+      const curVal = currentRole.model?.trim() || null
+      const curIdx = choices.indexOf(curVal)
+      const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + choices.length) % choices.length
+      return {
+        state: applyRoleModel(setup, setup.focusedRow, choices[nextIdx] ?? null),
+        action: { type: 'none' },
+      }
+    }
+
+    if (setup.focusedCol === 'thinking' && currentRole.agent !== null) {
+      const choices = getThinkingChoicesForRole(currentRole.agent)
+      const curVal = currentRole.thinking?.trim() || null
+      const curIdx = choices.indexOf(curVal)
+      const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + choices.length) % choices.length
+      return {
+        state: applyRoleThinking(setup, setup.focusedRow, choices[nextIdx] ?? null),
+        action: { type: 'none' },
+      }
     }
 
     if (setup.focusedCol === 'concurrency' && currentRole.agent !== null) {
@@ -589,7 +660,23 @@ export function handleRunnerSetupKey(
             selectedIndex: curIdx,
             scrollOffset: 0,
           },
+          modelPicker: null,
+          thinkingPicker: null,
         },
+        action: { type: 'none' },
+      }
+    }
+
+    if (setup.focusedCol === 'model' && currentRole.agent !== null) {
+      return {
+        state: openModelPickerForRole(setup, setup.focusedRow),
+        action: { type: 'none' },
+      }
+    }
+
+    if (setup.focusedCol === 'thinking' && currentRole.agent !== null) {
+      return {
+        state: openThinkingPickerForRole(setup, setup.focusedRow),
         action: { type: 'none' },
       }
     }
@@ -647,18 +734,18 @@ export function handleRunnerSetupMouse(
     const hitChoice = hitMap.agentPickerRows.find((r) => rectContains(r.rect, event.x, event.y))
     if (hitChoice) {
       const chosen = setup.agentChoices[hitChoice.choiceIndex] ?? null
+      const currentRoleDraft = setup.roles[setup.agentPicker.roleIndex]
+      const changed = currentRoleDraft ? updateRoleWithAgentChange(currentRoleDraft, chosen) : null
       const nextState = updateActiveBoardDraft(
         {
           ...setup,
           agentPicker: null,
-          validationNotice: null,
+          validationNotice: changed?.notice ?? null,
         },
         (board) => ({
           ...board,
           roles: board.roles.map((r, i) =>
-            i === setup.agentPicker!.roleIndex
-              ? { ...r, agent: chosen, ...(chosen === null ? { enabled: false } : {}) }
-              : r,
+            i === setup.agentPicker!.roleIndex && changed ? changed.nextRole : r,
           ),
         }),
       )
@@ -666,6 +753,44 @@ export function handleRunnerSetupMouse(
     }
     return {
       state: { ...setup, agentPicker: null },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  if (setup.modelPicker && hitMap.modelPickerRows) {
+    const hitItem = hitMap.modelPickerRows.find((r) => rectContains(r.rect, event.x, event.y))
+    if (hitItem) {
+      const items = buildModelPickerItems(setup, setup.modelPicker)
+      const chosen = items[hitItem.itemIndex]
+      if (chosen) {
+        return {
+          state: applyRoleModel(setup, setup.modelPicker.roleIndex, chosen.id),
+          action: { type: 'none' },
+          handled: true,
+        }
+      }
+    }
+    return {
+      state: { ...setup, modelPicker: null },
+      action: { type: 'none' },
+      handled: true,
+    }
+  }
+
+  if (setup.thinkingPicker && hitMap.thinkingPickerRows) {
+    const hitChoice = hitMap.thinkingPickerRows.find((r) => rectContains(r.rect, event.x, event.y))
+    if (hitChoice) {
+      const choices = getThinkingChoicesForRole(setup.thinkingPicker.agent)
+      const chosen = choices[hitChoice.choiceIndex] ?? null
+      return {
+        state: applyRoleThinking(setup, setup.thinkingPicker.roleIndex, chosen),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    return {
+      state: { ...setup, thinkingPicker: null },
       action: { type: 'none' },
       handled: true,
     }
@@ -723,7 +848,31 @@ export function handleRunnerSetupMouse(
             selectedIndex: curIdx,
             scrollOffset: 0,
           },
+          modelPicker: null,
+          thinkingPicker: null,
         },
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (
+      roleDraft.agent !== null &&
+      rowHit.modelRect &&
+      rectContains(rowHit.modelRect, event.x, event.y)
+    ) {
+      return {
+        state: openModelPickerForRole(setup, rowHit.roleIndex),
+        action: { type: 'none' },
+        handled: true,
+      }
+    }
+    if (
+      roleDraft.agent !== null &&
+      rowHit.thinkingRect &&
+      rectContains(rowHit.thinkingRect, event.x, event.y)
+    ) {
+      return {
+        state: openThinkingPickerForRole(setup, rowHit.roleIndex),
         action: { type: 'none' },
         handled: true,
       }

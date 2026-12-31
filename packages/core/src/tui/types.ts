@@ -49,6 +49,8 @@ export interface CockpitWorkerItem {
   boardKey?: string
   role: string
   agent: string
+  model?: string
+  thinking?: string
   runId: string
   sessionId?: string
   worktreePath: string
@@ -96,6 +98,8 @@ export interface CockpitRoleConcurrency {
   boardKey?: string
   role: string
   agent: string
+  model?: string
+  thinking?: string
   active: number
   max: number
 }
@@ -351,6 +355,7 @@ export interface LaunchTaskFromCockpitOptions {
   task: BoardTaskSummary
   agent: string
   model?: string
+  thinking?: string
   permissions?: AgentPermissionMode
   repoRoot: string
   homeDir?: string

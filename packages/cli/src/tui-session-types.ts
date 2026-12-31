@@ -8,6 +8,7 @@ import {
   formatOsc8Hyperlink,
   formatTerminalLinkLine,
   type AgentLaunchSpec,
+  type AgentModelCatalogResult,
   type AgentSpawner,
   type BinaryInstalledChecker,
   type BoardListItem,
@@ -138,6 +139,10 @@ export interface InteractiveTuiSessionOptions {
   listenersPollMs?: number
   docLoadDebounceMs?: number
   isBinaryInstalled?: BinaryInstalledChecker
+  probeModels?: (
+    agent: string,
+    opts?: { signal?: AbortSignal; env?: NodeJS.ProcessEnv },
+  ) => Promise<AgentModelCatalogResult>
   signal?: AbortSignal
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
   onBeforeLoop?: () => void | Promise<void>
@@ -331,6 +336,8 @@ export function buildMultiBoardRoleSlots(
         ...(board.boardKey ? { boardKey: board.boardKey } : {}),
         role,
         agent: cfg.agent,
+        ...(cfg.model ? { model: cfg.model } : {}),
+        ...(cfg.thinking ? { thinking: cfg.thinking } : {}),
         active,
         max: cfg.max_concurrency,
       })
@@ -364,6 +371,8 @@ export function manifestToCockpitWorkerItem(
     ...(boardKey ? { boardKey } : {}),
     role: manifest.role,
     agent: manifest.agent,
+    ...(manifest.model ? { model: manifest.model } : {}),
+    ...(manifest.thinking ? { thinking: manifest.thinking } : {}),
     runId: manifest.runId,
     ...(manifest.sessionId ? { sessionId: manifest.sessionId } : {}),
     worktreePath: manifest.worktreePath,
@@ -424,7 +433,8 @@ export function formatWorkerExitSummary(workers: readonly CockpitWorkerItem[]): 
     `Stopped claiming new tasks. ${String(workers.length)} detached ${workers.length === 1 ? 'worker remains' : 'workers remain'} running:`,
   ]
   for (const w of workers) {
-    lines.push(`  - ${w.taskKey} (${w.role} · ${w.agent}) → log ${w.logPath ?? w.target}`)
+    const label = [w.role, w.agent, w.model, w.thinking].filter(Boolean).join(' · ')
+    lines.push(`  - ${w.taskKey} (${label}) → log ${w.logPath ?? w.target}`)
   }
   return `${lines.join('\n')}\n`
 }
