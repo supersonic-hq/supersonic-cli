@@ -1,9 +1,16 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { buildAgentLaunchSpec, type AgentLaunchSpec } from './agent-clients'
 import type { AgentPermissionMode, CustomAgentTemplate, ResolvedRoleRunnerConfig } from './config'
 import type { WorkspaceEvent } from './events'
 import { RestApiError } from './rest-client'
+import { updateWorkerRunManifest } from './run-manifests'
 import type { RunnerSlot, WorkerTargetInfo } from './runner-state'
+import {
+  createWorkerLogTailer,
+  extractWorkerSessionIdFromLog,
+  type WorkerLogTailer,
+} from './worker-log-tailer'
 import type { WorktreeProvider } from './worktree'
 
 export interface LaunchWorkerForSlotParams {
@@ -118,6 +125,112 @@ export async function launchWorkerForSlot(
   }
 
   return { aborted: false, slot, spawned }
+}
+
+export interface SlotSessionIdCapturer {
+  readonly logPath: string
+  readonly sessionId: string | undefined
+  poll(): string | undefined
+  flush(): string | undefined
+}
+
+export interface CreateSlotSessionIdCapturerParams {
+  readonly repoRoot: string
+  readonly agent: string
+  readonly taskKey: string
+  readonly runId: string
+  readonly logPath: string
+  readonly initialSessionId?: string
+  readonly onCaptured?: (sessionId: string) => void
+}
+
+export function persistCapturedSlotSessionId(params: {
+  readonly repoRoot: string
+  readonly taskKey: string
+  readonly runId: string
+  readonly logPath: string
+  readonly sessionId: string
+}): void {
+  const { repoRoot, taskKey, runId, logPath, sessionId } = params
+  if (!existsSync(repoRoot)) {
+    return
+  }
+  try {
+    updateWorkerRunManifest(repoRoot, { taskKey, runId, logPath }, { sessionId })
+  } catch {
+    // Best-effort manifest session_id persistence
+  }
+}
+
+export function createSlotSessionIdCapturer(
+  params: CreateSlotSessionIdCapturerParams,
+): SlotSessionIdCapturer | null {
+  const tailer: WorkerLogTailer = createWorkerLogTailer({
+    logPath: params.logPath,
+    agent: params.agent,
+  })
+  if (!tailer.structured) {
+    return null
+  }
+
+  let capturedSessionId = params.initialSessionId?.trim() || undefined
+
+  const handleCandidate = (candidate: string | undefined): string | undefined => {
+    const normalized = candidate?.trim() || undefined
+    if (!normalized || normalized === capturedSessionId) {
+      return undefined
+    }
+    capturedSessionId = normalized
+    persistCapturedSlotSessionId({
+      repoRoot: params.repoRoot,
+      taskKey: params.taskKey,
+      runId: params.runId,
+      logPath: params.logPath,
+      sessionId: normalized,
+    })
+    params.onCaptured?.(normalized)
+    return normalized
+  }
+
+  return {
+    logPath: params.logPath,
+    get sessionId() {
+      return capturedSessionId
+    },
+    poll() {
+      const res = tailer.poll()
+      return handleCandidate(res.sessionId)
+    },
+    flush() {
+      const res = tailer.flush()
+      return handleCandidate(res.sessionId)
+    },
+  }
+}
+
+export function captureSlotSessionIdFromLog(params: {
+  readonly repoRoot: string
+  readonly slot: Pick<RunnerSlot, 'agent' | 'taskKey' | 'runId' | 'sessionId' | 'target'>
+}): string | undefined {
+  const { repoRoot, slot } = params
+  const logPath = slot.target?.logPath ?? slot.target?.target
+  if (!logPath) {
+    return slot.sessionId
+  }
+  const extracted = extractWorkerSessionIdFromLog(slot.agent, logPath)
+  if (!extracted) {
+    return slot.sessionId
+  }
+  if (extracted !== slot.sessionId) {
+    persistCapturedSlotSessionId({
+      repoRoot,
+      taskKey: slot.taskKey,
+      runId: slot.runId,
+      logPath,
+      sessionId: extracted,
+    })
+  }
+  return extracted
 }
 
 const MAX_STDERR_TAIL_BYTES = 16_384

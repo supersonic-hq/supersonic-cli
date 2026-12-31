@@ -32,6 +32,7 @@ import {
   persistStartedWorkerManifest,
 } from './runner-outcome'
 import {
+  captureSlotSessionIdFromLog,
   defaultAgentSpawner,
   extractLastStderrLine,
   isBoardRemovedEvent,
@@ -120,6 +121,7 @@ export interface QueueRunnerOptions {
   postHandoffGraceMs?: number
   leaseExpiredGraceMs?: number
   postHandoffPollMs?: number
+  sessionIdPollMs?: number
   permissions?: AgentPermissionMode
   circuitBreakerMaxNoProgress?: number
   circuitBreakerMaxDispatchesInWindow?: number
@@ -218,6 +220,10 @@ export class AutonomousQueueRunner {
     this.initialBoardCount = this.watchedBoards.size
     this.fsmConfig = this.buildFsmConfig()
     this.slotMonitor = new RunnerSlotMonitor({
+      repoRoot: options.repoRoot,
+      ...(options.sessionIdPollMs !== undefined
+        ? { sessionIdPollMs: options.sessionIdPollMs }
+        : {}),
       ...(options.postHandoffPollMs !== undefined
         ? { postHandoffPollMs: options.postHandoffPollMs }
         : {}),
@@ -242,6 +248,14 @@ export class AutonomousQueueRunner {
         this.formatBoardRoleLabel(boardId, role, fallbackBoardKey),
       log: (message) => this.log(message),
       trackCompletion: (promise) => this.trackCompletion(promise),
+      onSlotSessionIdCaptured: (taskId, sessionId) => {
+        const active = this.state.activeSlots.get(taskId)
+        if (!active || active.sessionId === sessionId) {
+          return
+        }
+        this.state = updateSlotDetails(this.state, taskId, { sessionId })
+        this.notifyStateChange()
+      },
       onSlotExited: (slot, exit, finalizeOpts) => this.finalizeSlotExit(slot, exit, finalizeOpts),
     })
     this.drainDeps = {
@@ -953,7 +967,20 @@ export class AutonomousQueueRunner {
     options?: SlotMonitorFinalizeOptions,
   ): Promise<void> {
     const { exitCode, signal, stderr } = exit
-    const currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
+    let currentSlot = this.state.activeSlots.get(slot.taskId) ?? slot
+    const capturedSessionId = captureSlotSessionIdFromLog({
+      repoRoot: this.options.repoRoot,
+      slot: currentSlot,
+    })
+    if (capturedSessionId && capturedSessionId !== currentSlot.sessionId) {
+      this.state = updateSlotDetails(this.state, currentSlot.taskId, {
+        sessionId: capturedSessionId,
+      })
+      currentSlot = this.state.activeSlots.get(currentSlot.taskId) ?? {
+        ...currentSlot,
+        sessionId: capturedSessionId,
+      }
+    }
 
     let observation: SlotExitTaskObservation | null = options?.preObserved ?? null
     if (

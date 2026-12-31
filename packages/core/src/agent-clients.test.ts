@@ -176,7 +176,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       expect(spec.prompt).toContain('task_locked')
     }
 
-    // 1. Claude Code (supports deterministic --session-id <uuid> on creation)
+    // 1. Claude Code (supports deterministic --session-id <uuid> on creation + stream-json NDJSON)
     const claudeAuto = specFor('claude-code', 'auto')
     const expectedClaudeSessionId = deriveDeterministicSessionId('claude-code', sampleTask.runId)!
     expect(claudeAuto.command).toBe('claude')
@@ -185,6 +185,9 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--dangerously-skip-permissions',
       '--session-id',
       expectedClaudeSessionId,
+      '--output-format',
+      'stream-json',
+      '--verbose',
       '--print',
       claudeAuto.prompt,
     ])
@@ -193,23 +196,33 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(claudePrompt.args).toEqual([
       '--session-id',
       expectedClaudeSessionId,
+      '--output-format',
+      'stream-json',
+      '--verbose',
       '--print',
       claudePrompt.prompt,
     ])
 
-    // 2. Codex (no caller-supplied creation session ID flag)
+    // 2. Codex (exec --json detached NDJSON; thread_id captured from stream)
     const codexAuto = specFor('codex', 'auto')
     expect(codexAuto.command).toBe('codex')
     expect(codexAuto.sessionId).toBeUndefined()
     expect(codexAuto.args).toEqual([
       'exec',
+      '--json',
       '--dangerously-bypass-approvals-and-sandbox',
       codexAuto.prompt,
     ])
     const codexPrompt = specFor('codex', 'prompt')
-    expect(codexPrompt.args).toEqual(['exec', '--sandbox', 'workspace-write', codexPrompt.prompt])
+    expect(codexPrompt.args).toEqual([
+      'exec',
+      '--json',
+      '--sandbox',
+      'workspace-write',
+      codexPrompt.prompt,
+    ])
 
-    // 3. Antigravity (no caller-supplied creation session ID flag)
+    // 3. Antigravity (--output-format stream-json --print detached NDJSON; conversation_id captured from stream)
     const agyAuto = specFor('antigravity', 'auto')
     expect(agyAuto.command).toBe('agy')
     expect(agyAuto.sessionId).toBeUndefined()
@@ -217,13 +230,15 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--dangerously-skip-permissions',
       '--mode',
       'auto',
+      '--output-format',
+      'stream-json',
       '--print',
       agyAuto.prompt,
     ])
     const agyPrompt = specFor('antigravity', 'prompt')
-    expect(agyPrompt.args).toEqual(['--print', agyPrompt.prompt])
+    expect(agyPrompt.args).toEqual(['--output-format', 'stream-json', '--print', agyPrompt.prompt])
 
-    // 4. Pi (supports deterministic --session-id <id> on creation)
+    // 4. Pi (supports deterministic --session-id <id> + --mode json -p detached NDJSON)
     const piAuto = specFor('pi', 'auto')
     const expectedPiSessionId = deriveDeterministicSessionId('pi', sampleTask.runId)!
     expect(piAuto.command).toBe('pi')
@@ -232,6 +247,8 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--approve',
       '--session-id',
       expectedPiSessionId,
+      '--mode',
+      'json',
       '-p',
       '--',
       piAuto.prompt,
@@ -241,20 +258,22 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(piPrompt.args).toEqual([
       '--session-id',
       expectedPiSessionId,
+      '--mode',
+      'json',
       '-p',
       '--',
       piPrompt.prompt,
     ])
 
-    // 5. OpenCode (no caller-supplied creation session ID for v1/v2 compatibility)
+    // 5. OpenCode (run --format json detached NDJSON; sessionID captured from stream)
     const opencodeAuto = specFor('opencode', 'auto')
     expect(opencodeAuto.command).toBe('opencode')
     expect(opencodeAuto.sessionId).toBeUndefined()
-    expect(opencodeAuto.args).toEqual(['run', opencodeAuto.prompt])
+    expect(opencodeAuto.args).toEqual(['run', '--format', 'json', opencodeAuto.prompt])
     expect(opencodeAuto.env['OPENCODE_PERMISSION']).toBe(OPENCODE_ALLOW_ALL_PERMISSION_JSON)
     expect(opencodeAuto.env['OPENCODE_CONFIG_CONTENT']).toBeUndefined()
     const opencodePrompt = specFor('opencode', 'prompt')
-    expect(opencodePrompt.args).toEqual(['run', opencodePrompt.prompt])
+    expect(opencodePrompt.args).toEqual(['run', '--format', 'json', opencodePrompt.prompt])
     expect(opencodePrompt.env['OPENCODE_PERMISSION']).toBeUndefined()
   })
 
@@ -449,6 +468,9 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
           '--dangerously-skip-permissions',
           '--session-id',
           expectedClaudeSessionId,
+          '--output-format',
+          'stream-json',
+          '--verbose',
           '--model',
           'opus',
           '--print',
@@ -457,6 +479,9 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         expectedPrompt: (prompt) => [
           '--session-id',
           expectedClaudeSessionId,
+          '--output-format',
+          'stream-json',
+          '--verbose',
           '--model',
           'opus',
           '--print',
@@ -468,6 +493,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         model: 'gpt-5.4',
         expectedAuto: (prompt) => [
           'exec',
+          '--json',
           '--dangerously-bypass-approvals-and-sandbox',
           '--model',
           'gpt-5.4',
@@ -475,6 +501,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         ],
         expectedPrompt: (prompt) => [
           'exec',
+          '--json',
           '--sandbox',
           'workspace-write',
           '--model',
@@ -489,12 +516,21 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
           '--dangerously-skip-permissions',
           '--mode',
           'auto',
+          '--output-format',
+          'stream-json',
           '--model',
           'gemini-neon',
           '--print',
           prompt,
         ],
-        expectedPrompt: (prompt) => ['--model', 'gemini-neon', '--print', prompt],
+        expectedPrompt: (prompt) => [
+          '--output-format',
+          'stream-json',
+          '--model',
+          'gemini-neon',
+          '--print',
+          prompt,
+        ],
       },
       {
         agent: 'pi',
@@ -504,6 +540,8 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
           '--approve',
           '--session-id',
           expectedPiSessionId,
+          '--mode',
+          'json',
           '--model',
           'xai/grok-4',
           '-p',
@@ -513,6 +551,8 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
         expectedPrompt: (prompt) => [
           '--session-id',
           expectedPiSessionId,
+          '--mode',
+          'json',
           '--model',
           'xai/grok-4',
           '-p',
@@ -523,8 +563,22 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       {
         agent: 'opencode',
         model: 'anthropic/claude-sonnet-5-5',
-        expectedAuto: (prompt) => ['run', '--model', 'anthropic/claude-sonnet-5-5', prompt],
-        expectedPrompt: (prompt) => ['run', '--model', 'anthropic/claude-sonnet-5-5', prompt],
+        expectedAuto: (prompt) => [
+          'run',
+          '--format',
+          'json',
+          '--model',
+          'anthropic/claude-sonnet-5-5',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => [
+          'run',
+          '--format',
+          'json',
+          '--model',
+          'anthropic/claude-sonnet-5-5',
+          prompt,
+        ],
       },
     ]
 
@@ -870,10 +924,13 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     })
     expect(claudeRun.model).toBe('opus')
     expect(claudeRun.thinking).toBe('xhigh')
-    expect(claudeRun.args.slice(0, 8)).toEqual([
+    expect(claudeRun.args.slice(0, 11)).toEqual([
       '--dangerously-skip-permissions',
       '--session-id',
       task.runId,
+      '--output-format',
+      'stream-json',
+      '--verbose',
       '--model',
       'opus',
       '--effort',
@@ -898,7 +955,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       task.runId,
     ])
 
-    // 2. Codex: --model <m> -c model_reasoning_effort=<level>
+    // 2. Codex: exec --json ... --model <m> -c model_reasoning_effort=<level>
     const codexRun = buildAgentLaunchSpec({
       agent: 'codex',
       model: 'gpt-5.4',
@@ -908,8 +965,9 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(codexRun.args.slice(0, 6)).toEqual([
+    expect(codexRun.args.slice(0, 7)).toEqual([
       'exec',
+      '--json',
       '--dangerously-bypass-approvals-and-sandbox',
       '--model',
       'gpt-5.4',
@@ -924,8 +982,9 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(codexThinkingOnly.args.slice(0, 5)).toEqual([
+    expect(codexThinkingOnly.args.slice(0, 6)).toEqual([
       'exec',
+      '--json',
       '--sandbox',
       'workspace-write',
       '-c',
@@ -947,7 +1006,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--last',
     ])
 
-    // 3. Antigravity: --model <m> --effort <level>
+    // 3. Antigravity: --output-format stream-json --model <m> --effort <level> --print
     const agyRun = buildAgentLaunchSpec({
       agent: 'antigravity',
       model: 'gemini-4-neon-high',
@@ -957,10 +1016,12 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(agyRun.args.slice(0, 8)).toEqual([
+    expect(agyRun.args.slice(0, 10)).toEqual([
       '--dangerously-skip-permissions',
       '--mode',
       'auto',
+      '--output-format',
+      'stream-json',
       '--model',
       'gemini-4-neon-high',
       '--effort',
@@ -986,7 +1047,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--prompt-interactive',
     ])
 
-    // 4. Pi: --model <pattern> --thinking <level>
+    // 4. Pi: --mode json --model <pattern> --thinking <level> -p --
     const piRun = buildAgentLaunchSpec({
       agent: 'pi',
       model: 'openai-codex/gpt-6.1-sol',
@@ -996,10 +1057,12 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(piRun.args.slice(0, 9)).toEqual([
+    expect(piRun.args.slice(0, 11)).toEqual([
       '--approve',
       '--session-id',
       task.runId,
+      '--mode',
+      'json',
       '--model',
       'openai-codex/gpt-6.1-sol',
       '--thinking',
@@ -1023,7 +1086,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       '--continue',
     ])
 
-    // 5. OpenCode: --model provider/model#variant on run only (omits bare #variant if model unset; avoids double #; omits on root resume)
+    // 5. OpenCode: run --format json --model provider/model#variant on run only (omits bare #variant if model unset; avoids double #; omits on root resume)
     const opencodeRun = buildAgentLaunchSpec({
       agent: 'opencode',
       model: 'openai/gpt-6.1-sol',
@@ -1033,7 +1096,13 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(opencodeRun.args.slice(0, 3)).toEqual(['run', '--model', 'openai/gpt-6.1-sol#high'])
+    expect(opencodeRun.args.slice(0, 5)).toEqual([
+      'run',
+      '--format',
+      'json',
+      '--model',
+      'openai/gpt-6.1-sol#high',
+    ])
 
     const opencodeExplicitHash = buildAgentLaunchSpec({
       agent: 'opencode',
@@ -1044,8 +1113,10 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(opencodeExplicitHash.args.slice(0, 3)).toEqual([
+    expect(opencodeExplicitHash.args.slice(0, 5)).toEqual([
       'run',
+      '--format',
+      'json',
       '--model',
       'openai/gpt-6.1-sol#max',
     ])
@@ -1058,7 +1129,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       homeDir,
       workspaceDir,
     })
-    expect(opencodeThinkingNoModel.args[0]).toBe('run')
+    expect(opencodeThinkingNoModel.args.slice(0, 3)).toEqual(['run', '--format', 'json'])
     expect(opencodeThinkingNoModel.args).not.toContain('--model')
 
     const opencodeResume = buildAgentResumeSpec({

@@ -135,10 +135,21 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
           '--dangerously-skip-permissions',
           '--session-id',
           '{{session_id}}',
+          '--output-format',
+          'stream-json',
+          '--verbose',
           '--print',
           '{{prompt}}',
         ],
-        prompt: ['--session-id', '{{session_id}}', '--print', '{{prompt}}'],
+        prompt: [
+          '--session-id',
+          '{{session_id}}',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          '--print',
+          '{{prompt}}',
+        ],
       },
       resume: {
         auto: ['--dangerously-skip-permissions', '--continue'],
@@ -165,8 +176,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       command: 'codex',
       supportsDeterministicSessionId: false,
       run: {
-        auto: ['exec', '--dangerously-bypass-approvals-and-sandbox', '{{prompt}}'],
-        prompt: ['exec', '--sandbox', 'workspace-write', '{{prompt}}'],
+        auto: ['exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '{{prompt}}'],
+        prompt: ['exec', '--json', '--sandbox', 'workspace-write', '{{prompt}}'],
       },
       resume: {
         auto: ['resume', '--last'],
@@ -198,8 +209,16 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       command: 'agy',
       supportsDeterministicSessionId: false,
       run: {
-        auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--print', '{{prompt}}'],
-        prompt: ['--print', '{{prompt}}'],
+        auto: [
+          '--dangerously-skip-permissions',
+          '--mode',
+          'auto',
+          '--output-format',
+          'stream-json',
+          '--print',
+          '{{prompt}}',
+        ],
+        prompt: ['--output-format', 'stream-json', '--print', '{{prompt}}'],
       },
       resume: {
         auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--continue'],
@@ -232,8 +251,17 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       command: 'pi',
       supportsDeterministicSessionId: true,
       run: {
-        auto: ['--approve', '--session-id', '{{session_id}}', '-p', '--', '{{prompt}}'],
-        prompt: ['--session-id', '{{session_id}}', '-p', '--', '{{prompt}}'],
+        auto: [
+          '--approve',
+          '--session-id',
+          '{{session_id}}',
+          '--mode',
+          'json',
+          '-p',
+          '--',
+          '{{prompt}}',
+        ],
+        prompt: ['--session-id', '{{session_id}}', '--mode', 'json', '-p', '--', '{{prompt}}'],
       },
       resume: {
         auto: ['--approve', '--continue'],
@@ -260,8 +288,8 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       command: 'opencode',
       supportsDeterministicSessionId: false,
       run: {
-        auto: ['run', '{{prompt}}'],
-        prompt: ['run', '{{prompt}}'],
+        auto: ['run', '--format', 'json', '{{prompt}}'],
+        prompt: ['run', '--format', 'json', '{{prompt}}'],
       },
       resume: {
         auto: ['--continue'],

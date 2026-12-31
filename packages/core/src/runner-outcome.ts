@@ -171,6 +171,7 @@ export function persistFinishedWorkerManifest(params: {
           exitCode,
           status: meta.status,
           summary: meta.summary,
+          ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
         },
       )
     } catch {

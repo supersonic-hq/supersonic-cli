@@ -11,6 +11,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
+import { extractWorkerSessionIdFromLog } from './worker-log-tailer'
 import { sanitizeTaskKey } from './worktree'
 
 export const DEFAULT_MAX_RECENT_WORKERS = 20
@@ -153,6 +154,33 @@ export function updateWorkerRunManifest(
   }
   writeWorkerRunManifest(repoRoot, updated)
   return updated
+}
+
+export function captureWorkerSessionIdFromLog(
+  repoRoot: string,
+  target: Pick<WorkerRunManifest, 'agent' | 'taskKey' | 'runId' | 'logPath' | 'sessionId'>,
+): string | undefined {
+  const existing = target.sessionId?.trim() || undefined
+  const extracted = extractWorkerSessionIdFromLog(target.agent, target.logPath)
+  if (!extracted) {
+    return existing
+  }
+  if (extracted !== existing && existsSync(repoRoot)) {
+    try {
+      updateWorkerRunManifest(
+        repoRoot,
+        {
+          taskKey: target.taskKey,
+          runId: target.runId,
+          logPath: target.logPath,
+        },
+        { sessionId: extracted },
+      )
+    } catch {
+      // Best-effort manifest session_id persistence
+    }
+  }
+  return extracted
 }
 
 export interface ListWorkerRunManifestsOptions {
@@ -318,7 +346,23 @@ export function rehydrateWorkerRuns(
   const recent: WorkerRunManifest[] = []
   const transitioned: WorkerRunManifest[] = []
 
-  for (const { manifest } of entries) {
+  for (const { manifest: rawManifest } of entries) {
+    let manifest = rawManifest
+    if (!manifest.sessionId?.trim() && manifest.logPath) {
+      const capturedSessionId = extractWorkerSessionIdFromLog(manifest.agent, manifest.logPath)
+      if (capturedSessionId) {
+        manifest = {
+          ...manifest,
+          sessionId: capturedSessionId,
+        }
+        try {
+          writeWorkerRunManifest(repoRoot, manifest)
+        } catch {
+          // Best-effort session_id persistence during rehydration
+        }
+      }
+    }
+
     if (manifest.status === 'running') {
       const alive = isProcessAlive(manifest.pid, options.killProcess)
       if (alive) {
@@ -441,6 +485,7 @@ export interface InPlaceRecencyTarget {
   runId: string
   agent: string
   worktreePath: string
+  logPath?: string | null | undefined
   startedAt?: number | undefined
   endedAt?: number | null | undefined
   status?: WorkerRunStatus | undefined
@@ -454,6 +499,7 @@ export interface InPlaceRunCandidate {
   taskKey: string
   agent: string
   worktreePath: string
+  logPath?: string | null | undefined
   startedAt: number
   endedAt?: number | null | undefined
   status?: WorkerRunStatus | undefined
@@ -510,6 +556,7 @@ export function evaluateInPlaceTakeoverRecency(
         taskKey: manifest.taskKey,
         agent: manifest.agent,
         worktreePath: manifest.worktreePath,
+        logPath: manifest.logPath,
         startedAt: manifest.startedAt,
         endedAt: manifest.endedAt ?? null,
         status: manifest.status,
@@ -528,6 +575,7 @@ export function evaluateInPlaceTakeoverRecency(
       byRunId.set(candidate.runId, {
         ...candidate,
         ...existing,
+        logPath: existing.logPath ?? candidate.logPath ?? null,
         sessionId: existing.sessionId ?? candidate.sessionId ?? null,
         ...(existing.inPlace !== undefined
           ? { inPlace: existing.inPlace }
@@ -539,8 +587,30 @@ export function evaluateInPlaceTakeoverRecency(
   }
 
   const persistedTarget = byRunId.get(target.runId)
-  const resolvedSessionId =
+  const targetLogPath = target.logPath?.trim() || persistedTarget?.logPath?.trim() || undefined
+  let resolvedSessionId =
     target.sessionId?.trim() || persistedTarget?.sessionId?.trim() || undefined
+  if (!resolvedSessionId && targetLogPath) {
+    const extracted = extractWorkerSessionIdFromLog(target.agent, targetLogPath)
+    if (extracted) {
+      resolvedSessionId = extracted
+      if (persistedTarget && existsSync(repoRoot)) {
+        try {
+          updateWorkerRunManifest(
+            repoRoot,
+            {
+              taskKey: persistedTarget.taskKey,
+              runId: persistedTarget.runId,
+              logPath: targetLogPath,
+            },
+            { sessionId: extracted },
+          )
+        } catch {
+          // Best-effort manifest upgrade during takeover
+        }
+      }
+    }
+  }
   const normalizedRepoRoot = resolve(repoRoot)
   const normalizedTargetPath = resolve(target.worktreePath)
   const resolvedInPlace =

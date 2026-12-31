@@ -1,12 +1,12 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import type { AgentLaunchSpec } from './agent-clients'
+import { buildAgentResumeSpec, type AgentLaunchSpec } from './agent-clients'
 import type { WorkspaceEvent } from './events'
-import { createHeadlessSpawner } from './host-spawner'
+import { buildWorkerLogPath, createHeadlessSpawner } from './host-spawner'
 import { McpClient } from './mcp-client'
 import { listWorkerRunManifests, type WorkerRunManifest } from './run-manifests'
 import {
@@ -3871,10 +3871,12 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     expect(launched[0]?.command).toBe('pi')
     expect(launched[0]?.model).toBe('grok-4')
     expect(launched[0]?.sessionId).toBe(piRunId)
-    expect(launched[0]?.args.slice(0, 7)).toEqual([
+    expect(launched[0]?.args.slice(0, 9)).toEqual([
       '--approve',
       '--session-id',
       piRunId,
+      '--mode',
+      'json',
       '--model',
       'grok-4',
       '-p',
@@ -3887,10 +3889,13 @@ describe('AutonomousQueueRunner multi-board stateful FakeProject lifecycle (ENG-
     expect(launched[1]?.model).toBeUndefined()
     expect(launched[1]?.sessionId).toBe(claudeRunId)
     expect(launched[1]?.args).not.toContain('--model')
-    expect(launched[1]?.args.slice(0, 4)).toEqual([
+    expect(launched[1]?.args.slice(0, 7)).toEqual([
       '--dangerously-skip-permissions',
       '--session-id',
       claudeRunId,
+      '--output-format',
+      'stream-json',
+      '--verbose',
       '--print',
     ])
   })
@@ -5571,6 +5576,176 @@ describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit break
       expect(board.getTask('t-model-406')?.status).toBe('Done')
       expect(runner.getActiveSlots()).toHaveLength(0)
       expect(runner.getPausedRoles()).toHaveLength(0)
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('captures real session_id from detached NDJSON logs into active slot state and persisted manifests for codex, antigravity, and opencode (ENG-425)', async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-runner-eng425-'))
+    try {
+      const board = new FakeBoard({
+        projectId: 'p-425',
+        boardId: 'b-425',
+        roles: ['developer', 'reviewer'],
+        tasks: [
+          {
+            id: 't-codex-425',
+            key: 'ENG-425',
+            title: 'Capture real session_id from NDJSON stream',
+            status: 'Ready',
+            role: 'developer',
+          },
+          {
+            id: 't-agy-425',
+            key: 'ENG-426',
+            title: 'Antigravity conversation_id capture',
+            status: 'Ready',
+            role: 'reviewer',
+          },
+        ],
+      })
+      server.use(...board.createHandlers())
+
+      const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+      const observedLiveSlotSessionIds: Record<string, string[]> = {}
+      const finishedManifests: WorkerRunManifest[] = []
+
+      const runner = new AutonomousQueueRunner({
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok',
+        projectId: 'p-425',
+        boards: [
+          {
+            boardId: 'b-425',
+            boardKey: 'ENG',
+            boardName: 'Engineering',
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1, worktree: false },
+              reviewer: { agent: 'antigravity', max_concurrency: 1, worktree: false },
+            },
+          },
+        ],
+        repoRoot,
+        sessionIdPollMs: 15,
+        cooldownMs: 0,
+        worktreeProvider: makeMemoryWorktreeProvider(true),
+        onStateChange: () => {
+          for (const slot of runner.getActiveSlots()) {
+            if (slot.sessionId) {
+              observedLiveSlotSessionIds[slot.taskKey] ??= []
+              if (!observedLiveSlotSessionIds[slot.taskKey]!.includes(slot.sessionId)) {
+                observedLiveSlotSessionIds[slot.taskKey]!.push(slot.sessionId)
+              }
+            }
+          }
+        },
+        onRunFinished: (manifest) => {
+          finishedManifests.push(manifest)
+        },
+        spawner: (spec) => {
+          const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'task'
+          const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run'
+          const logPath = buildWorkerLogPath(repoRoot, taskKey, runId)
+          mkdirSync(join(repoRoot, '.supersonic', 'runs'), { recursive: true })
+          writeFileSync(logPath, '', 'utf8')
+
+          return {
+            pid: spec.agent === 'codex' ? 50001 : 50002,
+            target: { host: 'headless', target: logPath, logPath },
+            waitForExit: async () => {
+              // Emit real NDJSON session event after launch (simulating detached agent startup)
+              await new Promise((r) => setTimeout(r, 25))
+              if (spec.agent === 'codex') {
+                writeFileSync(
+                  logPath,
+                  [
+                    JSON.stringify({
+                      type: 'thread.started',
+                      thread_id: '0199a213-81c0-7800-8aa1-codex425',
+                    }),
+                    JSON.stringify({
+                      type: 'item.completed',
+                      item: { id: 'm1', type: 'agent_message', text: 'Done.' },
+                    }),
+                  ].join('\n') + '\n',
+                  'utf8',
+                )
+              } else {
+                writeFileSync(
+                  logPath,
+                  `${JSON.stringify({ event: 'init', conversation_id: 'agy-conv-426-live' })}\n`,
+                  'utf8',
+                )
+              }
+
+              // Give the live sessionId poller a tick to capture while active
+              await new Promise((r) => setTimeout(r, 45))
+
+              const taskId = spec.env['SUPERSONIC_TASK_ID']!
+              const claimed = await workerClient.claimTask('p-425', 'b-425', taskId, runId)
+              if (claimed.lease_id) {
+                await workerClient.callTool('handoff', {
+                  project_id: 'p-425',
+                  board_id: 'b-425',
+                  task_id: taskId,
+                  lease_id: claimed.lease_id,
+                  run_id: runId,
+                  status: 'Done',
+                  role: spec.env['SUPERSONIC_ROLE'] ?? 'developer',
+                  checkpoint: 'Completed with NDJSON session capture',
+                })
+              }
+              return { exitCode: 0 }
+            },
+          }
+        },
+      })
+
+      const launched = await runner.drainAllRoles()
+      expect(launched).toBe(2)
+      await runner.waitForIdle()
+
+      // Live slot state captured real session IDs while workers were active
+      expect(observedLiveSlotSessionIds['ENG-425']).toEqual(['0199a213-81c0-7800-8aa1-codex425'])
+      expect(observedLiveSlotSessionIds['ENG-426']).toEqual(['agy-conv-426-live'])
+
+      // Persisted manifests carry the exact real session IDs for resumeBySessionId takeover
+      const diskManifests = listWorkerRunManifests(repoRoot).map((e) => e.manifest)
+      const codexManifest = diskManifests.find((m) => m.taskKey === 'ENG-425')
+      const agyManifest = diskManifests.find((m) => m.taskKey === 'ENG-426')
+      expect(codexManifest?.sessionId).toBe('0199a213-81c0-7800-8aa1-codex425')
+      expect(agyManifest?.sessionId).toBe('agy-conv-426-live')
+      expect(finishedManifests.find((m) => m.taskKey === 'ENG-425')?.sessionId).toBe(
+        '0199a213-81c0-7800-8aa1-codex425',
+      )
+      expect(finishedManifests.find((m) => m.taskKey === 'ENG-426')?.sessionId).toBe(
+        'agy-conv-426-live',
+      )
+
+      // Interactive takeover immediately upgrades to exact resumeBySessionId
+      const codexResume = buildAgentResumeSpec({
+        agent: 'codex',
+        worktreePath: repoRoot,
+        ...(codexManifest?.sessionId ? { sessionId: codexManifest.sessionId } : {}),
+      })
+      expect(codexResume.mode).toBe('exact_session')
+      expect(codexResume.args).toEqual(['resume', '0199a213-81c0-7800-8aa1-codex425'])
+
+      const agyResume = buildAgentResumeSpec({
+        agent: 'antigravity',
+        worktreePath: repoRoot,
+        permissions: 'auto',
+        ...(agyManifest?.sessionId ? { sessionId: agyManifest.sessionId } : {}),
+      })
+      expect(agyResume.mode).toBe('exact_session')
+      expect(agyResume.args).toEqual([
+        '--dangerously-skip-permissions',
+        '--mode',
+        'auto',
+        '--resume',
+        'agy-conv-426-live',
+      ])
     } finally {
       rmSync(repoRoot, { recursive: true, force: true })
     }
