@@ -203,4 +203,65 @@ describe('tui/render-worker-stream', () => {
     expect(customFallbackPane.lines.join('\n')).toContain('plain line 1')
     expect(customFallbackPane.lines.join('\n')).toContain('plain line 2')
   })
+
+  it('trims trailing whitespace-padded spacer rows for all structured block kinds', () => {
+    const palettes = [createTuiPalette('truecolor', 'dark'), createTuiPalette('none', 'dark')]
+    const cases: WorkerStreamEvent[][] = [
+      [{ type: 'text', text: 'Final assistant paragraph.' }],
+      [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-trim',
+          toolName: 'Bash',
+          target: 'echo hi',
+          summary: 'Bash echo hi',
+        },
+        {
+          type: 'tool_result',
+          toolCallId: 'tc-trim',
+          toolName: 'Bash',
+          toolOutput: 'hi',
+          summary: '1 line',
+          statsLabel: '1 line',
+          isError: false,
+          isJsonBlob: false,
+        },
+      ],
+      [{ type: 'error', message: 'Boom' }],
+      [{ type: 'raw_line', text: 'stderr warning line' }],
+    ]
+
+    for (const palette of palettes) {
+      for (const events of cases) {
+        resetWorkerStreamRenderCache()
+        const lines = renderWorkerStreamLines({
+          view: makeStructuredView({ events, lines: ['fallback'] }),
+          width: 72,
+          palette,
+        })
+        expect(lines.length).toBeGreaterThan(0)
+        expect(stripAnsi(lines[lines.length - 1] ?? '').trim().length).toBeGreaterThan(0)
+      }
+    }
+  })
+
+  it('treats maxScroll === 0 as at-bottom (following) even when followBottom was paused', () => {
+    const palette = createTuiPalette('none', 'dark')
+    const compactView = makeStructuredView({
+      events: [{ type: 'text', text: 'Short summary.' }],
+      verboseTools: false,
+      followBottom: false,
+      scroll: 8,
+    })
+
+    const pane = renderWorkerStreamPane({
+      view: compactView,
+      width: 80,
+      height: 12,
+      palette,
+    })
+    expect(pane.maxScrollOffset).toBe(0)
+    expect(pane.meta).not.toContain('paused')
+    expect(pane.meta).toContain('Esc back')
+  })
 })

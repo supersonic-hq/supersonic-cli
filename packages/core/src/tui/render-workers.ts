@@ -1,5 +1,9 @@
 import { truncateToWidth } from '@earendil-works/pi-tui'
-import { hasEmptyStateTopInset } from '../tui-layout'
+import {
+  TUI_WORKERS_WIDE_MIN_WIDTH,
+  hasEmptyStateTopInset,
+  resolveWorkersSplitColumnWidths,
+} from '../tui-layout'
 import { getFilteredBoardListenerEntries, renderBoardListenerRow } from './render-listeners'
 import { renderActivityLogPane } from './render-workers-activity'
 import { padRightVisible, renderRule, truncateText, visibleLength, wrapText } from './text'
@@ -899,7 +903,7 @@ export function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
-  if (layoutWidth >= 110 && afterRunner >= 4) {
+  if (layoutWidth >= TUI_WORKERS_WIDE_MIN_WIDTH && afterRunner >= 4) {
     // Wide layout (e.g. 120x34, 140x40): side-by-side Active Workers / Paused Roles / Recently finished (left) + Activity / Worker Log (right)
     const hasTopSpacer = allowTopSpacer && afterRunner >= 6
     if (hasTopSpacer) {
@@ -907,8 +911,7 @@ export function renderWorkersViewWithLayout(params: {
     }
     const remaining = afterRunner - (hasTopSpacer ? 1 : 0)
     const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
-    const leftWidth = Math.min(width - 28, Math.floor(layoutWidth * 0.54))
-    const rightInnerWidth = width - leftWidth - 3
+    const { leftWidth, rightInnerWidth } = resolveWorkersSplitColumnWidths(width, layoutWidth)
 
     const leftCol = renderWorkersLeftColumn({
       state,

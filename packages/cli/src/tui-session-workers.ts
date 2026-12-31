@@ -40,7 +40,10 @@ import {
   type TuiSessionRuntime,
   type TuiSessionWorkersController,
 } from './tui-session-types'
-import { createTuiSessionWorkerStreamController } from './tui-session-worker-stream'
+import {
+  createTuiSessionWorkerStreamController,
+  matchesWorkerLogView,
+} from './tui-session-worker-stream'
 
 export function createTuiSessionWorkersController(
   runtime: TuiSessionRuntime,
@@ -207,11 +210,9 @@ export function createTuiSessionWorkersController(
     const currentState = runtime.getState()
     let activeWorkerLog = currentState.activeWorkerLog ?? null
     if (activeWorkerLog) {
+      const logView = activeWorkerLog
       const isLive = enrichedWorkers.some(
-        (w) =>
-          w.state === 'working' &&
-          ((activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
-            w.taskKey === activeWorkerLog?.taskKey),
+        (w) => w.state === 'working' && matchesWorkerLogView(w, logView),
       )
       activeWorkerLog = {
         ...activeWorkerLog,
@@ -638,11 +639,7 @@ export function createTuiSessionWorkersController(
         })
         recordFinishedWorker(stoppedManifest)
         const current = runtime.getState()
-        if (
-          current.activeWorkerLog &&
-          (current.activeWorkerLog.taskId === worker.taskId ||
-            current.activeWorkerLog.taskKey === worker.taskKey)
-        ) {
+        if (current.activeWorkerLog && matchesWorkerLogView(worker, current.activeWorkerLog)) {
           runtime.setState({
             ...current,
             activeWorkerLog: {

@@ -12,6 +12,9 @@ import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
 export const TUI_OUTER_MARGIN_MIN_WIDTH = 100
 export const TUI_OUTER_MARGIN_WIDE = 1
 
+/** Minimum viewport width for side-by-side 4 Workers split (left fleet list + right activity/stream pane). */
+export const TUI_WORKERS_WIDE_MIN_WIDTH = 110
+
 /** Global vertical chrome-to-body & body-to-footer clearance collapse thresholds. */
 export const TUI_TOP_BODY_SPACER_MIN_HEIGHT = 22
 export const TUI_HUMAN_GATE_TOP_SPACER_MIN_HEIGHT = 26
@@ -51,6 +54,33 @@ export interface LayoutRect {
  */
 export function resolveOuterMarginX(width: number): number {
   return width >= TUI_OUTER_MARGIN_MIN_WIDTH ? TUI_OUTER_MARGIN_WIDE : 0
+}
+
+/**
+ * Resolves the side-by-side column widths for the wide `4 Workers` split layout.
+ */
+export function resolveWorkersSplitColumnWidths(
+  innerWidth: number,
+  layoutWidth: number,
+): { readonly leftWidth: number; readonly rightInnerWidth: number } {
+  const leftWidth = Math.min(innerWidth - 28, Math.floor(layoutWidth * 0.54))
+  const rightInnerWidth = innerWidth - leftWidth - 3
+  return { leftWidth, rightInnerWidth }
+}
+
+/**
+ * Resolves the visible width (in columns) of the `4 Workers` log/stream pane for an
+ * interactive terminal viewport width, matching `renderInteractiveCockpitFrame` and
+ * `renderWorkersViewWithLayout`.
+ */
+export function resolveWorkersLogPaneWidth(viewportWidth: number): number {
+  const safeWidth = Math.max(30, Math.floor(viewportWidth))
+  const outerMarginX = resolveOuterMarginX(safeWidth)
+  const innerWidth = Math.max(28, safeWidth - outerMarginX * 2)
+  if (safeWidth >= TUI_WORKERS_WIDE_MIN_WIDTH) {
+    return Math.max(12, resolveWorkersSplitColumnWidths(innerWidth, safeWidth).rightInnerWidth)
+  }
+  return innerWidth
 }
 
 /**

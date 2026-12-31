@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import {
   SupersonicRestClient,
   createInitialCockpitState,
+  renderCockpitFrame,
   saveProjectConfig,
   stripAnsi,
   writeWorkerRunManifest,
@@ -20,6 +21,7 @@ import {
   computeUpdatedWorkerLogScroll,
   createWorkerStreamManager,
   estimateWorkerStreamPaneWidth,
+  matchesWorkerLogView,
 } from './tui-session-worker-stream'
 
 const TEST_SERVER = 'https://tui-stream-test.gosupersonic.sh'
@@ -512,5 +514,236 @@ describe('cli/tui-session-worker-stream', () => {
 
     input2.write('q')
     await session2
+  })
+
+  it('matches rendered workers_log pane width across viewports and clamps single-line scroll-pause to followBottom', () => {
+    const state = {
+      ...createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+        snapshot: { board: SAMPLE_BOARD, tasks: [] },
+        initialView: 'workers',
+      }),
+      activeWorkerLog: {
+        taskId: 't-426',
+        taskKey: 'ENG-426',
+        agent: 'claude-code',
+        runId: 'run-426',
+        logPath: '/tmp/ENG-426-run-426.log',
+        lines: ['Only one line'],
+        events: [{ type: 'text' as const, text: 'Only one line' }],
+        scroll: 3,
+        followBottom: false,
+        live: true,
+      },
+    }
+
+    for (const width of [60, 80, 99, 100, 109, 110, 120, 140]) {
+      const rendered = renderCockpitFrame(state, { width, height: 28, color: false })
+      const logPane = rendered.hitMap.panes.find((pane) => pane.kind === 'workers_log')
+      expect(logPane).toBeDefined()
+      expect(estimateWorkerStreamPaneWidth(width)).toBe(logPane?.rect.width)
+    }
+
+    // Single-line rendered output has maxScroll === 0 and must return scroll: 0, followBottom: true
+    const singleLineScroll = computeUpdatedWorkerLogScroll({
+      current: state.activeWorkerLog,
+      nextView: state.activeWorkerLog,
+      addedRawLines: 0,
+      viewportWidth: 120,
+    })
+    expect(singleLineScroll).toEqual({
+      scroll: 0,
+      followBottom: true,
+      renderedLineCount: 1,
+    })
+  })
+
+  it('matches runId when checking live status so inspecting an exited run during a newer retry of the same task flushes and stays EXITED', async () => {
+    const activeRetry = makeWorker({ taskId: 't-426', taskKey: 'ENG-426', runId: 'run-retry-2' })
+    const exitedView: CockpitWorkerLogView = {
+      taskId: 't-426',
+      taskKey: 'ENG-426',
+      runId: 'run-old-1',
+      logPath: '/tmp/old.log',
+      lines: [],
+      scroll: 0,
+    }
+    expect(matchesWorkerLogView(activeRetry, exitedView)).toBe(false)
+    expect(matchesWorkerLogView(activeRetry, { ...exitedView, runId: 'run-retry-2' })).toBe(true)
+    expect(matchesWorkerLogView(activeRetry, { taskId: 't-426', taskKey: 'ENG-426' })).toBe(true)
+
+    const dir = makeTempDir()
+    saveProjectConfig(dir, { project_id: PROJECT_ID, board_id: BOARD_ID })
+    const runsDir = join(dir, '.supersonic', 'runs')
+    mkdirSync(runsDir, { recursive: true })
+
+    const activeRetryLog = join(runsDir, 'ENG-426-run-retry-2.log')
+    const oldExitedLog = join(runsDir, 'ENG-426-run-old-1.log')
+
+    writeFileSync(
+      activeRetryLog,
+      `${JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Retry attempt 2 is working.' }] },
+      })}\n`,
+      'utf8',
+    )
+    // Intentionally omit trailing newline on the final NDJSON line so it is only emitted once tailer.flush() runs
+    writeFileSync(
+      oldExitedLog,
+      `${JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Old run 1 initial output.' }] },
+      })}\n${JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Flushed final line from old run 1.' }] },
+      })}`,
+      'utf8',
+    )
+
+    writeWorkerRunManifest(dir, {
+      runId: 'run-retry-2',
+      pid: 42_602,
+      taskId: 't-426',
+      taskKey: 'ENG-426',
+      role: 'developer',
+      agent: 'claude-code',
+      worktreePath: join(dir, '.supersonic', 'worktrees', 'ENG-426'),
+      logPath: activeRetryLog,
+      startedAt: Date.now() - 2_000,
+      endedAt: null,
+      exitCode: null,
+      status: 'running',
+      launchMode: 'runner',
+      summary: null,
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+    })
+    writeWorkerRunManifest(dir, {
+      runId: 'run-old-1',
+      pid: 42_601,
+      taskId: 't-426',
+      taskKey: 'ENG-426',
+      role: 'developer',
+      agent: 'claude-code',
+      worktreePath: join(dir, '.supersonic', 'worktrees', 'ENG-426'),
+      logPath: oldExitedLog,
+      startedAt: Date.now() - 20_000,
+      endedAt: Date.now() - 10_000,
+      exitCode: 1,
+      status: 'failed',
+      launchMode: 'runner',
+      summary: 'exit 1',
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+    })
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: () => ({
+            board: SAMPLE_BOARD,
+            items: [
+              {
+                id: 't-426',
+                key: 'ENG-426',
+                title: 'Stream live assistant messages',
+                status: 'In progress',
+                role: 'developer',
+                assignee_kind: 'role',
+                claimable: false,
+                leased: true,
+                lease_run: 'run-retry-2',
+                blockers: [],
+                prerequisites: [],
+              },
+            ],
+            next: null,
+            total: 1,
+          }),
+          listBoardListeners: () => ({ listeners: [] }),
+        },
+        TEST_SERVER,
+      ),
+      http.post(`${TEST_SERVER}/mcp`, () =>
+        HttpResponse.json({ jsonrpc: '2.0', id: 1, result: { events: [], next_cursor: 'c1' } }),
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const snapshot = await client.listTasks(PROJECT_ID, BOARD_ID, { includeCompleted: true })
+
+    const input = Object.assign(new PassThrough(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode: () => {},
+    })
+    let out = ''
+    const output = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 120,
+      rows: 28,
+    })
+    output.on('data', (chunk: Buffer | string) => {
+      out += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+    })
+
+    const session = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: PROJECT_ID,
+        boardId: BOARD_ID,
+        snapshot,
+        initialView: 'workers',
+      }),
+      client,
+      endpoint: `${TEST_SERVER}/mcp`,
+      token: 'tok-test',
+      projectId: PROJECT_ID,
+      boardId: BOARD_ID,
+      cwd: dir,
+      configDir: dir,
+      cacheDir: dir,
+      homeDir: dir,
+      env: { NO_COLOR: '1' },
+      environment: { isHeadless: false, isSsh: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      theme: 'dark',
+      input,
+      output,
+      killProcess: (pid, signal) => {
+        if (pid === 42_602 && signal === 0) {
+          return true
+        }
+        throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+      },
+      workerOutputRefreshMs: 50,
+      workerTelemetryPollMs: 50,
+      rehydratedPollMs: 5_000,
+    })
+
+    // Wait for both active retry and recently finished old run to appear
+    await waitFor(
+      () => stripAnsi(out).includes('Recently finished') && stripAnsi(out).includes('exit 1'),
+    )
+
+    // Select the finished run (second selectable row: active ENG-426 is idx 0, recent old ENG-426 is idx 1) and open `f`
+    out = ''
+    input.write('j')
+    input.write('f')
+
+    // Must flush the trailing line without newline AND display EXITED (never LIVE)
+    await waitFor(
+      () =>
+        stripAnsi(out).includes('Flushed final line from old run 1.') &&
+        stripAnsi(out).includes('EXITED'),
+    )
+    expect(stripAnsi(out)).not.toContain('Worker Output · ENG-426 · LIVE')
+    expect(stripAnsi(out)).not.toContain('run-old-1.log) · LIVE')
+
+    input.write('q')
+    await session
   })
 })

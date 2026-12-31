@@ -7,6 +7,7 @@ import {
   createWorkerStreamParser,
   createWorkerStreamTelemetryAccumulator,
   renderWorkerStreamLines,
+  resolveWorkersLogPaneWidth,
   type CockpitWorkerItem,
   type CockpitWorkerLogView,
   type CockpitWorkerTelemetry,
@@ -72,10 +73,29 @@ export interface WorkerStreamManager {
   pollWorkersTelemetry(workers: readonly CockpitWorkerItem[]): boolean
   getWorkerTelemetry(runId: string): CockpitWorkerTelemetry | undefined
   getWorkerSessionId(runId: string): string | undefined
-  reset(): void
 }
 
 const MEASURE_PALETTE = createTuiPalette('none', 'dark')
+
+/**
+ * Checks whether a worker item matches an active log view, requiring exact `runId`
+ * equality whenever `view.runId` is present so inspecting a finished run while a newer
+ * retry of the same task is running never mislabels the exited run as live.
+ */
+export function matchesWorkerLogView(
+  worker: Pick<CockpitWorkerItem, 'taskId' | 'taskKey' | 'runId'>,
+  view: Pick<CockpitWorkerLogView, 'taskId' | 'taskKey' | 'runId'>,
+): boolean {
+  const taskMatches =
+    (view.taskId ? worker.taskId === view.taskId : false) || worker.taskKey === view.taskKey
+  if (!taskMatches) {
+    return false
+  }
+  if (view.runId) {
+    return worker.runId === view.runId
+  }
+  return true
+}
 
 /**
  * Estimates the visible stream pane width for scroll-pause anchoring so
@@ -83,14 +103,7 @@ const MEASURE_PALETTE = createTuiPalette('none', 'dark')
  * new assistant text or tool cards arrive at the bottom.
  */
 export function estimateWorkerStreamPaneWidth(viewportWidth: number): number {
-  const safeWidth = Math.max(30, Math.floor(viewportWidth))
-  const outerMarginX = safeWidth >= 100 ? 2 : 0
-  const innerWidth = Math.max(28, safeWidth - outerMarginX * 2)
-  if (safeWidth >= 110) {
-    const leftWidth = Math.min(innerWidth - 28, Math.floor(safeWidth * 0.54))
-    return Math.max(12, innerWidth - leftWidth - 3)
-  }
-  return innerWidth
+  return resolveWorkersLogPaneWidth(viewportWidth)
 }
 
 /**
@@ -138,6 +151,13 @@ export function computeUpdatedWorkerLogScroll(params: {
   }
 
   const maxScroll = Math.max(0, nextRenderedCount - 1)
+  if (maxScroll === 0) {
+    return {
+      scroll: 0,
+      followBottom: true,
+      renderedLineCount: nextRenderedCount,
+    }
+  }
   const nextScroll = Math.max(1, Math.min(maxScroll, current.scroll + Math.max(0, addedRendered)))
   return {
     scroll: nextScroll,
@@ -396,11 +416,6 @@ export function createWorkerStreamManager(
   const getWorkerSessionId = (runId: string): string | undefined =>
     telemetryTrackers.get(runId)?.sessionId
 
-  const reset = (): void => {
-    activeSession = null
-    telemetryTrackers.clear()
-  }
-
   return {
     openActiveStream,
     closeActiveStream,
@@ -409,7 +424,6 @@ export function createWorkerStreamManager(
     pollWorkersTelemetry,
     getWorkerTelemetry,
     getWorkerSessionId,
-    reset,
   }
 }
 
@@ -520,13 +534,12 @@ export function createTuiSessionWorkerStreamController(
     workerOutputRefreshInFlight = true
     const targetKey = view.taskKey
     const targetId = view.taskId
+    const targetRunId = view.runId
 
     try {
       const stateBefore = runtime.getState()
       const isLive = stateBefore.workers.some(
-        (w) =>
-          w.state === 'working' &&
-          ((view.taskId ? w.taskId === view.taskId : false) || w.taskKey === view.taskKey),
+        (w) => w.state === 'working' && matchesWorkerLogView(w, view),
       )
       const polled = streamManager.pollActiveStream(isLive)
       if (!polled || controller.signal.aborted || runtime.isCleanedUp()) {
@@ -537,7 +550,8 @@ export function createTuiSessionWorkerStreamController(
       if (
         !current ||
         current.taskKey !== targetKey ||
-        (targetId !== undefined && current.taskId !== targetId)
+        (targetId !== undefined && current.taskId !== targetId) ||
+        current.runId !== targetRunId
       ) {
         return
       }

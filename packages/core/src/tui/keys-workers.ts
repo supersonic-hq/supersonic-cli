@@ -27,11 +27,12 @@ export function handleWorkersKey(
   // Toggle compact vs verbose tool output inside live worker stream viewer (`v`)
   if (key === 'v' && state.activeWorkerLog) {
     const nextVerbose = !state.activeWorkerLog.verboseTools
+    const { renderedLineCount: _staleRenderedLineCount, ...restWorkerLog } = state.activeWorkerLog
     return {
       state: {
         ...state,
         activeWorkerLog: {
-          ...state.activeWorkerLog,
+          ...restWorkerLog,
           verboseTools: nextVerbose,
           ...(state.activeWorkerLog.followBottom !== false ? { scroll: 0 } : {}),
         },
@@ -46,11 +47,12 @@ export function handleWorkersKey(
   // Toggle formatted structured stream vs raw log debugging view (`m`)
   if (key === 'm' && state.activeWorkerLog) {
     const nextRaw = !state.activeWorkerLog.rawMode
+    const { renderedLineCount: _staleRenderedLineCount, ...restWorkerLog } = state.activeWorkerLog
     return {
       state: {
         ...state,
         activeWorkerLog: {
-          ...state.activeWorkerLog,
+          ...restWorkerLog,
           rawMode: nextRaw,
           scroll: 0,
           followBottom: true,

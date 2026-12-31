@@ -96,6 +96,27 @@ function alignHeaderLeftRight(left: string, right: string, width: number): strin
   return `${fittedLeft}${' '.repeat(gap)}${right}`
 }
 
+const CARD_RAIL_WIDTH = 2
+
+interface FramedCardGeometry {
+  readonly safeWidth: number
+  readonly framed: boolean
+  readonly outerPad: string
+  readonly cardWidth: number
+  readonly rightPad: number
+  readonly innerWidth: number
+}
+
+function resolveFramedCardGeometry(width: number): FramedCardGeometry {
+  const safeWidth = Math.max(1, Math.floor(width))
+  const framed = safeWidth >= 10
+  const outerPad = safeWidth >= 20 ? ' ' : ''
+  const cardWidth = framed ? Math.max(4, safeWidth - outerPad.length * 2) : safeWidth
+  const rightPad = framed ? 1 : 0
+  const innerWidth = framed ? Math.max(1, cardWidth - CARD_RAIL_WIDTH - rightPad) : safeWidth
+  return { safeWidth, framed, outerPad, cardWidth, rightPad, innerWidth }
+}
+
 function renderFramedCard(params: {
   readonly palette: AnsiPalette
   readonly width: number
@@ -103,11 +124,8 @@ function renderFramedCard(params: {
   readonly contentLines: readonly string[]
 }): string[] {
   const { palette, width, tone, contentLines } = params
-  const safeWidth = Math.max(1, Math.floor(width))
-  const framed = safeWidth >= 10
-  const outerPad = safeWidth >= 20 ? ' ' : ''
-  const cardWidth = framed ? Math.max(4, safeWidth - outerPad.length * 2) : safeWidth
-  const railPlain = framed ? (palette.enabled ? (tone === 'done' ? '│ ' : '▎ ') : '| ') : ''
+  const { safeWidth, framed, outerPad, cardWidth, rightPad, innerWidth } =
+    resolveFramedCardGeometry(width)
   const railStyled = !framed
     ? ''
     : !palette.enabled
@@ -117,8 +135,6 @@ function renderFramedCard(params: {
         : tone === 'error'
           ? `${palette.boldCoral('▎')} `
           : `${palette.border('│')} `
-  const rightPad = framed ? 1 : 0
-  const innerWidth = Math.max(1, cardWidth - visibleWidth(railPlain) - rightPad)
 
   const paintCardRow = (inner: string): string => {
     const fittedInner = padRightVisible(clampToWidth(inner, innerWidth), innerWidth)
@@ -142,10 +158,7 @@ function renderToolCard(
   palette: AnsiPalette,
   verbose: boolean,
 ): string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const framed = safeWidth >= 10
-  const outerPadLen = safeWidth >= 20 ? 1 : 0
-  const innerWidth = framed ? Math.max(1, safeWidth - outerPadLen * 2 - 3) : safeWidth
+  const { safeWidth, innerWidth } = resolveFramedCardGeometry(width)
   const proseWidth = Math.min(STREAM_PROSE_MAX_MEASURE, Math.max(1, innerWidth - 2))
   const isError = card.status === 'error'
   const isRunning = card.status === 'running'
@@ -257,10 +270,7 @@ function renderErrorCard(
   width: number,
   palette: AnsiPalette,
 ): string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const framed = safeWidth >= 10
-  const outerPadLen = safeWidth >= 20 ? 1 : 0
-  const innerWidth = framed ? Math.max(1, safeWidth - outerPadLen * 2 - 3) : safeWidth
+  const { safeWidth, innerWidth } = resolveFramedCardGeometry(width)
   const proseWidth = Math.min(STREAM_PROSE_MAX_MEASURE, innerWidth)
   const header = palette.enabled
     ? `${palette.boldCoral('✕')} ${palette.boldCoral('ERROR')}`
@@ -444,7 +454,7 @@ export function renderWorkerStreamLines(params: {
       }
 
       // Trim trailing blank spacer line so bottom auto-follow rests cleanly on the last content row
-      while (result.length > 0 && visibleWidth(result[result.length - 1] ?? '') === 0) {
+      while (result.length > 0 && stripAnsi(result[result.length - 1] ?? '').trim().length === 0) {
         result.pop()
       }
     }
@@ -560,7 +570,7 @@ export function renderWorkerStreamPane(params: {
     colorEnabled: palette.enabled,
   })
 
-  const isFollowing = (view.followBottom ?? scroll === 0) && scroll === 0
+  const isFollowing = maxScroll === 0 || ((view.followBottom ?? scroll === 0) && scroll === 0)
   const metaParts: string[] = []
   if (modeTag) {
     metaParts.push(modeTag)
