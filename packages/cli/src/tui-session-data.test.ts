@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream'
 import {
   SupersonicRestClient,
   createInitialCockpitState,
+  getSelectedTask,
   handleCockpitKey,
   mergeWorkspaceConfigs,
   type BoardSnapshot,
@@ -1598,5 +1599,321 @@ describe('tui-session-data', () => {
     // Board A's queued affectedStages: ['Done'] MUST have invalidated board A in background cache
     expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(false)
     expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.nextCursor).toBeNull()
+  })
+
+  it('invalidates cached completed stages and carries invalidation hints across transient scheduleBoardRefresh failures', async () => {
+    const dir = makeTempDir()
+    const boardB: BoardSnapshot['board'] = {
+      id: 'b-2',
+      key: 'CNT',
+      name: 'Content',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const readyA: BoardTaskSummary = {
+      id: 'a-ready',
+      key: 'ENG-1',
+      title: 'Board A ready',
+      status: 'Ready',
+      role: 'developer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+    const readyB: BoardTaskSummary = {
+      id: 'b-ready',
+      key: 'CNT-1',
+      title: 'Board B ready',
+      status: 'Ready',
+      role: 'writer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+
+    let serverDonePrefix = 'Done v1'
+    let failNextActiveFetch = false
+    let holdAndFailActiveFetch = false
+    const releaseHeldFail: { resolve: (() => void) | null } = { resolve: null }
+    let activeFetchCount = 0
+    let doneFetchCount = 0
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: async (_projectId, url) => {
+            const bId = url.searchParams.get('board_id')
+            const stage = url.searchParams.get('stage')
+            if (bId === 'b-2') {
+              return {
+                board: boardB,
+                items: [readyB],
+                next: null,
+                total: 1,
+                stage_counts: { Ready: 1, Done: 0 },
+              }
+            }
+            const countsA = { Ready: 1, 'In progress': 0, Done: 3 }
+            if (stage === 'Done') {
+              doneFetchCount += 1
+              return {
+                board: SAMPLE_BOARD,
+                items: makeDoneTasks(3, serverDonePrefix),
+                next: 'done-p2',
+                total: 3,
+                stage_counts: countsA,
+              }
+            }
+            activeFetchCount += 1
+            if (holdAndFailActiveFetch) {
+              holdAndFailActiveFetch = false
+              await new Promise<void>((resolve) => {
+                releaseHeldFail.resolve = resolve
+              })
+              throw new Error('simulated 503 after switch')
+            }
+            if (failNextActiveFetch) {
+              failNextActiveFetch = false
+              throw new Error('simulated 503 transient failure')
+            }
+            return {
+              board: SAMPLE_BOARD,
+              items: [readyA],
+              next: null,
+              total: 1,
+              stage_counts: countsA,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    const { runtime } = createTestRuntime({
+      client,
+      initialSnapshot,
+      boardId: 'b-1',
+      cwd: dir,
+      extraBoards: [{ id: 'b-2', key: 'CNT', name: 'Content' }],
+    })
+    const data = createTuiSessionDataController(runtime)
+
+    // 1. Open Done tab and load initial items (count = 3, nextCursor = 'done-p2')
+    runtime.setState({ ...runtime.getState(), selectedColumnIndex: 3 })
+    await data.loadCompletedStagePage('Done', null)
+    expect(doneFetchCount).toBe(1)
+    expect(runtime.getState().stagePagination?.['Done']?.loaded).toBe(true)
+    expect(runtime.getState().stagePagination?.['Done']?.nextCursor).toBe('done-p2')
+
+    // 2. Same-count in-place Done edit arrives, but listTasks fails transiently (503)
+    serverDonePrefix = 'Done edited v2'
+    failNextActiveFetch = true
+    const activeBeforeFail = activeFetchCount
+    data.scheduleBoardRefresh({ affectedStages: ['Done'] })
+    await waitUntil(() => runtime.getState().statusMessage.includes('Refresh failed:'))
+    // Wait briefly to ensure NO immediate retry loop fires
+    await new Promise((r) => setTimeout(r, 40))
+    expect(activeFetchCount).toBe(activeBeforeFail + 1)
+    expect(doneFetchCount).toBe(1)
+    // Cached Done pagination MUST be invalidated immediately even though listTasks failed
+    expect(runtime.getState().stagePagination?.['Done']?.loaded).toBe(false)
+    expect(runtime.getState().stagePagination?.['Done']?.nextCursor).toBeNull()
+
+    // 3. Subsequent fallback tick (no affectedStages, unchanged stage_counts) consumes carried hint and reloads visible Done
+    data.scheduleBoardRefresh()
+    await waitUntil(
+      () =>
+        doneFetchCount === 2 &&
+        runtime.getState().stagePagination?.['Done']?.loaded === true &&
+        runtime.getState().snapshot.tasks.some((t) => t.title === 'Done edited v2 1'),
+    )
+
+    // 4. fullResync transient failure invalidates Done so tab switching recovers immediately
+    serverDonePrefix = 'Done resync v3'
+    failNextActiveFetch = true
+    data.scheduleBoardRefresh({ fullResync: true })
+    await waitUntil(
+      () =>
+        runtime.getState().statusMessage.includes('Refresh failed:') &&
+        runtime.getState().stagePagination?.['Done']?.loaded === false,
+    )
+    const toReady = handleCockpitKey(runtime.getState(), 'h')
+    const backToDone = handleCockpitKey(toReady.state, 'l')
+    expect(backToDone.action).toEqual({ type: 'load_stage_page', stage: 'Done' })
+    runtime.setState(backToDone.state)
+    await data.loadCompletedStagePage('Done', null)
+    expect(doneFetchCount).toBe(3)
+    expect(runtime.getState().snapshot.tasks.some((t) => t.title === 'Done resync v3 1')).toBe(true)
+
+    // 5. Switched-away transient failure invalidates the background board's cached pagination without polluting active board
+    holdAndFailActiveFetch = true
+    data.scheduleBoardRefresh({ affectedStages: ['Done'] })
+    await waitUntil(() => releaseHeldFail.resolve !== null)
+    await data.switchToBoard('b-2', { persistLastBoard: false })
+    const boardBStatus = runtime.getState().statusMessage
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded).toBe(true)
+
+    releaseHeldFail.resolve?.()
+    await waitUntil(() => runtime.boardStagePaginationById.get('b-1')?.['Done']?.loaded === false)
+    expect(runtime.boardStagePaginationById.get('b-1')?.['Done']?.nextCursor).toBeNull()
+    expect(runtime.getState().boardId).toBe('b-2')
+    expect(runtime.getState().statusMessage).toBe(boardBStatus)
+  })
+
+  it('preserves page-2+ jumped completed tasks and avoids redundant stage fetches after switchToBoard fetchedCompleted', async () => {
+    const dir = makeTempDir()
+    const boardB: BoardSnapshot['board'] = {
+      id: 'b-2',
+      key: 'CNT',
+      name: 'Content',
+      roles: ['writer'],
+      stage_order: ['Ready', 'Done'],
+      statuses: {
+        Ready: { kind: 'claimable', role: null },
+        Done: { kind: 'completed', role: null },
+      },
+    }
+    const readyA: BoardTaskSummary = {
+      id: 'a-ready',
+      key: 'ENG-1',
+      title: 'Board A ready',
+      status: 'Ready',
+      role: 'developer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+    const readyB: BoardTaskSummary = {
+      id: 'b-ready',
+      key: 'CNT-1',
+      title: 'Board B ready',
+      status: 'Ready',
+      role: 'writer',
+      assignee_kind: 'role',
+      claimable: true,
+      leased: false,
+      blockers: [],
+      prerequisites: [],
+    }
+
+    let boardBDoneTotal = 15
+    let boardBDonePrefix = 'Board B done'
+    let boardBDoneStagePageCalls = 0
+
+    server.use(
+      ...createRestHandlers(
+        {
+          listTasks: (_projectId, url) => {
+            const bId = url.searchParams.get('board_id')
+            const stage = url.searchParams.get('stage')
+            const cursor = url.searchParams.get('cursor')
+            const includeCompleted = url.searchParams.get('include_completed') === 'true'
+            if (bId === 'b-1') {
+              return {
+                board: SAMPLE_BOARD,
+                items: [readyA],
+                next: null,
+                total: 1,
+                stage_counts: { Ready: 1, 'In progress': 0, Done: 0 },
+              }
+            }
+            const allDone = makeDoneTasks(boardBDoneTotal, boardBDonePrefix)
+            const countsB = { Ready: 1, Done: boardBDoneTotal }
+            if (stage === 'Done') {
+              boardBDoneStagePageCalls += 1
+              return {
+                board: boardB,
+                items: allDone.slice(0, 10),
+                next: allDone.length > 10 ? 'done-p2' : null,
+                total: allDone.length,
+                stage_counts: countsB,
+              }
+            }
+            if (includeCompleted) {
+              if (cursor === 'all-p2') {
+                return {
+                  board: boardB,
+                  items: allDone.slice(10),
+                  next: null,
+                  total: 1 + allDone.length,
+                  stage_counts: countsB,
+                }
+              }
+              return {
+                board: boardB,
+                items: [readyB, ...allDone.slice(0, 10)],
+                next: 'all-p2',
+                total: 1 + allDone.length,
+                stage_counts: countsB,
+              }
+            }
+            return {
+              board: boardB,
+              items: [readyB],
+              next: null,
+              total: 1,
+              stage_counts: countsB,
+            }
+          },
+        },
+        TEST_SERVER,
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok-test' })
+    const initialSnapshot = await client.listTasks('p-1', 'b-1', { includeCompleted: false })
+    const { runtime } = createTestRuntime({
+      client,
+      initialSnapshot,
+      boardId: 'b-1',
+      cwd: dir,
+      extraBoards: [{ id: 'b-2', key: 'CNT', name: 'Content' }],
+    })
+    const data = createTuiSessionDataController(runtime)
+
+    // Jump to a page-2+ completed task (done-14) on board B
+    await data.switchToBoard('b-2', { selectTaskId: 'done-14', persistLastBoard: false })
+    await new Promise((r) => setTimeout(r, 40))
+
+    // Must NOT fire a redundant page-1 loadCompletedStagePage that would evict done-14 and lose selection
+    expect(boardBDoneStagePageCalls).toBe(0)
+    expect(runtime.getState().boardId).toBe('b-2')
+    expect(runtime.getState().selectedColumnIndex).toBe(0)
+    expect(runtime.getState().includeDoneInAll).toBe(true)
+    expect(runtime.getState().showDetail).toBe(true)
+    expect(runtime.getState().snapshot.tasks.filter((t) => t.status === 'Done')).toHaveLength(15)
+    expect(getSelectedTask(runtime.getState())?.id).toBe('done-14')
+    expect(runtime.getState().stagePagination?.['Done']).toEqual({
+      loaded: true,
+      loading: false,
+      loadingMore: false,
+      nextCursor: null,
+      error: null,
+      total: 15,
+    })
+
+    // Future live updates to Done still invalidate and reload accurately
+    boardBDoneTotal = 16
+    boardBDonePrefix = 'Board B done live'
+    data.scheduleBoardRefresh({ affectedStages: ['Done'] })
+    await waitUntil(
+      () =>
+        boardBDoneStagePageCalls === 1 &&
+        runtime.getState().stagePagination?.['Done']?.loaded === true &&
+        runtime.getState().snapshot.tasks.some((t) => t.title === 'Board B done live 1'),
+    )
+    expect(runtime.getState().stagePagination?.['Done']?.nextCursor).toBe('done-p2')
   })
 })

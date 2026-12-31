@@ -288,28 +288,39 @@ export function invalidateStagePagination(
   return changed ? next : stagePagination
 }
 
+export function isStagePageUnloaded(pageState: PaginationCursorState | undefined): boolean {
+  return !pageState || (!pageState.loaded && !pageState.loading)
+}
+
+export function selectAffectedCachedStages(
+  stagePagination: Record<string, PaginationCursorState> | undefined,
+  options?: CompletedStageInvalidationOptions,
+): string[] {
+  if (!stagePagination) {
+    return []
+  }
+  const cachedStages = Object.keys(stagePagination)
+  if (cachedStages.length === 0) {
+    return []
+  }
+  if (options?.fullResync) {
+    return cachedStages
+  }
+  const affected = options?.affectedStages ?? []
+  if (affected.length === 0) {
+    return []
+  }
+  if (affected.includes('*')) {
+    return cachedStages
+  }
+  return cachedStages.filter((stage) => affected.includes(stage))
+}
+
 export function invalidateBackgroundStagePagination(
   stagePagination: Record<string, PaginationCursorState> | undefined,
   options?: CompletedStageInvalidationOptions,
 ): Record<string, PaginationCursorState> | undefined {
-  if (!stagePagination) {
-    return stagePagination
-  }
-  const cachedStages = Object.keys(stagePagination)
-  if (cachedStages.length === 0) {
-    return stagePagination
-  }
-  if (options?.fullResync) {
-    return invalidateStagePagination(stagePagination, cachedStages)
-  }
-  const affected = options?.affectedStages ?? []
-  if (affected.length === 0) {
-    return stagePagination
-  }
-  if (affected.includes('*')) {
-    return invalidateStagePagination(stagePagination, cachedStages)
-  }
-  const matching = cachedStages.filter((stage) => affected.includes(stage))
+  const matching = selectAffectedCachedStages(stagePagination, options)
   return invalidateStagePagination(stagePagination, matching)
 }
 

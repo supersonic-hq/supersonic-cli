@@ -22,9 +22,11 @@ import {
   invalidateStagePagination,
   isCompletedStage,
   isHumanGatedTask,
+  isStagePageUnloaded,
   isWorkersTabActive,
   mergeBoardSnapshotPreservingCompleted,
   reconcileLiveBoardRefresh,
+  selectAffectedCachedStages,
   taskDeepLinkUrl,
   updateCockpitSnapshot,
 } from './state'
@@ -340,5 +342,37 @@ describe('tui/state', () => {
     expect(bgWildcard?.['Done']?.loaded).toBe(false)
     const bgResync = invalidateBackgroundStagePagination(loadedPagination, { fullResync: true })
     expect(bgResync?.['Done']?.loaded).toBe(false)
+
+    // selectAffectedCachedStages & isStagePageUnloaded helpers
+    expect(selectAffectedCachedStages(undefined, { fullResync: true })).toEqual([])
+    expect(selectAffectedCachedStages({}, { fullResync: true })).toEqual([])
+    expect(selectAffectedCachedStages(loadedPagination, { affectedStages: ['Ready'] })).toEqual([])
+    expect(selectAffectedCachedStages(loadedPagination, { affectedStages: ['Done'] })).toEqual([
+      'Done',
+    ])
+    expect(selectAffectedCachedStages(loadedPagination, { affectedStages: ['*'] })).toEqual([
+      'Done',
+    ])
+    expect(selectAffectedCachedStages(loadedPagination, { fullResync: true })).toEqual(['Done'])
+    expect(isStagePageUnloaded(undefined)).toBe(true)
+    expect(isStagePageUnloaded(loadedPagination.Done)).toBe(false)
+    expect(
+      isStagePageUnloaded({
+        loaded: false,
+        loading: true,
+        loadingMore: false,
+        nextCursor: null,
+        error: null,
+      }),
+    ).toBe(false)
+    expect(
+      isStagePageUnloaded({
+        loaded: false,
+        loading: false,
+        loadingMore: false,
+        nextCursor: null,
+        error: null,
+      }),
+    ).toBe(true)
   })
 })

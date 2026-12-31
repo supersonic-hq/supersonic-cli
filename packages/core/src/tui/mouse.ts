@@ -18,6 +18,7 @@ import {
   resolveDetailScrollPaginationAction,
   resolveDocsSearchPaginationAction,
   resolveSwitchTabAction,
+  selectBoardFromSwitcher,
   switchTab,
   switchWorkspaceView,
   toggleIncludeDoneInAll,
@@ -318,38 +319,7 @@ export function handleCockpitMouse(
         rectContains(layout.boardSwitcherBox, event.x, event.y)
       ) {
         const chosen = boards[hitRow.index]
-        if (!chosen) {
-          return {
-            state: { ...state, boardSwitcher: null },
-            action: { type: 'none' },
-            handled: true,
-          }
-        }
-        if (chosen.id === state.boardId) {
-          return {
-            state: {
-              ...state,
-              activeView: 'board',
-              boardSwitcher: null,
-              statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
-            },
-            action:
-              state.activeView !== 'board'
-                ? { type: 'switch_view', view: 'board' }
-                : { type: 'none' },
-            handled: true,
-          }
-        }
-        return {
-          state: {
-            ...state,
-            activeView: 'board',
-            boardSwitcher: null,
-            statusMessage: `Switching board to ${chosen.name} (${chosen.key})…`,
-          },
-          action: { type: 'switch_board', boardId: chosen.id },
-          handled: true,
-        }
+        return { ...selectBoardFromSwitcher(state, chosen), handled: true }
       }
     }
     if (layout.boardSwitcherBox && !rectContains(layout.boardSwitcherBox, event.x, event.y)) {

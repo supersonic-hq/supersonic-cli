@@ -7,10 +7,12 @@ import {
   getVisibleCompletedStages,
   getVisibleTasks,
   isCompletedStage,
+  isStagePageUnloaded,
 } from './state'
 import {
   INFINITE_SCROLL_THRESHOLD,
   type CockpitAction,
+  type CockpitBoardOption,
   type CockpitLayoutHitMap,
   type CockpitScrollPaneHitTarget,
   type CockpitState,
@@ -145,33 +147,40 @@ export function handleBoardSwitcherKey(
 
   if (key === '\r' || key === '\n' || key === ' ') {
     const chosen = boards[Math.max(0, Math.min(boards.length - 1, switcher.selectedIndex))]
-    if (!chosen) {
-      return { state: { ...state, boardSwitcher: null }, action: { type: 'none' } }
-    }
-    if (chosen.id === state.boardId) {
-      return {
-        state: {
-          ...state,
-          activeView: 'board',
-          boardSwitcher: null,
-          statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
-        },
-        action:
-          state.activeView !== 'board' ? { type: 'switch_view', view: 'board' } : { type: 'none' },
-      }
-    }
+    return selectBoardFromSwitcher(state, chosen)
+  }
+
+  return { state, action: { type: 'none' } }
+}
+
+export function selectBoardFromSwitcher(
+  state: CockpitState,
+  chosen: CockpitBoardOption | undefined,
+): { state: CockpitState; action: CockpitAction } {
+  if (!chosen) {
+    return { state: { ...state, boardSwitcher: null }, action: { type: 'none' } }
+  }
+  if (chosen.id === state.boardId) {
     return {
       state: {
         ...state,
         activeView: 'board',
         boardSwitcher: null,
-        statusMessage: `Switching board to ${chosen.name} (${chosen.key})…`,
+        statusMessage: `Viewing ${chosen.name} (${chosen.key}).`,
       },
-      action: { type: 'switch_board', boardId: chosen.id },
+      action:
+        state.activeView !== 'board' ? { type: 'switch_view', view: 'board' } : { type: 'none' },
     }
   }
-
-  return { state, action: { type: 'none' } }
+  return {
+    state: {
+      ...state,
+      activeView: 'board',
+      boardSwitcher: null,
+      statusMessage: `Switching board to ${chosen.name} (${chosen.key})…`,
+    },
+    action: { type: 'switch_board', boardId: chosen.id },
+  }
 }
 
 export function clampWorkerSelection(state: CockpitState, nextIdx: number): CockpitState {
@@ -225,8 +234,7 @@ export function switchTab(state: CockpitState, nextCol: number): CockpitState {
 
 export function resolveSwitchTabAction(nextState: CockpitState): CockpitAction {
   for (const stage of getVisibleCompletedStages(nextState)) {
-    const pageState = nextState.stagePagination?.[stage]
-    if (!pageState || (!pageState.loaded && !pageState.loading)) {
+    if (isStagePageUnloaded(nextState.stagePagination?.[stage])) {
       return { type: 'load_stage_page', stage }
     }
   }
@@ -239,7 +247,7 @@ export function resolveNextCompletedStageForAll(state: CockpitState): CockpitAct
     if (pageState?.nextCursor && !pageState.loading && !pageState.loadingMore) {
       return { type: 'load_stage_page', stage, cursor: pageState.nextCursor }
     }
-    if (!pageState || (!pageState.loaded && !pageState.loading)) {
+    if (isStagePageUnloaded(pageState)) {
       return { type: 'load_stage_page', stage }
     }
   }
@@ -276,10 +284,9 @@ export function toggleIncludeDoneInAll(state: CockpitState): {
   }
 
   if (nextIncludeDone) {
-    const firstUnloaded = getCompletedStages(nextState.snapshot).find((stage) => {
-      const pageState = nextState.stagePagination?.[stage]
-      return !pageState || (!pageState.loaded && !pageState.loading)
-    })
+    const firstUnloaded = getCompletedStages(nextState.snapshot).find((stage) =>
+      isStagePageUnloaded(nextState.stagePagination?.[stage]),
+    )
     if (firstUnloaded) {
       return {
         state: {
