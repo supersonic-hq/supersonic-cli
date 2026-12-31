@@ -13,6 +13,11 @@ import {
   renderHorizontalRule,
 } from './tui-runner-setup-chrome'
 import {
+  renderInlineSelectorCell,
+  renderModelPickerOverlay,
+  renderThinkingPickerOverlay,
+} from './tui-runner-setup-pickers'
+import {
   RUNNER_SETUP_BOARD_ENABLED_ROW,
   RUNNER_SETUP_DESKTOP_MIN_WIDTH,
   getGlobalConcurrencyRow,
@@ -46,21 +51,29 @@ function renderDesktopBody(
   const activeBoard = setup.boards[setup.activeBoardIndex]!
   const boardMuted = !activeBoard.enabled
 
-  const maxRoleLen = setup.roles.reduce((max, r) => Math.max(max, visibleWidth(r.role)), 10)
-  const enabledColW = 5 // "[x]  "
-  const roleColW = Math.min(20, Math.max(12, maxRoleLen + 2))
-  const concColW = 12
-  const wtColW = 16
-  const agentColW = Math.max(16, width - 2 - enabledColW - roleColW - concColW - wtColW - 3)
+  const maxRoleLen = setup.roles.reduce((max, r) => Math.max(max, visibleWidth(r.role)), 9)
+  const enabledColW = 4 // "[x] "
+  const roleColW = Math.min(16, Math.max(10, maxRoleLen + 1))
+  const concColW = 7 // "◀ 1 ▶  "
+  const wtColW = !setup.isGitRepo ? 16 : width >= 90 ? 13 : 11
+  const thinkingColW = width >= 90 ? 13 : 11
+  const remainingW = Math.max(
+    28,
+    width - 2 - enabledColW - roleColW - concColW - wtColW - thinkingColW - 5,
+  )
+  const modelColW = Math.min(28, Math.max(13, Math.floor(remainingW * 0.45)))
+  const agentColW = Math.max(14, remainingW - modelColW)
 
   const enabledStartX = 2
   const roleStartX = enabledStartX + enabledColW
   const agentStartX = roleStartX + roleColW + 1
-  const concStartX = agentStartX + agentColW + 1
+  const modelStartX = agentStartX + agentColW + 1
+  const thinkingStartX = modelStartX + modelColW + 1
+  const concStartX = thinkingStartX + thinkingColW + 1
   const wtStartX = concStartX + concColW + 1
 
   const headerRow = clampLine(
-    `  ${padVisible(palette.slate('On'), enabledColW)}${padVisible(palette.slate('Role'), roleColW)} ${padVisible(palette.slate('Agent'), agentColW)} ${padVisible(palette.slate('Concurrency'), concColW)} ${padVisible(palette.slate('Worktree'), wtColW)}`,
+    `  ${padVisible(palette.slate('On'), enabledColW)}${padVisible(palette.slate('Role'), roleColW)} ${padVisible(palette.slate('Agent'), agentColW)} ${padVisible(palette.slate('Model'), modelColW)} ${padVisible(palette.slate('Thinking'), thinkingColW)} ${padVisible(palette.slate('Slots'), concColW)} ${padVisible(palette.slate('Worktree'), wtColW)}`,
     width,
   )
 
@@ -96,16 +109,45 @@ function renderDesktopBody(
     const agentCell = padVisible(
       renderAgentSelectorValue({
         agent: draft.agent,
-        model: draft.model,
         agents: setup.agents,
         palette,
         maxWidth: agentColW,
         focused: agentFocused,
         dimmed: isDimmed,
-        compact: false,
+        compact: agentColW < 24,
       }),
       agentColW,
     )
+
+    const modelFocused = isRowFocused && setup.focusedCol === 'model' && !isSkipped
+    const modelCell = isSkipped
+      ? padVisible(palette.slate('  —'), modelColW)
+      : padVisible(
+          renderInlineSelectorCell({
+            value: draft.model,
+            defaultLabel: modelColW >= 13 ? '(default)' : '(def)',
+            palette,
+            maxWidth: modelColW,
+            focused: modelFocused,
+            dimmed: isDimmed,
+          }),
+          modelColW,
+        )
+
+    const thinkingFocused = isRowFocused && setup.focusedCol === 'thinking' && !isSkipped
+    const thinkingCell = isSkipped
+      ? padVisible(palette.slate('  —'), thinkingColW)
+      : padVisible(
+          renderInlineSelectorCell({
+            value: draft.thinking,
+            defaultLabel: thinkingColW >= 13 ? '(default)' : '(def)',
+            palette,
+            maxWidth: thinkingColW,
+            focused: thinkingFocused,
+            dimmed: isDimmed,
+          }),
+          thinkingColW,
+        )
 
     const concFocused = isRowFocused && setup.focusedCol === 'concurrency' && !isSkipped
     const concCell = isSkipped
@@ -121,7 +163,7 @@ function renderDesktopBody(
     if (isSkipped) {
       wtCell = padVisible(palette.slate('—'), wtColW)
     } else if (!setup.isGitRepo) {
-      wtCell = padVisible(palette.slate('[ ] Off (no git)'), wtColW)
+      wtCell = padVisible(palette.slate(wtColW >= 15 ? '[ ] Off (no git)' : '[ ] Off'), wtColW)
     } else {
       const wtCheck = draft.worktree
         ? wtFocused
@@ -132,20 +174,27 @@ function renderDesktopBody(
         : wtFocused
           ? palette.boldAmber('[ ]')
           : palette.slate('[ ]')
+      const wtLabelText = draft.worktree
+        ? wtColW >= 13
+          ? 'Isolated'
+          : 'On'
+        : wtColW >= 13
+          ? 'Shared'
+          : 'Off'
       const wtLabel = draft.worktree
         ? wtFocused
-          ? palette.boldPaper('Isolated')
+          ? palette.boldPaper(wtLabelText)
           : isDimmed
-            ? palette.slate('Isolated')
-            : palette.paper('Isolated')
+            ? palette.slate(wtLabelText)
+            : palette.paper(wtLabelText)
         : wtFocused
-          ? palette.boldPaper('Shared')
-          : palette.slate('Shared')
+          ? palette.boldPaper(wtLabelText)
+          : palette.slate(wtLabelText)
       wtCell = padVisible(`${wtCheck} ${wtLabel}`, wtColW)
     }
 
     const rawLine = clampLine(
-      `${pointer}${enabledCell}${roleCell} ${agentCell} ${concCell} ${wtCell}`,
+      `${pointer}${enabledCell}${roleCell} ${agentCell} ${modelCell} ${thinkingCell} ${concCell} ${wtCell}`,
       width,
     )
     return isRowFocused ? palette.paintRowSurface(rawLine, width) : padVisible(rawLine, width)
@@ -231,6 +280,12 @@ function renderDesktopBody(
       rowRect: { x: 0, y: rowY, width, height: 1 },
       enabledRect: { x: 0, y: rowY, width: enabledStartX + enabledColW + roleColW, height: 1 },
       agentRect: { x: agentStartX, y: rowY, width: agentColW, height: 1 },
+      ...(draft.agent !== null
+        ? {
+            modelRect: { x: modelStartX, y: rowY, width: modelColW, height: 1 },
+            thinkingRect: { x: thinkingStartX, y: rowY, width: thinkingColW, height: 1 },
+          }
+        : {}),
       concurrencyRect: { x: concStartX, y: rowY, width: concColW, height: 1 },
       ...(concArrows.decrementRect ? { concurrencyDecrementRect: concArrows.decrementRect } : {}),
       ...(concArrows.incrementRect ? { concurrencyIncrementRect: concArrows.incrementRect } : {}),
@@ -310,10 +365,20 @@ function renderNarrowCardBody(
   interface CardLine {
     text: string
     isFocusedLine: boolean
-    kind?: 'board_enabled' | 'role_enabled' | 'role_agent' | 'role_slots' | 'permissions' | 'global'
+    kind?:
+      | 'board_enabled'
+      | 'role_enabled'
+      | 'role_agent'
+      | 'role_model'
+      | 'role_thinking'
+      | 'role_model_thinking'
+      | 'role_slots'
+      | 'permissions'
+      | 'global'
     roleIndex?: number
     stepperLeftX?: number
     stepperValueWidth?: number
+    thinkingStartX?: number
     worktreeStartX?: number
   }
 
@@ -368,7 +433,6 @@ function renderNarrowCardBody(
     const agentPrefix = `  ${palette.slate('Agent:')} `
     const agentSelector = renderAgentSelectorValue({
       agent: draft.agent,
-      model: draft.model,
       agents: setup.agents,
       palette,
       maxWidth: Math.max(8, width - visibleWidth(agentPrefix)),
@@ -385,6 +449,81 @@ function renderNarrowCardBody(
     })
 
     if (!isSkipped) {
+      const modelFocused = isRoleFocused && setup.focusedCol === 'model'
+      const thinkingFocused = isRoleFocused && setup.focusedCol === 'thinking'
+      if (width >= 58) {
+        const modelPrefix = `  ${palette.slate('Model:')} `
+        const thinkingLabel = `${palette.slate('Thinking:')} `
+        const thinkingBudget = Math.max(12, Math.min(18, Math.floor((width - 14) * 0.42)))
+        const modelBudget = Math.max(
+          12,
+          width - visibleWidth(modelPrefix) - 2 - visibleWidth(thinkingLabel) - thinkingBudget,
+        )
+        const modelPart = renderInlineSelectorCell({
+          value: draft.model,
+          palette,
+          maxWidth: modelBudget,
+          focused: modelFocused,
+          dimmed: isDimmed,
+        })
+        const thinkingPart = renderInlineSelectorCell({
+          value: draft.thinking,
+          palette,
+          maxWidth: thinkingBudget,
+          focused: thinkingFocused,
+          dimmed: isDimmed,
+        })
+        const leftPart = `${modelPrefix}${modelPart}`
+        const thinkingStartX = visibleWidth(leftPart) + 2
+        const modelThinkingRaw = clampLine(`${leftPart}  ${thinkingLabel}${thinkingPart}`, width)
+        const lineFocused = modelFocused || thinkingFocused
+        allLines.push({
+          text: lineFocused
+            ? palette.paintRowSurface(modelThinkingRaw, width)
+            : padVisible(modelThinkingRaw, width),
+          isFocusedLine: lineFocused,
+          kind: 'role_model_thinking',
+          roleIndex: idx,
+          thinkingStartX,
+        })
+      } else {
+        const modelPrefix = `  ${palette.slate('Model:')} `
+        const modelPart = renderInlineSelectorCell({
+          value: draft.model,
+          palette,
+          maxWidth: Math.max(10, width - visibleWidth(modelPrefix)),
+          focused: modelFocused,
+          dimmed: isDimmed,
+        })
+        const modelRaw = clampLine(`${modelPrefix}${modelPart}`, width)
+        allLines.push({
+          text: modelFocused
+            ? palette.paintRowSurface(modelRaw, width)
+            : padVisible(modelRaw, width),
+          isFocusedLine: modelFocused,
+          kind: 'role_model',
+          roleIndex: idx,
+        })
+
+        const thinkingPrefix = `  ${palette.slate('Thinking:')} `
+        const thinkingPart = renderInlineSelectorCell({
+          value: draft.thinking,
+          palette,
+          maxWidth: Math.max(10, width - visibleWidth(thinkingPrefix)),
+          focused: thinkingFocused,
+          dimmed: isDimmed,
+        })
+        const thinkingRaw = clampLine(`${thinkingPrefix}${thinkingPart}`, width)
+        allLines.push({
+          text: thinkingFocused
+            ? palette.paintRowSurface(thinkingRaw, width)
+            : padVisible(thinkingRaw, width),
+          isFocusedLine: thinkingFocused,
+          kind: 'role_thinking',
+          roleIndex: idx,
+        })
+      }
+
       const concFocused = isRoleFocused && setup.focusedCol === 'concurrency'
       const wtFocused = setup.isGitRepo && isRoleFocused && setup.focusedCol === 'worktree'
       const cLeft = concFocused ? palette.boldOrange('◀ ') : palette.slate('◀ ')
@@ -541,6 +680,31 @@ function renderNarrowCardBody(
           rowRect: { x: 0, y: rowY, width, height: 1 },
           agentRect: { x: 0, y: rowY, width, height: 1 },
         })
+      } else if (item.kind === 'role_model') {
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          modelRect: { x: 0, y: rowY, width, height: 1 },
+        })
+      } else if (item.kind === 'role_thinking') {
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          thinkingRect: { x: 0, y: rowY, width, height: 1 },
+        })
+      } else if (item.kind === 'role_model_thinking') {
+        const splitX = item.thinkingStartX ?? Math.floor(width / 2)
+        const modelWidth = Math.max(1, Math.min(width, splitX))
+        roleRows.push({
+          roleIndex: item.roleIndex,
+          rowRect: { x: 0, y: rowY, width, height: 1 },
+          modelRect: { x: 0, y: rowY, width: modelWidth, height: 1 },
+          ...(splitX < width
+            ? {
+                thinkingRect: { x: splitX, y: rowY, width: width - splitX, height: 1 },
+              }
+            : {}),
+        })
       } else if (item.kind === 'role_slots') {
         const splitX = item.worktreeStartX ?? Math.floor(width / 2)
         const concWidth = Math.max(1, Math.min(width, splitX))
@@ -617,6 +781,36 @@ export function renderRunnerSetupViewWithLayout(
       boardTabs: header.boardTabs,
       roleRows: [],
       agentPickerRows: picker.pickerRows,
+    }
+  } else if (setup.modelPicker) {
+    const picker = renderModelPickerOverlay(
+      setup,
+      safeWidth,
+      contentHeight,
+      palette,
+      contentOriginY,
+      layoutWidth,
+    )
+    bodyLines = picker.lines
+    hitMap = {
+      boardTabs: header.boardTabs,
+      roleRows: [],
+      modelPickerRows: picker.pickerRows,
+    }
+  } else if (setup.thinkingPicker) {
+    const picker = renderThinkingPickerOverlay(
+      setup,
+      safeWidth,
+      contentHeight,
+      palette,
+      contentOriginY,
+      layoutWidth,
+    )
+    bodyLines = picker.lines
+    hitMap = {
+      boardTabs: header.boardTabs,
+      roleRows: [],
+      thinkingPickerRows: picker.pickerRows,
     }
   } else if (layoutWidth >= RUNNER_SETUP_DESKTOP_MIN_WIDTH) {
     const desktop = renderDesktopBody(setup, safeWidth, contentHeight, palette, contentOriginY)

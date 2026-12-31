@@ -13,6 +13,7 @@ export {
   BoardRunnerConfigSchema,
   CustomAgentTemplateSchema,
   LocalBoardRunnerConfigSchema,
+  LocalRoleRunnerConfigSchema,
   LocalRunnerConfigSchema,
   RoleRunnerConfigSchema,
   RunnerConfigSchema,
@@ -46,6 +47,7 @@ export {
   type CustomAgentTemplate,
   type LoadedWorkspaceConfig,
   type LocalBoardRunnerConfig,
+  type LocalRoleRunnerConfig,
   type LocalRunnerConfig,
   type McpEndpointOptions,
   type ResolveBoardRunnerRolesOptions,
@@ -259,6 +261,7 @@ export {
   type AgentResumeFallbackKind,
   type AgentResumeMode,
   type AgentResumeSpec,
+  type AgentThinkingArgSpec,
   type BuildLaunchSpecOptions,
   type BuildResumeSpecOptions,
   type DeclarativeAgentPreset,
@@ -268,6 +271,29 @@ export {
   type TaskPromptInput,
   type TaskTakeoverPromptInput,
 } from './agent-clients'
+
+export {
+  DEFAULT_CUSTOM_THINKING_LEVELS,
+  DEFAULT_MODEL_PROBE_TIMEOUT_MS,
+  KNOWN_AGENT_MODELS,
+  getKnownModelsForAgent,
+  getModelProbeSpecForAgent,
+  getThinkingLevelsForAgent,
+  isThinkingLevelValidForAgent,
+  parseAgyModelsOutput,
+  parseOpencodeModelsOutput,
+  parsePiListModelsOutput,
+  probeAgentModels,
+  supportsLiveModelDiscovery,
+  type AgentModelCatalogResult,
+  type AgentModelCatalogStatus,
+  type AgentModelOption,
+  type AgentModelProbeCommandSpec,
+  type AgentModelSource,
+  type ModelProbeCommandResult,
+  type ModelProbeCommandRunner,
+  type ProbeAgentModelsOptions,
+} from './agent-models'
 
 export { injectRunIdIntoMessage, runMcpStdioBridge, type McpStdioBridgeOptions } from './mcp-bridge'
 
@@ -616,10 +642,15 @@ export {
   RUNNER_SETUP_MAX_CONCURRENCY,
   RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY,
   RUNNER_SETUP_MIN_CONCURRENCY,
+  applyModelCatalogToRunnerSetup,
+  buildInitialModelCatalogs,
+  buildModelPickerItems,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   detectAvailableAgents,
   discoverBoardRoles,
+  getModelOptionsForAgent,
+  getThinkingChoicesForRole,
   handleRunnerSetupKey,
   handleRunnerSetupMouse,
   hydrateRunnerSetupState,
@@ -644,10 +675,13 @@ export {
   type RunnerSetupHitMap,
   type RunnerSetupMissingBinaryConfirm,
   type RunnerSetupMissingBinaryEntry,
+  type RunnerSetupModelPickerItem,
+  type RunnerSetupModelPickerState,
   type RunnerSetupRect,
   type RunnerSetupRoleDraft,
   type RunnerSetupRoleRowHitTarget,
   type RunnerSetupState,
+  type RunnerSetupThinkingPickerState,
 } from './tui-runner-setup'
 
 export {

@@ -56,6 +56,8 @@ export function handleCockpitKey(
     if (
       key === 'T' &&
       !state.runnerSetup.agentPicker &&
+      !state.runnerSetup.modelPicker &&
+      !state.runnerSetup.thinkingPicker &&
       !state.runnerSetup.confirmMissingBinaries
     ) {
       return { state, action: { type: 'toggle_theme' } }

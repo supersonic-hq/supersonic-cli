@@ -36,6 +36,8 @@ export const WorkerRunManifestSchema = z.object({
   taskKey: z.string().min(1),
   role: z.string().min(1),
   agent: z.string().min(1),
+  model: z.string().min(1).optional(),
+  thinking: z.string().min(1).optional(),
   worktreePath: z.string().min(1),
   logPath: z.string().min(1),
   startedAt: z.number().finite(),

@@ -30,6 +30,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
   const spec = buildAgentLaunchSpec({
     agent: options.agent,
     ...(options.model ? { model: options.model } : {}),
+    ...(options.thinking ? { thinking: options.thinking } : {}),
     ...(options.permissions ? { permissions: options.permissions } : {}),
     task: {
       projectId: options.projectId,

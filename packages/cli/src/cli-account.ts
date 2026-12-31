@@ -639,9 +639,16 @@ export async function runStatusCommand(
     const boardLines: string[] = []
     for (const [bId, boardCfg] of configuredBoards) {
       const roleEntries = Object.entries(boardCfg.roles)
-      const activeRoleNames = boardCfg.enabled
-        ? roleEntries.filter(([, cfg]) => cfg.enabled !== false).map(([role]) => role)
+      const activeRoleEntries = boardCfg.enabled
+        ? roleEntries.filter(([, cfg]) => cfg.enabled !== false)
         : []
+      const activeRoleNames = activeRoleEntries.map(([role]) => role)
+      const activeRoleLabels = activeRoleEntries.map(([role, cfg]) => {
+        const meta = [cfg.model?.trim(), cfg.thinking?.trim()].filter((v): v is string =>
+          Boolean(v),
+        )
+        return meta.length > 0 ? `${role} (${meta.join(' · ')})` : role
+      })
       const disabledRoleCount = boardCfg.enabled
         ? roleEntries.filter(([, cfg]) => cfg.enabled === false).length
         : roleEntries.length
@@ -649,12 +656,24 @@ export async function runStatusCommand(
         enabledBoardCount += 1
         totalActiveRoles += activeRoleNames.length
       }
+      const rolesJson: Record<string, Record<string, unknown>> = {}
+      for (const [role, cfg] of roleEntries) {
+        rolesJson[role] = {
+          enabled: cfg.enabled !== false,
+          agent: cfg.agent ?? workspace.config.default_agent ?? null,
+          model: cfg.model?.trim() || null,
+          thinking: cfg.thinking?.trim() || null,
+          max_concurrency: cfg.max_concurrency ?? 1,
+          worktree: cfg.worktree ?? boardCfg.worktree ?? null,
+        }
+      }
       runnerBoardsJson.push({
         board_id: bId,
         name: boardCfg.name ?? null,
         enabled: boardCfg.enabled,
         active_roles: activeRoleNames,
         disabled_role_count: disabledRoleCount,
+        roles: rolesJson,
       })
       const boardLabel = boardCfg.name ? `${boardCfg.name} (${bId})` : bId
       if (!boardCfg.enabled) {
@@ -669,7 +688,7 @@ export async function runStatusCommand(
         const disabledSuffix =
           disabledRoleCount > 0 ? `; ${String(disabledRoleCount)} disabled` : ''
         boardLines.push(
-          `  - ${boardLabel}: enabled (${String(activeRoleNames.length)} active ${activeRoleNames.length === 1 ? 'role' : 'roles'}: ${activeRoleNames.join(', ')}${disabledSuffix})`,
+          `  - ${boardLabel}: enabled (${String(activeRoleNames.length)} active ${activeRoleNames.length === 1 ? 'role' : 'roles'}: ${activeRoleLabels.join(', ')}${disabledSuffix})`,
         )
       }
     }

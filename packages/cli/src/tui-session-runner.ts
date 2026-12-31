@@ -5,16 +5,21 @@ import {
   NO_ENABLED_BOARDS_NOTICE,
   WorktreeUnavailableError,
   appendRunnerActivity,
+  applyModelCatalogToRunnerSetup,
   buildRunnerSetupLocalConfig,
   createRunnerSetupState,
   detectAvailableAgents,
   emitOsc7501,
   getActiveTasksTotalCount,
+  getKnownModelsForAgent,
   hydrateRunnerSetupState,
   isTaskClaimable,
   loadWorkspaceConfig,
+  probeAgentModels,
   resolveEnabledRunnerBoards,
   saveLocalConfig,
+  supportsLiveModelDiscovery,
+  type AgentModelCatalogResult,
   type CockpitBoardOption,
   type CockpitPausedRoleItem,
   type CockpitWorkerItem,
@@ -166,6 +171,8 @@ export function createTuiSessionRunnerController(
           ...(slotBoardKey ? { boardKey: slotBoardKey } : {}),
           role: slot.role,
           agent: slot.agent,
+          ...(slot.model ? { model: slot.model } : {}),
+          ...(slot.thinking ? { thinking: slot.thinking } : {}),
           runId: slot.runId,
           ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
           worktreePath: slot.worktreePath,
@@ -454,6 +461,18 @@ export function createTuiSessionRunnerController(
       customTemplates: loaded.config.custom_templates,
       ...(options.isBinaryInstalled ? { isBinaryInstalled: options.isBinaryInstalled } : {}),
     })
+    const probeableAgents = agents.filter(
+      (agent) => agent.installed && supportsLiveModelDiscovery(agent.id),
+    )
+    const initialModelCatalogs: Record<string, AgentModelCatalogResult> = {}
+    for (const agent of probeableAgents) {
+      initialModelCatalogs[agent.id] = {
+        agent: agent.id,
+        models: getKnownModelsForAgent(agent.id),
+        status: 'loading',
+      }
+    }
+
     const currentState = runtime.getState()
     const setupState = createRunnerSetupState({
       board: currentState.snapshot.board,
@@ -463,6 +482,7 @@ export function createTuiSessionRunnerController(
       agents,
       isGitRepo,
       returnView: currentState.activeView,
+      modelCatalogs: initialModelCatalogs,
       ...(opts?.initialNotice ? { initialNotice: opts.initialNotice } : {}),
     })
 
@@ -479,6 +499,25 @@ export function createTuiSessionRunnerController(
         'Configure runner roles · [Enter] Save & Start · [s] Save · [Esc] Cancel',
     })
     runtime.redraw()
+
+    const runProbe = options.probeModels ?? probeAgentModels
+    for (const agent of probeableAgents) {
+      void runProbe(agent.id, { signal: controller.signal, env })
+        .then((catalog) => {
+          const latestState = runtime.getState()
+          if (controller.signal.aborted || runtime.isCleanedUp() || !latestState.runnerSetup) {
+            return
+          }
+          runtime.setState({
+            ...latestState,
+            runnerSetup: applyModelCatalogToRunnerSetup(latestState.runnerSetup, catalog),
+          })
+          runtime.redraw()
+        })
+        .catch(() => {
+          // Non-blocking fallback handled inside probeAgentModels
+        })
+    }
 
     if (activeBoardsList.some((b) => !boardMetadataById.has(b.id))) {
       void data.prefetchBoardMetadata().then(() => {

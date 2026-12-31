@@ -766,9 +766,9 @@ export class AutonomousQueueRunner {
     }
 
     const roleLabel = this.formatBoardRoleLabel(boardId, role)
-    const agentLabel = roleConfig.model
-      ? `${roleConfig.agent} · ${roleConfig.model}`
-      : roleConfig.agent
+    const agentLabel = [roleConfig.agent, roleConfig.model, roleConfig.thinking]
+      .filter((part): part is string => Boolean(part))
+      .join(' · ')
     this.log(
       `Dispatched ${taskKey} (${roleLabel} · ${agentLabel})${slot.target ? ` → ${slot.target.host}:${slot.target.target}` : ''}.`,
     )

@@ -6,6 +6,13 @@ import {
   type OfficialMcpClientId,
 } from './agent-clients'
 import {
+  getKnownModelsForAgent,
+  getThinkingLevelsForAgent,
+  supportsLiveModelDiscovery,
+  type AgentModelCatalogResult,
+  type AgentModelOption,
+} from './agent-models'
+import {
   DEFAULT_CONFIG_PERMISSIONS,
   SupersonicLocalConfigSchema,
   mergeWorkspaceConfigs,
@@ -13,6 +20,7 @@ import {
   type CustomAgentTemplate,
   type LoadedWorkspaceConfig,
   type LocalBoardRunnerConfig,
+  type LocalRoleRunnerConfig,
   type LocalRunnerConfig,
   type ResolvedRoleRunnerConfig,
   type ResolvedWorkspaceConfig,
@@ -35,7 +43,13 @@ export interface DetectedAgentOption {
   configPath?: string
 }
 
-export type RunnerSetupColumn = 'enabled' | 'agent' | 'concurrency' | 'worktree'
+export type RunnerSetupColumn =
+  | 'enabled'
+  | 'agent'
+  | 'model'
+  | 'thinking'
+  | 'concurrency'
+  | 'worktree'
 
 export interface RunnerSetupRoleDraft {
   role: string
@@ -43,8 +57,10 @@ export interface RunnerSetupRoleDraft {
   enabled: boolean
   /** Selected agent id, or `null` when opted out (`skip`). */
   agent: string | null
-  /** Optional configured model override (preserved on save and displayed inline). */
+  /** Optional configured model override (`undefined` = inherit agent default). */
   model?: string
+  /** Optional configured thinking/reasoning effort override (`undefined` = inherit agent default). */
+  thinking?: string
   maxConcurrency: number
   worktree: boolean
   /** Whether this role already existed in shared or local config when Runner Setup opened. */
@@ -69,6 +85,30 @@ export interface RunnerSetupAgentPickerState {
   roleIndex: number
   selectedIndex: number
   scrollOffset: number
+}
+
+export interface RunnerSetupModelPickerState {
+  boardIndex: number
+  roleIndex: number
+  agent: string
+  query: string
+  selectedIndex: number
+  scrollOffset: number
+}
+
+export interface RunnerSetupThinkingPickerState {
+  boardIndex: number
+  roleIndex: number
+  agent: string
+  selectedIndex: number
+  scrollOffset: number
+}
+
+export interface RunnerSetupModelPickerItem {
+  readonly kind: 'default' | 'option' | 'custom'
+  readonly id: string | null
+  readonly label: string
+  readonly detail?: string
 }
 
 export interface RunnerSetupMissingBinaryEntry {
@@ -101,6 +141,8 @@ export interface RunnerSetupRoleRowHitTarget {
   readonly rowRect: RunnerSetupRect
   readonly enabledRect?: RunnerSetupRect
   readonly agentRect?: RunnerSetupRect
+  readonly modelRect?: RunnerSetupRect
+  readonly thinkingRect?: RunnerSetupRect
   readonly concurrencyRect?: RunnerSetupRect
   readonly concurrencyDecrementRect?: RunnerSetupRect
   readonly concurrencyIncrementRect?: RunnerSetupRect
@@ -116,6 +158,14 @@ export interface RunnerSetupHitMap {
   readonly globalConcurrencyDecrementRect?: RunnerSetupRect
   readonly globalConcurrencyIncrementRect?: RunnerSetupRect
   readonly agentPickerRows?: readonly {
+    readonly choiceIndex: number
+    readonly rect: RunnerSetupRect
+  }[]
+  readonly modelPickerRows?: readonly {
+    readonly itemIndex: number
+    readonly rect: RunnerSetupRect
+  }[]
+  readonly thinkingPickerRows?: readonly {
     readonly choiceIndex: number
     readonly rect: RunnerSetupRect
   }[]
@@ -158,6 +208,9 @@ export interface RunnerSetupState {
   focusedCol: RunnerSetupColumn
   scrollOffset: number
   agentPicker: RunnerSetupAgentPickerState | null
+  modelPicker: RunnerSetupModelPickerState | null
+  thinkingPicker: RunnerSetupThinkingPickerState | null
+  modelCatalogs: Record<string, AgentModelCatalogResult>
   validationNotice: string | null
   confirmMissingBinaries: RunnerSetupMissingBinaryConfirm | null
 }
@@ -169,7 +222,7 @@ export type RunnerSetupAction =
 
 export const RUNNER_SETUP_BOARD_TABS_ROW = -2
 export const RUNNER_SETUP_BOARD_ENABLED_ROW = -1
-export const RUNNER_SETUP_DESKTOP_MIN_WIDTH = 72
+export const RUNNER_SETUP_DESKTOP_MIN_WIDTH = 88
 export const RUNNER_SETUP_MIN_CONCURRENCY = 1
 export const RUNNER_SETUP_MAX_CONCURRENCY = 8
 export const RUNNER_SETUP_MAX_GLOBAL_CONCURRENCY = 16
@@ -468,6 +521,134 @@ export interface CreateRunnerSetupStateOptions {
   projectName?: string
   /** Optional inline notice shown on open (e.g. pressing `R` with zero enabled boards). */
   initialNotice?: string | null
+  /** Optional pre-populated model catalogs per agent (used by tests or background discovery). */
+  modelCatalogs?: Record<string, AgentModelCatalogResult>
+}
+
+export function buildInitialModelCatalogs(
+  agents: readonly DetectedAgentOption[],
+  overrides?: Record<string, AgentModelCatalogResult>,
+): Record<string, AgentModelCatalogResult> {
+  const catalogs: Record<string, AgentModelCatalogResult> = {}
+  for (const agent of agents) {
+    const known = getKnownModelsForAgent(agent.id)
+    catalogs[agent.id] = {
+      agent: agent.id,
+      models: known,
+      status: supportsLiveModelDiscovery(agent.id) && agent.installed ? 'idle' : 'ready',
+    }
+  }
+  if (overrides) {
+    for (const [agentId, result] of Object.entries(overrides)) {
+      catalogs[agentId] = result
+    }
+  }
+  return catalogs
+}
+
+export function applyModelCatalogToRunnerSetup(
+  setup: RunnerSetupState,
+  catalog: AgentModelCatalogResult,
+): RunnerSetupState {
+  const nextCatalogs: Record<string, AgentModelCatalogResult> = {
+    ...setup.modelCatalogs,
+    [catalog.agent]: catalog,
+  }
+  let nextModelPicker = setup.modelPicker
+  if (nextModelPicker && nextModelPicker.agent === catalog.agent) {
+    const nextSetupPreview: RunnerSetupState = { ...setup, modelCatalogs: nextCatalogs }
+    const items = buildModelPickerItems(nextSetupPreview, nextModelPicker)
+    const clampedIndex = Math.max(
+      0,
+      Math.min(Math.max(0, items.length - 1), nextModelPicker.selectedIndex),
+    )
+    nextModelPicker = {
+      ...nextModelPicker,
+      selectedIndex: clampedIndex,
+    }
+  }
+  return {
+    ...setup,
+    modelCatalogs: nextCatalogs,
+    modelPicker: nextModelPicker,
+  }
+}
+
+export function getModelOptionsForAgent(
+  setup: RunnerSetupState,
+  agent: string | null,
+  currentModel?: string,
+): AgentModelOption[] {
+  if (!agent) {
+    return []
+  }
+  const catalog = setup.modelCatalogs[agent]
+  const base = catalog ? catalog.models : getKnownModelsForAgent(agent)
+  const options: AgentModelOption[] = [...base]
+  const trimmedCurrent = currentModel?.trim()
+  if (trimmedCurrent && !options.some((opt) => opt.id === trimmedCurrent)) {
+    options.push({
+      id: trimmedCurrent,
+      label: trimmedCurrent,
+      detail: 'configured',
+      source: 'known',
+    })
+  }
+  return options
+}
+
+export function buildModelPickerItems(
+  setup: RunnerSetupState,
+  picker: RunnerSetupModelPickerState,
+): RunnerSetupModelPickerItem[] {
+  const roleDraft = setup.boards[picker.boardIndex]?.roles[picker.roleIndex]
+  const allOptions = getModelOptionsForAgent(setup, picker.agent, roleDraft?.model)
+  const rawQuery = picker.query.trim()
+  const lowerQuery = rawQuery.toLowerCase()
+
+  const items: RunnerSetupModelPickerItem[] = []
+  if (!rawQuery || '(default)'.includes(lowerQuery) || 'default'.includes(lowerQuery)) {
+    items.push({
+      kind: 'default',
+      id: null,
+      label: '(default)',
+      detail: 'inherit agent default',
+    })
+  }
+
+  let exactMatch = false
+  for (const opt of allOptions) {
+    if (rawQuery && opt.id === rawQuery) {
+      exactMatch = true
+    }
+    const haystack = `${opt.id} ${opt.label ?? ''} ${opt.detail ?? ''}`.toLowerCase()
+    if (!lowerQuery || haystack.includes(lowerQuery)) {
+      items.push({
+        kind: 'option',
+        id: opt.id,
+        label: opt.label ?? opt.id,
+        ...(opt.detail ? { detail: opt.detail } : {}),
+      })
+    }
+  }
+
+  if (rawQuery && !exactMatch) {
+    items.push({
+      kind: 'custom',
+      id: rawQuery,
+      label: rawQuery,
+      detail: 'use custom model ID',
+    })
+  }
+
+  return items
+}
+
+export function getThinkingChoicesForRole(agent: string | null): Array<string | null> {
+  if (!agent) {
+    return [null]
+  }
+  return [null, ...getThinkingLevelsForAgent(agent)]
 }
 
 function buildBoardDraft(
@@ -500,11 +681,13 @@ function buildBoardDraft(
       const resolvedAgent =
         rawRoleCfg.agent ?? workspaceConfig.default_agent ?? defaultSuggestedAgent
       const configuredModel = rawRoleCfg.model?.trim() || undefined
+      const configuredThinking = rawRoleCfg.thinking?.trim() || undefined
       return {
         role,
         enabled: rawRoleCfg.enabled !== false,
         agent: resolvedAgent,
         ...(configuredModel ? { model: configuredModel } : {}),
+        ...(configuredThinking ? { thinking: configuredThinking } : {}),
         maxConcurrency: Math.max(
           RUNNER_SETUP_MIN_CONCURRENCY,
           Math.min(RUNNER_SETUP_MAX_CONCURRENCY, rawRoleCfg.max_concurrency ?? 1),
@@ -587,6 +770,9 @@ export function createRunnerSetupState(options: CreateRunnerSetupStateOptions): 
     focusedCol: initialFocusedCol,
     scrollOffset: 0,
     agentPicker: null,
+    modelPicker: null,
+    thinkingPicker: null,
+    modelCatalogs: buildInitialModelCatalogs(agents, options.modelCatalogs),
     validationNotice: options.initialNotice ?? null,
     confirmMissingBinaries: null,
   })
@@ -717,6 +903,31 @@ export function hydrateRunnerSetupState(
     focusedCol: nextFocusedCol,
     scrollOffset: nextScrollOffset,
     agentPicker: nextAgentPicker,
+    modelPicker: currentSetup.modelPicker
+      ? nextRolesLen > 0
+        ? {
+            ...currentSetup.modelPicker,
+            boardIndex: activeIdx,
+            roleIndex: Math.min(nextRolesLen - 1, Math.max(0, currentSetup.modelPicker.roleIndex)),
+          }
+        : null
+      : null,
+    thinkingPicker: currentSetup.thinkingPicker
+      ? nextRolesLen > 0
+        ? {
+            ...currentSetup.thinkingPicker,
+            boardIndex: activeIdx,
+            roleIndex: Math.min(
+              nextRolesLen - 1,
+              Math.max(0, currentSetup.thinkingPicker.roleIndex),
+            ),
+          }
+        : null
+      : null,
+    modelCatalogs: {
+      ...refreshed.modelCatalogs,
+      ...currentSetup.modelCatalogs,
+    },
   })
 }
 
@@ -761,7 +972,7 @@ export function buildRunnerSetupLocalConfig(
       continue
     }
 
-    const nextLocalBoardRoles: Record<string, RoleRunnerConfig | null> = {
+    const nextLocalBoardRoles: Record<string, LocalRoleRunnerConfig | null> = {
       ...(existingLocalBoard && existingLocalBoard !== null
         ? (existingLocalBoard.roles ?? {})
         : {}),
@@ -805,12 +1016,12 @@ export function buildRunnerSetupLocalConfig(
         continue
       }
 
-      if (!draft.enabled && !hadRoleConfig && !draft.model?.trim()) {
+      if (!draft.enabled && !hadRoleConfig && !draft.model?.trim() && !draft.thinking?.trim()) {
         delete nextLocalBoardRoles[draft.role]
         continue
       }
 
-      const sparseRole: RoleRunnerConfig = {}
+      const sparseRole: LocalRoleRunnerConfig = {}
       if (!draft.enabled) {
         sparseRole.enabled = false
       } else if (sharedRole?.enabled === false) {
@@ -824,11 +1035,20 @@ export function buildRunnerSetupLocalConfig(
         sparseRole.agent = draft.agent
       }
       const draftModel = draft.model?.trim() || undefined
-      if (
-        draftModel &&
-        (sharedRole?.model !== draftModel || existingLocalRole?.model !== undefined)
-      ) {
-        sparseRole.model = draftModel
+      if (draftModel) {
+        if (sharedRole?.model !== draftModel) {
+          sparseRole.model = draftModel
+        }
+      } else if (sharedRole?.model !== undefined) {
+        sparseRole.model = null
+      }
+      const draftThinking = draft.thinking?.trim() || undefined
+      if (draftThinking) {
+        if (sharedRole?.thinking !== draftThinking) {
+          sparseRole.thinking = draftThinking
+        }
+      } else if (sharedRole?.thinking !== undefined) {
+        sparseRole.thinking = null
       }
       if (
         draft.maxConcurrency !== 1 ||

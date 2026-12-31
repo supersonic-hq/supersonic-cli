@@ -420,7 +420,7 @@ export function renderHeaderLines(
 
   const detectedLine = formatDetectedAgentsSummary(setup.agents, width, palette)
   lines.push(detectedLine)
-  if (!setup.agentPicker) {
+  if (!setup.agentPicker && !setup.modelPicker && !setup.thinkingPicker) {
     lines.push(renderHorizontalRule(width, palette))
   }
   return { lines, boardTabs }
@@ -620,6 +620,16 @@ export function renderRunnerSetupStatusLine(
     return clampLine(palette.slate(text), safeWidth)
   }
 
+  if (setup.modelPicker) {
+    const text = 'Type to filter or enter a custom model ID · ↑/↓ move · Enter apply · Esc back'
+    return clampLine(palette.slate(text), safeWidth)
+  }
+
+  if (setup.thinkingPicker) {
+    const text = 'Pick a thinking / effort level with ↑/↓ and press Enter or Space · Esc to cancel'
+    return clampLine(palette.slate(text), safeWidth)
+  }
+
   const enabledBoards = setup.boards.filter(isBoardDraftActivelyWatched).length
   const capSummary =
     setup.globalMaxConcurrency !== null ? ` · max ${String(setup.globalMaxConcurrency)} global` : ''
@@ -660,22 +670,27 @@ export function renderRunnerSetupKeyHints(
     return clampLine(hint, safeWidth)
   }
 
-  if (setup.agentPicker) {
+  if (setup.agentPicker || setup.thinkingPicker) {
     const hint = `${palette.boldPaper('[↑/↓]')} ${palette.slate('Move')}  ${palette.boldPaper('[Enter/Space]')} ${palette.slate('Select')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Back')}`
+    return clampLine(hint, safeWidth)
+  }
+
+  if (setup.modelPicker) {
+    const hint = `${palette.boldPaper('[Type]')} ${palette.slate('Filter/Custom')}  ${palette.boldPaper('[↑/↓]')} ${palette.slate('Move')}  ${palette.boldPaper('[Enter]')} ${palette.slate('Apply')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Back')}`
     return clampLine(hint, safeWidth)
   }
 
   const multiBoardHint =
     setup.boards.length > 1 ? `  ${palette.boldPaper('[/]')} ${palette.slate('Board')}` : ''
 
-  if (safeWidth >= 88) {
+  if (safeWidth >= (setup.boards.length > 1 ? 100 : 88)) {
     return clampLine(
       `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}${multiBoardHint}  ${palette.boldPaper('[Space]')} ${palette.slate('Toggle/Pick')}  ${palette.boldPaper('[←/→]')} ${palette.slate('Edit')}  ${palette.boldPaper('[Tab]')} ${palette.slate('Col')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
       safeWidth,
     )
   }
 
-  if (safeWidth >= 66) {
+  if (safeWidth >= (setup.boards.length > 1 ? 76 : 66)) {
     return clampLine(
       `${palette.boldTeal('[Enter]')} ${palette.paper('Save & Start')}  ${palette.boldPaper('[s]')} ${palette.slate('Save')}${multiBoardHint}  ${palette.boldPaper('[Space]')} ${palette.slate('Toggle')}  ${palette.boldPaper('[Esc]')} ${palette.slate('Cancel')}`,
       safeWidth,

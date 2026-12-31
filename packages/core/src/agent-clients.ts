@@ -82,6 +82,23 @@ export type AgentResumeMode =
   | 'custom_resume'
   | 'shell_fallback'
 
+export type AgentThinkingArgSpec =
+  | {
+      readonly kind: 'flag'
+      readonly flag: string
+      readonly insertBefore?: string
+    }
+  | {
+      readonly kind: 'config_override'
+      readonly flag: string
+      readonly key: string
+      readonly insertBefore?: string
+    }
+  | {
+      readonly kind: 'model_suffix'
+      readonly separator: string
+    }
+
 export interface DeclarativeAgentPreset {
   readonly id: OfficialMcpClientId
   readonly command: string
@@ -90,6 +107,10 @@ export interface DeclarativeAgentPreset {
   readonly resume: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly modelArgFlag?: string
   readonly modelArgInsertBefore?: string
+  readonly thinkingArg?: AgentThinkingArgSpec
+  readonly thinkingLevels?: readonly string[]
+  readonly supportsResumeModelAndThinking?: boolean
+  readonly resumeArgInsertBefore?: readonly string[]
   readonly resumeBySessionId: Readonly<Record<AgentPermissionMode, readonly string[]>>
   readonly resumeSafeFallbackKind: AgentResumeFallbackKind
   readonly resumeSafeFallback: Readonly<Record<AgentPermissionMode, readonly string[]>>
@@ -125,6 +146,10 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '--print',
+      thinkingArg: { kind: 'flag', flag: '--effort', insertBefore: '--print' },
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
+      supportsResumeModelAndThinking: true,
+      resumeArgInsertBefore: ['--continue', '--resume'],
       resumeBySessionId: {
         auto: ['--dangerously-skip-permissions', '--resume', '{{session_id}}'],
         prompt: ['--resume', '{{session_id}}'],
@@ -149,6 +174,15 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '{{prompt}}',
+      thinkingArg: {
+        kind: 'config_override',
+        flag: '-c',
+        key: 'model_reasoning_effort',
+        insertBefore: '{{prompt}}',
+      },
+      thinkingLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      supportsResumeModelAndThinking: true,
+      resumeArgInsertBefore: ['--last', '{{session_id}}'],
       resumeBySessionId: {
         auto: ['resume', '{{session_id}}'],
         prompt: ['resume', '{{session_id}}'],
@@ -173,6 +207,10 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '--print',
+      thinkingArg: { kind: 'flag', flag: '--effort', insertBefore: '--print' },
+      thinkingLevels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+      supportsResumeModelAndThinking: true,
+      resumeArgInsertBefore: ['--continue', '--resume', '--prompt-interactive'],
       resumeBySessionId: {
         auto: ['--dangerously-skip-permissions', '--mode', 'auto', '--resume', '{{session_id}}'],
         prompt: ['--resume', '{{session_id}}'],
@@ -203,6 +241,10 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '-p',
+      thinkingArg: { kind: 'flag', flag: '--thinking', insertBefore: '-p' },
+      thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      supportsResumeModelAndThinking: true,
+      resumeArgInsertBefore: ['--continue', '--session', '--resume'],
       resumeBySessionId: {
         auto: ['--approve', '--session', '{{session_id}}'],
         prompt: ['--session', '{{session_id}}'],
@@ -227,6 +269,9 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
       },
       modelArgFlag: '--model',
       modelArgInsertBefore: '{{prompt}}',
+      thinkingArg: { kind: 'model_suffix', separator: '#' },
+      thinkingLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      supportsResumeModelAndThinking: false,
       resumeBySessionId: {
         auto: ['--session', '{{session_id}}'],
         prompt: ['--session', '{{session_id}}'],
@@ -522,6 +567,7 @@ export function deriveDeterministicSessionId(agent: string, runId: string): stri
 export interface BuildLaunchSpecOptions {
   agent: string
   model?: string
+  thinking?: string
   task: TaskPromptInput
   permissions?: AgentPermissionMode
   homeDir?: string
@@ -532,6 +578,7 @@ export interface BuildLaunchSpecOptions {
 export interface AgentLaunchSpec {
   agent: string
   model?: string
+  thinking?: string
   permissions: AgentPermissionMode
   command: string
   args: string[]
@@ -546,6 +593,8 @@ export interface AgentLaunchSpec {
 
 export interface BuildResumeSpecOptions {
   agent: string
+  model?: string
+  thinking?: string
   worktreePath: string
   permissions?: AgentPermissionMode
   env?: NodeJS.ProcessEnv
@@ -567,6 +616,8 @@ export interface BuildResumeSpecOptions {
 
 export interface AgentResumeSpec {
   agent: string
+  model?: string
+  thinking?: string
   permissions: AgentPermissionMode
   command: string
   args: string[]
@@ -598,23 +649,103 @@ function resolveDefaultShell(
   return platform === 'win32' ? env['COMSPEC']?.trim() || 'cmd' : '/bin/sh'
 }
 
+function buildModelAndThinkingFlags(
+  preset: DeclarativeAgentPreset,
+  model?: string,
+  thinking?: string,
+): { modelFlags: string[]; thinkingFlags: string[] } {
+  const modelFlags: string[] = []
+  const thinkingFlags: string[] = []
+
+  const thinkingArg = preset.thinkingArg
+  if (model && preset.modelArgFlag) {
+    const modelValue =
+      thinking && thinkingArg?.kind === 'model_suffix' && !model.includes(thinkingArg.separator)
+        ? `${model}${thinkingArg.separator}${thinking}`
+        : model
+    modelFlags.push(preset.modelArgFlag, modelValue)
+  }
+
+  if (thinking && thinkingArg) {
+    if (thinkingArg.kind === 'flag') {
+      thinkingFlags.push(thinkingArg.flag, thinking)
+    } else if (thinkingArg.kind === 'config_override') {
+      thinkingFlags.push(thinkingArg.flag, `${thinkingArg.key}=${thinking}`)
+    }
+  }
+
+  return { modelFlags, thinkingFlags }
+}
+
+function insertArgsBeforeAnchor(
+  rawArgs: readonly string[],
+  expanded: string[],
+  argsToInsert: readonly string[],
+  anchors: readonly string[],
+): void {
+  if (argsToInsert.length === 0) {
+    return
+  }
+  let insertIdx = -1
+  for (const anchor of anchors) {
+    const idx = rawArgs.indexOf(anchor)
+    if (idx >= 0) {
+      insertIdx = idx
+      break
+    }
+  }
+  if (insertIdx >= 0) {
+    const offset = expanded.length - rawArgs.length
+    expanded.splice(insertIdx + offset, 0, ...argsToInsert)
+  } else {
+    expanded.push(...argsToInsert)
+  }
+}
+
 function buildOfficialRunArgs(
   preset: DeclarativeAgentPreset,
   permissions: AgentPermissionMode,
   templateVars: Record<string, string>,
   model?: string,
+  thinking?: string,
 ): string[] {
   const rawArgs = preset.run[permissions]
   const expanded = rawArgs.map((arg) => expandTemplate(arg, templateVars))
-  if (model && preset.modelArgFlag) {
-    const insertIdx = preset.modelArgInsertBefore
-      ? rawArgs.indexOf(preset.modelArgInsertBefore)
-      : -1
-    if (insertIdx >= 0) {
-      expanded.splice(insertIdx, 0, preset.modelArgFlag, model)
-    } else {
-      expanded.push(preset.modelArgFlag, model)
-    }
+  const { modelFlags, thinkingFlags } = buildModelAndThinkingFlags(preset, model, thinking)
+
+  if (modelFlags.length > 0) {
+    insertArgsBeforeAnchor(
+      rawArgs,
+      expanded,
+      modelFlags,
+      preset.modelArgInsertBefore ? [preset.modelArgInsertBefore] : [],
+    )
+  }
+  if (thinkingFlags.length > 0) {
+    const thinkingAnchor =
+      preset.thinkingArg && preset.thinkingArg.kind !== 'model_suffix'
+        ? preset.thinkingArg.insertBefore
+        : undefined
+    insertArgsBeforeAnchor(rawArgs, expanded, thinkingFlags, thinkingAnchor ? [thinkingAnchor] : [])
+  }
+  return expanded
+}
+
+function buildOfficialResumeArgs(
+  preset: DeclarativeAgentPreset,
+  rawArgs: readonly string[],
+  templateVars: Record<string, string>,
+  model?: string,
+  thinking?: string,
+): string[] {
+  const expanded = rawArgs.map((arg) => expandTemplate(arg, templateVars))
+  if (!preset.supportsResumeModelAndThinking) {
+    return expanded
+  }
+  const { modelFlags, thinkingFlags } = buildModelAndThinkingFlags(preset, model, thinking)
+  const combined = [...modelFlags, ...thinkingFlags]
+  if (combined.length > 0) {
+    insertArgsBeforeAnchor(rawArgs, expanded, combined, preset.resumeArgInsertBefore ?? [])
   }
   return expanded
 }
@@ -622,6 +753,7 @@ function buildOfficialRunArgs(
 export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaunchSpec {
   const permissions: AgentPermissionMode = options.permissions ?? 'auto'
   const normalizedModel = options.model?.trim() || undefined
+  const normalizedThinking = options.thinking?.trim() || undefined
   const prompt = buildTaskLaunchPrompt(options.task)
   const sessionId = deriveDeterministicSessionId(options.agent, options.task.runId)
   const baseEnv: Record<string, string> = {
@@ -644,6 +776,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     session_id: sessionId ?? '',
     role: options.task.role ?? '',
     model: normalizedModel ?? '',
+    thinking: normalizedThinking ?? '',
   }
 
   if (isOfficialClient(options.agent)) {
@@ -660,9 +793,16 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     return {
       agent: options.agent,
       ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
       permissions,
       command: preset.command,
-      args: buildOfficialRunArgs(preset, permissions, templateVars, normalizedModel),
+      args: buildOfficialRunArgs(
+        preset,
+        permissions,
+        templateVars,
+        normalizedModel,
+        normalizedThinking,
+      ),
       cwd: options.task.worktreePath,
       env: {
         ...baseEnv,
@@ -686,6 +826,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
   return {
     agent: options.agent,
     ...(normalizedModel ? { model: normalizedModel } : {}),
+    ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
     permissions,
     command: expandTemplate(custom.command, templateVars),
     args: custom.args.map((arg) => expandTemplate(arg, templateVars)),
@@ -701,6 +842,8 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
 
 export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResumeSpec {
   const permissions: AgentPermissionMode = options.permissions ?? 'auto'
+  const normalizedModel = options.model?.trim() || undefined
+  const normalizedThinking = options.thinking?.trim() || undefined
   const ctx = options.taskContext
   const normalizedSessionId = options.sessionId?.trim() || undefined
   const takeoverPrompt = buildTaskTakeoverPrompt({
@@ -733,6 +876,8 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
     session_id: normalizedSessionId ?? '',
     takeover_prompt: takeoverPrompt,
     role: ctx?.role ?? '',
+    model: normalizedModel ?? '',
+    thinking: normalizedThinking ?? '',
   }
 
   if (isOfficialClient(options.agent)) {
@@ -743,9 +888,17 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
     if (normalizedSessionId) {
       return {
         agent: options.agent,
+        ...(normalizedModel ? { model: normalizedModel } : {}),
+        ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
         permissions,
         command: preset.command,
-        args: preset.resumeBySessionId[permissions].map((arg) => expandTemplate(arg, templateVars)),
+        args: buildOfficialResumeArgs(
+          preset,
+          preset.resumeBySessionId[permissions],
+          templateVars,
+          normalizedModel,
+          normalizedThinking,
+        ),
         cwd: options.worktreePath,
         env: {
           ...baseEnv,
@@ -769,10 +922,16 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
       const warning = `In-place ${spec.displayName} run for ${taskLabel} ${supersededDetail}; ${actionDetail}.`
       return {
         agent: options.agent,
+        ...(normalizedModel ? { model: normalizedModel } : {}),
+        ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
         permissions,
         command: preset.command,
-        args: preset.resumeSafeFallback[permissions].map((arg) =>
-          expandTemplate(arg, templateVars),
+        args: buildOfficialResumeArgs(
+          preset,
+          preset.resumeSafeFallback[permissions],
+          templateVars,
+          normalizedModel,
+          normalizedThinking,
         ),
         cwd: options.worktreePath,
         env: {
@@ -788,9 +947,17 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
 
     return {
       agent: options.agent,
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
       permissions,
       command: preset.command,
-      args: preset.resume[permissions].map((arg) => expandTemplate(arg, templateVars)),
+      args: buildOfficialResumeArgs(
+        preset,
+        preset.resume[permissions],
+        templateVars,
+        normalizedModel,
+        normalizedThinking,
+      ),
       cwd: options.worktreePath,
       env: {
         ...baseEnv,
@@ -806,6 +973,8 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
     const expanded = custom.resume.map((arg) => expandTemplate(arg, templateVars))
     return {
       agent: options.agent,
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
       permissions,
       command: expanded[0]!,
       args: expanded.slice(1),
@@ -821,6 +990,8 @@ export function buildAgentResumeSpec(options: BuildResumeSpecOptions): AgentResu
 
   return {
     agent: options.agent,
+    ...(normalizedModel ? { model: normalizedModel } : {}),
+    ...(normalizedThinking ? { thinking: normalizedThinking } : {}),
     permissions,
     command: resolveDefaultShell(options.env, options.platform),
     args: [],

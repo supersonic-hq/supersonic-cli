@@ -148,11 +148,21 @@ describe('runner-spawner helpers', () => {
       startedAt: 1_000,
     }
 
+    let capturedArgs: string[] = []
+    let capturedModel: string | undefined
+    let capturedThinking: string | undefined
+
     const result = await launchWorkerForSlot({
       projectId: 'p-1',
       repoRoot: '/repo',
       permissions: 'auto',
-      roleConfig: { agent: 'codex', max_concurrency: 1, worktree: true },
+      roleConfig: {
+        agent: 'codex',
+        model: 'gpt-5.4',
+        thinking: 'xhigh',
+        max_concurrency: 1,
+        worktree: true,
+      },
       slot,
       taskTitle: 'Test task',
       worktreeProvider: {
@@ -172,11 +182,16 @@ describe('runner-spawner helpers', () => {
           return { removed: true }
         },
       },
-      spawner: () => ({
-        pid: 4242,
-        target: { host: 'headless', target: '/tmp/worker.log' },
-        waitForExit: async () => ({ exitCode: 0 }),
-      }),
+      spawner: (spec) => {
+        capturedArgs = spec.args
+        capturedModel = spec.model
+        capturedThinking = spec.thinking
+        return {
+          pid: 4242,
+          target: { host: 'headless', target: '/tmp/worker.log' },
+          waitForExit: async () => ({ exitCode: 0 }),
+        }
+      },
       isStopped: () => false,
       emittedMcpHints,
       onSlotPatched: (patch) => {
@@ -191,6 +206,12 @@ describe('runner-spawner helpers', () => {
 
     expect(result.aborted).toBe(false)
     expect(workingCalls).toBe(1)
+    expect(capturedModel).toBe('gpt-5.4')
+    expect(capturedThinking).toBe('xhigh')
+    expect(capturedArgs).toContain('--model')
+    expect(capturedArgs).toContain('gpt-5.4')
+    expect(capturedArgs).toContain('-c')
+    expect(capturedArgs).toContain('model_reasoning_effort=xhigh')
     expect(result.slot.worktreePath).toBe('/repo/.supersonic/worktrees/ENG-1')
     expect(result.slot.target?.pid).toBe(4242)
     expect(logs.some((l) => l.includes('created fresh worktree'))).toBe(true)

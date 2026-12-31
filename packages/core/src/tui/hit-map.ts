@@ -20,6 +20,8 @@ export function offsetRunnerSetupHitMapX(hitMap: RunnerSetupHitMap, dx: number):
       rowRect: shiftRectX(row.rowRect, dx),
       ...(row.enabledRect ? { enabledRect: shiftRectX(row.enabledRect, dx) } : {}),
       ...(row.agentRect ? { agentRect: shiftRectX(row.agentRect, dx) } : {}),
+      ...(row.modelRect ? { modelRect: shiftRectX(row.modelRect, dx) } : {}),
+      ...(row.thinkingRect ? { thinkingRect: shiftRectX(row.thinkingRect, dx) } : {}),
       ...(row.concurrencyRect ? { concurrencyRect: shiftRectX(row.concurrencyRect, dx) } : {}),
       ...(row.concurrencyDecrementRect
         ? { concurrencyDecrementRect: shiftRectX(row.concurrencyDecrementRect, dx) }
@@ -46,6 +48,22 @@ export function offsetRunnerSetupHitMapX(hitMap: RunnerSetupHitMap, dx: number):
     ...(hitMap.agentPickerRows
       ? {
           agentPickerRows: hitMap.agentPickerRows.map((row) => ({
+            ...row,
+            rect: shiftRectX(row.rect, dx),
+          })),
+        }
+      : {}),
+    ...(hitMap.modelPickerRows
+      ? {
+          modelPickerRows: hitMap.modelPickerRows.map((row) => ({
+            ...row,
+            rect: shiftRectX(row.rect, dx),
+          })),
+        }
+      : {}),
+    ...(hitMap.thinkingPickerRows
+      ? {
+          thinkingPickerRows: hitMap.thinkingPickerRows.map((row) => ({
             ...row,
             rect: shiftRectX(row.rect, dx),
           })),
