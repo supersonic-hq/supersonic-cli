@@ -84,14 +84,24 @@ export function createTuiSessionDataController(
       return
     }
     const existing = boardStagePaginationById.get(targetBoardId)
+    if (!existing) {
+      return
+    }
     const updated = invalidateBackgroundStagePagination(existing, opts)
     if (updated && updated !== existing) {
       boardStagePaginationById.set(targetBoardId, updated)
-      for (const stage of Object.keys(updated)) {
-        if (existing?.[stage]?.loaded && !updated[stage]?.loaded) {
-          bumpStageInvalidationGen(targetBoardId, stage)
-        }
-      }
+    }
+    const cachedStages = Object.keys(existing)
+    if (cachedStages.length === 0) {
+      return
+    }
+    const affected = opts.affectedStages ?? []
+    const stagesToBump =
+      opts.fullResync || affected.includes('*')
+        ? cachedStages
+        : cachedStages.filter((stage) => affected.includes(stage))
+    for (const stage of stagesToBump) {
+      bumpStageInvalidationGen(targetBoardId, stage)
     }
   }
 
@@ -163,25 +173,39 @@ export function createTuiSessionDataController(
     return effectiveSnap
   }
 
+  interface PendingBoardRefresh {
+    affectedStages: Set<string>
+    fullResync: boolean
+    reportStatus: boolean
+  }
+
   let refreshInFlight = false
   let refreshDirty = false
-  let refreshReportStatus = false
-  let refreshFullResync = false
-  const pendingAffectedStages = new Set<string>()
+  const pendingRefreshByBoardId = new Map<string, PendingBoardRefresh>()
 
   const scheduleBoardRefresh = (opts: BoardRefreshOptions = {}) => {
     if (controller.signal.aborted) {
       return
     }
+    const queuedBoardId = runtime.getCurrentBoardId()
+    let pending = pendingRefreshByBoardId.get(queuedBoardId)
+    if (!pending) {
+      pending = {
+        affectedStages: new Set<string>(),
+        fullResync: false,
+        reportStatus: false,
+      }
+      pendingRefreshByBoardId.set(queuedBoardId, pending)
+    }
     if (opts.reportStatus) {
-      refreshReportStatus = true
+      pending.reportStatus = true
     }
     if (opts.fullResync) {
-      refreshFullResync = true
+      pending.fullResync = true
     }
     if (opts.affectedStages) {
       for (const stage of opts.affectedStages) {
-        pendingAffectedStages.add(stage)
+        pending.affectedStages.add(stage)
       }
     }
     if (refreshInFlight) {
@@ -193,13 +217,29 @@ export function createTuiSessionDataController(
       try {
         do {
           refreshDirty = false
-          const shouldReportStatus = refreshReportStatus
-          refreshReportStatus = false
-          const isFullResync = refreshFullResync
-          refreshFullResync = false
-          const affectedStages = [...pendingAffectedStages]
-          pendingAffectedStages.clear()
           const targetBoardId = runtime.getCurrentBoardId()
+          const targetPending = pendingRefreshByBoardId.get(targetBoardId)
+          pendingRefreshByBoardId.delete(targetBoardId)
+
+          for (const [otherBoardId, otherPending] of pendingRefreshByBoardId) {
+            pendingRefreshByBoardId.delete(otherBoardId)
+            if (otherPending.fullResync || otherPending.affectedStages.size > 0) {
+              invalidateBackgroundBoardCompletedStages(otherBoardId, {
+                ...(otherPending.affectedStages.size > 0
+                  ? { affectedStages: [...otherPending.affectedStages] }
+                  : {}),
+                ...(otherPending.fullResync ? { fullResync: true } : {}),
+              })
+            }
+          }
+
+          if (!targetPending) {
+            continue
+          }
+
+          const shouldReportStatus = targetPending.reportStatus
+          const isFullResync = targetPending.fullResync
+          const affectedStages = [...targetPending.affectedStages]
           try {
             const updated = await client.listTasks(projectId, targetBoardId, {
               includeCompleted: false,
@@ -244,11 +284,14 @@ export function createTuiSessionDataController(
             if (controller.signal.aborted) {
               return
             }
+            if (targetBoardId !== runtime.getCurrentBoardId()) {
+              continue
+            }
             const msg = err instanceof Error ? err.message : String(err)
             runtime.setState({ ...runtime.getState(), statusMessage: `Refresh failed: ${msg}` })
             runtime.redraw()
           }
-        } while (refreshDirty && !controller.signal.aborted)
+        } while ((refreshDirty || pendingRefreshByBoardId.size > 0) && !controller.signal.aborted)
       } finally {
         refreshInFlight = false
       }
@@ -554,8 +597,12 @@ export function createTuiSessionDataController(
       ) {
         boardStagePaginationById.set(targetBoardId, currentStateForTarget.stagePagination)
       }
+      const prevSnapshotForTarget =
+        currentStateForTarget.boardId === targetBoardId
+          ? currentStateForTarget.snapshot
+          : cachedSnap
       const effectiveFresh = reconcileCachedBoardSnapshot(targetBoardId, fresh, {
-        ...(cachedSnap ? { prevSnapshot: cachedSnap } : {}),
+        ...(prevSnapshotForTarget ? { prevSnapshot: prevSnapshotForTarget } : {}),
         preserveLoadedCompleted: !fetchedCompleted,
       })
       const targetTask = opts.selectTaskId
@@ -648,6 +695,48 @@ export function createTuiSessionDataController(
 
   const stagePageInFlight = new Set<string>()
   const stagePageDirty = new Set<string>()
+
+  const handleInvalidatedStagePage = (
+    stage: string,
+    cursor: string | null,
+    flightKey: string,
+  ): 'retry' | 'done' => {
+    const currentState = runtime.getState()
+    if (!cursor) {
+      if (getVisibleCompletedStages(currentState).includes(stage)) {
+        stagePageDirty.add(flightKey)
+        return 'retry'
+      }
+      runtime.setState({
+        ...currentState,
+        stagePagination: {
+          ...currentState.stagePagination,
+          [stage]: {
+            loaded: false,
+            loading: false,
+            loadingMore: false,
+            nextCursor: null,
+            error: null,
+          },
+        },
+      })
+      runtime.redraw()
+    } else if (currentState.stagePagination?.[stage]?.loadingMore) {
+      runtime.setState({
+        ...currentState,
+        stagePagination: {
+          ...currentState.stagePagination,
+          [stage]: {
+            ...currentState.stagePagination[stage],
+            loadingMore: false,
+          },
+        },
+      })
+      runtime.redraw()
+    }
+    return 'done'
+  }
+
   const loadCompletedStagePage = async (stage: string, cursor: string | null = null) => {
     if (controller.signal.aborted) {
       return
@@ -719,38 +808,8 @@ export function createTuiSessionDataController(
           }
 
           if (getStageInvalidationGen(targetBoardId, stage) !== startGen) {
-            const currentState = runtime.getState()
-            if (!cursor) {
-              if (getVisibleCompletedStages(currentState).includes(stage)) {
-                stagePageDirty.add(flightKey)
-                continue
-              }
-              runtime.setState({
-                ...currentState,
-                stagePagination: {
-                  ...currentState.stagePagination,
-                  [stage]: {
-                    loaded: false,
-                    loading: false,
-                    loadingMore: false,
-                    nextCursor: null,
-                    error: null,
-                  },
-                },
-              })
-              runtime.redraw()
-            } else if (currentState.stagePagination?.[stage]?.loadingMore) {
-              runtime.setState({
-                ...currentState,
-                stagePagination: {
-                  ...currentState.stagePagination,
-                  [stage]: {
-                    ...currentState.stagePagination[stage],
-                    loadingMore: false,
-                  },
-                },
-              })
-              runtime.redraw()
+            if (handleInvalidatedStagePage(stage, cursor, flightKey) === 'retry') {
+              continue
             }
             return
           }
@@ -817,6 +876,12 @@ export function createTuiSessionDataController(
           }
           if (targetBoardId !== runtime.getCurrentBoardId()) {
             clearCachedStageLoading(targetBoardId, stage)
+            return
+          }
+          if (getStageInvalidationGen(targetBoardId, stage) !== startGen) {
+            if (handleInvalidatedStagePage(stage, cursor, flightKey) === 'retry') {
+              continue
+            }
             return
           }
           const msg = err instanceof Error ? err.message : String(err)

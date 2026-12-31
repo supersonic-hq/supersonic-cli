@@ -1,16 +1,11 @@
 import { buildDocsTreeNodes, dedupeById, mergeDedupeById } from '@supersonic/core'
-import { DEFAULT_DOC_LOAD_DEBOUNCE_MS, type TuiSessionRuntime } from './tui-session-types'
+import {
+  DEFAULT_DOC_LOAD_DEBOUNCE_MS,
+  type TuiSessionRuntime,
+  type TuiSessionWorkspaceDataController,
+} from './tui-session-types'
 
-export interface TuiSessionWorkspaceDataController {
-  clearPendingDocLoadTimer(): void
-  loadDocumentById(documentId: string, opts?: { silent?: boolean }): Promise<void>
-  scheduleDebouncedDocumentLoad(documentId: string): void
-  refreshDocsPages(opts?: { reportStatus?: boolean; reloadActiveDoc?: boolean }): Promise<void>
-  searchDocsByQuery(query: string): Promise<void>
-  loadMoreDocsSearch(query: string, cursor: string): Promise<void>
-  refreshCalendarEvents(opts?: { reportStatus?: boolean }): Promise<void>
-  loadMoreCalendarEvents(cursor: string): Promise<void>
-}
+export type { TuiSessionWorkspaceDataController }
 
 export function createTuiSessionWorkspaceDataController(
   runtime: TuiSessionRuntime,

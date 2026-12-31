@@ -486,12 +486,7 @@ export async function runInteractiveTuiSession(
     if (action.type === 'load_stage_page') {
       redraw()
       void data.loadCompletedStagePage(action.stage, action.cursor ?? null)
-      if (
-        !action.cursor &&
-        state.activeView === 'board' &&
-        state.selectedColumnIndex === 0 &&
-        state.includeDoneInAll
-      ) {
+      if (!action.cursor) {
         data.ensureVisibleCompletedStagesLoaded()
       }
       return
@@ -582,13 +577,8 @@ export async function runInteractiveTuiSession(
     redraw()
   }
 
-  const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
-    if (takeoverInProgress || cleanedUp) {
-      return
-    }
+  const commitCockpitTransition = (next: { state: CockpitState; action: CockpitAction }) => {
     const prevView = state.activeView
-    const pageSize = Math.max(1, terminal.rows - 8)
-    const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap })
     state = next.state
     if (!state.activeWorkerLog) {
       workers.stopWorkerOutputPolling()
@@ -604,6 +594,16 @@ export async function runInteractiveTuiSession(
     }
   }
 
+  const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
+    if (takeoverInProgress || cleanedUp) {
+      return
+    }
+    const pageSize = Math.max(1, terminal.rows - 8)
+    commitCockpitTransition(
+      handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap }),
+    )
+  }
+
   const handleMouse = (
     event: TuiMouseEvent,
     hitMap: CockpitLayoutHitMap | null,
@@ -611,24 +611,11 @@ export async function runInteractiveTuiSession(
     if (takeoverInProgress || cleanedUp || !hitMap) {
       return undefined
     }
-    const prevView = state.activeView
     const next = handleCockpitMouse(state, event, hitMap)
     if (!next.handled) {
       return undefined
     }
-    state = next.state
-    if (!state.activeWorkerLog) {
-      workers.stopWorkerOutputPolling()
-    }
-    applyCockpitAction(next.action)
-    if (
-      prevView !== 'board' &&
-      state.activeView === 'board' &&
-      next.action.type !== 'switch_board' &&
-      next.action.type !== 'switch_view'
-    ) {
-      data.ensureVisibleCompletedStagesLoaded()
-    }
+    commitCockpitTransition(next)
     return { handled: true }
   }
 

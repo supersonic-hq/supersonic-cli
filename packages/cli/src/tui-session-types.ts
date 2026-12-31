@@ -223,7 +223,18 @@ export interface BoardRefreshOptions extends CompletedStageInvalidationOptions {
   reportStatus?: boolean
 }
 
-export interface TuiSessionDataController {
+export interface TuiSessionWorkspaceDataController {
+  clearPendingDocLoadTimer(): void
+  loadDocumentById(documentId: string, opts?: { silent?: boolean }): Promise<void>
+  scheduleDebouncedDocumentLoad(documentId: string): void
+  refreshDocsPages(opts?: { reportStatus?: boolean; reloadActiveDoc?: boolean }): Promise<void>
+  searchDocsByQuery(query: string): Promise<void>
+  loadMoreDocsSearch(query: string, cursor: string): Promise<void>
+  refreshCalendarEvents(opts?: { reportStatus?: boolean }): Promise<void>
+  loadMoreCalendarEvents(cursor: string): Promise<void>
+}
+
+export interface TuiSessionDataController extends TuiSessionWorkspaceDataController {
   scheduleBoardRefresh(opts?: BoardRefreshOptions): void
   invalidateBackgroundBoardCompletedStages(
     boardId?: string,
@@ -239,14 +250,6 @@ export interface TuiSessionDataController {
   jumpToCalendarTask(taskId: string, hintedBoardId?: string, taskKey?: string): Promise<void>
   loadCompletedStagePage(stage: string, cursor?: string | null): Promise<void>
   loadTaskHistory(taskId: string, cursor?: string | null): Promise<void>
-  clearPendingDocLoadTimer(): void
-  loadDocumentById(documentId: string, opts?: { silent?: boolean }): Promise<void>
-  scheduleDebouncedDocumentLoad(documentId: string): void
-  refreshDocsPages(opts?: { reportStatus?: boolean; reloadActiveDoc?: boolean }): Promise<void>
-  searchDocsByQuery(query: string): Promise<void>
-  loadMoreDocsSearch(query: string, cursor: string): Promise<void>
-  refreshCalendarEvents(opts?: { reportStatus?: boolean }): Promise<void>
-  loadMoreCalendarEvents(cursor: string): Promise<void>
   triggerRefresh(): void
 }
 
