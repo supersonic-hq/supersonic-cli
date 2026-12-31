@@ -136,6 +136,7 @@ export interface InteractiveTuiSessionOptions {
   takeoverStopTimeoutMs?: number
   killProcess?: ProcessKillFn
   workerOutputRefreshMs?: number
+  workerTelemetryPollMs?: number
   rehydratedPollMs?: number
   listenersPollMs?: number
   docLoadDebounceMs?: number
@@ -288,6 +289,9 @@ export interface TuiSessionWorkersController {
   refreshActiveWorkerOutput(): Promise<void>
   startWorkerOutputPolling(): void
   stopWorkerOutputPolling(): void
+  startWorkerTelemetryPolling(): void
+  stopWorkerTelemetryPolling(): void
+  pollWorkersTelemetryNow(): void
   focusWorker(worker: CockpitWorkerItem): void
   takeoverWorker(worker: CockpitWorkerItem, stopRunning: boolean): Promise<void>
   stopWorker(worker: CockpitWorkerItem): void

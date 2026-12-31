@@ -1,5 +1,9 @@
 import { truncateToWidth } from '@earendil-works/pi-tui'
-import { hasEmptyStateTopInset } from '../tui-layout'
+import {
+  TUI_WORKERS_WIDE_MIN_WIDTH,
+  hasEmptyStateTopInset,
+  resolveWorkersSplitColumnWidths,
+} from '../tui-layout'
 import { getFilteredBoardListenerEntries, renderBoardListenerRow } from './render-listeners'
 import { renderActivityLogPane } from './render-workers-activity'
 import { padRightVisible, renderRule, truncateText, visibleLength, wrapText } from './text'
@@ -20,6 +24,7 @@ import {
   getFilteredWorkersViewData,
   getLeaseExpiryInfo,
 } from './workers-state'
+import { formatWorkerLiveActivity, formatWorkerUsageSummary } from './worker-stream'
 
 export function renderRunnerHeaderStrip(
   state: CockpitState,
@@ -333,6 +338,24 @@ export function renderActiveWorkerRow(params: {
     : ''
   const leftCore = `${dotStyled} ${keyStyled} ${badgeStyled}`
   const reasonStyled = badge.kind === 'attention' ? palette.amber : palette.slate
+  const liveActivity =
+    worker.state === 'working' && !leaseExpired && !promptReason
+      ? formatWorkerLiveActivity(worker.telemetry, { colorEnabled: palette.enabled })
+      : undefined
+  const liveUsage =
+    worker.state === 'working' && !leaseExpired && !promptReason
+      ? formatWorkerUsageSummary(worker.telemetry, {
+          compact: width < 84,
+          colorEnabled: palette.enabled,
+        })
+      : undefined
+  const styleLiveActivity = (activity: NonNullable<typeof liveActivity>): string =>
+    activity.kind === 'running_tool'
+      ? palette.tealHi(activity.text)
+      : activity.kind === 'error'
+        ? palette.coral(activity.text)
+        : palette.slate(activity.text)
+
   const bodyBase = promptReason
     ? width >= 84
       ? `${leftCore} ${palette.slate(roleAgent)}${repeatStyled} ${reasonStyled(`· ${promptReason}`)}`
@@ -345,7 +368,13 @@ export function renderActiveWorkerRow(params: {
       ? width >= 84
         ? `${leftCore} ${palette.slate(roleAgent)}${repeatStyled} ${palette.coral(`· ${leaseExpiry.relativeText}`)}`
         : `${leftCore} ${palette.coral(leaseExpiry.relativeText)}${repeatStyled}`
-      : `${leftCore} ${palette.slate(roleAgent)}${repeatStyled}`
+      : liveActivity
+        ? width >= 96
+          ? `${leftCore} ${palette.slate(roleAgent)}${repeatStyled} ${palette.border('·')} ${styleLiveActivity(liveActivity)}`
+          : width >= 60
+            ? `${leftCore} ${palette.slate(worker.role)}${repeatStyled} ${palette.border('·')} ${styleLiveActivity(liveActivity)}`
+            : `${leftCore} ${styleLiveActivity(liveActivity)}${repeatStyled}`
+        : `${leftCore} ${palette.slate(roleAgent)}${repeatStyled}`
 
   const markerWidth = visibleLength(markerPlain)
   const bodyWidth = Math.max(0, width - markerWidth)
@@ -358,7 +387,21 @@ export function renderActiveWorkerRow(params: {
     : Math.max(0, bodyWidth - visibleLength(bodyBase) - 2 - rightPad)
 
   let line: string
-  if (maxRightBudget >= minLocationBudget) {
+  if (liveUsage) {
+    const usageWidth = visibleLength(liveUsage)
+    const minLeftForUsage = visibleLength(leftCore) + (liveActivity ? 18 : 8)
+    const availableForLeft = bodyWidth - usageWidth - 2 - rightPad
+    if (availableForLeft >= minLeftForUsage) {
+      const fittedLeft =
+        visibleLength(bodyBase) > availableForLeft
+          ? truncateText(bodyBase, availableForLeft)
+          : bodyBase
+      const gap = Math.max(1, bodyWidth - visibleLength(fittedLeft) - usageWidth - rightPad)
+      line = `${markerStyled}${fittedLeft}${' '.repeat(gap)}${palette.slate(liveUsage)}${' '.repeat(rightPad)}`
+    } else {
+      line = `${markerStyled}${truncateText(bodyBase, bodyWidth)}`
+    }
+  } else if (maxRightBudget >= minLocationBudget) {
     const clippedLoc = truncateText(location, maxRightBudget)
     const locStyled = palette.slate(clippedLoc)
     const gap = Math.max(
@@ -816,6 +859,7 @@ export function renderWorkersViewWithLayout(params: {
   originY?: number
   nowMs?: number
   allowTopSpacer?: boolean
+  hyperlink?: boolean
 }): {
   lines: string[]
   panes: CockpitScrollPaneHitTarget[]
@@ -859,7 +903,7 @@ export function renderWorkersViewWithLayout(params: {
     return { lines: lines.slice(0, height), panes, workersBoardFilterTabs }
   }
 
-  if (layoutWidth >= 110 && afterRunner >= 4) {
+  if (layoutWidth >= TUI_WORKERS_WIDE_MIN_WIDTH && afterRunner >= 4) {
     // Wide layout (e.g. 120x34, 140x40): side-by-side Active Workers / Paused Roles / Recently finished (left) + Activity / Worker Log (right)
     const hasTopSpacer = allowTopSpacer && afterRunner >= 6
     if (hasTopSpacer) {
@@ -867,8 +911,7 @@ export function renderWorkersViewWithLayout(params: {
     }
     const remaining = afterRunner - (hasTopSpacer ? 1 : 0)
     const contentOriginY = originY + headerRowsUsed + (hasTopSpacer ? 1 : 0)
-    const leftWidth = Math.min(width - 28, Math.floor(layoutWidth * 0.54))
-    const rightInnerWidth = width - leftWidth - 3
+    const { leftWidth, rightInnerWidth } = resolveWorkersSplitColumnWidths(width, layoutWidth)
 
     const leftCol = renderWorkersLeftColumn({
       state,
@@ -888,6 +931,7 @@ export function renderWorkersViewWithLayout(params: {
       height: logBodyHeight,
       palette,
       originY: contentOriginY + 1,
+      ...(params.hyperlink !== undefined ? { hyperlink: params.hyperlink } : {}),
     })
     const rightHeader = renderRule(rightInnerWidth, palette, logPane.title, logPane.meta)
     const rightLines = [rightHeader, ...logPane.lines]
@@ -933,6 +977,7 @@ export function renderWorkersViewWithLayout(params: {
       height: Math.max(1, remaining - 1),
       palette,
       originY: contentOriginY + 1,
+      ...(params.hyperlink !== undefined ? { hyperlink: params.hyperlink } : {}),
     })
     lines.push(renderRule(width, palette, logPane.title, logPane.meta))
     lines.push(...logPane.lines)
@@ -1025,6 +1070,7 @@ export function renderWorkersViewWithLayout(params: {
     height: Math.max(0, bottomHeight - 1),
     palette,
     originY: logStartY + 1,
+    ...(params.hyperlink !== undefined ? { hyperlink: params.hyperlink } : {}),
   })
   lines.push(renderRule(width, palette, logPane.title, logPane.meta))
   lines.push(...logPane.lines)
@@ -1054,6 +1100,7 @@ export function renderWorkersView(params: {
   height: number
   palette: AnsiPalette
   nowMs?: number
+  hyperlink?: boolean
 }): string[] {
   return renderWorkersViewWithLayout(params).lines
 }

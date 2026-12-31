@@ -1,4 +1,4 @@
-import { clampActivityScroll, clampWorkerSelection } from './navigation'
+import { clampActivityScroll, clampWorkerSelection, getPaneMaxScrollOffset } from './navigation'
 import type {
   CockpitAction,
   CockpitPausedRoleItem,
@@ -17,11 +17,53 @@ export function handleWorkersKey(
   const halfPage = Math.max(1, Math.floor(pageSize / 2))
   const isNarrowWorkerOutput =
     Boolean(state.activeWorkerLog) && options.width !== undefined && options.width < 80
+  const workerLogMaxScroll = getPaneMaxScrollOffset(options.hitMap, 'workers_log')
   const filteredFleet = getFilteredWorkersViewData(state)
   const filteredWorkers = filteredFleet.workers
   const filteredPaused = filteredFleet.pausedRoles
   const filteredRecentWorkers = filteredFleet.recentEntries.map((entry) => entry.worker)
   const filteredActivity = filteredFleet.runnerActivity
+
+  // Toggle compact vs verbose tool output inside live worker stream viewer (`v`)
+  if (key === 'v' && state.activeWorkerLog) {
+    const nextVerbose = !state.activeWorkerLog.verboseTools
+    const { renderedLineCount: _staleRenderedLineCount, ...restWorkerLog } = state.activeWorkerLog
+    return {
+      state: {
+        ...state,
+        activeWorkerLog: {
+          ...restWorkerLog,
+          verboseTools: nextVerbose,
+          ...(state.activeWorkerLog.followBottom !== false ? { scroll: 0 } : {}),
+        },
+        statusMessage: state.activeWorkerLog.rawMode
+          ? `Tool output set to ${nextVerbose ? 'verbose' : 'compact'} (press m for stream view).`
+          : `Tool output: ${nextVerbose ? 'verbose' : 'compact'} (press v to toggle).`,
+      },
+      action: { type: 'none' },
+    }
+  }
+
+  // Toggle formatted structured stream vs raw log debugging view (`m`)
+  if (key === 'm' && state.activeWorkerLog) {
+    const nextRaw = !state.activeWorkerLog.rawMode
+    const { renderedLineCount: _staleRenderedLineCount, ...restWorkerLog } = state.activeWorkerLog
+    return {
+      state: {
+        ...state,
+        activeWorkerLog: {
+          ...restWorkerLog,
+          rawMode: nextRaw,
+          scroll: 0,
+          followBottom: true,
+        },
+        statusMessage: nextRaw
+          ? `Viewing raw log (${state.activeWorkerLog.taskKey}) — press m for stream view.`
+          : `Viewing structured stream (${state.activeWorkerLog.taskKey}) — press m for raw log.`,
+      },
+      action: { type: 'none' },
+    }
+  }
 
   // Lightweight board filter toggle (`All` vs individual board) inside 4 Workers
   if (key === 'b' && !state.activeWorkerLog) {
@@ -55,7 +97,7 @@ export function handleWorkersKey(
   if (key === 'j' || key === '\u001b[B' || key === '\u001bOB') {
     if (isNarrowWorkerOutput) {
       return {
-        state: clampActivityScroll(state, -1),
+        state: clampActivityScroll(state, -1, workerLogMaxScroll),
         action: { type: 'none' },
       }
     }
@@ -68,7 +110,7 @@ export function handleWorkersKey(
   if (key === 'k' || key === '\u001b[A' || key === '\u001bOA') {
     if (isNarrowWorkerOutput) {
       return {
-        state: clampActivityScroll(state, 1),
+        state: clampActivityScroll(state, 1, workerLogMaxScroll),
         action: { type: 'none' },
       }
     }
@@ -80,7 +122,12 @@ export function handleWorkersKey(
 
   if (key === 'g' || key === '\u001b[H' || key === '\u001bOH' || key === '\u001b[1~') {
     if (isNarrowWorkerOutput && state.activeWorkerLog) {
-      const maxScroll = Math.max(0, state.activeWorkerLog.lines.length - 1)
+      const fallbackMax = Math.max(
+        0,
+        (state.activeWorkerLog.renderedLineCount ?? state.activeWorkerLog.lines.length) - 1,
+      )
+      const maxScroll =
+        workerLogMaxScroll !== undefined ? Math.max(0, workerLogMaxScroll) : fallbackMax
       return {
         state: {
           ...state,
@@ -163,7 +210,7 @@ export function handleWorkersKey(
       }
     }
     return {
-      state: clampActivityScroll(state, -1),
+      state: clampActivityScroll(state, -1, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }
@@ -177,21 +224,21 @@ export function handleWorkersKey(
       }
     }
     return {
-      state: clampActivityScroll(state, 1),
+      state: clampActivityScroll(state, 1, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }
 
   if (key === '\u0004') {
     return {
-      state: clampActivityScroll(state, -halfPage),
+      state: clampActivityScroll(state, -halfPage, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }
 
   if (key === '\u0015') {
     return {
-      state: clampActivityScroll(state, halfPage),
+      state: clampActivityScroll(state, halfPage, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }
@@ -205,7 +252,7 @@ export function handleWorkersKey(
       }
     }
     return {
-      state: clampActivityScroll(state, halfPage),
+      state: clampActivityScroll(state, halfPage, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }
@@ -220,7 +267,7 @@ export function handleWorkersKey(
       }
     }
     return {
-      state: clampActivityScroll(state, -halfPage),
+      state: clampActivityScroll(state, -halfPage, workerLogMaxScroll),
       action: { type: 'none' },
     }
   }

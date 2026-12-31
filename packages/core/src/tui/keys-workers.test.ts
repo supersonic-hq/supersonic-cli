@@ -93,10 +93,38 @@ describe('tui/keys-workers', () => {
         lines: ['line 1', 'line 2', 'line 3'],
         scroll: 2,
         followBottom: true,
+        renderedLineCount: 40,
         live: true,
       },
     }
     const scrolled = handleWorkersKey(logViewState, 'K', 8, { width: 120 })
     expect(scrolled.state.activeWorkerLog?.followBottom).toBe(false)
+
+    const verboseOn = handleWorkersKey(scrolled.state, 'v', 8, { width: 120 })
+    expect(verboseOn.state.activeWorkerLog?.verboseTools).toBe(true)
+    expect(verboseOn.state.activeWorkerLog?.renderedLineCount).toBeUndefined()
+    const verboseOff = handleWorkersKey(
+      {
+        ...verboseOn.state,
+        activeWorkerLog: {
+          ...verboseOn.state.activeWorkerLog!,
+          renderedLineCount: 60,
+        },
+      },
+      'v',
+      8,
+      { width: 120 },
+    )
+    expect(verboseOff.state.activeWorkerLog?.verboseTools).toBe(false)
+    expect(verboseOff.state.activeWorkerLog?.renderedLineCount).toBeUndefined()
+
+    const rawOn = handleWorkersKey(scrolled.state, 'm', 8, { width: 120 })
+    expect(rawOn.state.activeWorkerLog?.rawMode).toBe(true)
+    expect(rawOn.state.activeWorkerLog?.scroll).toBe(0)
+    expect(rawOn.state.activeWorkerLog?.followBottom).toBe(true)
+    expect(rawOn.state.activeWorkerLog?.renderedLineCount).toBeUndefined()
+
+    const rawOff = handleWorkersKey(rawOn.state, 'm', 8, { width: 120 })
+    expect(rawOff.state.activeWorkerLog?.rawMode).toBe(false)
   })
 })

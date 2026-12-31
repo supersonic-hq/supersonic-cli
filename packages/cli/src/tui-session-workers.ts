@@ -14,7 +14,6 @@ import {
   isProcessAlive,
   launchTaskFromCockpit,
   loadWorkspaceConfig,
-  readWorkerOutput,
   rehydrateWorkerRuns,
   resolveWorktreeForBoardRole,
   stopWorkerTarget,
@@ -41,6 +40,10 @@ import {
   type TuiSessionRuntime,
   type TuiSessionWorkersController,
 } from './tui-session-types'
+import {
+  createTuiSessionWorkerStreamController,
+  matchesWorkerLogView,
+} from './tui-session-worker-stream'
 
 export function createTuiSessionWorkersController(
   runtime: TuiSessionRuntime,
@@ -79,10 +82,9 @@ export function createTuiSessionWorkersController(
   const manualWorkerHandles = new Map<string, SpawnedAgentHandle>()
   const launchingTaskIds = new Set<string>()
   const operatorStoppedManualTaskIds = new Set<string>()
-  let workerOutputTimer: ReturnType<typeof setInterval> | null = null
-  let workerOutputRefreshInFlight = false
   let rehydratedPollTimer: ReturnType<typeof setInterval> | null = null
   let rehydratedPollInFlight = false
+  const streamController = createTuiSessionWorkerStreamController(runtime)
 
   const rehydrateOnStartup = () => {
     if (!existsSync(cwd)) {
@@ -200,17 +202,17 @@ export function createTuiSessionWorkersController(
       }
     }
 
+    const enrichedWorkers = streamController.enrichWorkersWithTelemetry(mergedWorkers)
+
     const watchedBoards = runner.resolveWatchedRunnerBoards(cfg)
-    const roleSlots = buildMultiBoardRoleSlots(watchedBoards, mergedWorkers)
+    const roleSlots = buildMultiBoardRoleSlots(watchedBoards, enrichedWorkers)
 
     const currentState = runtime.getState()
     let activeWorkerLog = currentState.activeWorkerLog ?? null
     if (activeWorkerLog) {
-      const isLive = mergedWorkers.some(
-        (w) =>
-          w.state === 'working' &&
-          ((activeWorkerLog?.taskId ? w.taskId === activeWorkerLog.taskId : false) ||
-            w.taskKey === activeWorkerLog?.taskKey),
+      const logView = activeWorkerLog
+      const isLive = enrichedWorkers.some(
+        (w) => w.state === 'working' && matchesWorkerLogView(w, logView),
       )
       activeWorkerLog = {
         ...activeWorkerLog,
@@ -224,13 +226,19 @@ export function createTuiSessionWorkersController(
       projectTasks: runtime.collectProjectTasks(),
       runnerConfigured: watchedBoards.length > 0,
       globalMaxConcurrency: cfg.runner.max_concurrency ?? null,
-      workers: mergedWorkers,
+      workers: enrichedWorkers,
       recentWorkers: recentWorkersList,
       pausedRoles,
       roleSlots,
       localWorkerId: runner.getActiveWorkerId(),
       activeWorkerLog,
     })
+
+    if (enrichedWorkers.some((w) => w.state === 'working')) {
+      streamController.startWorkerTelemetryPolling()
+    } else {
+      streamController.stopWorkerTelemetryPolling()
+    }
   }
 
   const stopRehydratedWorkerPolling = () => {
@@ -335,125 +343,6 @@ export function createTuiSessionWorkersController(
     }
   }
 
-  const stopWorkerOutputPolling = () => {
-    if (workerOutputTimer !== null) {
-      clearInterval(workerOutputTimer)
-      workerOutputTimer = null
-    }
-  }
-
-  const refreshActiveWorkerOutput = async () => {
-    const view = runtime.getState().activeWorkerLog
-    if (
-      !view ||
-      workerOutputRefreshInFlight ||
-      runtime.isCleanedUp() ||
-      controller.signal.aborted ||
-      runtime.isTakeoverInProgress()
-    ) {
-      return
-    }
-    workerOutputRefreshInFlight = true
-    const targetKey = view.taskKey
-    const targetId = view.taskId
-    const target = view.target ?? view.logPath
-
-    try {
-      const targetInfo = {
-        host: 'headless' as const,
-        target,
-        ...(view.logPath ? { logPath: view.logPath } : {}),
-      }
-      const result = headlessSpawner
-        ? headlessSpawner.readOutput(targetInfo, 200)
-        : readWorkerOutput(targetInfo, { maxLines: 200 })
-      if (controller.signal.aborted || runtime.isCleanedUp()) {
-        return
-      }
-      const state = runtime.getState()
-      const current = state.activeWorkerLog
-      if (
-        !current ||
-        current.taskKey !== targetKey ||
-        (targetId !== undefined && current.taskId !== targetId)
-      ) {
-        return
-      }
-      const isLive = state.workers.some(
-        (w) =>
-          w.state === 'working' &&
-          ((current.taskId ? w.taskId === current.taskId : false) || w.taskKey === current.taskKey),
-      )
-      const followBottom = current.followBottom ?? current.scroll === 0
-      let nextScroll = 0
-      if (!followBottom && result.lines.length > 0) {
-        const added = Math.max(0, result.lines.length - current.lines.length)
-        const maxScroll = Math.max(0, result.lines.length - 1)
-        nextScroll = Math.max(1, Math.min(maxScroll, current.scroll + added))
-      }
-      runtime.setState({
-        ...state,
-        activeWorkerLog: {
-          ...current,
-          lines: result.lines,
-          scroll: nextScroll,
-          followBottom,
-          live: isLive,
-          loading: false,
-          error: result.error ?? null,
-        },
-      })
-      runtime.redraw()
-    } finally {
-      workerOutputRefreshInFlight = false
-    }
-  }
-
-  const startWorkerOutputPolling = () => {
-    stopWorkerOutputPolling()
-    const intervalMs = Math.max(50, options.workerOutputRefreshMs ?? 1_000)
-    workerOutputTimer = setInterval(() => {
-      if (
-        !runtime.getState().activeWorkerLog ||
-        runtime.isCleanedUp() ||
-        controller.signal.aborted
-      ) {
-        stopWorkerOutputPolling()
-        return
-      }
-      if (runtime.isTakeoverInProgress()) {
-        return
-      }
-      void refreshActiveWorkerOutput()
-    }, intervalMs)
-    if (typeof workerOutputTimer.unref === 'function') {
-      workerOutputTimer.unref()
-    }
-  }
-
-  const focusWorker = (worker: CockpitWorkerItem) => {
-    runtime.setState({
-      ...runtime.getState(),
-      activeWorkerLog: {
-        taskId: worker.taskId,
-        taskKey: worker.taskKey,
-        host: worker.host,
-        target: worker.target,
-        logPath: worker.logPath ?? worker.target,
-        lines: [],
-        scroll: 0,
-        followBottom: true,
-        live: worker.state === 'working',
-        loading: true,
-        error: null,
-      },
-      statusMessage: `Viewing output for ${worker.taskKey} (${worker.host}:${worker.target}).`,
-    })
-    runtime.redraw()
-    void refreshActiveWorkerOutput()
-    startWorkerOutputPolling()
-  }
-
   const takeoverWorker = async (worker: CockpitWorkerItem, stopRunning: boolean) => {
     if (runtime.isTakeoverInProgress() || runtime.isCleanedUp() || controller.signal.aborted) {
       return
@@ -463,7 +352,8 @@ export function createTuiSessionWorkersController(
     const savedSelectedWorkerIndex = initialState.selectedWorkerIndex
     const hadActiveWorkerLog = Boolean(initialState.activeWorkerLog)
     runtime.setTakeoverInProgress(true)
-    stopWorkerOutputPolling()
+    streamController.stopWorkerOutputPolling()
+    streamController.stopWorkerTelemetryPolling()
 
     if (stopRunning) {
       runner.markRunnerWorkerStopped(worker.taskId)
@@ -715,8 +605,8 @@ export function createTuiSessionWorkersController(
     data.triggerRefresh()
 
     if (hadActiveWorkerLog && runtime.getState().activeWorkerLog) {
-      void refreshActiveWorkerOutput()
-      startWorkerOutputPolling()
+      void streamController.refreshActiveWorkerOutput()
+      streamController.startWorkerOutputPolling()
     }
   }
 
@@ -749,11 +639,7 @@ export function createTuiSessionWorkersController(
         })
         recordFinishedWorker(stoppedManifest)
         const current = runtime.getState()
-        if (
-          current.activeWorkerLog &&
-          (current.activeWorkerLog.taskId === worker.taskId ||
-            current.activeWorkerLog.taskKey === worker.taskKey)
-        ) {
+        if (current.activeWorkerLog && matchesWorkerLogView(worker, current.activeWorkerLog)) {
           runtime.setState({
             ...current,
             activeWorkerLog: {
@@ -1150,10 +1036,13 @@ export function createTuiSessionWorkersController(
     syncWorkersState,
     startRehydratedWorkerPolling,
     stopRehydratedWorkerPolling,
-    refreshActiveWorkerOutput,
-    startWorkerOutputPolling,
-    stopWorkerOutputPolling,
-    focusWorker,
+    refreshActiveWorkerOutput: streamController.refreshActiveWorkerOutput,
+    startWorkerOutputPolling: streamController.startWorkerOutputPolling,
+    stopWorkerOutputPolling: streamController.stopWorkerOutputPolling,
+    startWorkerTelemetryPolling: streamController.startWorkerTelemetryPolling,
+    stopWorkerTelemetryPolling: streamController.stopWorkerTelemetryPolling,
+    pollWorkersTelemetryNow: streamController.pollWorkersTelemetryNow,
+    focusWorker: streamController.focusWorker,
     takeoverWorker,
     stopWorker,
     resumeRole,

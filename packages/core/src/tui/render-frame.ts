@@ -259,6 +259,7 @@ export function renderInteractiveCockpitFrame(
       viewportWidth: safeWidth,
       height: bodyHeight,
       palette,
+      hyperlink,
       originY: bodyStartY,
       allowTopSpacer: hasTopBodySpacer,
       ...(nowMs !== undefined ? { nowMs } : {}),
@@ -514,6 +515,8 @@ export function renderInteractiveCockpitFrame(
             hasMultipleBoards: (state.boards?.length ?? 0) > 1,
             isMultiBoardFleet: isMultiBoardWorkersFleet(state),
             boardSwitcherOpen: inBoardSwitcher,
+            workerOutputVerbose: Boolean(state.activeWorkerLog?.verboseTools),
+            workerOutputRaw: Boolean(state.activeWorkerLog?.rawMode),
           },
         ),
       )
@@ -645,6 +648,7 @@ export function renderSnapshotCockpit(
         width: safeWidth,
         height: 18,
         palette,
+        hyperlink,
         ...(nowMs !== undefined ? { nowMs } : {}),
       }),
     )
@@ -653,7 +657,10 @@ export function renderSnapshotCockpit(
     lines.push(renderRule(safeWidth, palette))
     lines.push(renderStatusToast(state, safeWidth, palette, footerUpdateNotice))
     lines.push(
-      renderKeyHintsBar(safeWidth, palette, 'workers', false, Boolean(state.activeWorkerLog)),
+      renderKeyHintsBar(safeWidth, palette, 'workers', false, Boolean(state.activeWorkerLog), {
+        workerOutputVerbose: Boolean(state.activeWorkerLog?.verboseTools),
+        workerOutputRaw: Boolean(state.activeWorkerLog?.rawMode),
+      }),
     )
     return `${lines.join('\n')}\n`
   }

@@ -18,6 +18,8 @@ import {
   resolveFloatingDialogWidth,
   resolveOuterMarginX,
   resolvePaneInnerInset,
+  resolveWorkersLogPaneWidth,
+  resolveWorkersSplitColumnWidths,
   shiftRectX,
 } from './tui-layout'
 
@@ -156,5 +158,20 @@ describe('tui-layout spatial primitives', () => {
     const narrowWidth = resolveFloatingDialogWidth(70, 60, 70)
     expect(narrowWidth.boxWidth).toBe(70)
     expect(narrowWidth.leftMargin).toBe(0)
+  })
+
+  it('resolves workers log pane width using resolveOuterMarginX across stacked and wide viewports', () => {
+    expect(resolveWorkersLogPaneWidth(80)).toBe(80)
+    expect(resolveWorkersLogPaneWidth(99)).toBe(99)
+    // At 100 cols outerMarginX is 1 (innerWidth = 98), stacked layout (< 110)
+    expect(resolveWorkersLogPaneWidth(100)).toBe(98)
+    expect(resolveWorkersLogPaneWidth(109)).toBe(107)
+    // At >= 110 cols outerMarginX is 1 (innerWidth = width - 2), side-by-side split
+    expect(resolveWorkersSplitColumnWidths(118, 120)).toEqual({
+      leftWidth: 64,
+      rightInnerWidth: 51,
+    })
+    expect(resolveWorkersLogPaneWidth(120)).toBe(51)
+    expect(resolveWorkersLogPaneWidth(140)).toBe(60)
   })
 })

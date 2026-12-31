@@ -194,9 +194,17 @@ export function clampWorkerSelection(state: CockpitState, nextIdx: number): Cock
   }
 }
 
-export function clampActivityScroll(state: CockpitState, delta: number): CockpitState {
+export function clampActivityScroll(
+  state: CockpitState,
+  delta: number,
+  maxScrollOffset?: number,
+): CockpitState {
   if (state.activeWorkerLog) {
-    const maxScroll = Math.max(0, state.activeWorkerLog.lines.length - 1)
+    const fallbackMax = Math.max(
+      0,
+      (state.activeWorkerLog.renderedLineCount ?? state.activeWorkerLog.lines.length) - 1,
+    )
+    const maxScroll = maxScrollOffset !== undefined ? Math.max(0, maxScrollOffset) : fallbackMax
     const nextScroll = Math.max(0, Math.min(maxScroll, state.activeWorkerLog.scroll + delta))
     return {
       ...state,
@@ -208,7 +216,10 @@ export function clampActivityScroll(state: CockpitState, delta: number): Cockpit
     }
   }
   const filteredActivity = getFilteredWorkersViewData(state).runnerActivity
-  const maxScroll = Math.max(0, filteredActivity.length - 1)
+  const maxScroll =
+    maxScrollOffset !== undefined
+      ? Math.max(0, maxScrollOffset)
+      : Math.max(0, filteredActivity.length - 1)
   const nextScroll = Math.max(0, Math.min(maxScroll, state.activityLogScroll + delta))
   return {
     ...state,

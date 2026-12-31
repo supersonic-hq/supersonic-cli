@@ -119,4 +119,51 @@ describe('tui/render-workers', () => {
 
     expect(renderWorkersView({ state, width: 100, height: 16, palette })).toHaveLength(16)
   })
+
+  it('renders live worker row tool activity and token usage cleanly across narrow and wide widths', () => {
+    const colorPalette = createTuiPalette('truecolor', 'dark')
+    const plainPalette = createTuiPalette('none', 'dark')
+    const worker = {
+      taskId: 't-live',
+      taskKey: 'ENG-426',
+      boardId: 'b1',
+      boardKey: 'ENG',
+      role: 'developer',
+      agent: 'claude-code',
+      runId: 'run-live',
+      worktreePath: '/tmp/repo/.supersonic/worktrees/ENG-426',
+      state: 'working' as const,
+      host: 'headless' as const,
+      target: '/tmp/repo/.supersonic/runs/ENG-426-run-live.log',
+      startedAt: 1000,
+      telemetry: {
+        activeToolName: 'Bash',
+        activeToolTarget: 'bun run test',
+        toolCallCount: 4,
+        tokensIn: 14_200,
+        tokensOut: 2_100,
+        costUsd: 0.08,
+        structured: true,
+      },
+    }
+
+    for (const width of [48, 60, 64, 90, 120]) {
+      for (const p of [colorPalette, plainPalette]) {
+        const row = renderActiveWorkerRow({ worker, selected: true, width, palette: p })
+        expect(visibleLength(row)).toBeLessThanOrEqual(width)
+        expect(row).toContain('ENG-426')
+        expect(row).toContain('Bash')
+      }
+    }
+
+    const widePlain = renderActiveWorkerRow({
+      worker,
+      selected: false,
+      width: 120,
+      palette: plainPalette,
+    })
+    expect(widePlain).toContain('Bash bun run test')
+    expect(widePlain).toContain('14k/2.1k tok')
+    expect(widePlain).toContain('$0.08')
+  })
 })
