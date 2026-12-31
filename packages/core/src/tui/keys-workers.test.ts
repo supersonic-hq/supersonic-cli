@@ -98,5 +98,18 @@ describe('tui/keys-workers', () => {
     }
     const scrolled = handleWorkersKey(logViewState, 'K', 8, { width: 120 })
     expect(scrolled.state.activeWorkerLog?.followBottom).toBe(false)
+
+    const verboseOn = handleWorkersKey(logViewState, 'v', 8, { width: 120 })
+    expect(verboseOn.state.activeWorkerLog?.verboseTools).toBe(true)
+    const verboseOff = handleWorkersKey(verboseOn.state, 'v', 8, { width: 120 })
+    expect(verboseOff.state.activeWorkerLog?.verboseTools).toBe(false)
+
+    const rawOn = handleWorkersKey(scrolled.state, 'm', 8, { width: 120 })
+    expect(rawOn.state.activeWorkerLog?.rawMode).toBe(true)
+    expect(rawOn.state.activeWorkerLog?.scroll).toBe(0)
+    expect(rawOn.state.activeWorkerLog?.followBottom).toBe(true)
+
+    const rawOff = handleWorkersKey(rawOn.state, 'm', 8, { width: 120 })
+    expect(rawOff.state.activeWorkerLog?.rawMode).toBe(false)
   })
 })

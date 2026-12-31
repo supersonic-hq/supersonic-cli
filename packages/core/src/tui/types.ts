@@ -6,6 +6,7 @@ import type { Osc7501Metadata, Osc7501State } from '../terminal'
 import type { ColorDepth, TuiPalette, TuiTheme } from '../tui-theme'
 import type { CalendarViewState, CockpitWorkspaceView, DocsViewState } from '../tui-workspace'
 import type { RunnerSetupHitMap, RunnerSetupState } from '../tui-runner-setup'
+import type { WorkerStreamEvent } from '../worker-stream-parser'
 import type { WorktreeProvider } from '../worktree'
 
 export type AnsiPalette = TuiPalette
@@ -42,6 +43,18 @@ export interface CockpitBoardSwitcherState {
   scrollOffset: number
 }
 
+export interface CockpitWorkerTelemetry {
+  readonly activeToolName?: string
+  readonly activeToolTarget?: string
+  readonly lastActivity?: string
+  readonly lastError?: string
+  readonly toolCallCount: number
+  readonly tokensIn?: number
+  readonly tokensOut?: number
+  readonly costUsd?: number
+  readonly structured?: boolean
+}
+
 export interface CockpitWorkerItem {
   taskId: string
   taskKey: string
@@ -68,6 +81,7 @@ export interface CockpitWorkerItem {
   runStatus?: 'running' | 'completed' | 'needs_attention' | 'failed' | 'stopped'
   summary?: string
   rehydrated?: boolean
+  telemetry?: CockpitWorkerTelemetry
 }
 
 export type WorkerStateBadgeKind = 'running' | 'waiting' | 'attention' | 'expired' | 'exited'
@@ -123,10 +137,18 @@ export interface CockpitRunnerActivityEntry {
 export interface CockpitWorkerLogView {
   taskId?: string
   taskKey: string
+  agent?: string
+  runId?: string
   host?: 'headless'
   target?: string
   logPath: string
   lines: string[]
+  events?: readonly WorkerStreamEvent[]
+  telemetry?: CockpitWorkerTelemetry
+  structured?: boolean
+  verboseTools?: boolean
+  rawMode?: boolean
+  renderedLineCount?: number
   scroll: number
   followBottom?: boolean
   live?: boolean

@@ -32,6 +32,7 @@ export {
   type CockpitWorkerItem,
   type CockpitWorkerLogView,
   type CockpitWorkerRowHitTarget,
+  type CockpitWorkerTelemetry,
   type CockpitWorkersBoardFilterHitTarget,
   type HandleCockpitKeyOptions,
   type HumanGatedItem,
@@ -111,3 +112,24 @@ export {
 } from './tui/render-listeners'
 
 export { renderCockpit, renderCockpitFrame, renderCockpitLines } from './tui/render-frame'
+
+export {
+  DEFAULT_MAX_STREAM_EVENTS,
+  appendCoalescedStreamEvents,
+  buildWorkerStreamBlocks,
+  createWorkerStreamTelemetryAccumulator,
+  deriveWorkerTelemetry,
+  formatCompactTokenCount,
+  formatWorkerLiveActivity,
+  formatWorkerUsageSummary,
+  type WorkerLiveActivityLabel,
+  type WorkerStreamBlock,
+  type WorkerStreamTelemetryAccumulator,
+} from './tui/worker-stream'
+
+export {
+  renderWorkerStreamLines,
+  renderWorkerStreamPane,
+  resetWorkerStreamRenderCache,
+  type RenderedWorkerStreamPane,
+} from './tui/render-worker-stream'

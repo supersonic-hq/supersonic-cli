@@ -1,4 +1,5 @@
 import { hasEmptyStateTopInset } from '../tui-layout'
+import { renderWorkerStreamPane } from './render-worker-stream'
 import { padRightVisible, truncateText, visibleLength, wrapText } from './text'
 import type {
   AnsiPalette,
@@ -220,6 +221,7 @@ export function renderActivityLogPane(params: {
   height: number
   palette: AnsiPalette
   originY?: number
+  hyperlink?: boolean
 }): {
   title: string
   meta: string
@@ -235,79 +237,18 @@ export function renderActivityLogPane(params: {
   }
 
   if (state.activeWorkerLog) {
-    const view = state.activeWorkerLog
-    const total = view.lines.length
-    const maxScroll = Math.max(0, total - height)
-    const scroll = Math.max(0, Math.min(maxScroll, view.scroll))
-    const end = Math.max(0, total - scroll)
-    const start = Math.max(0, end - height)
-    const visible = view.lines.slice(start, end)
-
-    const topInset = hasEmptyStateTopInset(height)
-    const msgMaxLines = Math.max(1, height - (topInset ? 1 : 0))
-    if (view.error) {
-      if (topInset) {
-        lines.push(' '.repeat(width))
-      }
-      const wrapped = wrapText(
-        `Output unavailable: ${view.error}`,
-        Math.max(1, width - 2),
-        msgMaxLines,
-      )
-      for (const wLine of wrapped) {
-        lines.push(padRightVisible(`  ${palette.coral(wLine)}`, width))
-      }
-    } else if (view.loading && visible.length === 0) {
-      if (topInset) {
-        lines.push(' '.repeat(width))
-      }
-      lines.push(
-        padRightVisible(
-          `  ${palette.slate(truncateText('Loading live worker output… (Esc back)', width - 2))}`,
-          width,
-        ),
-      )
-    } else if (visible.length === 0) {
-      if (topInset) {
-        lines.push(' '.repeat(width))
-      }
-      const emptyHint = 'Waiting for worker output… (Esc back)'
-      const wrapped = wrapText(emptyHint, Math.max(1, width - 2), msgMaxLines)
-      for (const wLine of wrapped) {
-        lines.push(padRightVisible(`  ${palette.slate(wLine)}`, width))
-      }
-    } else {
-      for (const rawLine of visible) {
-        lines.push(padRightVisible(palette.paper(truncateText(rawLine, width)), width))
-      }
-    }
-    while (lines.length < height) {
-      lines.push(' '.repeat(width))
-    }
-    const host = view.host ?? 'headless'
-    const rawTarget = view.target ?? view.logPath
-    const marker = '.supersonic/runs/'
-    const markerIdx = rawTarget.indexOf(marker)
-    const displayTarget =
-      host === 'headless' && markerIdx >= 0 ? rawTarget.slice(markerIdx) : rawTarget
-    const liveBadge = view.live === false ? 'EXITED' : 'LIVE'
-    const isFollowing = (view.followBottom ?? scroll === 0) && scroll === 0
-    const meta = !isFollowing
-      ? width >= 62
-        ? 'paused · ↓ bottom (G)'
-        : 'paused · G ↓'
-      : width >= 44
-        ? 'Esc back'
-        : 'Esc'
-    const fullTitle = `Worker Output · ${view.taskKey} (${host}:${displayTarget}) · ${liveBadge}`
-    const compactTitle = `Worker Output · ${view.taskKey} · ${liveBadge}`
-    const title =
-      visibleLength(fullTitle) + visibleLength(meta) + 8 <= width ? fullTitle : compactTitle
+    const rendered = renderWorkerStreamPane({
+      view: state.activeWorkerLog,
+      width,
+      height,
+      palette,
+      ...(params.hyperlink !== undefined ? { hyperlink: params.hyperlink } : {}),
+    })
     return {
-      title,
-      meta,
-      lines,
-      maxScrollOffset: maxScroll,
+      title: rendered.title,
+      meta: rendered.meta,
+      lines: rendered.lines,
+      maxScrollOffset: rendered.maxScrollOffset,
     }
   }
 

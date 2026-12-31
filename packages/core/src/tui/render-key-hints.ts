@@ -18,6 +18,8 @@ export function renderKeyHintsBar(
     hasMultipleBoards?: boolean
     isMultiBoardFleet?: boolean
     boardSwitcherOpen?: boolean
+    workerOutputVerbose?: boolean
+    workerOutputRaw?: boolean
   },
 ): string {
   if (options?.boardSwitcherOpen) {
@@ -45,6 +47,14 @@ export function renderKeyHintsBar(
   ]
   const boardSwitcherPair: readonly [string, string] = ['b', 'boards']
   const workersFilterPair: readonly [string, string] = ['b', 'filter']
+  const workerVerbosePair: readonly [string, string] = [
+    'v',
+    options?.workerOutputVerbose ? 'compact' : 'verbose',
+  ]
+  const workerRawPair: readonly [string, string] = [
+    'm',
+    options?.workerOutputRaw ? 'stream' : 'raw',
+  ]
   const pairs: ReadonlyArray<readonly [string, string]> =
     activeView === 'docs'
       ? width >= 110
@@ -115,6 +125,8 @@ export function renderKeyHintsBar(
             ? width >= 110
               ? [
                   ['Esc', 'back'],
+                  workerVerbosePair,
+                  workerRawPair,
                   ['J/K/^D/^U', 'scroll'],
                   ['G', 'bottom'],
                   ['a', 'take over'],
@@ -125,6 +137,8 @@ export function renderKeyHintsBar(
               : width >= 80
                 ? [
                     ['Esc', 'back'],
+                    workerVerbosePair,
+                    workerRawPair,
                     ['J/K/^D/^U', 'scroll'],
                     ['a', 'take over'],
                     ['s', 'stop'],
@@ -136,6 +150,8 @@ export function renderKeyHintsBar(
                       ['Esc', 'back'],
                       ['jk/^D/^U', 'scroll'],
                       ['s', 'stop'],
+                      ['v', options?.workerOutputVerbose ? 'cmp' : 'full'],
+                      ['m', options?.workerOutputRaw ? 'fmt' : 'raw'],
                       ['a', 'take over'],
                       ['G', 'bottom'],
                     ]
@@ -143,6 +159,8 @@ export function renderKeyHintsBar(
                       ['Esc', 'back'],
                       ['a', 'take over'],
                       ['s', 'stop'],
+                      ['v', options?.workerOutputVerbose ? 'cmp' : 'full'],
+                      ['m', options?.workerOutputRaw ? 'fmt' : 'raw'],
                       ['jk', 'scroll'],
                       ['G', 'bottom'],
                     ]

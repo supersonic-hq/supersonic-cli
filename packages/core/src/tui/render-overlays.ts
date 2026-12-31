@@ -116,7 +116,14 @@ export const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
   {
     key: 'f / s (or X)',
     compactKey: 'f / s / X',
-    desc: 'Worker log / stop worker',
+    desc: 'Worker stream / stop worker',
+    compactDesc: 'Stream / stop worker',
+  },
+  {
+    key: 'v / m (Stream)',
+    compactKey: 'v / m',
+    desc: 'Verbose tools / raw log view',
+    compactDesc: 'Verbose / raw log',
   },
   {
     key: 'e (Workers)',

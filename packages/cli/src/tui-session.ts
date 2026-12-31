@@ -662,6 +662,7 @@ export async function runInteractiveTuiSession(
     data.clearPendingDocLoadTimer()
     listeners.stopListenersPolling()
     workers.stopWorkerOutputPolling()
+    workers.stopWorkerTelemetryPolling()
     workers.stopRehydratedWorkerPolling()
     remainingWorkersOnExit = state.workers.filter((w) => w.state === 'working')
     runner.stopActiveRunner()
@@ -701,6 +702,7 @@ export async function runInteractiveTuiSession(
     tui.setFocus(viewComponent)
     tuiRunning = true
     workers.syncWorkersState()
+    workers.pollWorkersTelemetryNow()
     workers.startRehydratedWorkerPolling()
     listeners.startListenersPolling()
     void listeners.refreshBoardListeners({
