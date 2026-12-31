@@ -3,9 +3,11 @@ import type { BoardSnapshot, TaskDetailResponse } from './mcp-client'
 import { RestApiError, type SupersonicRestClient } from './rest-client'
 import { classifyActiveSlotObservation } from './runner-exit'
 import {
+  createSlotSessionIdCapturer,
   isBoardUnavailableError,
   isTransientObservationError,
   sleepWithAbort,
+  type SlotSessionIdCapturer,
   type SpawnedAgentExit,
   type SpawnedAgentHandle,
 } from './runner-spawner'
@@ -19,6 +21,7 @@ import {
 
 export const DEFAULT_OBSERVATION_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000]
 export const DEFAULT_POST_HANDOFF_POLL_MS = 15_000
+export const DEFAULT_SESSION_ID_POLL_MS = 1_000
 
 export function toSlotTaskObservation(detail: TaskDetailResponse): SlotExitTaskObservation {
   const observedCursor = detail.cursor ?? detail.task.cursor
@@ -115,6 +118,8 @@ export interface SlotMonitorFinalizeOptions {
 }
 
 export interface RunnerSlotMonitorDeps {
+  repoRoot?: string
+  sessionIdPollMs?: number
   postHandoffPollMs?: number
   postHandoffGraceMs?: number
   leaseExpiredGraceMs?: number
@@ -132,6 +137,7 @@ export interface RunnerSlotMonitorDeps {
   formatRoleLabel: (boardId: string, role: string, fallbackBoardKey?: string) => string
   log: (message: string) => void
   trackCompletion: (promise: Promise<void>) => void
+  onSlotSessionIdCaptured?: (taskId: string, sessionId: string) => void
   onSlotExited: (
     slot: RunnerSlot,
     exit: SpawnedAgentExit,
@@ -152,6 +158,8 @@ interface ActiveSlotMonitor {
   pendingRecheck: boolean
   observedOwnLease: boolean
   reapGraceTimer?: ReturnType<typeof setTimeout>
+  sessionIdCapturer?: SlotSessionIdCapturer
+  sessionIdPollTimer?: ReturnType<typeof setInterval>
   pendingReapKind?: Exclude<ActiveSlotObservationKind, 'active'>
   confirmedObservation?: SlotExitTaskObservation
 }
@@ -198,6 +206,10 @@ export class RunnerSlotMonitor {
       clearTimeout(monitor.reapGraceTimer)
       delete monitor.reapGraceTimer
     }
+    if (monitor?.sessionIdPollTimer) {
+      clearInterval(monitor.sessionIdPollTimer)
+      delete monitor.sessionIdPollTimer
+    }
   }
 
   cancelReapTimersForBoard(boardId: string): void {
@@ -215,7 +227,73 @@ export class RunnerSlotMonitor {
         clearTimeout(monitor.reapGraceTimer)
         delete monitor.reapGraceTimer
       }
+      if (monitor.sessionIdPollTimer) {
+        clearInterval(monitor.sessionIdPollTimer)
+        delete monitor.sessionIdPollTimer
+      }
     }
+  }
+
+  private stopSessionIdPolling(monitor: ActiveSlotMonitor): void {
+    if (monitor.sessionIdPollTimer) {
+      clearInterval(monitor.sessionIdPollTimer)
+      delete monitor.sessionIdPollTimer
+    }
+  }
+
+  private pollSessionIdForMonitor(monitor: ActiveSlotMonitor, flushPartial = false): void {
+    const capturer = monitor.sessionIdCapturer
+    if (!capturer) {
+      return
+    }
+    capturer.poll()
+    if (flushPartial && !capturer.sessionId) {
+      capturer.flush()
+    }
+    if (capturer.sessionId) {
+      this.stopSessionIdPolling(monitor)
+    }
+  }
+
+  private startSessionIdPolling(monitor: ActiveSlotMonitor, slot: RunnerSlot): void {
+    const repoRoot = this.deps.repoRoot
+    const logPath = slot.target?.logPath ?? slot.target?.target
+    if (!repoRoot || !logPath || slot.sessionId) {
+      return
+    }
+    const capturer = createSlotSessionIdCapturer({
+      repoRoot,
+      agent: slot.agent,
+      taskKey: slot.taskKey,
+      runId: slot.runId,
+      logPath,
+      onCaptured: (sessionId) => {
+        this.deps.onSlotSessionIdCaptured?.(slot.taskId, sessionId)
+      },
+    })
+    if (!capturer) {
+      return
+    }
+    monitor.sessionIdCapturer = capturer
+    this.pollSessionIdForMonitor(monitor)
+    if (capturer.sessionId || this.deps.isStopped()) {
+      return
+    }
+    const pollMs = this.deps.sessionIdPollMs ?? DEFAULT_SESSION_ID_POLL_MS
+    if (pollMs <= 0) {
+      return
+    }
+    const timer = setInterval(() => {
+      if (monitor.settled || monitor.reaped || this.deps.isStopped()) {
+        this.stopSessionIdPolling(monitor)
+        return
+      }
+      this.pollSessionIdForMonitor(monitor)
+    }, pollMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    monitor.sessionIdPollTimer = timer
   }
 
   checkActiveSlots(boardIdFilter?: string): void {
@@ -419,6 +497,8 @@ export class RunnerSlotMonitor {
 
     monitor.reaped = true
     monitor.settled = true
+    this.pollSessionIdForMonitor(monitor, true)
+    this.stopSessionIdPolling(monitor)
     if (monitor.reapGraceTimer) {
       clearTimeout(monitor.reapGraceTimer)
       delete monitor.reapGraceTimer
@@ -500,6 +580,7 @@ export class RunnerSlotMonitor {
     }
     this.slotMonitors.set(slot.taskId, monitor)
     this.ensurePostHandoffPollTimer()
+    this.startSessionIdPolling(monitor, slot)
 
     const raceResult = await Promise.race<
       { kind: 'exited'; exit: SpawnedAgentExit } | { kind: 'reaped' }
@@ -508,6 +589,7 @@ export class RunnerSlotMonitor {
       reapedPromise.then(() => ({ kind: 'reaped' as const })),
     ])
 
+    this.stopSessionIdPolling(monitor)
     if (monitor.reapGraceTimer) {
       clearTimeout(monitor.reapGraceTimer)
       delete monitor.reapGraceTimer
@@ -524,6 +606,7 @@ export class RunnerSlotMonitor {
       return
     }
 
+    this.pollSessionIdForMonitor(monitor, true)
     monitor.settled = true
     await this.deps.onSlotExited(
       slot,

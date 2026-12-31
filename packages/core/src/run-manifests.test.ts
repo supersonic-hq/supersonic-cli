@@ -6,6 +6,7 @@ import { buildWorkerLogPath } from './host-spawner'
 import type { BoardSnapshot, BoardTaskSummary } from './mcp-client'
 import {
   buildWorkerManifestPath,
+  captureWorkerSessionIdFromLog,
   evaluateInPlaceTakeoverRecency,
   inferExitedManifestOutcome,
   isManualExitUnclaimedNoOp,
@@ -565,5 +566,131 @@ describe('run-manifests', () => {
       },
     )
     expect(deadResult.isLatest).toBe(true)
+  })
+
+  it('extracts and persists real session_id from NDJSON logs on capture, rehydration, and takeover recency evaluation (ENG-425)', () => {
+    const repo = makeTempDir()
+    mkdirSync(join(repo, '.supersonic', 'runs'), { recursive: true })
+
+    // 1. Rehydration extracts session_id for active + recent codex/antigravity/opencode runs
+    const codexActive = makeManifest(repo, {
+      runId: 'run-codex-live',
+      pid: 70001,
+      taskId: 't-codex-live',
+      taskKey: 'ENG-425',
+      agent: 'codex',
+      status: 'running',
+      endedAt: null,
+      inPlace: true,
+    })
+    const opencodeFinished = makeManifest(repo, {
+      runId: 'run-oc-done',
+      pid: 70002,
+      taskId: 't-oc-done',
+      taskKey: 'ENG-426',
+      agent: 'opencode',
+      status: 'completed',
+      startedAt: 1_700_000_001_000,
+      endedAt: 1_700_000_005_000,
+      inPlace: true,
+    })
+    writeWorkerRunManifest(repo, codexActive)
+    writeWorkerRunManifest(repo, opencodeFinished)
+    writeFileSync(
+      codexActive.logPath,
+      `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-rehydrated-1' })}\n`,
+      'utf8',
+    )
+    writeFileSync(
+      opencodeFinished.logPath,
+      `${JSON.stringify({ type: 'step_start', sessionID: 'ses_opencode_rehydrated_2' })}\n`,
+      'utf8',
+    )
+
+    const rehydrated = rehydrateWorkerRuns(repo, {
+      killProcess: (pid) => {
+        if (pid === 70001) {
+          return
+        }
+        throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+      },
+    })
+    expect(rehydrated.active[0]?.sessionId).toBe('thr-rehydrated-1')
+    expect(rehydrated.recent[0]?.sessionId).toBe('ses_opencode_rehydrated_2')
+    expect(readWorkerRunManifest(manifestPathForLogPath(codexActive.logPath))?.sessionId).toBe(
+      'thr-rehydrated-1',
+    )
+    expect(readWorkerRunManifest(manifestPathForLogPath(opencodeFinished.logPath))?.sessionId).toBe(
+      'ses_opencode_rehydrated_2',
+    )
+
+    // 2. Superseded in-place antigravity run upgrades from safeFallback to exact session_id via its log
+    const agyOld = makeManifest(repo, {
+      runId: 'run-agy-old',
+      taskId: 't-agy-old',
+      taskKey: 'ENG-427',
+      agent: 'antigravity',
+      worktreePath: repo,
+      startedAt: 1_700_000_010_000,
+      endedAt: 1_700_000_015_000,
+      status: 'completed',
+      inPlace: true,
+    })
+    const agyNewer = makeManifest(repo, {
+      runId: 'run-agy-newer',
+      taskId: 't-agy-newer',
+      taskKey: 'ENG-428',
+      agent: 'antigravity',
+      worktreePath: repo,
+      startedAt: 1_700_000_020_000,
+      endedAt: 1_700_000_025_000,
+      status: 'completed',
+      inPlace: true,
+    })
+    writeWorkerRunManifest(repo, agyOld)
+    writeWorkerRunManifest(repo, agyNewer)
+    writeFileSync(
+      agyOld.logPath,
+      `${JSON.stringify({ event: 'init', conversation_id: 'agy-conv-exact-427' })}\n`,
+      'utf8',
+    )
+
+    const recency = evaluateInPlaceTakeoverRecency(repo, {
+      runId: agyOld.runId,
+      agent: 'antigravity',
+      worktreePath: repo,
+      logPath: agyOld.logPath,
+      startedAt: agyOld.startedAt,
+      endedAt: agyOld.endedAt,
+      inPlace: true,
+    })
+    expect(recency).toEqual({
+      inPlace: true,
+      sessionId: 'agy-conv-exact-427',
+      isLatest: true,
+    })
+    expect(readWorkerRunManifest(manifestPathForLogPath(agyOld.logPath))?.sessionId).toBe(
+      'agy-conv-exact-427',
+    )
+
+    // 3. Direct captureWorkerSessionIdFromLog persists and returns extracted session_id
+    const directRun = makeManifest(repo, {
+      runId: 'run-direct-oc',
+      taskId: 't-direct-oc',
+      taskKey: 'ENG-429',
+      agent: 'opencode',
+      status: 'running',
+      endedAt: null,
+    })
+    writeWorkerRunManifest(repo, directRun)
+    writeFileSync(
+      directRun.logPath,
+      `${JSON.stringify({ type: 'text', part: { sessionID: 'ses_direct_429', text: 'hi' } })}\n`,
+      'utf8',
+    )
+    expect(captureWorkerSessionIdFromLog(repo, directRun)).toBe('ses_direct_429')
+    expect(readWorkerRunManifest(manifestPathForLogPath(directRun.logPath))?.sessionId).toBe(
+      'ses_direct_429',
+    )
   })
 })

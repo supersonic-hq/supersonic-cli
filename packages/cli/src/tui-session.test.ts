@@ -2717,8 +2717,9 @@ sys.exit(0 if (ok1 and ok2 and ok3 and proc.returncode == 0) else 1)
     expect(spawnedSpecs).toHaveLength(1)
     expect(spawnedSpecs[0]?.command).toBe('codex')
     expect(spawnedSpecs[0]?.model).toBe('gpt-5.4')
-    expect(spawnedSpecs[0]?.args.slice(0, 4)).toEqual([
+    expect(spawnedSpecs[0]?.args.slice(0, 5)).toEqual([
       'exec',
+      '--json',
       '--dangerously-bypass-approvals-and-sandbox',
       '--model',
       'gpt-5.4',

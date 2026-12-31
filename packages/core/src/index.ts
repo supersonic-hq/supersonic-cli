@@ -435,11 +435,60 @@ export {
 } from './host-spawner'
 
 export {
+  COMPACT_TOOL_PREVIEW_LINES,
+  MAX_STORED_TOOL_ARG_STRING_CHARS,
+  MAX_STORED_TOOL_OUTPUT_CHARS,
+  MAX_TOOL_TARGET_CHARS,
+  VERBOSE_TOOL_PREVIEW_LINES,
+  extractToolOutputLines,
+  formatByteSize,
+  formatToolCallSummary,
+  isHtmlErrorPayload,
+  sanitizeToolArgsForStream,
+  summarizeErrorMessage,
+  summarizeToolCallTarget,
+  summarizeToolOutput,
+  type SummarizeErrorOptions,
+  type ToolOutputSummary,
+} from './worker-stream-summary'
+
+export {
+  NdjsonLineSplitter,
+  createWorkerStreamParser,
+  type WorkerStreamEvent,
+  type WorkerStreamEventType,
+  type WorkerStreamParser,
+} from './worker-stream-parser'
+
+export {
+  DEFAULT_SESSION_ID_SCAN_MAX_BYTES,
+  DEFAULT_WORKER_LOG_CHUNK_BYTES,
+  createWorkerLogTailer,
+  extractWorkerSessionIdFromLog,
+  readWorkerLogEvents,
+  type ExtractWorkerSessionIdOptions,
+  type ReadWorkerLogEventsOptions,
+  type WorkerLogTailFlushResult,
+  type WorkerLogTailPollResult,
+  type WorkerLogTailer,
+  type WorkerLogTailerOptions,
+} from './worker-log-tailer'
+
+export {
+  captureSlotSessionIdFromLog,
+  createSlotSessionIdCapturer,
+  persistCapturedSlotSessionId,
+  type CreateSlotSessionIdCapturerParams,
+  type SlotSessionIdCapturer,
+} from './runner-spawner'
+
+export {
   DEFAULT_MAX_RECENT_WORKERS,
   WorkerLaunchModeSchema,
   WorkerRunManifestSchema,
   WorkerRunStatusSchema,
   buildWorkerManifestPath,
+  captureWorkerSessionIdFromLog,
   evaluateInPlaceTakeoverRecency,
   inferExitedManifestOutcome,
   isManualExitUnclaimedNoOp,

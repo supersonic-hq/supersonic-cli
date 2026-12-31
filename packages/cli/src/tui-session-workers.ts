@@ -8,6 +8,7 @@ import {
   emitOsc7501,
   encodeOscWindowTitle,
   evaluateInPlaceTakeoverRecency,
+  extractWorkerSessionIdFromLog,
   inferExitedManifestOutcome,
   isManualExitUnclaimedNoOp,
   isProcessAlive,
@@ -139,12 +140,15 @@ export function createTuiSessionWorkersController(
     patch: Partial<Pick<WorkerRunManifest, 'endedAt' | 'exitCode' | 'status' | 'summary'>>,
   ): WorkerRunManifest => {
     const logPath = worker.logPath ?? worker.target
+    const resolvedSessionId =
+      worker.sessionId?.trim() || extractWorkerSessionIdFromLog(worker.agent, logPath)
+    const effectivePatch = resolvedSessionId ? { ...patch, sessionId: resolvedSessionId } : patch
     if (existsSync(cwd)) {
       try {
         const updated = updateWorkerRunManifest(
           cwd,
           { taskKey: worker.taskKey, runId: worker.runId, logPath },
-          patch,
+          effectivePatch,
         )
         if (updated) {
           return updated
@@ -172,7 +176,7 @@ export function createTuiSessionWorkersController(
       summary: patch.summary ?? worker.summary ?? null,
       projectId,
       boardId: worker.boardId ?? runtime.getCurrentBoardId(),
-      ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       ...(worker.inPlace !== undefined ? { inPlace: worker.inPlace } : {}),
     }
     persistWorkerManifest(synthesized)
@@ -536,6 +540,7 @@ export function createTuiSessionWorkersController(
         taskKey: item.taskKey,
         agent: item.agent,
         worktreePath: item.worktreePath,
+        ...(item.logPath ? { logPath: item.logPath } : item.target ? { logPath: item.target } : {}),
         startedAt: item.startedAt,
         ...(item.endedAt !== undefined ? { endedAt: item.endedAt } : {}),
         ...(status !== undefined ? { status } : {}),
@@ -552,6 +557,11 @@ export function createTuiSessionWorkersController(
         runId: worker.runId,
         agent: worker.agent,
         worktreePath: worker.worktreePath,
+        ...(worker.logPath
+          ? { logPath: worker.logPath }
+          : worker.target
+            ? { logPath: worker.target }
+            : {}),
         startedAt: worker.startedAt,
         ...(worker.endedAt !== undefined ? { endedAt: worker.endedAt } : {}),
         ...(targetStatus !== undefined ? { status: targetStatus } : {}),

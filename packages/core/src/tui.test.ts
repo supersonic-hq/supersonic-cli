@@ -1462,10 +1462,12 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     expect(modelSpec?.command).toBe('pi')
     expect(modelSpec?.model).toBe('grok-4')
     expect(modelSpec?.sessionId).toBe(modelLaunch.runId)
-    expect(modelSpec?.args.slice(0, 7)).toEqual([
+    expect(modelSpec?.args.slice(0, 9)).toEqual([
       '--approve',
       '--session-id',
       modelLaunch.runId,
+      '--mode',
+      'json',
       '--model',
       'grok-4',
       '-p',

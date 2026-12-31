@@ -1,7 +1,18 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { WorkspaceEvent } from './events'
+import { buildWorkerLogPath } from './host-spawner'
 import { RestApiError } from './rest-client'
 import {
+  readWorkerRunManifest,
+  resolveWorkerManifestPath,
+  writeWorkerRunManifest,
+} from './run-manifests'
+import {
+  captureSlotSessionIdFromLog,
+  createSlotSessionIdCapturer,
   defaultAgentSpawner,
   extractLastStderrLine,
   isBoardRemovedEvent,
@@ -215,5 +226,111 @@ describe('runner-spawner helpers', () => {
     expect(result.slot.worktreePath).toBe('/repo/.supersonic/worktrees/ENG-1')
     expect(result.slot.target?.pid).toBe(4242)
     expect(logs.some((l) => l.includes('created fresh worktree'))).toBe(true)
+  })
+
+  it('incrementally captures and persists real session_id from NDJSON logs for codex/antigravity/opencode and ignores custom_templates', () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-session-capture-'))
+    try {
+      const logPath = buildWorkerLogPath(repoRoot, 'ENG-425', 'run-codex-1')
+      mkdirSync(join(repoRoot, '.supersonic', 'runs'), { recursive: true })
+      writeWorkerRunManifest(repoRoot, {
+        runId: 'run-codex-1',
+        pid: 12345,
+        taskId: 't-425',
+        taskKey: 'ENG-425',
+        role: 'developer',
+        agent: 'codex',
+        worktreePath: repoRoot,
+        logPath,
+        startedAt: 1_700_000_000_000,
+        endedAt: null,
+        exitCode: null,
+        status: 'running',
+        launchMode: 'runner',
+        summary: null,
+      })
+
+      const capturedIds: string[] = []
+      const capturer = createSlotSessionIdCapturer({
+        repoRoot,
+        agent: 'codex',
+        taskKey: 'ENG-425',
+        runId: 'run-codex-1',
+        logPath,
+        onCaptured: (sid) => capturedIds.push(sid),
+      })
+      expect(capturer).not.toBeNull()
+
+      // Partial JSON line written -> not captured yet
+      writeFileSync(logPath, '{"type":"thread.started","thread_id":"thr-live', 'utf8')
+      expect(capturer!.poll()).toBeUndefined()
+      expect(capturedIds).toEqual([])
+
+      // Complete line appended -> captured, persisted to manifest, and callback fires once
+      appendFileSync(logPath, '-999"}\n', 'utf8')
+      expect(capturer!.poll()).toBe('thr-live-999')
+      expect(capturer!.poll()).toBeUndefined()
+      expect(capturedIds).toEqual(['thr-live-999'])
+
+      const manifestPath = resolveWorkerManifestPath(repoRoot, {
+        taskKey: 'ENG-425',
+        runId: 'run-codex-1',
+        logPath,
+      })
+      expect(readWorkerRunManifest(manifestPath)?.sessionId).toBe('thr-live-999')
+
+      // Custom template returns null capturer (raw text fallback)
+      expect(
+        createSlotSessionIdCapturer({
+          repoRoot,
+          agent: 'my-custom-agent',
+          taskKey: 'ENG-425',
+          runId: 'run-custom',
+          logPath,
+        }),
+      ).toBeNull()
+
+      // captureSlotSessionIdFromLog works for antigravity one-shot extraction
+      const agyLogPath = buildWorkerLogPath(repoRoot, 'ENG-425', 'run-agy-1')
+      writeWorkerRunManifest(repoRoot, {
+        runId: 'run-agy-1',
+        pid: 12346,
+        taskId: 't-425-agy',
+        taskKey: 'ENG-425',
+        role: 'developer',
+        agent: 'antigravity',
+        worktreePath: repoRoot,
+        logPath: agyLogPath,
+        startedAt: 1_700_000_001_000,
+        endedAt: null,
+        exitCode: null,
+        status: 'running',
+        launchMode: 'runner',
+        summary: null,
+      })
+      writeFileSync(
+        agyLogPath,
+        `${JSON.stringify({ event: 'init', conversation_id: 'agy-conv-real-1' })}\n`,
+        'utf8',
+      )
+      const agySession = captureSlotSessionIdFromLog({
+        repoRoot,
+        slot: {
+          agent: 'antigravity',
+          taskKey: 'ENG-425',
+          runId: 'run-agy-1',
+          target: { host: 'headless', target: agyLogPath, logPath: agyLogPath },
+        },
+      })
+      expect(agySession).toBe('agy-conv-real-1')
+      const agyManifestPath = resolveWorkerManifestPath(repoRoot, {
+        taskKey: 'ENG-425',
+        runId: 'run-agy-1',
+        logPath: agyLogPath,
+      })
+      expect(readWorkerRunManifest(agyManifestPath)?.sessionId).toBe('agy-conv-real-1')
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
   })
 })
