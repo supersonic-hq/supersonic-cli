@@ -49,6 +49,8 @@ export { parseCockpitKeys, stripAnsi, truncateText, visibleLength, wrapText } fr
 
 export {
   createInitialCockpitState,
+  detectStaleCompletedStages,
+  extractAffectedStages,
   getActiveBoardStage,
   getActiveTasksTotalCount,
   getAllOrderedTasks,
@@ -60,13 +62,21 @@ export {
   getHumanGatedTasks,
   getSelectedTask,
   getStageDisplayCount,
+  getVisibleCompletedStages,
   getVisibleTasks,
+  invalidateBackgroundStagePagination,
+  invalidateStagePagination,
   isCompletedStage,
   isHumanGatedTask,
+  isStagePageUnloaded,
   isWorkersTabActive,
   mergeBoardSnapshotPreservingCompleted,
+  reconcileLiveBoardRefresh,
+  selectAffectedCachedStages,
   taskDeepLinkUrl,
   updateCockpitSnapshot,
+  type CompletedStageInvalidationOptions,
+  type LiveBoardRefreshReconciliation,
 } from './tui/state'
 
 export {

@@ -9,6 +9,7 @@ import {
   emitOsc7501,
   encodeOsc7501,
   encodeOscWindowTitle,
+  extractAffectedStages,
   handleCockpitKey,
   handleCockpitMouse,
   isGitRepository,
@@ -426,7 +427,9 @@ export async function runInteractiveTuiSession(
         return
       }
       redraw()
-      if (action.view === 'calendar') {
+      if (action.view === 'board') {
+        data.ensureVisibleCompletedStagesLoaded()
+      } else if (action.view === 'calendar') {
         if (!state.calendar.loaded && !state.calendar.loading) {
           void data.refreshCalendarEvents()
         }
@@ -483,6 +486,9 @@ export async function runInteractiveTuiSession(
     if (action.type === 'load_stage_page') {
       redraw()
       void data.loadCompletedStagePage(action.stage, action.cursor ?? null)
+      if (!action.cursor) {
+        data.ensureVisibleCompletedStagesLoaded()
+      }
       return
     }
 
@@ -571,17 +577,31 @@ export async function runInteractiveTuiSession(
     redraw()
   }
 
-  const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
-    if (takeoverInProgress || cleanedUp) {
-      return
-    }
-    const pageSize = Math.max(1, terminal.rows - 8)
-    const next = handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap })
+  const commitCockpitTransition = (next: { state: CockpitState; action: CockpitAction }) => {
+    const prevView = state.activeView
     state = next.state
     if (!state.activeWorkerLog) {
       workers.stopWorkerOutputPolling()
     }
     applyCockpitAction(next.action)
+    if (
+      prevView !== 'board' &&
+      state.activeView === 'board' &&
+      next.action.type !== 'switch_board' &&
+      next.action.type !== 'switch_view'
+    ) {
+      data.ensureVisibleCompletedStagesLoaded()
+    }
+  }
+
+  const handleKey = (key: string, hitMap: CockpitLayoutHitMap | null) => {
+    if (takeoverInProgress || cleanedUp) {
+      return
+    }
+    const pageSize = Math.max(1, terminal.rows - 8)
+    commitCockpitTransition(
+      handleCockpitKey(state, key, { pageSize, width: terminal.columns, hitMap }),
+    )
   }
 
   const handleMouse = (
@@ -595,11 +615,7 @@ export async function runInteractiveTuiSession(
     if (!next.handled) {
       return undefined
     }
-    state = next.state
-    if (!state.activeWorkerLog) {
-      workers.stopWorkerOutputPolling()
-    }
-    applyCockpitAction(next.action)
+    commitCockpitTransition(next)
     return { handled: true }
   }
 
@@ -761,7 +777,8 @@ export async function runInteractiveTuiSession(
         }
       },
       onResync: () => {
-        data.scheduleBoardRefresh()
+        data.scheduleBoardRefresh({ fullResync: true })
+        data.invalidateBackgroundBoardCompletedStages(undefined, { fullResync: true })
         void listeners.refreshBoardListeners({
           allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
         })
@@ -788,10 +805,22 @@ export async function runInteractiveTuiSession(
         }
         const evBoardId =
           typeof ev.payload['board_id'] === 'string' ? ev.payload['board_id'] : undefined
+        const hasAffectedStagesField = Array.isArray(ev.payload['affected_stages'])
+        const affectedStages = extractAffectedStages(ev.payload)
+        const backgroundOpts = {
+          ...(affectedStages.length > 0 ? { affectedStages } : {}),
+          ...(!hasAffectedStagesField && ev.event === 'board.updated' ? { fullResync: true } : {}),
+        }
         if (!evBoardId || evBoardId === currentBoardId) {
-          data.scheduleBoardRefresh()
-        } else if (state.boardSwitcher || state.activeView === 'calendar') {
-          void data.refreshOtherBoardsSnapshots({ force: true })
+          data.scheduleBoardRefresh(affectedStages.length > 0 ? { affectedStages } : {})
+          if (!evBoardId) {
+            data.invalidateBackgroundBoardCompletedStages(undefined, backgroundOpts)
+          }
+        } else {
+          data.invalidateBackgroundBoardCompletedStages(evBoardId, backgroundOpts)
+          if (state.boardSwitcher || state.activeView === 'calendar') {
+            void data.refreshOtherBoardsSnapshots({ force: true })
+          }
         }
       },
       onFallbackTick: () => {
