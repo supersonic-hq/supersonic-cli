@@ -846,6 +846,149 @@ describe('CLI CRUD over stateless /mcp (MSW)', () => {
     expect(inferMimeTypeFromFilename('unknown.binxyz')).toBe('application/octet-stream')
   })
 
+  it('forwards --display inline|attachment on attachments upload (presign & inline), omits by default, and rejects invalid values', async () => {
+    const { cwd, configDir, dir } = makeEnv()
+    const srcPath = join(dir, 'raw.png')
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    writeFileSync(srcPath, pngBytes)
+
+    const presignedPutUrl = 'https://r2.supersonic.test/bucket/raw.png?sig=display'
+    const uploadCalls: Array<Record<string, unknown>> = []
+    let lastPresignDisplay = 'inline'
+
+    server.use(
+      createMcpHandler((body) => {
+        if (body.method !== 'tools/call') return {}
+        const name = z.string().parse(body.params?.['name'])
+        const args = z.record(z.string(), z.unknown()).parse(body.params?.['arguments'] ?? {})
+        if (name === 'list_projects') {
+          return { structuredContent: { projects: [{ id: PROJECT_ID, name: 'Supersonic' }] } }
+        }
+        if (name === 'upload_attachment') {
+          uploadCalls.push(args)
+          const mode = String(args['mode'])
+          const display = typeof args['display'] === 'string' ? args['display'] : 'inline'
+          if (mode === 'presign') {
+            lastPresignDisplay = display
+            return {
+              structuredContent: {
+                attachment: {
+                  id: ATTACHMENT_ID,
+                  filename: args['filename'],
+                  display,
+                  optimization_status: display === 'attachment' ? 'skipped' : 'pending',
+                  status: 'pending',
+                },
+                upload: {
+                  url: presignedPutUrl,
+                  method: 'PUT',
+                  headers: { 'content-type': String(args['content_type']) },
+                  expires_at: '2027-01-01T12:00:00Z',
+                },
+              },
+            }
+          }
+          const resolvedDisplay = mode === 'complete' ? lastPresignDisplay : display
+          const prefix = resolvedDisplay === 'inline' ? '!' : ''
+          return {
+            structuredContent: {
+              attachment: {
+                id: ATTACHMENT_ID,
+                filename: 'raw.png',
+                display: resolvedDisplay,
+                optimization_status: resolvedDisplay === 'attachment' ? 'skipped' : 'pending',
+                status: 'ready',
+              },
+              markdown: `${prefix}[raw.png](/api/attachments/${ATTACHMENT_ID})`,
+            },
+          }
+        }
+        return {}
+      }, MCP_ENDPOINT),
+      http.put(presignedPutUrl, () => new HttpResponse(null, { status: 200 })),
+    )
+
+    // 1. Omitted --display (default presign): display key omitted, returns inline ![...]
+    const defaultRes = await runCli(['attachments', 'upload', srcPath, '--json'], {
+      cwd,
+      configDir,
+      ...makeNonTtyStreams(),
+    })
+    expect(defaultRes.exitCode, defaultRes.stderr).toBe(0)
+    expect(JSON.parse(defaultRes.stdout)).toMatchObject({
+      attachment: { display: 'inline' },
+      markdown: `![raw.png](/api/attachments/${ATTACHMENT_ID})`,
+    })
+    expect(uploadCalls[0]).not.toHaveProperty('display')
+    expect(uploadCalls[1]).toMatchObject({ mode: 'complete' })
+    expect(uploadCalls[1]).not.toHaveProperty('display')
+
+    // 2. --display attachment (presign): forwards display="attachment" on presign, returns [...]
+    uploadCalls.length = 0
+    const attachmentPresignRes = await runCli(
+      ['attachments', 'upload', srcPath, '--display', 'attachment', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(attachmentPresignRes.exitCode, attachmentPresignRes.stderr).toBe(0)
+    expect(JSON.parse(attachmentPresignRes.stdout)).toMatchObject({
+      attachment: { display: 'attachment', optimization_status: 'skipped' },
+      markdown: `[raw.png](/api/attachments/${ATTACHMENT_ID})`,
+    })
+    expect(uploadCalls[0]).toMatchObject({ mode: 'presign', display: 'attachment' })
+    expect(uploadCalls[1]).toMatchObject({ mode: 'complete' })
+    expect(uploadCalls[1]).not.toHaveProperty('display')
+
+    // 3. --display inline (presign): forwards display="inline" on presign, returns ![...]
+    uploadCalls.length = 0
+    const inlinePresignRes = await runCli(
+      ['attachments', 'upload', srcPath, '--display', 'inline', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(inlinePresignRes.exitCode, inlinePresignRes.stderr).toBe(0)
+    expect(JSON.parse(inlinePresignRes.stdout)).toMatchObject({
+      attachment: { display: 'inline' },
+      markdown: `![raw.png](/api/attachments/${ATTACHMENT_ID})`,
+    })
+    expect(uploadCalls[0]).toMatchObject({ mode: 'presign', display: 'inline' })
+
+    // 4. --mode inline with --display attachment and --display inline
+    uploadCalls.length = 0
+    const inlineModeAttachmentRes = await runCli(
+      ['attachments', 'upload', srcPath, '--mode', 'inline', '--display', 'attachment', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(inlineModeAttachmentRes.exitCode, inlineModeAttachmentRes.stderr).toBe(0)
+    expect(JSON.parse(inlineModeAttachmentRes.stdout)).toMatchObject({
+      attachment: { display: 'attachment' },
+      markdown: `[raw.png](/api/attachments/${ATTACHMENT_ID})`,
+    })
+    expect(uploadCalls[0]).toMatchObject({ mode: 'inline', display: 'attachment' })
+
+    uploadCalls.length = 0
+    const inlineModeInlineRes = await runCli(
+      ['attachments', 'upload', srcPath, '--mode', 'inline', '--display', 'inline', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(inlineModeInlineRes.exitCode, inlineModeInlineRes.stderr).toBe(0)
+    expect(JSON.parse(inlineModeInlineRes.stdout)).toMatchObject({
+      attachment: { display: 'inline' },
+      markdown: `![raw.png](/api/attachments/${ATTACHMENT_ID})`,
+    })
+    expect(uploadCalls[0]).toMatchObject({ mode: 'inline', display: 'inline' })
+
+    // 5. Invalid --display value rejected locally with invalid_enum_value (zero MCP calls)
+    uploadCalls.length = 0
+    const invalidRes = await runCli(
+      ['attachments', 'upload', srcPath, '--display', 'download', '--json'],
+      { cwd, configDir, ...makeNonTtyStreams() },
+    )
+    expect(invalidRes.exitCode).toBe(1)
+    expect(JSON.parse(invalidRes.stderr)).toMatchObject({
+      error: { code: 'invalid_enum_value' },
+    })
+    expect(uploadCalls).toHaveLength(0)
+  })
+
   it('enforces --readonly via /mcp/readonly + X-MCP-Readonly header, rejects unknown flags, and surfaces rich MCP errors', async () => {
     const { cwd, configDir } = makeEnv()
     saveProjectConfig(cwd, { project_id: PROJECT_ID, board_id: BOARD_ID })

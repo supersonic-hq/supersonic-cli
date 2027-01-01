@@ -129,6 +129,28 @@ export const CURSOR_FLAG: FlagSpec = {
   description: 'Pagination cursor',
 }
 
+export const EXTERNAL_IDENTITY_FLAGS: readonly FlagSpec[] = [
+  {
+    name: '--external-source',
+    type: 'string',
+    valueName: 'SOURCE',
+    enum: ['vibe_kanban', 'linear', 'jira', 'notion', 'generic_csv', 'agent_migration'],
+    description: 'External migration source for idempotent create',
+  },
+  {
+    name: '--external-project',
+    type: 'string',
+    valueName: 'PROJECT',
+    description: 'External migration project scope (<= 255 bytes)',
+  },
+  {
+    name: '--external-id',
+    type: 'string',
+    valueName: 'ID',
+    description: 'External migration record identifier (<= 120 bytes)',
+  },
+]
+
 export const RECURRING_SCHEDULE_FLAGS: readonly FlagSpec[] = [
   {
     name: '--title',

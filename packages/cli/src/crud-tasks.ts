@@ -254,6 +254,9 @@ export async function runTasksCommand(
           '--due-date',
           '--evidence-id',
           '--prerequisite-id',
+          '--external-source',
+          '--external-project',
+          '--external-id',
         ]
         const conflicting = singleFlags.find((f) => parsed.seenFlags.has(f))
         if (conflicting) {
@@ -314,6 +317,9 @@ export async function runTasksCommand(
       const evidenceId =
         rawEvidenceId !== undefined ? parseNullableStringValue(rawEvidenceId) : undefined
       const prerequisiteIds = parsed.stringArrays.get('--prerequisite-id')
+      const externalSource = parsed.strings.get('--external-source')
+      const externalProject = parsed.strings.get('--external-project')
+      const externalId = parsed.strings.get('--external-id')
 
       const result = await client.callTool(
         'create_tasks',
@@ -329,6 +335,9 @@ export async function runTasksCommand(
           ...(prerequisiteIds && prerequisiteIds.length > 0
             ? { prerequisite_ids: [...prerequisiteIds] }
             : {}),
+          ...(externalSource !== undefined ? { external_source: externalSource } : {}),
+          ...(externalProject !== undefined ? { external_project: externalProject } : {}),
+          ...(externalId !== undefined ? { external_id: externalId } : {}),
           ...(runId ? { run_id: runId } : {}),
         },
         ctx.signal,

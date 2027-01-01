@@ -1,5 +1,6 @@
 import {
   CURSOR_FLAG,
+  EXTERNAL_IDENTITY_FLAGS,
   RECURRING_SCHEDULE_FLAGS,
   RUN_ID_FLAG,
   type CommandGroupSpec,
@@ -91,6 +92,7 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
             valueName: 'UUID',
             description: 'Optional parent page UUID (omit for top-level)',
           },
+          ...EXTERNAL_IDENTITY_FLAGS,
           RUN_ID_FLAG,
         ],
         common: { project: true },
@@ -101,6 +103,9 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
               project_id: 'resolved:project_id',
               title: 'flag:--title',
               parent_id: 'flag:--parent-id',
+              external_source: 'flag:--external-source',
+              external_project: 'flag:--external-project',
+              external_id: 'flag:--external-id',
               run_id: 'flag:--run-id',
             },
           },
@@ -724,6 +729,14 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
               'Upload mode: presign (default: presign -> PUT -> complete), inline (<=2 MB base64), or complete',
           },
           {
+            name: '--display',
+            type: 'string',
+            valueName: 'inline|attachment',
+            enum: ['inline', 'attachment'],
+            description:
+              'Display mode: inline (default for media: compress & embed ![...]) or attachment (preserve original bytes & link [...])',
+          },
+          {
             name: '--attachment-id',
             type: 'string',
             valueName: 'UUID',
@@ -738,6 +751,7 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
             params: {
               project_id: 'resolved:project_id',
               mode: 'flag:--mode',
+              display: 'flag:--display',
               filename: 'flag:--filename',
               content_type: 'flag:--content-type',
               byte_size: 'derived',
@@ -758,6 +772,7 @@ export const WORKSPACE_CRUD_COMMAND_GROUPS: readonly CommandGroupSpec[] = [
             params: {
               project_id: 'resolved:project_id',
               mode: 'flag:--mode',
+              display: 'flag:--display',
               filename: 'flag:--filename',
               content_type: 'flag:--content-type',
               data_base64: 'derived',

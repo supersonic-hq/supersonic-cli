@@ -13,7 +13,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Archive an unleased, non-human-assigned task with no unfinished dependents.",
+      "description": "Archive an unleased role-assigned task with no unfinished dependents.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -84,7 +84,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Sync changes since a read_task(mode=resume) cursor; returns changed passages and deleted ranges.",
+      "description": "Sync changes since a read_task(mode=resume) cursor.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -118,7 +118,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Record completed work, saved evidence, and next steps on a leased task.",
+      "description": "Record progress, evidence, and next steps on a leased task.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -160,7 +160,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Claim next eligible task by role or a specific task by task_id; returns lease_id and role_guidance.",
+      "description": "Claim next task by role or specific task_id; returns lease_id & role_guidance.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -196,10 +196,27 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a blank page (omit parent_id for top level).",
+      "description": "Create a page (omit parent_id for root; idempotent with external_source+external_id).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "external_project": {
+            "type": "string"
+          },
+          "external_source": {
+            "enum": [
+              "vibe_kanban",
+              "linear",
+              "jira",
+              "notion",
+              "generic_csv",
+              "agent_migration"
+            ],
+            "type": "string"
+          },
           "parent_id": {
             "format": "uuid",
             "type": [
@@ -231,7 +248,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a project with roles and ordered stages and initialize its default board.",
+      "description": "Create a project with workflow and default board.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -308,7 +325,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create 1-50 tasks atomically via tasks array or flat single-task fields (title + status).",
+      "description": "Create 1-50 tasks atomically (tasks[] with ref/prerequisite_refs or flat fields; idempotent via external_*).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -352,6 +369,23 @@
               "string",
               "null"
             ]
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "external_project": {
+            "type": "string"
+          },
+          "external_source": {
+            "enum": [
+              "vibe_kanban",
+              "linear",
+              "jira",
+              "notion",
+              "generic_csv",
+              "agent_migration"
+            ],
+            "type": "string"
           },
           "prerequisite_ids": {
             "items": {
@@ -417,12 +451,38 @@
                     "null"
                   ]
                 },
+                "external_id": {
+                  "type": "string"
+                },
+                "external_project": {
+                  "type": "string"
+                },
+                "external_source": {
+                  "enum": [
+                    "vibe_kanban",
+                    "linear",
+                    "jira",
+                    "notion",
+                    "generic_csv",
+                    "agent_migration"
+                  ],
+                  "type": "string"
+                },
                 "prerequisite_ids": {
                   "items": {
                     "format": "uuid",
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "prerequisite_refs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "ref": {
+                  "type": "string"
                 },
                 "role": {
                   "type": [
@@ -462,7 +522,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read project overview: active boards with stage-kind counts, active members, leases, recent documents, and activity.",
+      "description": "Project overview: boards, stage counts, members, leases, recent docs, activity.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -482,7 +542,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Save final checkpoint, route to next role or human and stage, and release the lease.",
+      "description": "Save checkpoint, route to next role/human and stage, release lease.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -603,7 +663,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List active projects accessible with this credential.",
+      "description": "List accessible active projects.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -645,7 +705,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List non-archived board tasks in queue order (defaults: incomplete, compact).",
+      "description": "List active board tasks in queue order (defaults: incomplete, compact).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -701,7 +761,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create, rename/rekey, or update workflow/role_guidance (needs base_revision from open_board) on a board.",
+      "description": "Create, rename/rekey, or update workflow/role_guidance on a board.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -879,7 +939,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create, update, or delete a board recurring schedule (UTC times).",
+      "description": "Create, update, or delete a board recurring schedule (UTC).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1027,7 +1087,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Replace 1-based inclusive lines from base_revision; re-read on conflict.",
+      "description": "Replace 1-based lines from base_revision; re-read on conflict.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1075,7 +1135,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read attachment metadata and download URL (ready images <=4 MB also return an inline image block).",
+      "description": "Read attachment metadata & download URL (inline image for ready <=4 MB).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1101,7 +1161,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read full Markdown and revision, or 1-based inclusive start_line..end_line passage.",
+      "description": "Read document Markdown/revision or 1-based start_line..end_line passage.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1135,7 +1195,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read a task: mode=detail (default) for task/history, or mode=resume for checkpoint, role_guidance, prerequisites, evidence, and catch_up cursor.",
+      "description": "Read task: mode=detail (default) or mode=resume (checkpoint, guidance, prereqs, evidence, cursor).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1238,7 +1298,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Search titles, keys, document bodies, task descriptions, and checkpoints by substring.",
+      "description": "Substring search across titles, keys, docs, descriptions, checkpoints.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1274,7 +1334,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Rename, move, archive (optional confirmed subtree IDs), or restore a page.",
+      "description": "Rename, move, archive, or restore a page.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1344,7 +1404,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update an unleased task: fields/routing/stage/due_date, reorder (before_id/null), prerequisites, or evidence_id.",
+      "description": "Update unleased task fields, routing, stage, due_date, order, prerequisites, or evidence_id.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1444,7 +1504,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Upload an attachment via mode=inline (base64 <=2 MB), mode=presign, or mode=complete.",
+      "description": "Upload attachment: mode=inline (<=2 MB), presign, or complete; display=inline|attachment.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1460,6 +1520,13 @@
             "type": "string"
           },
           "data_base64": {
+            "type": "string"
+          },
+          "display": {
+            "enum": [
+              "inline",
+              "attachment"
+            ],
             "type": "string"
           },
           "filename": {
@@ -1489,7 +1556,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Register/refresh (action=heartbeat) or deregister (action=stop) standing role listener presence.",
+      "description": "Register/refresh (heartbeat) or stop standing role listener presence.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

@@ -743,7 +743,7 @@ export async function runAttachmentsCommand(
       if (!filePath) {
         throw new CliInputError(
           'missing_file',
-          'Usage: supersonic attachments upload <file> [--content-type <mime>] [--filename <name>]',
+          'Usage: supersonic attachments upload <file> [--display <inline|attachment>] [--content-type <mime>] [--filename <name>]',
         )
       }
 
@@ -761,6 +761,7 @@ export async function runAttachmentsCommand(
       const filename = parsed.strings.get('--filename')?.trim() || basename(filePath)
       const contentType =
         parsed.strings.get('--content-type')?.trim() || inferMimeTypeFromFilename(filename)
+      const display = parsed.strings.get('--display')
 
       if (mode === 'inline') {
         const uploaded = await client.callTool(
@@ -771,6 +772,7 @@ export async function runAttachmentsCommand(
             filename,
             content_type: contentType,
             data_base64: bytes.toString('base64'),
+            ...(display !== undefined ? { display } : {}),
           },
           ctx.signal,
         )
@@ -795,6 +797,7 @@ export async function runAttachmentsCommand(
           filename,
           content_type: contentType,
           byte_size: bytes.byteLength,
+          ...(display !== undefined ? { display } : {}),
         },
         ctx.signal,
       )

@@ -181,6 +181,9 @@ export async function runDocsCommand(
         )
       }
       const parentId = parsed.strings.get('--parent-id')
+      const externalSource = parsed.strings.get('--external-source')
+      const externalProject = parsed.strings.get('--external-project')
+      const externalId = parsed.strings.get('--external-id')
       const runId = resolveOptionalRunId(parsed)
       const page = await client.callTool(
         'create_page',
@@ -188,6 +191,9 @@ export async function runDocsCommand(
           project_id: resolved.projectId,
           title,
           ...(parentId ? { parent_id: parentId } : {}),
+          ...(externalSource !== undefined ? { external_source: externalSource } : {}),
+          ...(externalProject !== undefined ? { external_project: externalProject } : {}),
+          ...(externalId !== undefined ? { external_id: externalId } : {}),
           ...(runId ? { run_id: runId } : {}),
         },
         ctx.signal,
