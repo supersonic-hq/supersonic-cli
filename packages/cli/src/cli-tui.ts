@@ -27,6 +27,7 @@ import {
   resolveEnabledRunnerBoards,
   resolveServerUrl,
   resolveTuiTheme,
+  saveLastAccessedBoardId,
   type BoardListItem,
   type BoardListener,
   type CalendarEvent,
@@ -208,19 +209,13 @@ export function buildTuiReloadArgs(params: {
 
   preserved.push('--project', params.projectId)
 
-  if (
-    params.scopedBoardIds &&
-    params.scopedBoardIds.length > 1 &&
-    params.scopedBoardIds.includes(params.activeBoardId)
-  ) {
-    preserved.push('--board', params.activeBoardId)
-    for (const id of params.scopedBoardIds) {
-      if (id !== params.activeBoardId) {
-        preserved.push('--board', id)
-      }
+  if (params.scopedBoardIds && params.scopedBoardIds.length > 0) {
+    const orderedBoardIds = params.scopedBoardIds.includes(params.activeBoardId)
+      ? [params.activeBoardId, ...params.scopedBoardIds.filter((id) => id !== params.activeBoardId)]
+      : [...params.scopedBoardIds]
+    for (const id of new Set(orderedBoardIds)) {
+      preserved.push('--board', id)
     }
-  } else {
-    preserved.push('--board', params.activeBoardId)
   }
 
   if (params.runnerEnabled) {
@@ -1013,6 +1008,18 @@ export async function runTuiCommand(
   })
 
   if (sessionResult.reloaded && sessionResult.reloadRequest) {
+    if (!scopedBoardIds || scopedBoardIds.length === 0) {
+      try {
+        saveLastAccessedBoardId(
+          ctx.cacheDir,
+          serverUrl,
+          projectId,
+          sessionResult.reloadRequest.boardId,
+        )
+      } catch {
+        // Best-effort cache write
+      }
+    }
     const spec = buildTuiReloadSpawnSpec({
       originalArgs: args,
       projectId,

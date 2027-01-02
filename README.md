@@ -70,12 +70,12 @@ supersonic update
 
 ### Automatic Updates & Opt-Out
 
-Interactive `supersonic` invocations check for updates at most once every 24 hours (cached in `~/.cache/supersonic/update-state.json`):
+Interactive `supersonic` invocations check for updates at most once every 4 hours (cached in `~/.cache/supersonic/update-state.json`), and long-running `supersonic tui` sessions re-check every 30 minutes while open:
 
-- **Standalone binaries:** Spawn a detached background worker that verifies `SHA256SUMS.txt` and atomically swaps the binary in place for the next launch.
-- **Global npm / Bun / pnpm installs:** Surface a non-blocking update notice and upgrade when you run `supersonic update`.
-- **Long-running sessions (`supersonic tui`, `supersonic tui --run`):** Show passive update notices only and never auto-restart mid-session.
-- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, and `npx`/`bunx` runs. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` (manual `supersonic update` always works).
+- **Standalone binaries:** Spawn a detached background worker (via `cli-ota`) that verifies `SHA256SUMS.txt` and atomically swaps the binary in place for the next launch, falling back to a passive update notice if the install directory is unwritable or a leftover `.ota.tmp` file exists.
+- **Global npm / Bun / pnpm installs:** Verified global installs run the pinned package-manager upgrade command in the background and stage the new version for the next launch (falling back to a passive `supersonic update` notice on failure or permission errors); unrecognized or third-party installs (e.g., Homebrew, Nix, project-local `node_modules`) are never auto-updated.
+- **Long-running sessions (`supersonic tui`, `supersonic tui --run`):** Show passive update notices (`↑ vX.Y.Z ready · U reload`) and never auto-restart mid-session. Press `U` in the TUI to reload cleanly into the staged update while leaving detached headless runner workers running.
+- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, `npx`/`bunx` runs, and unrecognized install channels. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` (manual `supersonic update` always works).
 
 ## Workspace Layout
 

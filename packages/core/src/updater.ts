@@ -1035,12 +1035,6 @@ export async function runBackgroundUpdateWorker(
             delete nextState.last_error
           } else if (swap.status === 'current') {
             nextState.latest_version = swap.latestVersion
-            if (
-              nextState.staged_version &&
-              !isNewerVersion(nextState.staged_version, currentVersion)
-            ) {
-              delete nextState.staged_version
-            }
             delete nextState.last_error
           } else if (swap.status === 'unwritable' || swap.status === 'ota_temp_exists') {
             if (swap.latestVersion) {
@@ -1095,12 +1089,6 @@ export async function runBackgroundUpdateWorker(
                 `Automatic ${channelInfo.channel} upgrade failed (exit ${String(upgrade.exitCode)})`
             }
           } else {
-            if (
-              nextState.staged_version &&
-              !isNewerVersion(nextState.staged_version, currentVersion)
-            ) {
-              delete nextState.staged_version
-            }
             delete nextState.last_error
           }
         }

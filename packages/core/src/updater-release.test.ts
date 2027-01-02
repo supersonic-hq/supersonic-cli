@@ -340,6 +340,38 @@ describe('updater-release cli-ota integration via MSW', () => {
         expect(unwritable.hint).toContain('Cannot write to')
         expect(unwritable.hint).toContain('sudo install')
       }
+
+      // Mid-apply EACCES (dir becomes unwritable after pre-check) performs best-effort latestVersion lookup
+      const raceDir = makeTempDir()
+      const raceBinPath = join(raceDir, 'supersonic')
+      writeFileSync(raceBinPath, 'v0.54.0', { mode: 0o755 })
+      const assetName = 'supersonic-darwin-arm64'
+      const payload = Buffer.from('#!/bin/sh\necho v0.55.0\n', 'utf8')
+      const sum = createHash('sha256').update(payload).digest('hex')
+      server.use(
+        http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
+          HttpResponse.text(`${sum}  ${assetName}\n`),
+        ),
+        http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`, () => {
+          chmodSync(raceDir, 0o555)
+          lockedDirsToRestore.push(raceDir)
+          return new HttpResponse(payload, { status: 200 })
+        }),
+      )
+
+      const raceUnwritable = await applyStandaloneCliUpdate({
+        binaryPath: raceBinPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+      })
+      expect(raceUnwritable.status).toBe('unwritable')
+      if (raceUnwritable.status === 'unwritable') {
+        expect(raceUnwritable.latestVersion).toBe('0.55.0')
+        expect(raceUnwritable.asset).toBe(assetName)
+        expect(raceUnwritable.hint).toContain('Cannot write to')
+        expect(raceUnwritable.hint).toContain('v0.55.0')
+      }
     }
   })
 

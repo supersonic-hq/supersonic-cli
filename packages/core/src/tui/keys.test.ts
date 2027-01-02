@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { mergeWorkspaceConfigs } from '../config'
 import type { BoardSnapshot } from '../mcp-client'
+import { createRunnerSetupState } from '../tui-runner-setup'
 import { handleCockpitKey } from './keys'
 import { createInitialCockpitState } from './state'
 import type { CockpitWorkerItem } from './types'
@@ -144,6 +146,14 @@ describe('tui/keys', () => {
       type: 'none',
     })
     expect(handleCockpitKey({ ...staged, confirmTakeoverWorker: worker }, 'U').action).toEqual({
+      type: 'none',
+    })
+    const runnerSetup = createRunnerSetupState({
+      board: base.snapshot.board,
+      workspaceConfig: mergeWorkspaceConfigs(undefined, undefined),
+      agents: [],
+    })
+    expect(handleCockpitKey({ ...staged, runnerSetup }, 'U').action).toEqual({
       type: 'none',
     })
   })

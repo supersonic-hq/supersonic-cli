@@ -58,18 +58,18 @@ describe('cli-tui flag parsers and command entry', () => {
     }
   })
 
-  it('builds reload args and spawn specs preserving active board, multi-board scoping, flags, and runner ON/OFF state', () => {
-    // Runner ON preserves --run and strips transient flags
+  it('builds reload args and spawn specs preserving unscoped vs scoped boards, flags, and runner ON/OFF state', () => {
+    // Unscoped session with Runner ON omits --board (so multi-board runner scope is NOT narrowed) and keeps --run
     expect(
       buildTuiReloadArgs({
-        originalArgs: ['--theme', 'dark', '--board', 'ENG', '--configure-runner', '--osc-7501'],
+        originalArgs: ['--theme', 'dark', '--configure-runner', '--osc-7501'],
         projectId: 'p-1',
         activeBoardId: 'b-2',
         runnerEnabled: true,
       }),
-    ).toEqual(['--theme', 'dark', '--osc-7501', '--project', 'p-1', '--board', 'b-2', '--run'])
+    ).toEqual(['--theme', 'dark', '--osc-7501', '--project', 'p-1', '--run'])
 
-    // Runner OFF omits --run even if originally launched with --run
+    // Unscoped session with Runner OFF omits --board and --run even if originally launched with --run
     expect(
       buildTuiReloadArgs({
         originalArgs: ['--run', '--server=https://example.test', '--project=old', '--board=old'],
@@ -77,7 +77,18 @@ describe('cli-tui flag parsers and command entry', () => {
         activeBoardId: 'b-1',
         runnerEnabled: false,
       }),
-    ).toEqual(['--server=https://example.test', '--project', 'p-1', '--board', 'b-1'])
+    ).toEqual(['--server=https://example.test', '--project', 'p-1'])
+
+    // Single-board scoped session preserves explicit --board
+    expect(
+      buildTuiReloadArgs({
+        originalArgs: ['--board', 'ENG'],
+        projectId: 'p-1',
+        activeBoardId: 'b-1',
+        scopedBoardIds: ['b-1'],
+        runnerEnabled: true,
+      }),
+    ).toEqual(['--project', 'p-1', '--board', 'b-1', '--run'])
 
     // Multi-board scoping puts active board first and keeps sibling boards
     expect(
@@ -90,7 +101,18 @@ describe('cli-tui flag parsers and command entry', () => {
       }),
     ).toEqual(['--project', 'p-1', '--board', 'b-2', '--board', 'b-1', '--run'])
 
-    // Standalone spawn spec invokes updated binary directly
+    // Explicitly scoped session where user switched via `b` to an outside board preserves original scopedBoardIds
+    expect(
+      buildTuiReloadArgs({
+        originalArgs: ['--board', 'b-1', '--board', 'b-2'],
+        projectId: 'p-1',
+        activeBoardId: 'b-3',
+        scopedBoardIds: ['b-1', 'b-2'],
+        runnerEnabled: true,
+      }),
+    ).toEqual(['--project', 'p-1', '--board', 'b-1', '--board', 'b-2', '--run'])
+
+    // Standalone spawn spec invokes updated binary directly (unscoped omits --board)
     expect(
       buildTuiReloadSpawnSpec({
         originalArgs: ['--theme', 'light'],
@@ -104,17 +126,18 @@ describe('cli-tui flag parsers and command entry', () => {
       }),
     ).toEqual({
       command: '/Users/dev/.local/bin/supersonic',
-      args: ['tui', '--theme', 'light', '--project', 'p-1', '--board', 'b-2', '--run'],
+      args: ['tui', '--theme', 'light', '--project', 'p-1', '--run'],
       cwd: '/tmp/repo',
       env: { TERM: 'xterm-256color' },
     })
 
-    // Global npm/bun/pnpm spawn spec invokes runtime + unversioned argv1 entrypoint
+    // Global npm/bun/pnpm spawn spec invokes runtime + unversioned argv1 entrypoint (scoped emits --board)
     expect(
       buildTuiReloadSpawnSpec({
-        originalArgs: [],
+        originalArgs: ['--board', 'b-1'],
         projectId: 'p-1',
         activeBoardId: 'b-1',
+        scopedBoardIds: ['b-1'],
         runnerEnabled: false,
         cwd: '/tmp/repo',
         env: {},

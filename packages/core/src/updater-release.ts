@@ -446,16 +446,30 @@ export async function applyStandaloneCliUpdate(
       }
     }
     if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM') {
+      let latestVersion = options.knownLatestVersion
+      let asset = options.knownAsset
+      if (!latestVersion) {
+        try {
+          const check = await checkCliUpdate({
+            channel: 'standalone',
+            currentVersion: options.currentVersion,
+            platform,
+            arch,
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
+          })
+          latestVersion = check.latestVersion
+          asset = check.asset
+        } catch {
+          // Best-effort version lookup on permission/read-only error
+        }
+      }
       return {
         status: 'unwritable',
         binaryPath: targetPath,
-        ...(options.knownLatestVersion ? { latestVersion: options.knownLatestVersion } : {}),
-        ...(options.knownAsset ? { asset: options.knownAsset } : {}),
-        hint: formatUnwritableBinaryHint(
-          targetPath,
-          options.knownLatestVersion,
-          options.knownAsset,
-        ),
+        ...(latestVersion ? { latestVersion } : {}),
+        ...(asset ? { asset } : {}),
+        hint: formatUnwritableBinaryHint(targetPath, latestVersion, asset),
       }
     }
     throw err

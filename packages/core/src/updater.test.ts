@@ -636,6 +636,137 @@ describe('background OTA worker lifecycle & passive notices', () => {
     ).toBeNull()
   })
 
+  it('preserves staged_version on status=current after 4h rollover so open older TUIs keep U reload active', async () => {
+    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
+    const t4h = t0 + UPDATE_CHECK_INTERVAL_MS
+
+    // 1. Standalone channel: v0.54.0 stages v0.55.0; 4h later, open v0.54.0 TUI spawns updated v0.55.0 binary on disk
+    const standaloneCacheDir = makeTempDir()
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, 'v0.54.0-bin', { mode: 0o755 })
+    const newBin = Buffer.from('#!/bin/sh\necho "v0.55.0-bin"\n', 'utf8')
+    const hash = sha256(newBin)
+
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/supersonic-darwin-arm64`,
+        () => new HttpResponse(newBin, { status: 200 }),
+      ),
+    )
+
+    const initialStandalone = await runBackgroundUpdateWorker({
+      cacheDir: standaloneCacheDir,
+      env: {},
+      platform: 'darwin',
+      arch: 'arm64',
+      currentVersion: '0.54.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+      nowMs: t0,
+    })
+    expect(initialStandalone.stagedVersion).toBe('0.55.0')
+
+    // 4h later: spawned worker is the updated v0.55.0 executable on disk -> status === 'current'
+    const rolloverStandalone = await runBackgroundUpdateWorker({
+      cacheDir: standaloneCacheDir,
+      env: {},
+      platform: 'darwin',
+      arch: 'arm64',
+      currentVersion: '0.55.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+      nowMs: t4h,
+    })
+    expect(rolloverStandalone).toEqual({
+      skipped: false,
+      latestVersion: '0.55.0',
+      stagedVersion: '0.55.0',
+    })
+
+    const standaloneState = loadUpdateState(standaloneCacheDir)
+    expect(standaloneState.staged_version).toBe('0.55.0')
+    // Open older v0.54.0 TUI still sees 'staged' (U reload remains enabled)
+    expect(
+      resolvePassiveUpdateNotice({
+        state: standaloneState,
+        currentVersion: '0.54.0',
+        channel: 'standalone',
+      }),
+    ).toEqual({ kind: 'staged', version: '0.55.0' })
+    // Newly launched v0.55.0 process sees no notice
+    expect(
+      resolvePassiveUpdateNotice({
+        state: standaloneState,
+        currentVersion: '0.55.0',
+        channel: 'standalone',
+      }),
+    ).toBeNull()
+
+    // 2. Global npm channel: v0.54.0 stages v0.55.0; 4h later, updated v0.55.0 CLI sees status === 'current'
+    const npmCacheDir = makeTempDir()
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.55.0' }),
+      ),
+    )
+
+    const initialNpm = await runBackgroundUpdateWorker({
+      cacheDir: npmCacheDir,
+      env: {},
+      currentVersion: '0.54.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      nowMs: t0,
+      runPackageManagerCommand: async () => ({ ok: true, exitCode: 0, stdout: 'ok', stderr: '' }),
+    })
+    expect(initialNpm.stagedVersion).toBe('0.55.0')
+
+    const rolloverNpm = await runBackgroundUpdateWorker({
+      cacheDir: npmCacheDir,
+      env: {},
+      currentVersion: '0.55.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      nowMs: t4h,
+    })
+    expect(rolloverNpm).toEqual({
+      skipped: false,
+      latestVersion: '0.55.0',
+      stagedVersion: '0.55.0',
+    })
+
+    const npmState = loadUpdateState(npmCacheDir)
+    expect(npmState.staged_version).toBe('0.55.0')
+    expect(
+      resolvePassiveUpdateNotice({
+        state: npmState,
+        currentVersion: '0.54.0',
+        channel: 'npm',
+      }),
+    ).toEqual({ kind: 'staged', version: '0.55.0' })
+    expect(
+      resolvePassiveUpdateNotice({
+        state: npmState,
+        currentVersion: '0.55.0',
+        channel: 'npm',
+      }),
+    ).toBeNull()
+  })
+
   it('handles unwritable binary dir and EEXIST .ota.tmp in background worker without deleting .ota.tmp', async () => {
     const t0 = Date.parse('2026-12-21T08:00:00.000Z')
     server.use(

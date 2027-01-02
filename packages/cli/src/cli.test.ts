@@ -2964,18 +2964,252 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(relaunched).toEqual([
       {
         command: '/usr/local/bin/supersonic',
-        args: [
-          'tui',
-          '--theme',
-          'dark',
-          '--project',
-          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
-          '--board',
-          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
-        ],
+        args: ['tui', '--theme', 'dark', '--project', '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'],
         cwd: workspaceDir,
       },
     ])
+    expect(
+      getLastAccessedBoardId(cacheDir, TEST_SERVER, '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'),
+    ).toBe('c4a60829-f2ef-41bc-a26e-80e4ba66c873')
+  })
+
+  it('preserves unscoped multi-board runner scope and active board across U reload even when viewing a board without runner roles', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const cntBoardId = 'd5b7193a-03fa-52cd-b37f-91f5cb77d984'
+
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    // Only ENG has runner roles enabled; CNT has NO runner roles configured
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+          },
+        },
+      },
+    })
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_reload_unscoped_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+    saveUpdateState(
+      {
+        last_checked_at: '2027-01-02T00:00:00.000Z',
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+      },
+      cacheDir,
+    )
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-1',
+          key: 'ENG-1',
+          title: 'Eng runner task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Unconfigured board item',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+      disableStream: true,
+    })
+    server.use(...project.createHandlers())
+
+    const memoryWt = {
+      ensureWorktree: async ({ repoRoot }: { repoRoot: string }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+    const dispatchedFirst: string[] = []
+    const relaunchedSpecs: Array<{ command: string; args: readonly string[]; cwd: string }> = []
+
+    const tty1 = makeMockTty(120, 30)
+
+    const session1Promise = runCli(['tui', '--run'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      stdin: tty1.ttyIn,
+      stdout: tty1.ttyOut,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        dispatchedFirst.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          pid: 61001,
+          waitForExit: async () => await new Promise(() => {}),
+        }
+      },
+      updater: {
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        isBunCompiled: true,
+        now: () => Date.parse('2027-01-02T00:05:00.000Z'),
+        spawnBackground: () => {},
+      },
+      relaunchProcess: async (spec) => {
+        relaunchedSpecs.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
+        return 0
+      },
+    })
+
+    // Wait for initial ENG render + runner dispatch
+    for (let i = 0; i < 60 && !stripAnsi(tty1.chunks.join('')).includes('ENG-1'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    expect(stripAnsi(tty1.chunks.join(''))).toContain('↑ v9.9.9 ready · U reload')
+
+    // Switch via `b` to CNT (board with NO runner roles) while runner remains ON
+    tty1.ttyIn.write('b')
+    for (let i = 0; i < 40 && !stripAnsi(tty1.chunks.join('')).includes('Switch Board'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    tty1.ttyIn.write('j\r')
+    for (let i = 0; i < 60 && !stripAnsi(tty1.chunks.join('')).includes('CNT-1'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    // Trigger U reload while viewing CNT
+    tty1.ttyIn.write('U')
+    const res1 = await session1Promise
+    expect(res1.exitCode).toBe(0)
+    expect(relaunchedSpecs).toEqual([
+      {
+        command: '/usr/local/bin/supersonic',
+        args: ['tui', '--project', projectId, '--run'],
+        cwd: workspaceDir,
+      },
+    ])
+    // Last accessed board persisted so relaunch restores CNT without constraining scopedBoardIds
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(cntBoardId)
+
+    // Relaunch with the exact spawned args and a fresh claimable task on ENG:
+    // proves relaunched TUI restores CNT, stays out of Runner Setup, and keeps runner ON across ENG!
+    const engBoard2 = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-2',
+          key: 'ENG-2',
+          title: 'Post-reload eng task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const project2 = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard2, cntBoard],
+      disableStream: true,
+    })
+    server.use(...project2.createHandlers())
+
+    const dispatchedAfterReload: string[] = []
+    const tty2 = makeMockTty(120, 30)
+
+    const session2Promise = runCli(relaunchedSpecs[0]!.args, {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      stdin: tty2.ttyIn,
+      stdout: tty2.ttyOut,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        dispatchedAfterReload.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          pid: 61002,
+          waitForExit: async () => await new Promise(() => {}),
+        }
+      },
+      updater: {
+        currentVersion: '9.9.9',
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        isBunCompiled: true,
+        now: () => Date.parse('2027-01-02T00:06:00.000Z'),
+        spawnBackground: () => {},
+      },
+    })
+
+    for (
+      let i = 0;
+      i < 80 &&
+      (!stripAnsi(tty2.chunks.join('')).includes('CNT-1') || dispatchedAfterReload.length === 0);
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    const relaunchedText = stripAnsi(tty2.chunks.join(''))
+    expect(relaunchedText).toContain('Content · CNT')
+    expect(relaunchedText).toContain('CNT-1')
+    expect(relaunchedText).not.toContain('No boards enabled yet')
+    expect(dispatchedAfterReload).toContain('ENG-2')
+
+    tty2.ttyIn.write('q')
+    const res2 = await session2Promise
+    expect(res2.exitCode).toBe(0)
   })
 
   it('supports supersonic tui --view <docs|calendar|workers>, --doc <id>, and --once --json for docs and calendar', async () => {

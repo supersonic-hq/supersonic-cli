@@ -7610,4 +7610,142 @@ sys.stdout.buffer.write(b''.join(chunks))
 
     workerExitGate.resolve()
   })
+
+  it('ignores U reload while interactive takeover (a) is in progress and allows U after returning', async () => {
+    const cwd = makeTempDir()
+    const cacheDir = makeTempDir()
+    const takeoverGate = createGate()
+    let takeoverStarted = false
+    let stopSignalSent = false
+
+    server.use(
+      http.post(TEST_MCP, async ({ request }) => {
+        const body = McpJsonRpcBodySchema.parse(await request.json())
+        if (body.method === 'events/stream') {
+          return HttpResponse.json({ error: 'fallback' }, { status: 501 })
+        }
+        if (body.method === 'tools/call' && body.params?.['name'] === 'list_tasks') {
+          return HttpResponse.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(sampleSnapshot) }],
+            },
+          })
+        }
+        return HttpResponse.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { events: [], cursor: 'c-takeover-u', hasMore: false },
+        })
+      }),
+    )
+
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 30)
+    const childReceivedInput: string[] = []
+    // Mirror stdio: 'inherit' where the interactive child reads stdin while TUI is suspended
+    const onChildInput = (chunk: Buffer) => {
+      childReceivedInput.push(chunk.toString('utf8'))
+    }
+    const takeoverFn: InteractiveTakeoverFn = () => {
+      takeoverStarted = true
+      const child = new EventEmitter() as EventEmitter & BackgroundChildProcess
+      input.on('data', onChildInput)
+      input.resume()
+      void takeoverGate.promise.then(() => {
+        input.off('data', onChildInput)
+        child.emit('exit', 0, null)
+      })
+      return child
+    }
+
+    const client = new McpClient({ endpoint: TEST_MCP, token: 'tok' })
+    const baseState = createInitialCockpitState({
+      serverUrl: TEST_SERVER,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      snapshot: sampleSnapshot,
+      initialView: 'workers',
+      updateNotice: { kind: 'staged', version: '0.55.0' },
+    })
+
+    let sessionSettled = false
+    const sessionPromise = runInteractiveTuiSession({
+      initialState: {
+        ...baseState,
+        workers: [
+          {
+            taskId: 't-running',
+            taskKey: 'ENG-451',
+            role: 'developer',
+            agent: 'codex',
+            runId: 'run-451',
+            worktreePath: join(cwd, '.supersonic', 'worktrees', 'ENG-451'),
+            state: 'working',
+            host: 'headless',
+            target: join(cwd, '.supersonic', 'runs', 'ENG-451.log'),
+            logPath: join(cwd, '.supersonic', 'runs', 'ENG-451.log'),
+            pid: 70451,
+            startedAt: Date.now(),
+          },
+        ],
+      },
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd,
+      configDir: cacheDir,
+      cacheDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      takeoverProcess: takeoverFn,
+      takeoverStopTimeoutMs: 80,
+      killProcess: () => {
+        stopSignalSent = true
+        return true
+      },
+      eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
+    }).then((res) => {
+      sessionSettled = true
+      return res
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+
+    // 1. Trigger takeover on running worker (`a` -> confirm prompt -> `y`):
+    //    During the stop grace window, takeoverInProgress is true while TUI still listens -> U is ignored
+    input.write('a')
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText()).includes('Stop headless run and take over'),
+    )
+    input.write('y')
+    await waitUntilCondition(() => stopSignalSent)
+    input.write('U')
+    expect(sessionSettled).toBe(false)
+
+    // 2. Once suspended into the interactive child, U goes to the child and does NOT reload TUI
+    await waitUntilCondition(() => takeoverStarted)
+    input.write('U')
+    await waitUntilCondition(() => childReceivedInput.join('').includes('U'))
+    await new Promise((r) => setTimeout(r, 40))
+    expect(sessionSettled).toBe(false)
+
+    // 3. Finish takeover and confirm TUI returns without reloading, then U reloads cleanly
+    takeoverGate.resolve()
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('Returned from ENG-451'))
+    expect(sessionSettled).toBe(false)
+
+    input.write('U')
+    const exitResult = await sessionPromise
+    expect(exitResult).toEqual({
+      reloaded: true,
+      reloadRequest: { boardId: 'b-1', runnerEnabled: false },
+    })
+  })
 })
