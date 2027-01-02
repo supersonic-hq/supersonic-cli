@@ -18,6 +18,7 @@ import {
   CLI_OTA_BUSY_CODE,
   InstallChannelSchema,
   STANDALONE_VERIFY_ARGS,
+  SUPERSONIC_OTA_PUBLIC_KEY,
   TUI_UPDATE_POLL_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   compareSemver,
@@ -630,6 +631,7 @@ describe('enterCliAutoUpdate (cli-ota@0.2.0)', () => {
       channel: 'standalone',
       enabled: false,
       verifyArgs: [...STANDALONE_VERIFY_ARGS],
+      publicKey: SUPERSONIC_OTA_PUBLIC_KEY,
     })
 
     // 3. Verified global npm/bun/pnpm -> allowPackageManager: true, no verifyArgs

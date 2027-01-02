@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -19,6 +19,7 @@ import {
   CLI_OTA_BUSY_MESSAGE,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
+  GITHUB_REPO,
   OFFICIAL_SKILLS_SOURCE,
   SKILLS_UPSTREAM_COMMIT_URL,
   SkillsUpdateCommandJsonSchema,
@@ -2470,6 +2471,14 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const newBinary = Buffer.from('#!/bin/sh\necho "0.13.0"\n', 'utf8')
     const newHash = createHash('sha256').update(newBinary).digest('hex').toLowerCase()
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
+    const manifestBytes = Buffer.from(`${newHash}  supersonic-darwin-arm64\n`, 'utf8')
+    const sigBytes = sign(
+      null,
+      Buffer.concat([Buffer.from(`cli-ota/v1\n${GITHUB_REPO}\nv0.13.0\n`, 'utf8'), manifestBytes]),
+      privateKey,
+    )
 
     server.use(
       http.head(
@@ -2482,8 +2491,13 @@ describe('supersonic update & hybrid auto-update', () => {
             },
           }),
       ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${newHash}  supersonic-darwin-arm64\n`),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`,
+        () => new HttpResponse(manifestBytes, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(sigBytes, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
@@ -2536,6 +2550,7 @@ describe('supersonic update & hybrid auto-update', () => {
         execPath: binPath,
         argv1: '/$bunfs/root/supersonic',
         arch: 'arm64',
+        publicKey: publicPem,
         now: () => nowMs,
       },
     })
@@ -2547,11 +2562,23 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(readFileSync(join(herdrDir, 'main.js'), 'utf8')).toBe('// user customized mod')
   })
 
-  it('rejects SHA-256 mismatch and handles unwritable standalone directory cleanly', async () => {
+  it('rejects SHA-256 mismatch, invalid signature, and handles unwritable standalone directory cleanly', async () => {
     const configDir = makeTempDir()
     const binDir = makeTempDir()
     const binPath = join(binDir, 'supersonic')
     writeFileSync(binPath, 'original-safe-binary', { mode: 0o755 })
+
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
+    const badHashManifest = Buffer.from(`${'f'.repeat(64)}  supersonic-linux-x64\n`, 'utf8')
+    const badHashSig = sign(
+      null,
+      Buffer.concat([
+        Buffer.from(`cli-ota/v1\n${GITHUB_REPO}\nv0.13.0\n`, 'utf8'),
+        badHashManifest,
+      ]),
+      privateKey,
+    )
 
     server.use(
       http.head(
@@ -2564,14 +2591,38 @@ describe('supersonic update & hybrid auto-update', () => {
             },
           }),
       ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${'f'.repeat(64)}  supersonic-linux-x64\n`),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`,
+        () => new HttpResponse(badHashManifest, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(badHashSig, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-linux-x64`,
         () => new HttpResponse(Buffer.from('corrupt-bytes'), { status: 200 }),
       ),
     )
+
+    // Without publicKey override, pinned SUPERSONIC_OTA_PUBLIC_KEY rejects signatures from an untrusted key
+    const untrustedSigRes = await runCli(['update', '--json'], {
+      configDir,
+      cacheDir: configDir,
+      env: {},
+      platform: 'linux',
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: binPath,
+        argv1: '/$bunfs/root/supersonic',
+        arch: 'x64',
+      },
+    })
+    expect(untrustedSigRes.exitCode).toBe(1)
+    const untrustedSigJson = UpdateCommandJsonSchema.parse(JSON.parse(untrustedSigRes.stdout))
+    expect(untrustedSigJson.action).toBe('failed')
+    expect(untrustedSigJson.error).toMatch(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe('original-safe-binary')
 
     const badRes = await runCli(['update', '--json'], {
       configDir,
@@ -2583,6 +2634,7 @@ describe('supersonic update & hybrid auto-update', () => {
         execPath: binPath,
         argv1: '/$bunfs/root/supersonic',
         arch: 'x64',
+        publicKey: publicPem,
       },
     })
     expect(badRes.exitCode).toBe(1)

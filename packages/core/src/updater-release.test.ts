@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -47,6 +47,22 @@ function makeTempDir(): string {
 
 function sha256(data: Uint8Array): string {
   return createHash('sha256').update(data).digest('hex').toLowerCase()
+}
+
+function createTestSigningKeypair(): { privateKey: KeyObject; publicPem: string } {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
+  return { privateKey, publicPem }
+}
+
+function signTestManifest(
+  manifestBytes: Buffer,
+  privateKey: KeyObject,
+  tag: string,
+  repo: string = GITHUB_REPO,
+): Buffer {
+  const prefix = Buffer.from(`cli-ota/v1\n${repo}\n${tag}\n`, 'utf8')
+  return sign(null, Buffer.concat([prefix, manifestBytes]), privateKey)
 }
 
 beforeAll(() => {
@@ -175,6 +191,9 @@ describe('updater-release cli-ota integration via MSW', () => {
     const payload = Buffer.from('#!/bin/sh\necho "new-standalone-binary-v0.55.0"\n', 'utf8')
     const expectedSha = sha256(payload)
     const assetName = 'supersonic-darwin-arm64'
+    const { privateKey, publicPem } = createTestSigningKeypair()
+    const manifest55 = Buffer.from(`${expectedSha}  ${assetName}\n`, 'utf8')
+    const sig55 = signTestManifest(manifest55, privateKey, 'v0.55.0')
 
     server.use(
       http.head(
@@ -187,8 +206,13 @@ describe('updater-release cli-ota integration via MSW', () => {
             },
           }),
       ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${expectedSha}  ${assetName}\n`),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+        () => new HttpResponse(manifest55, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(sig55, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
@@ -201,6 +225,7 @@ describe('updater-release cli-ota integration via MSW', () => {
       currentVersion: '0.54.0',
       platform: 'darwin',
       arch: 'arm64',
+      publicKey: publicPem,
     })
     expect(res).toEqual({
       status: 'updated',
@@ -216,6 +241,8 @@ describe('updater-release cli-ota integration via MSW', () => {
     expect(readdirSync(realDir)).toEqual(['supersonic-real'])
 
     // Checksum mismatch leaves disk binary untouched
+    const manifest56 = Buffer.from(`${'a'.repeat(64)}  ${assetName}\n`, 'utf8')
+    const sig56 = signTestManifest(manifest56, privateKey, 'v0.56.0')
     server.use(
       http.head(
         GITHUB_RELEASES_LATEST_URL,
@@ -227,8 +254,13 @@ describe('updater-release cli-ota integration via MSW', () => {
             },
           }),
       ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${'a'.repeat(64)}  ${assetName}\n`),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/SHA256SUMS.txt`,
+        () => new HttpResponse(manifest56, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(sig56, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/${assetName}`,
@@ -241,6 +273,7 @@ describe('updater-release cli-ota integration via MSW', () => {
         currentVersion: '0.55.0',
         platform: 'darwin',
         arch: 'arm64',
+        publicKey: publicPem,
       }),
     ).rejects.toThrow(/SHA-256 mismatch/)
     expect(readFileSync(realBin).equals(payload)).toBe(true)
@@ -351,9 +384,17 @@ describe('updater-release cli-ota integration via MSW', () => {
       const assetName = 'supersonic-darwin-arm64'
       const payload = Buffer.from('#!/bin/sh\necho v0.55.0\n', 'utf8')
       const sum = createHash('sha256').update(payload).digest('hex')
+      const { privateKey: racePrivateKey, publicPem: racePublicPem } = createTestSigningKeypair()
+      const raceManifest = Buffer.from(`${sum}  ${assetName}\n`, 'utf8')
+      const raceSig = signTestManifest(raceManifest, racePrivateKey, 'v0.55.0')
       server.use(
-        http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
-          HttpResponse.text(`${sum}  ${assetName}\n`),
+        http.get(
+          `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+          () => new HttpResponse(raceManifest, { status: 200 }),
+        ),
+        http.get(
+          `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+          () => new HttpResponse(raceSig, { status: 200 }),
         ),
         http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`, () => {
           chmodSync(raceDir, 0o555)
@@ -367,6 +408,7 @@ describe('updater-release cli-ota integration via MSW', () => {
         currentVersion: '0.54.0',
         platform: 'darwin',
         arch: 'arm64',
+        publicKey: racePublicPem,
       })
       expect(raceUnwritable.status).toBe('unwritable')
       if (raceUnwritable.status === 'unwritable') {
@@ -412,14 +454,17 @@ describe('updater-release cli-ota integration via MSW', () => {
     expect(viaPm.spec.displayCommand).toBe('bun add -g @supersonic-hq/cli@0.55.0')
   })
 
-  it('runs verifyArgs [--version] smoke check before swap and verifies Ed25519 publicKey when supplied', async () => {
+  it('runs verifyArgs [--version] smoke check before swap and enforces Ed25519 signature verification', async () => {
     const dir = makeTempDir()
     const binPath = join(dir, 'supersonic')
-    writeFileSync(binPath, '#!/bin/sh\necho "0.54.0"\n', { mode: 0o755 })
+    const originalBinary = '#!/bin/sh\necho "0.54.0"\n'
+    writeFileSync(binPath, originalBinary, { mode: 0o755 })
 
     const assetName = 'supersonic-darwin-arm64'
+    const { privateKey, publicPem } = createTestSigningKeypair()
     const failingPayload = Buffer.from('#!/bin/sh\nexit 1\n', 'utf8')
-    const failingSha = sha256(failingPayload)
+    const failingManifest = Buffer.from(`${sha256(failingPayload)}  ${assetName}\n`, 'utf8')
+    const failingSig = signTestManifest(failingManifest, privateKey, 'v0.55.0')
 
     server.use(
       http.head(
@@ -432,8 +477,13 @@ describe('updater-release cli-ota integration via MSW', () => {
             },
           }),
       ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${failingSha}  ${assetName}\n`),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+        () => new HttpResponse(failingManifest, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(failingSig, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
@@ -448,18 +498,16 @@ describe('updater-release cli-ota integration via MSW', () => {
         currentVersion: '0.54.0',
         platform: 'darwin',
         arch: 'arm64',
+        publicKey: publicPem,
       }),
     ).rejects.toThrow(/Staged smoke check failed/i)
-    expect(readFileSync(binPath, 'utf8')).toBe('#!/bin/sh\necho "0.54.0"\n')
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
 
-    // Valid Ed25519 signed manifest passes with publicKey + verifyArgs
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-    const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
     const goodPayload = Buffer.from('#!/bin/sh\necho "0.55.0"\n', 'utf8')
     const manifestBytes = Buffer.from(`${sha256(goodPayload)}  ${assetName}\n`, 'utf8')
-    const prefix = Buffer.from(`cli-ota/v1\n${GITHUB_REPO}\nv0.55.0\n`, 'utf8')
-    const signature = sign(null, Buffer.concat([prefix, manifestBytes]), privateKey)
+    const validSignature = signTestManifest(manifestBytes, privateKey, 'v0.55.0')
 
+    // 1. Default pinned SUPERSONIC_OTA_PUBLIC_KEY is enforced automatically when publicKey is omitted
     server.use(
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
@@ -467,11 +515,134 @@ describe('updater-release cli-ota integration via MSW', () => {
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
-        () => new HttpResponse(signature, { status: 200 }),
+        () => new HttpResponse(validSignature, { status: 200 }),
       ),
       http.get(
         `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
         () => new HttpResponse(goodPayload, { status: 200 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+      }),
+    ).rejects.toThrow(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 2. Rejects missing SHA256SUMS.txt.sig (HTTP 404)
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(null, { status: 404 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        publicKey: publicPem,
+      }),
+    ).rejects.toThrow(/Download failed \(HTTP 404\)/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 3. Rejects tampered SHA256SUMS.txt manifest
+    const tamperedManifest = Buffer.from(
+      `${sha256(goodPayload)}  ${assetName}\n${'b'.repeat(64)}  supersonic-linux-x64\n`,
+      'utf8',
+    )
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+        () => new HttpResponse(tamperedManifest, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(validSignature, { status: 200 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        publicKey: publicPem,
+      }),
+    ).rejects.toThrow(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 4. Rejects tampered SHA256SUMS.txt.sig bytes
+    const tamperedSig = Buffer.from(validSignature)
+    tamperedSig[0] = (tamperedSig[0]! ^ 0x01) & 0xff
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+        () => new HttpResponse(manifestBytes, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(tamperedSig, { status: 200 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        publicKey: publicPem,
+      }),
+    ).rejects.toThrow(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 5. Rejects wrong-tag signature (signed for v0.54.0 served under v0.55.0)
+    const wrongTagSig = signTestManifest(manifestBytes, privateKey, 'v0.54.0')
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(wrongTagSig, { status: 200 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        publicKey: publicPem,
+      }),
+    ).rejects.toThrow(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 6. Rejects wrong-repo signature (signed for another repository)
+    const wrongRepoSig = signTestManifest(manifestBytes, privateKey, 'v0.55.0', 'other-org/other')
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(wrongRepoSig, { status: 200 }),
+      ),
+    )
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        publicKey: publicPem,
+      }),
+    ).rejects.toThrow(/Invalid release signature/i)
+    expect(readFileSync(binPath, 'utf8')).toBe(originalBinary)
+
+    // 7. Accepts validly signed SHA256SUMS.txt + SHA256SUMS.txt.sig with matching key + verifyArgs
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(validSignature, { status: 200 }),
       ),
     )
 
