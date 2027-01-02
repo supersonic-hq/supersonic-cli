@@ -232,6 +232,7 @@ export interface CockpitTabsOptions {
 export type CockpitAction =
   | { type: 'none' }
   | { type: 'quit' }
+  | { type: 'reload_update' }
   | { type: 'refresh' }
   | { type: 'toggle_theme' }
   | { type: 'switch_view'; view: CockpitWorkspaceView }

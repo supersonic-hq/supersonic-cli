@@ -1,6 +1,7 @@
 import {
   CockpitViewComponent,
   SUPERSONIC_VERSION,
+  TUI_UPDATE_POLL_INTERVAL_MS,
   TuiAltScreen,
   appendRunnerActivity,
   createHeadlessSpawner,
@@ -12,9 +13,11 @@ import {
   extractAffectedStages,
   handleCockpitKey,
   handleCockpitMouse,
+  isAutoUpdateDisabledByEnv,
   isGitRepository,
   loadUpdateState,
   loadWorkspaceConfig,
+  maybeScheduleAutoUpdate,
   openWebUrl,
   renderCockpitFrame,
   resolveCacheDir,
@@ -51,6 +54,8 @@ import {
   formatOpenedStatus,
   formatWorkerExitSummary,
   type InteractiveTuiSessionOptions,
+  type TuiReloadRequest,
+  type TuiSessionExitResult,
   type TuiSessionRuntime,
   type TuiSessionWorkersController,
 } from './tui-session-types'
@@ -73,6 +78,8 @@ export {
   type BackgroundSpawnFn,
   type InteractiveTakeoverFn,
   type InteractiveTuiSessionOptions,
+  type TuiReloadRequest,
+  type TuiSessionExitResult,
   type TtyReadable,
   type TtyWritable,
 } from './tui-session-types'
@@ -81,7 +88,7 @@ export { encodeOscWindowTitle }
 
 export async function runInteractiveTuiSession(
   options: InteractiveTuiSessionOptions,
-): Promise<void> {
+): Promise<TuiSessionExitResult> {
   const {
     client,
     endpoint,
@@ -203,6 +210,9 @@ export async function runInteractiveTuiSession(
   let takeoverInProgress = false
   let tuiRunning = false
   let cleanedUp = false
+  let reloadRequest: TuiReloadRequest | null = null
+  let updatePollTimer: ReturnType<typeof setInterval> | null = null
+  let updateFollowupTimer: ReturnType<typeof setTimeout> | null = null
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
   let resolveSessionLoop: (() => void) | null = null
   let rejectSessionLoop: ((err: Error) => void) | null = null
@@ -241,6 +251,100 @@ export async function runInteractiveTuiSession(
     return {
       ...current,
       updateNotice: nextNotice,
+    }
+  }
+
+  const stopPeriodicUpdateChecks = () => {
+    if (updatePollTimer !== null) {
+      clearInterval(updatePollTimer)
+      updatePollTimer = null
+    }
+    if (updateFollowupTimer !== null) {
+      clearTimeout(updateFollowupTimer)
+      updateFollowupTimer = null
+    }
+  }
+
+  const runPeriodicUpdateCheckTick = () => {
+    if (controller.signal.aborted || cleanedUp || takeoverInProgress) {
+      return
+    }
+    if (
+      !options.autoUpdateAllowed ||
+      !options.updateChannel ||
+      options.updateChannel === 'dev' ||
+      options.updateChannel === 'ephemeral' ||
+      options.updateChannel === 'unknown' ||
+      isAutoUpdateDisabledByEnv(env) ||
+      !isOutputTty
+    ) {
+      return
+    }
+
+    const nowFn = options.now ?? Date.now
+    const sched = maybeScheduleAutoUpdate({
+      command: 'tui',
+      args: [],
+      cacheDir,
+      cwd,
+      ...(homeDir ? { homeDir } : {}),
+      env,
+      isStdoutTty: isOutputTty,
+      currentVersion: options.currentVersion ?? SUPERSONIC_VERSION,
+      ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
+      ...('argv1' in options ? { argv1: options.argv1 } : {}),
+      ...(options.isBunCompiled !== undefined ? { isBunCompiled: options.isBunCompiled } : {}),
+      nowMs: nowFn(),
+      ...(options.spawnBackgroundUpdate ? { spawnBackground: options.spawnBackgroundUpdate } : {}),
+    })
+
+    const refreshed = refreshPassiveUpdateNotice(state)
+    if (refreshed !== state) {
+      state = refreshed
+      redraw()
+    }
+
+    if (sched.spawned && updateFollowupTimer === null) {
+      const followupMs = options.updateFollowupDelayMs ?? 5_000
+      if (followupMs > 0) {
+        updateFollowupTimer = setTimeout(() => {
+          updateFollowupTimer = null
+          if (controller.signal.aborted || cleanedUp) {
+            return
+          }
+          const updated = refreshPassiveUpdateNotice(state)
+          if (updated !== state) {
+            state = updated
+            redraw()
+          }
+        }, followupMs)
+        if (typeof updateFollowupTimer.unref === 'function') {
+          updateFollowupTimer.unref()
+        }
+      }
+    }
+  }
+
+  const startPeriodicUpdateChecks = () => {
+    stopPeriodicUpdateChecks()
+    if (
+      !options.autoUpdateAllowed ||
+      !options.updateChannel ||
+      options.updateChannel === 'dev' ||
+      options.updateChannel === 'ephemeral' ||
+      options.updateChannel === 'unknown' ||
+      isAutoUpdateDisabledByEnv(env) ||
+      !isOutputTty
+    ) {
+      return
+    }
+    const intervalMs = options.updatePollMs ?? TUI_UPDATE_POLL_INTERVAL_MS
+    if (intervalMs <= 0) {
+      return
+    }
+    updatePollTimer = setInterval(runPeriodicUpdateCheckTick, intervalMs)
+    if (typeof updatePollTimer.unref === 'function') {
+      updatePollTimer.unref()
     }
   }
 
@@ -396,6 +500,17 @@ export async function runInteractiveTuiSession(
       if (emitOscStatus) {
         emitOsc7501(output, 'done')
       }
+      controller.abort()
+      resolveSessionLoop?.()
+      return
+    }
+
+    if (action.type === 'reload_update') {
+      reloadRequest = {
+        boardId: currentBoardId,
+        runnerEnabled: state.runnerEnabled,
+      }
+      data.clearPendingDocLoadTimer()
       controller.abort()
       resolveSessionLoop?.()
       return
@@ -659,6 +774,7 @@ export async function runInteractiveTuiSession(
       return
     }
     cleanedUp = true
+    stopPeriodicUpdateChecks()
     data.clearPendingDocLoadTimer()
     listeners.stopListenersPolling()
     workers.stopWorkerOutputPolling()
@@ -681,7 +797,7 @@ export async function runInteractiveTuiSession(
       }
     }
 
-    if (remainingWorkersOnExit.length > 0) {
+    if (reloadRequest === null && remainingWorkersOnExit.length > 0) {
       try {
         output.write(formatWorkerExitSummary(remainingWorkersOnExit))
       } catch {
@@ -705,6 +821,7 @@ export async function runInteractiveTuiSession(
     workers.pollWorkersTelemetryNow()
     workers.startRehydratedWorkerPolling()
     listeners.startListenersPolling()
+    startPeriodicUpdateChecks()
     void listeners.refreshBoardListeners({
       allBoards: state.activeView === 'workers' && activeBoardsList.length > 1,
     })
@@ -867,4 +984,6 @@ export async function runInteractiveTuiSession(
       await Promise.allSettled(pending)
     }
   }
+
+  return reloadRequest ? { reloaded: true, reloadRequest } : { reloaded: false }
 }

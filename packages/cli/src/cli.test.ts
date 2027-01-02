@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -20,7 +22,6 @@ import {
   SkillsUpdateCommandJsonSchema,
   UpdateCommandJsonSchema,
   LOCAL_CONFIG_FILENAME,
-  computeBufferSha256,
   getLastAccessedBoardId,
   loadUpdateState,
   loadWorkspaceConfig,
@@ -2465,7 +2466,7 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     const newBinary = Buffer.from('#!/bin/sh\necho "0.13.0"\n', 'utf8')
-    const newHash = computeBufferSha256(newBinary)
+    const newHash = createHash('sha256').update(newBinary).digest('hex').toLowerCase()
 
     server.use(
       http.head(
@@ -2584,8 +2585,33 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(badRes.exitCode).toBe(1)
     const badJson = UpdateCommandJsonSchema.parse(JSON.parse(badRes.stdout))
     expect(badJson.action).toBe('failed')
-    expect(badJson.error).toContain('SHA-256 checksum mismatch')
+    expect(badJson.error).toContain('SHA-256 mismatch')
     expect(readFileSync(binPath, 'utf8')).toBe('original-safe-binary')
+
+    // Leftover <binaryPath>.ota.tmp returns manual_required without deleting .ota.tmp
+    const otaTempPath = `${realpathSync(binPath)}.ota.tmp`
+    writeFileSync(otaTempPath, 'crashed-ota-staging', { mode: 0o600 })
+    try {
+      const eexistRes = await runCli(['update', '--json'], {
+        configDir,
+        cacheDir: configDir,
+        env: {},
+        platform: 'linux',
+        updater: {
+          currentVersion: '0.12.0',
+          execPath: binPath,
+          argv1: '/$bunfs/root/supersonic',
+          arch: 'x64',
+        },
+      })
+      expect(eexistRes.exitCode).toBe(1)
+      const eexistJson = UpdateCommandJsonSchema.parse(JSON.parse(eexistRes.stdout))
+      expect(eexistJson.action).toBe('manual_required')
+      expect(eexistJson.hint).toContain('.ota.tmp')
+      expect(readFileSync(otaTempPath, 'utf8')).toBe('crashed-ota-staging')
+    } finally {
+      rmSync(otaTempPath, { force: true })
+    }
 
     if (process.platform !== 'win32' && process.getuid?.() !== 0) {
       chmodSync(binDir, 0o555)
@@ -2615,8 +2641,8 @@ describe('supersonic update & hybrid auto-update', () => {
     const homeDir = makeTempDir()
 
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.13.0' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.13.0' }),
       ),
     )
 
@@ -2638,7 +2664,8 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(bunRes.exitCode).toBe(0)
     expect(bunRes.stdout).toContain('Updated supersonic via bun: v0.12.0 → v0.13.0')
-    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@latest'] }])
+    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@0.13.0'] }])
+    expect(loadUpdateState(configDir).staged_version).toBe('0.13.0')
 
     const failRes = await runCli(['update'], {
       configDir,
@@ -2658,7 +2685,26 @@ describe('supersonic update & hybrid auto-update', () => {
       },
     })
     expect(failRes.exitCode).toBe(1)
-    expect(failRes.stderr).toContain('npm install -g @supersonic-hq/cli@latest')
+    expect(failRes.stderr).toContain('npm install -g @supersonic-hq/cli@0.13.0')
+
+    // Unknown channel (e.g. Homebrew or project-local node_modules) surfaces manual_required without mutating
+    const unknownRes = await runCli(['update', '--json'], {
+      configDir,
+      cacheDir: configDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/opt/homebrew/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+      },
+    })
+    expect(unknownRes.exitCode).toBe(1)
+    const unknownJson = UpdateCommandJsonSchema.parse(JSON.parse(unknownRes.stdout))
+    expect(unknownJson.channel).toBe('unknown')
+    expect(unknownJson.action).toBe('manual_required')
+    expect(unknownJson.updated).toBe(false)
+    expect(unknownJson.hint).toContain('Homebrew')
 
     // Dev / ephemeral skips mutation cleanly
     const devRes = await runCli(['update', '--json'], {
@@ -2858,13 +2904,14 @@ describe('supersonic update & hybrid auto-update', () => {
       updater: standaloneUpdater,
     })
     expect(tuiOnceRes.exitCode).toBe(0)
-    expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · restart')
+    expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · U reload')
 
-    // 6. Background worker flag executes silently and updates XDG cache for npm without mutating
+    // 6. Background worker executes pinned package manager upgrade and records staged_version
     const bgCacheDir = makeTempDir()
+    const bgRan: Array<{ bin: string; args: readonly string[] }> = []
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.15.0' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.15.0' }),
       ),
     )
     const bgRes = await runCli(['update', '--background'], {
@@ -2874,10 +2921,295 @@ describe('supersonic update & hybrid auto-update', () => {
         currentVersion: '0.12.0',
         execPath: '/usr/local/bin/node',
         argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        runPackageManagerCommand: async (bin, args) => {
+          bgRan.push({ bin, args })
+          return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+        },
       },
     })
     expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
+    expect(bgRan).toEqual([{ bin: 'npm', args: ['install', '-g', '@supersonic-hq/cli@0.15.0'] }])
     expect(loadUpdateState(bgCacheDir).latest_version).toBe('0.15.0')
+    expect(loadUpdateState(bgCacheDir).staged_version).toBe('0.15.0')
+
+    // 7. Interactive TUI pressing U reloads the updated executable preserving active board, flags, and exit code
+    const relaunched: Array<{ command: string; args: readonly string[]; cwd: string }> = []
+    const ttyIn = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => ttyIn,
+    })
+    const ttyOutReload = makeMockTty(120, 30).ttyOut
+    const tuiReloadPromise = runCli(['tui', '--theme', 'dark'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdin: ttyIn,
+      stdout: ttyOutReload,
+      updater: {
+        ...standaloneUpdater,
+        now: () => Date.parse('2020-01-01T00:05:00.000Z'),
+      },
+      relaunchProcess: async (spec) => {
+        relaunched.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
+        return 42
+      },
+    })
+    setTimeout(() => {
+      ttyIn.write('U')
+    }, 60)
+    const tuiReloadRes = await tuiReloadPromise
+    expect(tuiReloadRes.exitCode).toBe(42)
+    expect(relaunched).toEqual([
+      {
+        command: '/usr/local/bin/supersonic',
+        args: ['tui', '--theme', 'dark', '--project', '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'],
+        cwd: workspaceDir,
+      },
+    ])
+    expect(
+      getLastAccessedBoardId(cacheDir, TEST_SERVER, '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'),
+    ).toBe('c4a60829-f2ef-41bc-a26e-80e4ba66c873')
+  })
+
+  it('preserves unscoped multi-board runner scope and active board across U reload even when viewing a board without runner roles', async () => {
+    const configDir = makeTempDir()
+    const cacheDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const homeDir = makeTempDir()
+    const projectId = '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7'
+    const engBoardId = 'c4a60829-f2ef-41bc-a26e-80e4ba66c873'
+    const cntBoardId = 'd5b7193a-03fa-52cd-b37f-91f5cb77d984'
+
+    saveProjectConfig(workspaceDir, {
+      project_id: projectId,
+      board_id: engBoardId,
+      server_url: TEST_SERVER,
+    })
+    // Only ENG has runner roles enabled; CNT has NO runner roles configured
+    saveLocalConfig(workspaceDir, {
+      runner: {
+        boards: {
+          [engBoardId]: {
+            name: 'Engineering',
+            enabled: true,
+            roles: { developer: { agent: 'codex', max_concurrency: 1, worktree: false } },
+          },
+        },
+      },
+    })
+    saveCredential(
+      {
+        kind: 'api_key',
+        server_url: TEST_SERVER,
+        access_token: 'sup_reload_unscoped_1234',
+        token_type: 'Bearer',
+        created_at: '2026-12-21T07:00:00Z',
+      },
+      configDir,
+    )
+    saveUpdateState(
+      {
+        last_checked_at: '2027-01-02T00:00:00.000Z',
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+      },
+      cacheDir,
+    )
+
+    const engBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-1',
+          key: 'ENG-1',
+          title: 'Eng runner task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const cntBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: cntBoardId,
+      boardName: 'Content',
+      boardKey: 'CNT',
+      roles: ['writer'],
+      tasks: [
+        {
+          id: 't-cnt-1',
+          key: 'CNT-1',
+          title: 'Unconfigured board item',
+          status: 'Ready',
+          role: 'writer',
+        },
+      ],
+    })
+    const project = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard, cntBoard],
+      disableStream: true,
+    })
+    server.use(...project.createHandlers())
+
+    const memoryWt = {
+      ensureWorktree: async ({ repoRoot }: { repoRoot: string }) => ({
+        path: repoRoot,
+        inPlace: true,
+        created: false,
+        bootstrapped: false,
+      }),
+      isClean: async () => true,
+      removeWorktree: async () => ({ removed: false, reason: 'in_place' as const }),
+    }
+    const dispatchedFirst: string[] = []
+    const relaunchedSpecs: Array<{ command: string; args: readonly string[]; cwd: string }> = []
+
+    const tty1 = makeMockTty(120, 30)
+
+    const session1Promise = runCli(['tui', '--run'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      stdin: tty1.ttyIn,
+      stdout: tty1.ttyOut,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        dispatchedFirst.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          pid: 61001,
+          waitForExit: async () => await new Promise(() => {}),
+        }
+      },
+      updater: {
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        isBunCompiled: true,
+        now: () => Date.parse('2027-01-02T00:05:00.000Z'),
+        spawnBackground: () => {},
+      },
+      relaunchProcess: async (spec) => {
+        relaunchedSpecs.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
+        return 0
+      },
+    })
+
+    // Wait for initial ENG render + runner dispatch
+    for (let i = 0; i < 60 && !stripAnsi(tty1.chunks.join('')).includes('ENG-1'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    expect(stripAnsi(tty1.chunks.join(''))).toContain('↑ v9.9.9 ready · U reload')
+
+    // Switch via `b` to CNT (board with NO runner roles) while runner remains ON
+    tty1.ttyIn.write('b')
+    for (let i = 0; i < 40 && !stripAnsi(tty1.chunks.join('')).includes('Switch Board'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    tty1.ttyIn.write('j\r')
+    for (let i = 0; i < 60 && !stripAnsi(tty1.chunks.join('')).includes('CNT-1'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    // Trigger U reload while viewing CNT
+    tty1.ttyIn.write('U')
+    const res1 = await session1Promise
+    expect(res1.exitCode).toBe(0)
+    expect(relaunchedSpecs).toEqual([
+      {
+        command: '/usr/local/bin/supersonic',
+        args: ['tui', '--project', projectId, '--run'],
+        cwd: workspaceDir,
+      },
+    ])
+    // Last accessed board persisted so relaunch restores CNT without constraining scopedBoardIds
+    expect(getLastAccessedBoardId(cacheDir, TEST_SERVER, projectId)).toBe(cntBoardId)
+
+    // Relaunch with the exact spawned args and a fresh claimable task on ENG:
+    // proves relaunched TUI restores CNT, stays out of Runner Setup, and keeps runner ON across ENG!
+    const engBoard2 = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId,
+      boardId: engBoardId,
+      boardName: 'Engineering',
+      boardKey: 'ENG',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-eng-2',
+          key: 'ENG-2',
+          title: 'Post-reload eng task',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    const project2 = new FakeProject({
+      endpoint: TEST_MCP,
+      projectId,
+      boards: [engBoard2, cntBoard],
+      disableStream: true,
+    })
+    server.use(...project2.createHandlers())
+
+    const dispatchedAfterReload: string[] = []
+    const tty2 = makeMockTty(120, 30)
+
+    const session2Promise = runCli(relaunchedSpecs[0]!.args, {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: { NO_COLOR: '1' },
+      stdin: tty2.ttyIn,
+      stdout: tty2.ttyOut,
+      worktreeProvider: memoryWt,
+      spawner: (spec) => {
+        dispatchedAfterReload.push(spec.env['SUPERSONIC_TASK_KEY'] ?? '')
+        return {
+          pid: 61002,
+          waitForExit: async () => await new Promise(() => {}),
+        }
+      },
+      updater: {
+        currentVersion: '9.9.9',
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        isBunCompiled: true,
+        now: () => Date.parse('2027-01-02T00:06:00.000Z'),
+        spawnBackground: () => {},
+      },
+    })
+
+    for (
+      let i = 0;
+      i < 80 &&
+      (!stripAnsi(tty2.chunks.join('')).includes('CNT-1') || dispatchedAfterReload.length === 0);
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    const relaunchedText = stripAnsi(tty2.chunks.join(''))
+    expect(relaunchedText).toContain('Content · CNT')
+    expect(relaunchedText).toContain('CNT-1')
+    expect(relaunchedText).not.toContain('No boards enabled yet')
+    expect(dispatchedAfterReload).toContain('ENG-2')
+
+    tty2.ttyIn.write('q')
+    const res2 = await session2Promise
+    expect(res2.exitCode).toBe(0)
   })
 
   it('supports supersonic tui --view <docs|calendar|workers>, --doc <id>, and --once --json for docs and calendar', async () => {
@@ -4177,8 +4509,8 @@ describe('skill drift detection, supersonic update --skills & MCP skills bridge'
     writeGlobalSkillsFixture(homeDir, OLD_SKILL_COMMIT)
 
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.37.3' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.37.3' }),
       ),
       http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: NEW_SKILL_COMMIT })),
     )

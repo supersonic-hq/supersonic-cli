@@ -40,25 +40,41 @@ describe('tui/brand', () => {
     expect(selectMastheadLayout(50, 20, true)).toBe('single')
   })
 
-  it('renders masthead and update badges within column budgets', () => {
+  it('renders masthead and update badges (available & staged U reload) within column budgets', () => {
     const state = createInitialCockpitState({
       projectId: 'p1',
       boardId: 'b1',
       snapshot: makeSnapshot(),
       updateNotice: { kind: 'available', version: '1.2.3' },
     })
+    const stagedState = createInitialCockpitState({
+      projectId: 'p1',
+      boardId: 'b1',
+      snapshot: makeSnapshot(),
+      updateNotice: { kind: 'staged', version: '1.2.4' },
+    })
     const palette = createTuiPalette('truecolor', 'dark')
+    const plainPalette = createTuiPalette('none', 'dark')
     expect(selectUpdateBadgeForBudget(state.updateNotice!, 40, palette)).toContain('1.2.3')
+    expect(selectUpdateBadgeForBudget(stagedState.updateNotice!, 40, plainPalette)).toBe(
+      '↑ v1.2.4 ready · U reload',
+    )
+    expect(selectUpdateBadgeForBudget(stagedState.updateNotice!, 20, plainPalette)).toBe(
+      '↑ v1.2.4 ready',
+    )
+    expect(selectUpdateBadgeForBudget(stagedState.updateNotice!, 10, plainPalette)).toBe('↑ v1.2.4')
 
-    for (const width of [50, 80, 140]) {
-      const masthead = renderBrandMasthead(
-        state,
-        width,
-        palette,
-        selectMastheadLayout(width, 30, true),
-      )
-      for (const line of masthead.lines) {
-        expect(visibleLength(line)).toBeLessThanOrEqual(width)
+    for (const current of [state, stagedState]) {
+      for (const width of [50, 80, 140]) {
+        const masthead = renderBrandMasthead(
+          current,
+          width,
+          palette,
+          selectMastheadLayout(width, 30, true),
+        )
+        for (const line of masthead.lines) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(width)
+        }
       }
     }
   })

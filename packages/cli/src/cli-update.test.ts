@@ -111,5 +111,54 @@ describe('cli-update formatters and command validation', () => {
     expect(JSON.parse(badFlag.stderr)).toMatchObject({
       error: { code: 'unknown_option' },
     })
+
+    // Unknown install channel returns manual_required (exit 0 on --check, exit 1 on update)
+    const unknownCheck = await runUpdateCommand(['--check', '--json'], {
+      ...baseOpts,
+      updater: {
+        currentVersion: '0.54.0',
+        execPath: '/nix/store/abc-supersonic/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+      },
+    })
+    expect(unknownCheck.exitCode).toBe(0)
+    expect(JSON.parse(unknownCheck.stdout)).toMatchObject({
+      channel: 'unknown',
+      action: 'manual_required',
+      updated: false,
+    })
+
+    const unknownUpdate = await runUpdateCommand(['--json'], {
+      ...baseOpts,
+      updater: {
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/my-app/node_modules/@supersonic-hq/cli/dist/index.js',
+      },
+    })
+    expect(unknownUpdate.exitCode).toBe(1)
+    expect(JSON.parse(unknownUpdate.stdout)).toMatchObject({
+      channel: 'unknown',
+      action: 'manual_required',
+      updated: false,
+    })
+
+    // Unsupported standalone platform returns manual_required
+    const unsupportedPlatform = await runUpdateCommand(['--json'], {
+      ...baseOpts,
+      platform: 'freebsd',
+      updater: {
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        arch: 'x64',
+      },
+    })
+    expect(unsupportedPlatform.exitCode).toBe(1)
+    expect(JSON.parse(unsupportedPlatform.stdout)).toMatchObject({
+      channel: 'standalone',
+      action: 'manual_required',
+      updated: false,
+    })
   })
 })
