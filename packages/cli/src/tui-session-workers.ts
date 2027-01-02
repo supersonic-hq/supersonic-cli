@@ -805,6 +805,7 @@ export function createTuiSessionWorkersController(
       repoRoot: cwd,
       inPlace: !resolvedWorktree,
       ...(homeDir ? { homeDir } : {}),
+      env,
       ...(worktreeBootstrap ? { worktreeBootstrap } : {}),
       customTemplates: latestConfig.custom_templates,
       ...(options.worktreeProvider ? { worktreeProvider: options.worktreeProvider } : {}),

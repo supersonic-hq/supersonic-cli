@@ -119,6 +119,16 @@ Options:
   -h, --help         Show help for agent setup
 `
 
+const OPTIONAL_CLI_ONLY_CLIENTS: ReadonlySet<OfficialMcpClientId> = new Set([
+  'claude-code',
+  'opencode',
+  'grok',
+])
+
+function supportsCliOnlyMode(clientId: OfficialMcpClientId): boolean {
+  return clientId === 'pi' || OPTIONAL_CLI_ONLY_CLIENTS.has(clientId)
+}
+
 function isOfficialClientId(value: string | undefined): value is OfficialMcpClientId {
   return value !== undefined && (OFFICIAL_MCP_CLIENTS as readonly string[]).includes(value)
 }
@@ -435,14 +445,7 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
       )
     }
 
-    if (
-      cliOnly &&
-      explicitClient !== undefined &&
-      explicitClient !== 'pi' &&
-      explicitClient !== 'claude-code' &&
-      explicitClient !== 'opencode' &&
-      explicitClient !== 'grok'
-    ) {
+    if (cliOnly && explicitClient !== undefined && !supportsCliOnlyMode(explicitClient)) {
       return fail(
         'cli_only_unsupported',
         `--cli-only is supported for pi (default), claude-code, opencode, and grok—not ${explicitClient}.`,
@@ -473,9 +476,7 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
       const spec = OFFICIAL_MCP_CLIENT_SPECS.find((item) => item.id === clientId)!
       const detected = isClientInstalled(clientId, dirs, isBinaryInstalled)
 
-      const useCliOnly =
-        clientId === 'pi' ||
-        (cliOnly && (clientId === 'claude-code' || clientId === 'opencode' || clientId === 'grok'))
+      const useCliOnly = clientId === 'pi' || (cliOnly && OPTIONAL_CLI_ONLY_CLIENTS.has(clientId))
 
       if (useCliOnly) {
         clientReports.push({

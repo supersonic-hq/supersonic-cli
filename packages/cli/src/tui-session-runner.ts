@@ -301,6 +301,7 @@ export function createTuiSessionRunnerController(
         : {}),
       repoRoot: cwd,
       ...(homeDir ? { homeDir } : {}),
+      env,
       cooldownMs: latestConfig.runner.cooldown_ms,
       postHandoffGraceMs: latestConfig.runner.post_handoff_grace_ms,
       permissions: latestConfig.runner.permissions,

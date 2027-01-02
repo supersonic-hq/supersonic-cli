@@ -17,6 +17,7 @@ export interface LaunchWorkerForSlotParams {
   projectId: string
   repoRoot: string
   homeDir?: string
+  env?: NodeJS.ProcessEnv
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>
   permissions: AgentPermissionMode
@@ -48,6 +49,7 @@ export async function launchWorkerForSlot(
     projectId,
     repoRoot,
     homeDir,
+    env,
     worktreeBootstrap,
     customTemplates,
     permissions,
@@ -99,6 +101,7 @@ export async function launchWorkerForSlot(
       ...(checkpoint ? { checkpoint } : {}),
     },
     ...(homeDir ? { homeDir } : {}),
+    ...(env ? { env } : {}),
     workspaceDir: repoRoot,
     ...(customTemplates ? { customTemplates } : {}),
   })

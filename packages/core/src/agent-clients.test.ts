@@ -1066,7 +1066,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(promptText).toContain('mode: "resume"')
   })
 
-  it('assembles verified model and thinking/effort CLI flags for all 5 official agents on run and resume', () => {
+  it('assembles verified model and thinking/effort CLI flags for all 6 official agents on run and resume', () => {
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
     const task = {
@@ -1331,6 +1331,28 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       'xhigh',
       '-p',
     ])
+    expect(grokRun.mcpConfigured).toBe(false)
+    expect(grokRun.mcpSetupHint).toContain('supersonic agent setup grok')
+
+    // Forwarding env honors GROK_HOME even when homeDir is explicitly provided
+    const customGrokHome = makeTempDir()
+    const customGrokConfigPath = join(customGrokHome, 'config.toml')
+    writeFileSync(
+      customGrokConfigPath,
+      '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+      'utf8',
+    )
+    const grokWithEnv = buildAgentLaunchSpec({
+      agent: 'grok',
+      task,
+      permissions: 'auto',
+      homeDir,
+      env: { GROK_HOME: customGrokHome },
+      workspaceDir,
+    })
+    expect(grokWithEnv.mcpConfigured).toBe(true)
+    expect(grokWithEnv.detectedConfigPath).toBe(customGrokConfigPath)
+    expect(grokWithEnv.mcpSetupHint).toBeUndefined()
     const grokResumeExact = buildAgentResumeSpec({
       agent: 'grok',
       model: 'grok-4.7',

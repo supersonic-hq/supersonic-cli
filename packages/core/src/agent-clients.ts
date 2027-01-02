@@ -670,6 +670,7 @@ export interface BuildLaunchSpecOptions {
   task: TaskPromptInput
   permissions?: AgentPermissionMode
   homeDir?: string
+  env?: NodeJS.ProcessEnv
   workspaceDir: string
   customTemplates?: Record<string, CustomAgentTemplate>
 }
@@ -883,6 +884,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     const detection = detectMcpClientConfig(options.agent, {
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       workspaceDir: options.workspaceDir,
+      ...(options.env ? { env: options.env } : {}),
     })
     const presetEnv = preset.env?.[permissions] ?? {}
     const mcpSetupHint = detection.configured

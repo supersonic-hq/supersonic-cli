@@ -446,4 +446,124 @@ describe('worker-stream-grok (Grok CLI NDJSON stream parser)', () => {
     parser.reset()
     expect(parser.sessionId).toBeUndefined()
   })
+
+  it('handles grok stream-json retry events mid-turn without dropping prior tool state or duplicating text', () => {
+    const sid = 'a71f72b0-991a-45e0-88e1-61f322001234'
+    const callId = 'call-retry-1'
+    const lines = [
+      JSON.stringify({
+        type: 'system',
+        subtype: 'init',
+        apiKeySource: 'login',
+        cwd: '/tmp/worktree',
+        session_id: sid,
+        model: 'grok-4.7',
+        permissionMode: 'default',
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Checking files...' }] },
+        session_id: sid,
+      }),
+      JSON.stringify({
+        type: 'tool_call',
+        subtype: 'started',
+        call_id: callId,
+        tool_call: { readToolCall: { args: { path: '/tmp/worktree/a.txt' } } },
+        session_id: sid,
+      }),
+      // Live grok 2.0.31 retry wire format:
+      // {"type":"retry","subtype":"starting","attempt":1,"is_resume":false,"session_id":"...","timestamp_ms":...}
+      JSON.stringify({
+        type: 'retry',
+        subtype: 'starting',
+        attempt: 1,
+        is_resume: false,
+        session_id: sid,
+        timestamp_ms: 1798875120000,
+      }),
+      // Retry with an explicit reason/error detail
+      JSON.stringify({
+        type: 'retry',
+        subtype: 'starting',
+        attempt: 2,
+        is_resume: false,
+        error: 'HTTP 429 overloaded',
+        session_id: sid,
+        timestamp_ms: 1798875125000,
+      }),
+      // Completed tool call after retry should pair with earlier started call (not re-announce tool_call)
+      JSON.stringify({
+        type: 'tool_call',
+        subtype: 'completed',
+        call_id: callId,
+        tool_call: {
+          readToolCall: {
+            args: { path: '/tmp/worktree/a.txt' },
+            result: { success: { content: 'ok\n', totalLines: 1, path: '/tmp/worktree/a.txt' } },
+          },
+        },
+        session_id: sid,
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Recovered and done.' }] },
+        session_id: sid,
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        duration_ms: 9120,
+        is_error: false,
+        result: 'Checking files...Recovered and done.',
+        session_id: sid,
+        usage: { inputTokens: 1200, outputTokens: 45 },
+      }),
+    ]
+
+    const { events, sessionId } = parseGrokLines(lines)
+    expect(sessionId).toBe(sid)
+    expect(events.filter((e) => e.type === 'session')).toHaveLength(1)
+    expect(events.filter((e) => e.type === 'raw_line')).toEqual([])
+
+    const errorEvents = events.filter((e) => e.type === 'error')
+    expect(errorEvents.map((e) => e.message)).toEqual([
+      'grok retrying model call (attempt 1)',
+      'grok retrying model call (attempt 2): HTTP 429 overloaded',
+    ])
+
+    // Tool call announced once; completed result paired after retry
+    expect(events.filter((e) => e.type === 'tool_call')).toHaveLength(1)
+    expect(events.filter((e) => e.type === 'tool_result')).toEqual([
+      expect.objectContaining({
+        toolCallId: callId,
+        toolName: 'read_file',
+        toolOutput: 'ok\n',
+        isError: false,
+      }),
+    ])
+
+    // Assistant text not duplicated by result line
+    expect(events.filter((e) => e.type === 'text').map((e) => e.text)).toEqual([
+      'Checking files...',
+      'Recovered and done.',
+    ])
+    expect(events.find((e) => e.type === 'usage')).toMatchObject({
+      tokensIn: 1200,
+      tokensOut: 45,
+    })
+    expect(events.find((e) => e.type === 'turn_complete')).toMatchObject({
+      text: 'Checking files...Recovered and done.',
+    })
+
+    // Edge cases: retry without attempt and with non-starting subtype
+    const edgeEvents = parseGrokLines([
+      JSON.stringify({ type: 'retry', subtype: 'backoff', reason: 'transient socket reset' }),
+      JSON.stringify({ type: 'retry' }),
+    ]).events
+    expect(edgeEvents.filter((e) => e.type === 'error').map((e) => e.message)).toEqual([
+      'grok retrying model call (backoff): transient socket reset',
+      'grok retrying model call',
+    ])
+  })
 })

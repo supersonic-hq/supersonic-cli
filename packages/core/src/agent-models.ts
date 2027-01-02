@@ -44,6 +44,7 @@ export const DEFAULT_CUSTOM_THINKING_LEVELS: readonly string[] = [
  * Verified primary sources:
  * - Claude Code aliases: https://code.claude.com/docs/en/model-config.md#model-aliases
  * - Codex models: https://developers.openai.com/codex/models.md
+ * - Grok CLI models: `grok models` (`grok 2.0.31`) / https://docs.grok.com/build
  */
 export const KNOWN_AGENT_MODELS: Readonly<
   Partial<Record<OfficialMcpClientId, readonly AgentModelOption[]>>

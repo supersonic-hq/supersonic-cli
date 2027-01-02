@@ -253,6 +253,29 @@ function extractStreamingJsonToolUpdateOutput(record: Record<string, unknown>): 
   }
 }
 
+function formatGrokRetryMessage(record: Record<string, unknown>): string {
+  const attempt = readStreamFiniteNumber(record['attempt'])
+  const subtype =
+    typeof record['subtype'] === 'string' &&
+    record['subtype'].length > 0 &&
+    record['subtype'] !== 'starting'
+      ? record['subtype']
+      : undefined
+  const detail = readErrorMessageFromValue(record['error'] ?? record['message'] ?? record['reason'])
+  const qualifiers: string[] = []
+  if (attempt !== undefined) {
+    qualifiers.push(`attempt ${String(attempt)}`)
+  }
+  if (subtype !== undefined) {
+    qualifiers.push(subtype)
+  }
+  const prefix =
+    qualifiers.length > 0
+      ? `grok retrying model call (${qualifiers.join(', ')})`
+      : 'grok retrying model call'
+  return detail ? `${prefix}: ${detail}` : prefix
+}
+
 function formatGrokResultError(record: Record<string, unknown>): string {
   if (typeof record['result'] === 'string' && record['result'].length > 0) {
     return record['result']
@@ -322,9 +345,12 @@ function readGrokUsage(
 /**
  * Stateful NDJSON record parser for Grok CLI (`grok 2.0.31+`).
  *
- * Supports both `--output-format stream-json` (primary preset format: `system/init`, `thinking`,
- * `assistant`, `tool_call` `started`/`completed`, `result`) and `--output-format streaming-json`
- * (`available_commands`, `thought`, `text`, `tool_call`, `tool_call_update`, `usage`, `end`).
+ * Supports `--output-format stream-json` (primary preset format: `system/init`, `thinking`,
+ * `assistant`, `tool_call` `started`/`completed`, `retry`, `result`) and also intentionally
+ * supports `--output-format streaming-json` (`available_commands`, `thought`, `text`,
+ * `tool_call`, `tool_call_update`, `usage`, `end`), which is Grok's documented headless
+ * streaming format in `docs.grok.com/build/cli/headless-scripting.md` and may be used by
+ * custom templates or external runs.
  */
 export function createGrokRecordParser(): AgentRecordParser {
   const session = createSessionIdTracker()
@@ -341,6 +367,34 @@ export function createGrokRecordParser(): AgentRecordParser {
     lastAssistantText = ''
     announcedToolCallIds.clear()
     toolNamesById.clear()
+  }
+
+  const emitUsage = (
+    usage: Record<string, unknown> | undefined,
+    record: Record<string, unknown>,
+    emit: (event: WorkerStreamEvent) => void,
+    options?: { readonly requireNonZero?: boolean },
+  ): boolean => {
+    const parsed = readGrokUsage(usage, record, prevCumulativeCostUsd)
+    prevCumulativeCostUsd = parsed.nextCumulativeCostUsd
+    const hasValues = options?.requireNonZero
+      ? (parsed.tokensIn !== undefined && parsed.tokensIn > 0) ||
+        (parsed.tokensOut !== undefined && parsed.tokensOut > 0) ||
+        (parsed.costUsd !== undefined && parsed.costUsd > 0)
+      : parsed.tokensIn !== undefined ||
+        parsed.tokensOut !== undefined ||
+        parsed.costUsd !== undefined
+    if (!hasValues) {
+      return false
+    }
+    emit({
+      type: 'usage',
+      ...(parsed.tokensIn !== undefined ? { tokensIn: parsed.tokensIn } : {}),
+      ...(parsed.tokensOut !== undefined ? { tokensOut: parsed.tokensOut } : {}),
+      ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
+      raw: record,
+    })
+    return true
   }
 
   const announceToolCall = (
@@ -599,21 +653,8 @@ export function createGrokRecordParser(): AgentRecordParser {
       // streaming-json usage
       if (recordType === 'usage') {
         const usage = isStreamRecord(record['usage']) ? record['usage'] : undefined
-        const parsed = readGrokUsage(usage, record, prevCumulativeCostUsd)
-        prevCumulativeCostUsd = parsed.nextCumulativeCostUsd
-        const nonZero =
-          (parsed.tokensIn !== undefined && parsed.tokensIn > 0) ||
-          (parsed.tokensOut !== undefined && parsed.tokensOut > 0) ||
-          (parsed.costUsd !== undefined && parsed.costUsd > 0)
-        if (nonZero) {
+        if (emitUsage(usage, record, emit, { requireNonZero: true })) {
           emittedUsageThisTurn = true
-          emit({
-            type: 'usage',
-            ...(parsed.tokensIn !== undefined ? { tokensIn: parsed.tokensIn } : {}),
-            ...(parsed.tokensOut !== undefined ? { tokensOut: parsed.tokensOut } : {}),
-            ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
-            raw: record,
-          })
         }
         return
       }
@@ -622,21 +663,7 @@ export function createGrokRecordParser(): AgentRecordParser {
       if (recordType === 'end') {
         const usage = isStreamRecord(record['usage']) ? record['usage'] : undefined
         if (!emittedUsageThisTurn && usage !== undefined) {
-          const parsed = readGrokUsage(usage, record, prevCumulativeCostUsd)
-          prevCumulativeCostUsd = parsed.nextCumulativeCostUsd
-          if (
-            parsed.tokensIn !== undefined ||
-            parsed.tokensOut !== undefined ||
-            parsed.costUsd !== undefined
-          ) {
-            emit({
-              type: 'usage',
-              ...(parsed.tokensIn !== undefined ? { tokensIn: parsed.tokensIn } : {}),
-              ...(parsed.tokensOut !== undefined ? { tokensOut: parsed.tokensOut } : {}),
-              ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
-              raw: record,
-            })
-          }
+          emitUsage(usage, record, emit)
         }
         if (record['stopReason'] === 'error') {
           emit(buildStreamErrorEvent(formatGrokResultError(record), record))
@@ -647,6 +674,12 @@ export function createGrokRecordParser(): AgentRecordParser {
           raw: record,
         })
         resetTurnState()
+        return
+      }
+
+      // stream-json retry (model call retried in-turn; prior steps remain active)
+      if (recordType === 'retry') {
+        emit(buildStreamErrorEvent(formatGrokRetryMessage(record), record))
         return
       }
 
@@ -663,21 +696,7 @@ export function createGrokRecordParser(): AgentRecordParser {
         }
 
         const usage = isStreamRecord(record['usage']) ? record['usage'] : undefined
-        const parsed = readGrokUsage(usage, record, prevCumulativeCostUsd)
-        prevCumulativeCostUsd = parsed.nextCumulativeCostUsd
-        if (
-          parsed.tokensIn !== undefined ||
-          parsed.tokensOut !== undefined ||
-          parsed.costUsd !== undefined
-        ) {
-          emit({
-            type: 'usage',
-            ...(parsed.tokensIn !== undefined ? { tokensIn: parsed.tokensIn } : {}),
-            ...(parsed.tokensOut !== undefined ? { tokensOut: parsed.tokensOut } : {}),
-            ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
-            raw: record,
-          })
-        }
+        emitUsage(usage, record, emit)
 
         const finalText =
           resultText !== undefined && resultText.length > 0

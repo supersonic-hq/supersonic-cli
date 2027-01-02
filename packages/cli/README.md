@@ -5,7 +5,7 @@ Official CLI, TUI task cockpit, local MCP stdio bridge, opt-in autonomous queue 
 ## Supersonic's Three Pillars
 
 1. **Web workspace ([gosupersonic.sh](https://gosupersonic.sh))** — Manage projects, boards, and human-gated task approvals in the browser.
-2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the unified `supersonic tui` app (board, Workers tab, and autonomous queue runner) and the auto-wired `supersonic mcp` stdio bridge connect securely across **Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, and **Standard MCP** clients.
+2. **Backend & MCP interface (`/mcp`)** — Authenticate once with `supersonic login` so the unified `supersonic tui` app (board, Workers tab, and autonomous queue runner) and the auto-wired `supersonic mcp` stdio bridge connect securely across **Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, **Grok CLI**, and **Standard MCP** clients.
 3. **Official agent skills ([supersonic-hq/supersonic-agent-skills](https://github.com/supersonic-hq/supersonic-agent-skills))** — Install Supersonic's skills in your repository (`npx skills add supersonic-hq/supersonic-agent-skills`) so agents follow lease, checkpoint, and handoff discipline.
 
 ## Install

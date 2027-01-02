@@ -228,6 +228,90 @@ describe('runner-spawner helpers', () => {
     expect(logs.some((l) => l.includes('created fresh worktree'))).toBe(true)
   })
 
+  it('forwards env to buildAgentLaunchSpec so GROK_HOME config suppresses false mcpSetupHint', async () => {
+    const { launchWorkerForSlot } = await import('./runner-spawner')
+    const dir = mkdtempSync(join(tmpdir(), 'supersonic-spawner-grok-home-'))
+    const repoRoot = join(dir, 'repo')
+    const homeDir = join(dir, 'home')
+    const grokHome = join(dir, 'custom-grok-home')
+    mkdirSync(repoRoot, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(grokHome, { recursive: true })
+    writeFileSync(
+      join(grokHome, 'config.toml'),
+      '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+      'utf8',
+    )
+
+    try {
+      const logs: string[] = []
+      const emittedMcpHints = new Set<string>()
+      let slot = {
+        boardId: 'b-1',
+        role: 'developer',
+        agent: 'grok',
+        taskId: 't-grok',
+        taskKey: 'ENG-449',
+        runId: 'run-grok-1',
+        worktreePath: repoRoot,
+        inPlace: true,
+        startedAt: 1_000,
+      }
+      let spawnedMcpConfigured = false
+      let spawnedHint: string | undefined = 'unset'
+
+      await launchWorkerForSlot({
+        projectId: 'p-1',
+        repoRoot,
+        homeDir,
+        env: { GROK_HOME: grokHome },
+        permissions: 'auto',
+        roleConfig: {
+          agent: 'grok',
+          max_concurrency: 1,
+          worktree: false,
+        },
+        slot,
+        taskTitle: 'Grok GROK_HOME test',
+        worktreeProvider: {
+          async ensureWorktree() {
+            return { path: repoRoot, inPlace: true, created: false, bootstrapped: false }
+          },
+          async isClean() {
+            return true
+          },
+          async removeWorktree() {
+            return { removed: true }
+          },
+        },
+        spawner: (spec) => {
+          spawnedMcpConfigured = spec.mcpConfigured
+          spawnedHint = spec.mcpSetupHint
+          return {
+            pid: 5151,
+            target: { host: 'headless', target: '/tmp/grok.log' },
+            waitForExit: async () => ({ exitCode: 0 }),
+          }
+        },
+        isStopped: () => false,
+        emittedMcpHints,
+        onSlotPatched: (patch) => {
+          slot = { ...slot, ...patch }
+          return slot
+        },
+        onWorking: () => undefined,
+        log: (msg) => logs.push(msg),
+      })
+
+      expect(spawnedMcpConfigured).toBe(true)
+      expect(spawnedHint).toBeUndefined()
+      expect(emittedMcpHints.size).toBe(0)
+      expect(logs.some((l) => l.includes('No Supersonic MCP config'))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('incrementally captures and persists real session_id from NDJSON logs for codex/antigravity/opencode and ignores custom_templates', () => {
     const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-session-capture-'))
     try {
