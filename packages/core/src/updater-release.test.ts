@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -18,13 +18,16 @@ import { http, HttpResponse } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { createTestServer } from './testing/msw'
 import {
+  CLI_OTA_BUSY_CODE,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
+  GITHUB_REPO,
   applyStandaloneCliUpdate,
   checkCliUpdate,
   compareSemver,
   getPackageManagerUpgradeSpec,
   isBinaryDirWritable,
+  isCliOtaBusyError,
   isNewerVersion,
   normalizeVersion,
   parseSemver,
@@ -407,5 +410,84 @@ describe('updater-release cli-ota integration via MSW', () => {
     )
     expect(viaPm.ok).toBe(true)
     expect(viaPm.spec.displayCommand).toBe('bun add -g @supersonic-hq/cli@0.55.0')
+  })
+
+  it('runs verifyArgs [--version] smoke check before swap and verifies Ed25519 publicKey when supplied', async () => {
+    const dir = makeTempDir()
+    const binPath = join(dir, 'supersonic')
+    writeFileSync(binPath, '#!/bin/sh\necho "0.54.0"\n', { mode: 0o755 })
+
+    const assetName = 'supersonic-darwin-arm64'
+    const failingPayload = Buffer.from('#!/bin/sh\nexit 1\n', 'utf8')
+    const failingSha = sha256(failingPayload)
+
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: `https://github.com/${GITHUB_REPO}/releases/tag/v0.55.0`,
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
+        HttpResponse.text(`${failingSha}  ${assetName}\n`),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
+        () => new HttpResponse(failingPayload, { status: 200 }),
+      ),
+    )
+
+    // Default verifyArgs: ['--version'] rejects a staged binary that exits non-zero
+    await expect(
+      applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+      }),
+    ).rejects.toThrow(/Staged smoke check failed/i)
+    expect(readFileSync(binPath, 'utf8')).toBe('#!/bin/sh\necho "0.54.0"\n')
+
+    // Valid Ed25519 signed manifest passes with publicKey + verifyArgs
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
+    const goodPayload = Buffer.from('#!/bin/sh\necho "0.55.0"\n', 'utf8')
+    const manifestBytes = Buffer.from(`${sha256(goodPayload)}  ${assetName}\n`, 'utf8')
+    const prefix = Buffer.from(`cli-ota/v1\n${GITHUB_REPO}\nv0.55.0\n`, 'utf8')
+    const signature = sign(null, Buffer.concat([prefix, manifestBytes]), privateKey)
+
+    server.use(
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`,
+        () => new HttpResponse(manifestBytes, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt.sig`,
+        () => new HttpResponse(signature, { status: 200 }),
+      ),
+      http.get(
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
+        () => new HttpResponse(goodPayload, { status: 200 }),
+      ),
+    )
+
+    const signedRes = await applyStandaloneCliUpdate({
+      binaryPath: binPath,
+      currentVersion: '0.54.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: publicPem,
+    })
+    expect(signedRes.status).toBe('updated')
+    expect(readFileSync(binPath).equals(goodPayload)).toBe(true)
+
+    // isCliOtaBusyError detects CLI_OTA_BUSY error code accurately
+    const busyErr = Object.assign(new Error('busy'), { code: CLI_OTA_BUSY_CODE })
+    expect(isCliOtaBusyError(busyErr)).toBe(true)
+    expect(isCliOtaBusyError(new Error('other'))).toBe(false)
   })
 })

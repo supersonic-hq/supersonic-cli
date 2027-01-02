@@ -112,6 +112,13 @@ describe('cli-update formatters and command validation', () => {
       error: { code: 'unknown_option' },
     })
 
+    // Retired --background flag is rejected as an unknown option
+    const retiredBg = await runUpdateCommand(['--background', '--json'], baseOpts)
+    expect(retiredBg.exitCode).toBe(1)
+    expect(JSON.parse(retiredBg.stderr)).toMatchObject({
+      error: { code: 'unknown_option' },
+    })
+
     // Unknown install channel returns manual_required (exit 0 on --check, exit 1 on update)
     const unknownCheck = await runUpdateCommand(['--check', '--json'], {
       ...baseOpts,

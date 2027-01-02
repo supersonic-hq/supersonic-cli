@@ -1,59 +1,50 @@
-import { createHash } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
-  realpathSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { http, HttpResponse } from 'msw'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { OFFICIAL_SKILLS_SOURCE } from './skills-updater'
 import {
-  OFFICIAL_SKILLS_SOURCE,
-  SKILLS_UPSTREAM_COMMIT_URL,
-  formatSkillDriftNotice,
-} from './skills-updater'
-import { createTestServer } from './testing/msw'
-import {
-  GITHUB_RELEASES_DOWNLOAD_BASE,
-  GITHUB_RELEASES_LATEST_URL,
+  CLI_OTA_BUSY_CODE,
   InstallChannelSchema,
+  STANDALONE_VERIFY_ARGS,
   TUI_UPDATE_POLL_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
-  UPDATE_LOCK_STALE_MS,
-  acquireUpdateLock,
   compareSemver,
-  defaultBackgroundUpdateSpawner,
   detectInstallChannel,
   detectInstalledPlugins,
+  enterCliAutoUpdate,
   formatCliUpdateNotice,
   formatPluginRefreshReminder,
   formatRunnerUpdateNotice,
   getPackageManagerUpgradeSpec,
   isAutoUpdateDisabledByEnv,
+  isCliOtaBusyError,
+  isCliOtaCommitInProgress,
   isNewerVersion,
   isSkillsCheckDue,
-  isUpdateCheckDue,
+  loadCliOtaState,
   loadUpdateState,
-  maybeScheduleAutoUpdate,
   normalizeVersion,
   parseSemver,
+  resolveOtaCacheDir,
   resolvePassiveUpdateNotice,
-  runBackgroundUpdateWorker,
   saveUpdateState,
   shouldRunAutoUpdate,
   upgradeViaPackageManager,
-  type BackgroundUpdateSpawnSpec,
+  type CliAutoUpdateOptions,
 } from './updater'
 
-const server = createTestServer()
 const tempDirs: string[] = []
 const lockedDirsToRestore: string[] = []
 
@@ -63,16 +54,7 @@ function makeTempDir(): string {
   return dir
 }
 
-function sha256(data: Uint8Array): string {
-  return createHash('sha256').update(data).digest('hex').toLowerCase()
-}
-
-beforeAll(() => {
-  server.listen({ onUnhandledFrame: 'error' })
-})
-
 afterEach(() => {
-  server.resetHandlers()
   while (lockedDirsToRestore.length > 0) {
     const dir = lockedDirsToRestore.pop()
     if (dir && existsSync(dir)) {
@@ -85,10 +67,6 @@ afterEach(() => {
       rmSync(dir, { recursive: true, force: true })
     }
   }
-})
-
-afterAll(() => {
-  server.close()
 })
 
 describe('semver utilities & constants', () => {
@@ -202,7 +180,7 @@ describe('detectInstallChannel', () => {
     ).toEqual({ channel: 'pnpm', packageManager: 'pnpm', binaryPath: null })
   })
 
-  it('classifies Homebrew, Nix, third-party shims, project-local node_modules, and ambiguous paths as unknown', () => {
+  it('classifies Homebrew, Nix, third-party shims (including XDG mise/shims), project-local node_modules, and ambiguous paths as unknown', () => {
     const unknownCases = [
       // Homebrew standalone & Cellar
       {
@@ -232,7 +210,7 @@ describe('detectInstallChannel', () => {
         argv1: '/nix/store/abc-supersonic/lib/node_modules/@supersonic-hq/cli/dist/index.js',
         env: {},
       },
-      // Third-party shims / Yarn / Volta
+      // Third-party shims / Yarn / Volta / asdf / mise (both ~/.mise/shims and XDG ~/.local/share/mise/shims)
       {
         execPath: '/usr/local/bin/node',
         argv1: '/Users/dev/.volta/tools/image/packages/@supersonic-hq/cli/dist/index.js',
@@ -246,6 +224,16 @@ describe('detectInstallChannel', () => {
       {
         execPath: '/usr/local/bin/node',
         argv1: '/Users/dev/.asdf/shims/supersonic',
+        env: {},
+      },
+      {
+        execPath: '/Users/dev/.local/share/mise/shims/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        env: {},
+      },
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/.local/share/mise/shims/supersonic',
         env: {},
       },
       // Project-local node_modules (npm, bun, pnpm)
@@ -346,7 +334,7 @@ describe('detectInstallChannel', () => {
 })
 
 describe('shouldRunAutoUpdate guards', () => {
-  it('enforces strict machine-mode, opt-out, non-TTY, CI, and dev/ephemeral/unknown guards', () => {
+  it('enforces strict machine-mode, opt-out, CLI_OTA_DISABLE, non-TTY, CI, and dev/ephemeral/unknown guards', () => {
     const base = {
       command: 'status',
       args: [] as string[],
@@ -364,8 +352,10 @@ describe('shouldRunAutoUpdate guards', () => {
     expect(shouldRunAutoUpdate({ ...base, args: ['--json'] })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, args: ['--once', '--json'] })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, args: ['--print-url'] })).toBe(false)
+    expect(shouldRunAutoUpdate({ ...base, args: ['--help'] })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { CI: '1' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { CI: 'true' } })).toBe(false)
+    expect(shouldRunAutoUpdate({ ...base, env: { CLI_OTA_DISABLE: '1' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { SUPERSONIC_NO_AUTO_UPDATE: '1' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, env: { SUPERSONIC_NO_AUTO_UPDATE: 'true' } })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, isStdoutTty: false })).toBe(false)
@@ -377,737 +367,393 @@ describe('shouldRunAutoUpdate guards', () => {
     expect(shouldRunAutoUpdate({ ...base, channel: 'pnpm' })).toBe(true)
 
     expect(isAutoUpdateDisabledByEnv({ SUPERSONIC_NO_AUTO_UPDATE: 'TRUE' })).toBe(true)
+    expect(isAutoUpdateDisabledByEnv({ CLI_OTA_DISABLE: '1' })).toBe(true)
+    expect(isAutoUpdateDisabledByEnv({ CLI_OTA_DISABLE: '0' })).toBe(false)
     expect(isAutoUpdateDisabledByEnv({ SUPERSONIC_NO_AUTO_UPDATE: '0' })).toBe(false)
   })
 })
 
-describe('update state cache and lockfile', () => {
-  it('persists update-state.json with 4h TTL and fails open on corrupt JSON', () => {
-    const configDir = makeTempDir()
-    expect(loadUpdateState(configDir)).toEqual({})
-    expect(isUpdateCheckDue({}, 1_000_000)).toBe(true)
+describe('cli-ota statePath, commit detection, passive notices, and skills cache', () => {
+  it('persists skills update-state.json and fails open on corrupt JSON', () => {
+    const cacheDir = makeTempDir()
+    expect(loadUpdateState(cacheDir)).toEqual({})
+    expect(isSkillsCheckDue({}, 1_000_000)).toBe(true)
 
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
+    const t0 = Date.parse('2027-01-02T08:00:00.000Z')
     saveUpdateState(
       {
-        last_checked_at: new Date(t0).toISOString(),
-        latest_version: '0.13.0',
-        staged_version: '0.13.0',
-        channel: 'standalone',
+        skills_last_checked_at: new Date(t0).toISOString(),
+        skills_latest_commit: 'abcdef1234567890',
       },
-      configDir,
+      cacheDir,
     )
 
-    const loaded = loadUpdateState(configDir)
-    expect(loaded.latest_version).toBe('0.13.0')
-    expect(loaded.staged_version).toBe('0.13.0')
-    expect(isUpdateCheckDue(loaded, t0 + UPDATE_CHECK_INTERVAL_MS - 1_000)).toBe(false)
-    expect(isUpdateCheckDue(loaded, t0 + UPDATE_CHECK_INTERVAL_MS)).toBe(true)
+    const loaded = loadUpdateState(cacheDir)
+    expect(loaded.skills_latest_commit).toBe('abcdef1234567890')
+    expect(isSkillsCheckDue(loaded, t0 + UPDATE_CHECK_INTERVAL_MS - 1_000)).toBe(false)
+    expect(isSkillsCheckDue(loaded, t0 + UPDATE_CHECK_INTERVAL_MS)).toBe(true)
 
-    writeFileSync(join(configDir, 'update-state.json'), '{not-valid-json')
-    expect(loadUpdateState(configDir)).toEqual({})
+    writeFileSync(join(cacheDir, 'update-state.json'), '{not-valid-json')
+    expect(loadUpdateState(cacheDir)).toEqual({})
   })
 
-  it('prevents concurrent lock acquisition and recovers stale or dead-PID locks', () => {
-    const configDir = makeTempDir()
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
+  it('reads cli-ota result.json statePath and resolves passive update notices across statuses and channels', () => {
+    const dir = makeTempDir()
+    const statePath = join(dir, 'result.json')
+    expect(loadCliOtaState(undefined)).toBeNull()
+    expect(loadCliOtaState(statePath)).toBeNull()
 
-    const lock1 = acquireUpdateLock(configDir, {
-      nowMs: t0,
-      pid: 4242,
-      isPidAlive: () => true,
-    })
-    expect(lock1).not.toBeNull()
+    writeFileSync(
+      statePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'updated', latestVersion: '0.55.0' }),
+    )
+    const updatedState = loadCliOtaState(statePath)
+    expect(updatedState?.status).toBe('updated')
 
-    const lock2 = acquireUpdateLock(configDir, {
-      nowMs: t0 + 10_000,
-      pid: 4243,
-      isPidAlive: (pid) => pid === 4242,
-    })
-    expect(lock2).toBeNull()
+    for (const channel of ['standalone', 'npm', 'bun', 'pnpm'] as const) {
+      expect(
+        resolvePassiveUpdateNotice({ otaState: updatedState, currentVersion: '0.54.0', channel }),
+      ).toEqual({ kind: 'staged', version: '0.55.0' })
+      expect(
+        resolvePassiveUpdateNotice({ otaState: updatedState, currentVersion: '0.55.0', channel }),
+      ).toBeNull()
+    }
+    expect(
+      resolvePassiveUpdateNotice({
+        otaState: updatedState,
+        currentVersion: '0.54.0',
+        channel: 'unknown',
+      }),
+    ).toBeNull()
 
-    const lock3 = acquireUpdateLock(configDir, {
-      nowMs: t0 + 10_000,
-      pid: 4243,
-      isPidAlive: () => false,
-    })
-    expect(lock3).not.toBeNull()
+    const deferredState = {
+      checkedAt: Date.now(),
+      status: 'deferred' as const,
+      latestVersion: '0.55.0',
+      reason: 'sessions',
+    }
+    expect(
+      resolvePassiveUpdateNotice({
+        otaState: deferredState,
+        currentVersion: '0.54.0',
+        channel: 'standalone',
+        platform: 'darwin',
+      }),
+    ).toEqual({ kind: 'available', version: '0.55.0' })
 
-    const lock4 = acquireUpdateLock(configDir, {
-      nowMs: t0 + UPDATE_LOCK_STALE_MS + 60_000,
-      pid: 4244,
-      isPidAlive: () => true,
-    })
-    expect(lock4).not.toBeNull()
-    lock4?.release()
-    expect(existsSync(join(configDir, 'update.lock'))).toBe(false)
+    // Windows standalone cannot self-update in place -> canSelfUpdate: false
+    expect(
+      resolvePassiveUpdateNotice({
+        otaState: { checkedAt: Date.now(), status: 'manual', latestVersion: '0.55.0' },
+        currentVersion: '0.54.0',
+        channel: 'standalone',
+        platform: 'win32',
+      }),
+    ).toEqual({ kind: 'available', version: '0.55.0', canSelfUpdate: false })
+
+    // Error/current statuses emit no notice
+    expect(
+      resolvePassiveUpdateNotice({
+        otaState: { checkedAt: Date.now(), status: 'error', latestVersion: '0.55.0' },
+        currentVersion: '0.54.0',
+        channel: 'standalone',
+      }),
+    ).toBeNull()
+
+    // Corrupt result.json fails open
+    writeFileSync(statePath, '{corrupt')
+    expect(loadCliOtaState(statePath)).toBeNull()
+
+    expect(formatCliUpdateNotice({ kind: 'staged', version: '0.55.0' }, '0.54.0')).toContain(
+      'press U in supersonic tui',
+    )
+    expect(formatCliUpdateNotice({ kind: 'available', version: '0.55.0' }, '0.54.0')).toContain(
+      'supersonic update',
+    )
+    expect(formatRunnerUpdateNotice({ kind: 'staged', version: '0.55.0' }, '0.54.0')).toContain(
+      'Update ready: v0.55.0',
+    )
+    expect(formatRunnerUpdateNotice({ kind: 'available', version: '0.55.0' }, '0.54.0')).toContain(
+      'Update available: v0.54.0 → v0.55.0',
+    )
   })
-})
 
-describe('background OTA worker lifecycle & passive notices', () => {
-  it('runs exact upgrade commands for bun, pnpm, and npm with failure fallback', async () => {
-    expect(getPackageManagerUpgradeSpec('bun').displayCommand).toBe(
-      'bun add -g @supersonic-hq/cli@latest',
-    )
-    expect(getPackageManagerUpgradeSpec('pnpm').displayCommand).toBe(
-      'pnpm add -g @supersonic-hq/cli@latest',
-    )
-    expect(getPackageManagerUpgradeSpec('npm').displayCommand).toBe(
-      'npm install -g @supersonic-hq/cli@latest',
+  it('detects live cli-ota commit locks while ignoring dead PIDs', () => {
+    const dir = makeTempDir()
+    const statePath = join(dir, 'result.json')
+    const workerDir = join(dir, 'worker')
+    mkdirSync(workerDir, { recursive: true })
+
+    expect(isCliOtaCommitInProgress(statePath)).toBe(false)
+
+    // Active phase (not commit) -> false
+    writeFileSync(join(workerDir, 'active-4242--launch-1-uuid'), '')
+    expect(isCliOtaCommitInProgress(statePath, () => true)).toBe(false)
+
+    // Commit phase with dead worker PID -> false
+    writeFileSync(join(workerDir, 'commit-9999--launch-1-uuid'), '')
+    expect(isCliOtaCommitInProgress(statePath, () => false)).toBe(false)
+
+    // Commit phase with live worker PID -> true
+    expect(isCliOtaCommitInProgress(statePath, (pid) => pid === 9999)).toBe(true)
+
+    // Commit phase where worker died but detached package manager PID is still alive -> true
+    writeFileSync(join(workerDir, 'commit-1111-2222-launch-1-uuid'), '')
+    expect(isCliOtaCommitInProgress(statePath, (pid) => pid === 2222)).toBe(true)
+  })
+
+  it('detects installed plugins and builds refresh reminder without mutating files', () => {
+    const homeDir = makeTempDir()
+    expect(detectInstalledPlugins({ homeDir, env: {} })).toEqual([])
+    expect(formatPluginRefreshReminder([])).toBeNull()
+
+    mkdirSync(join(homeDir, '.config', 'herdr-app', 'mods', 'supersonic'), { recursive: true })
+    mkdirSync(join(homeDir, '.local', 'share', 'supersonic', 'plugins', 'orca'), {
+      recursive: true,
+    })
+    mkdirSync(join(homeDir, '.config', 'rex', 'plugins', 'supersonic', 'lua'), { recursive: true })
+
+    const targets = detectInstalledPlugins({ homeDir, env: {} })
+    expect(targets).toEqual(['herdr', 'orca', 'rex'])
+    expect(formatPluginRefreshReminder(targets)).toContain(
+      'supersonic setup herdr && supersonic setup orca && supersonic setup rex',
     )
 
-    const calls: Array<{ bin: string; args: readonly string[] }> = []
-    const ok = await upgradeViaPackageManager(
+    expect(getPackageManagerUpgradeSpec('npm', '0.55.0').displayCommand).toBe(
+      'npm install -g @supersonic-hq/cli@0.55.0',
+    )
+  })
+
+  it('executes package manager upgrades through upgradeViaPackageManager helper', async () => {
+    const ran: Array<{ bin: string; args: readonly string[] }> = []
+    const res = await upgradeViaPackageManager(
       'pnpm',
       async (bin, args) => {
-        calls.push({ bin, args })
-        return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+        ran.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
       },
       '0.55.0',
     )
-    expect(ok.ok).toBe(true)
-    expect(calls).toEqual([{ bin: 'pnpm', args: ['add', '-g', '@supersonic-hq/cli@0.55.0'] }])
-
-    const fail = await upgradeViaPackageManager('npm', async () => ({
-      ok: false,
-      exitCode: 1,
-      stdout: '',
-      stderr: 'EACCES',
-    }))
-    expect(fail.ok).toBe(false)
-    expect(fail.spec.displayCommand).toBe('npm install -g @supersonic-hq/cli@latest')
+    expect(res.ok).toBe(true)
+    expect(ran).toEqual([{ bin: 'pnpm', args: ['add', '-g', '@supersonic-hq/cli@0.55.0'] }])
   })
+})
 
-  it('detects installed Herdr, Orca, and Rex host plugins without mutating them', () => {
-    const home = makeTempDir()
-    const configHome = join(home, '.config')
-    const dataHome = join(home, '.local', 'share')
-    const env: NodeJS.ProcessEnv = {
-      XDG_CONFIG_HOME: configHome,
-      XDG_DATA_HOME: dataHome,
-    }
-
-    expect(detectInstalledPlugins({ homeDir: home, env })).toEqual([])
-    expect(formatPluginRefreshReminder([])).toBeNull()
-
-    mkdirSync(join(configHome, 'herdr-app', 'mods', 'supersonic'), { recursive: true })
-    mkdirSync(join(dataHome, 'supersonic', 'plugins', 'orca'), { recursive: true })
-    mkdirSync(join(configHome, 'rex', 'plugins', 'supersonic', 'lua'), { recursive: true })
-
-    const detected = detectInstalledPlugins({ homeDir: home, env })
-    expect(detected).toEqual(['herdr', 'orca', 'rex'])
-    expect(formatPluginRefreshReminder(detected)).toBe(
-      'Detected installed host plugins (herdr, orca, rex); refresh if needed: supersonic setup herdr && supersonic setup orca && supersonic setup rex',
-    )
-  })
-
-  it('resolves staged notices for both standalone and global npm/bun/pnpm channels', () => {
-    const state = {
-      latest_version: '0.55.0',
-      staged_version: '0.55.0',
-    }
-    for (const channel of ['standalone', 'npm', 'bun', 'pnpm'] as const) {
-      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel })).toEqual({
-        kind: 'staged',
-        version: '0.55.0',
-      })
-      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.55.0', channel })).toBeNull()
-    }
-    for (const channel of ['dev', 'ephemeral', 'unknown'] as const) {
-      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel })).toBeNull()
-    }
-  })
-
-  it('schedules detached background checks when stale (4h TTL), swaps standalone binary via cli-ota, and formats notices', async () => {
-    const configDir = makeTempDir()
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    writeFileSync(binPath, 'v0.12.0-bin', { mode: 0o755 })
-
-    const spawned: BackgroundUpdateSpawnSpec[] = []
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
-
-    const sched = maybeScheduleAutoUpdate({
-      command: 'status',
-      args: [],
-      cacheDir: configDir,
-      env: {},
-      isStdoutTty: true,
-      currentVersion: '0.12.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0,
-      spawnBackground: (spec) => {
-        spawned.push(spec)
-      },
-    })
-    expect(sched.allowed).toBe(true)
-    expect(sched.spawned).toBe(true)
-    expect(sched.notice).toBeNull()
-    expect(spawned).toHaveLength(1)
-    expect(spawned[0]?.command).toBe(realpathSync(binPath))
-    expect(spawned[0]?.args).toEqual(['update', '--background'])
-    expect(spawned[0]?.env['SUPERSONIC_CACHE_DIR']).toBe(configDir)
-
-    const newBin = Buffer.from('#!/bin/sh\necho "v0.13.0-bin"\n', 'utf8')
-    const hash = sha256(newBin)
-    server.use(
-      http.head(
-        GITHUB_RELEASES_LATEST_URL,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
-            },
-          }),
-      ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
-        () => new HttpResponse(newBin, { status: 200 }),
-      ),
-    )
-
-    const workerRes = await runBackgroundUpdateWorker({
-      cacheDir: configDir,
-      env: {},
-      platform: 'darwin',
-      arch: 'arm64',
-      currentVersion: '0.12.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0,
-      pid: 31337,
-    })
-    expect(workerRes).toEqual({
-      skipped: false,
-      latestVersion: '0.13.0',
-      stagedVersion: '0.13.0',
-    })
-    expect(readFileSync(binPath).equals(newBin)).toBe(true)
-
-    // Subsequent launch within 4h does NOT spawn again, and exposes staged notice
-    const sched2 = maybeScheduleAutoUpdate({
-      command: 'tui',
-      args: [],
-      cacheDir: configDir,
-      env: {},
-      isStdoutTty: true,
-      currentVersion: '0.12.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0 + UPDATE_CHECK_INTERVAL_MS - 1_000,
-      spawnBackground: (spec) => {
-        spawned.push(spec)
-      },
-    })
-    expect(sched2.spawned).toBe(false)
-    expect(sched2.notice).toEqual({ kind: 'staged', version: '0.13.0' })
-    expect(formatCliUpdateNotice(sched2.notice!, '0.12.0')).toContain('v0.13.0 staged')
-    expect(formatRunnerUpdateNotice(sched2.notice!, '0.12.0')).toContain('restart supersonic tui')
-
-    // After 4h TTL elapses, schedules again
-    const sched3 = maybeScheduleAutoUpdate({
-      command: 'tui',
-      args: [],
-      cacheDir: configDir,
-      env: {},
-      isStdoutTty: true,
-      currentVersion: '0.12.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0 + UPDATE_CHECK_INTERVAL_MS,
-      spawnBackground: (spec) => {
-        spawned.push(spec)
-      },
-    })
-    expect(sched3.spawned).toBe(true)
-
-    // Once running v0.13.0, passive notice automatically clears
-    expect(
-      resolvePassiveUpdateNotice({
-        state: loadUpdateState(configDir),
-        currentVersion: '0.13.0',
-        channel: 'standalone',
-      }),
-    ).toBeNull()
-  })
-
-  it('preserves staged_version on status=current after 4h rollover so open older TUIs keep U reload active', async () => {
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
-    const t4h = t0 + UPDATE_CHECK_INTERVAL_MS
-
-    // 1. Standalone channel: v0.54.0 stages v0.55.0; 4h later, open v0.54.0 TUI spawns updated v0.55.0 binary on disk
-    const standaloneCacheDir = makeTempDir()
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    writeFileSync(binPath, 'v0.54.0-bin', { mode: 0o755 })
-    const newBin = Buffer.from('#!/bin/sh\necho "v0.55.0-bin"\n', 'utf8')
-    const hash = sha256(newBin)
-
-    server.use(
-      http.head(
-        GITHUB_RELEASES_LATEST_URL,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
-            },
-          }),
-      ),
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/supersonic-darwin-arm64`,
-        () => new HttpResponse(newBin, { status: 200 }),
-      ),
-    )
-
-    const initialStandalone = await runBackgroundUpdateWorker({
-      cacheDir: standaloneCacheDir,
-      env: {},
-      platform: 'darwin',
-      arch: 'arm64',
-      currentVersion: '0.54.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0,
-    })
-    expect(initialStandalone.stagedVersion).toBe('0.55.0')
-
-    // 4h later: spawned worker is the updated v0.55.0 executable on disk -> status === 'current'
-    const rolloverStandalone = await runBackgroundUpdateWorker({
-      cacheDir: standaloneCacheDir,
-      env: {},
-      platform: 'darwin',
-      arch: 'arm64',
-      currentVersion: '0.55.0',
-      execPath: binPath,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t4h,
-    })
-    expect(rolloverStandalone).toEqual({
-      skipped: false,
-      latestVersion: '0.55.0',
-      stagedVersion: '0.55.0',
-    })
-
-    const standaloneState = loadUpdateState(standaloneCacheDir)
-    expect(standaloneState.staged_version).toBe('0.55.0')
-    // Open older v0.54.0 TUI still sees 'staged' (U reload remains enabled)
-    expect(
-      resolvePassiveUpdateNotice({
-        state: standaloneState,
-        currentVersion: '0.54.0',
-        channel: 'standalone',
-      }),
-    ).toEqual({ kind: 'staged', version: '0.55.0' })
-    // Newly launched v0.55.0 process sees no notice
-    expect(
-      resolvePassiveUpdateNotice({
-        state: standaloneState,
-        currentVersion: '0.55.0',
-        channel: 'standalone',
-      }),
-    ).toBeNull()
-
-    // 2. Global npm channel: v0.54.0 stages v0.55.0; 4h later, updated v0.55.0 CLI sees status === 'current'
-    const npmCacheDir = makeTempDir()
-    server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
-        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.55.0' }),
-      ),
-    )
-
-    const initialNpm = await runBackgroundUpdateWorker({
-      cacheDir: npmCacheDir,
-      env: {},
-      currentVersion: '0.54.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-      nowMs: t0,
-      runPackageManagerCommand: async () => ({ ok: true, exitCode: 0, stdout: 'ok', stderr: '' }),
-    })
-    expect(initialNpm.stagedVersion).toBe('0.55.0')
-
-    const rolloverNpm = await runBackgroundUpdateWorker({
-      cacheDir: npmCacheDir,
-      env: {},
-      currentVersion: '0.55.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-      nowMs: t4h,
-    })
-    expect(rolloverNpm).toEqual({
-      skipped: false,
-      latestVersion: '0.55.0',
-      stagedVersion: '0.55.0',
-    })
-
-    const npmState = loadUpdateState(npmCacheDir)
-    expect(npmState.staged_version).toBe('0.55.0')
-    expect(
-      resolvePassiveUpdateNotice({
-        state: npmState,
-        currentVersion: '0.54.0',
-        channel: 'npm',
-      }),
-    ).toEqual({ kind: 'staged', version: '0.55.0' })
-    expect(
-      resolvePassiveUpdateNotice({
-        state: npmState,
-        currentVersion: '0.55.0',
-        channel: 'npm',
-      }),
-    ).toBeNull()
-  })
-
-  it('handles unwritable binary dir and EEXIST .ota.tmp in background worker without deleting .ota.tmp', async () => {
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
-    server.use(
-      http.head(
-        GITHUB_RELEASES_LATEST_URL,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
-            },
-          }),
-      ),
-    )
-
-    // Case 1: Leftover <binaryPath>.ota.tmp -> preserve .ota.tmp + record hint + latest_version
-    const cacheDir1 = makeTempDir()
-    const binDir1 = makeTempDir()
-    const binPath1 = join(binDir1, 'supersonic')
-    writeFileSync(binPath1, 'v0.54.0-bin', { mode: 0o755 })
-    const otaTmp = `${realpathSync(binPath1)}.ota.tmp`
-    writeFileSync(otaTmp, 'partial-crash-file', { mode: 0o600 })
-
-    const eexistRes = await runBackgroundUpdateWorker({
-      cacheDir: cacheDir1,
-      env: {},
-      platform: 'darwin',
-      arch: 'arm64',
-      currentVersion: '0.54.0',
-      execPath: binPath1,
-      argv1: '/$bunfs/root/supersonic',
-      nowMs: t0,
-    })
-    expect(eexistRes.skipped).toBe(false)
-    expect(eexistRes.latestVersion).toBe('0.55.0')
-    expect(eexistRes.stagedVersion).toBeUndefined()
-    expect(readFileSync(otaTmp, 'utf8')).toBe('partial-crash-file')
-    const state1 = loadUpdateState(cacheDir1)
-    expect(state1.last_error).toContain('.ota.tmp')
-    expect(state1.staged_version).toBeUndefined()
-    expect(
-      resolvePassiveUpdateNotice({
-        state: state1,
-        currentVersion: '0.54.0',
-        channel: 'standalone',
-      }),
-    ).toEqual({ kind: 'available', version: '0.55.0' })
-
-    // Case 2: Unwritable directory -> fallback to available notice without throwing
-    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
-      const cacheDir2 = makeTempDir()
-      const binDir2 = makeTempDir()
-      const binPath2 = join(binDir2, 'supersonic')
-      writeFileSync(binPath2, 'v0.54.0-bin', { mode: 0o755 })
-      chmodSync(binDir2, 0o555)
-      lockedDirsToRestore.push(binDir2)
-
-      const unwritableRes = await runBackgroundUpdateWorker({
-        cacheDir: cacheDir2,
-        env: {},
-        platform: 'darwin',
-        arch: 'arm64',
-        currentVersion: '0.54.0',
-        execPath: binPath2,
-        argv1: '/$bunfs/root/supersonic',
-        nowMs: t0,
-      })
-      expect(unwritableRes.skipped).toBe(false)
-      expect(unwritableRes.latestVersion).toBe('0.55.0')
-      expect(unwritableRes.stagedVersion).toBeUndefined()
-      const state2 = loadUpdateState(cacheDir2)
-      expect(state2.last_error).toContain('Cannot write to')
-      expect(
-        resolvePassiveUpdateNotice({
-          state: state2,
-          currentVersion: '0.54.0',
-          channel: 'standalone',
-        }),
-      ).toEqual({ kind: 'available', version: '0.55.0' })
-    }
-  })
-
-  it('auto-updates verified global npm, bun, and pnpm installs in background worker and falls back on error', async () => {
-    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
-    server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
-        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.55.0' }),
-      ),
-    )
-
-    const cases = [
-      {
-        channel: 'npm' as const,
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-        expectedBin: 'npm',
-        expectedArgs: ['install', '-g', '@supersonic-hq/cli@0.55.0'],
-      },
-      {
-        channel: 'bun' as const,
-        execPath: '/Users/dev/.bun/bin/bun',
-        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
-        expectedBin: 'bun',
-        expectedArgs: ['add', '-g', '@supersonic-hq/cli@0.55.0'],
-      },
-      {
-        channel: 'pnpm' as const,
-        execPath: '/usr/local/bin/node',
-        argv1:
-          '/Users/dev/.local/share/pnpm/global/5/node_modules/@supersonic-hq/cli/dist/index.js',
-        expectedBin: 'pnpm',
-        expectedArgs: ['add', '-g', '@supersonic-hq/cli@0.55.0'],
-      },
-    ]
-
-    for (const c of cases) {
-      const cacheDir = makeTempDir()
-      const ran: Array<{ bin: string; args: readonly string[] }> = []
-      const res = await runBackgroundUpdateWorker({
-        cacheDir,
-        env: {},
-        currentVersion: '0.54.0',
-        execPath: c.execPath,
-        argv1: c.argv1,
-        nowMs: t0,
-        runPackageManagerCommand: async (bin, args) => {
-          ran.push({ bin, args })
-          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
-        },
-      })
-      expect(res).toEqual({
-        skipped: false,
-        latestVersion: '0.55.0',
-        stagedVersion: '0.55.0',
-      })
-      expect(ran).toEqual([{ bin: c.expectedBin, args: c.expectedArgs }])
-      const state = loadUpdateState(cacheDir)
-      expect(state.staged_version).toBe('0.55.0')
-      expect(state.last_error).toBeUndefined()
-      expect(
-        resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel: c.channel }),
-      ).toEqual({ kind: 'staged', version: '0.55.0' })
-    }
-
-    // Failure / permission error falls back to `available` notice with `last_error`
-    const failCache = makeTempDir()
-    const failRes = await runBackgroundUpdateWorker({
-      cacheDir: failCache,
-      env: {},
-      currentVersion: '0.54.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-      nowMs: t0,
-      runPackageManagerCommand: async () => ({
-        ok: false,
-        exitCode: 1,
-        stdout: '',
-        stderr: 'EACCES: permission denied',
-      }),
-    })
-    expect(failRes).toEqual({
-      skipped: false,
-      latestVersion: '0.55.0',
-    })
-    const failState = loadUpdateState(failCache)
-    expect(failState.staged_version).toBeUndefined()
-    expect(failState.last_error).toContain('EACCES')
-    expect(
-      resolvePassiveUpdateNotice({ state: failState, currentVersion: '0.54.0', channel: 'npm' }),
-    ).toEqual({ kind: 'available', version: '0.55.0' })
-
-    // Unknown / CI / opt-out channels skip cleanly without mutating
-    expect(
-      await runBackgroundUpdateWorker({
-        cacheDir: makeTempDir(),
-        env: {},
-        currentVersion: '0.54.0',
-        execPath: '/opt/homebrew/bin/supersonic',
-        argv1: '/$bunfs/root/supersonic',
-        nowMs: t0,
-      }),
-    ).toEqual({ skipped: true, reason: 'unknown' })
-
-    expect(
-      await runBackgroundUpdateWorker({
-        cacheDir: makeTempDir(),
-        env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
-        currentVersion: '0.54.0',
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-        nowMs: t0,
-      }),
-    ).toEqual({ skipped: true, reason: 'disabled' })
-
-    expect(
-      await runBackgroundUpdateWorker({
-        cacheDir: makeTempDir(),
-        env: { CI: 'true' },
-        currentVersion: '0.54.0',
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-        nowMs: t0,
-      }),
-    ).toEqual({ skipped: true, reason: 'disabled' })
-  })
-
-  it('suppresses async ENOENT errors in defaultBackgroundUpdateSpawner without crashing', async () => {
-    const missingBin = join(makeTempDir(), 'nonexistent-supersonic-binary')
-    const uncaught: Error[] = []
-    const onUncaught = (err: Error): void => {
-      uncaught.push(err)
-    }
-    process.on('uncaughtException', onUncaught)
-    try {
-      expect(() => {
-        defaultBackgroundUpdateSpawner({
-          command: missingBin,
-          args: ['update', '--background'],
-          env: {},
-        })
-      }).not.toThrow()
-
-      await new Promise((resolveTimer) => setTimeout(resolveTimer, 150))
-      expect(uncaught).toEqual([])
-    } finally {
-      process.off('uncaughtException', onUncaught)
-    }
-  })
-
-  it('tracks 4h skill drift cadence in background worker without ever mutating project or global skills', async () => {
+describe('enterCliAutoUpdate (cli-ota@0.2.0)', () => {
+  it('always enters autoUpdate(), sets enabled/verifyArgs/allowPackageManager/publicKey accurately, and reads statePath + skills drift', async () => {
     const cacheDir = makeTempDir()
     const repoDir = makeTempDir()
-    const homeDir = makeTempDir()
-    const oldCommit = '618dec4a65aa31859a5dc5b1aa8ac039c05ea0c6'
-    const newCommit = 'f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d'
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, '#!/bin/sh\necho "0.54.0"\n', { mode: 0o755 })
 
-    mkdirSync(join(repoDir, '.agents', 'skills', 'supersonic'), { recursive: true })
-    const skillMdPath = join(repoDir, '.agents', 'skills', 'supersonic', 'SKILL.md')
-    writeFileSync(skillMdPath, '# Tracked Skill\n', 'utf8')
-    const lockPath = join(repoDir, 'skills-lock.json')
-    const lockContent = `${JSON.stringify(
-      {
-        version: 2,
+    // Pre-populate project skills lock & cached upstream commit for passive skills drift notice
+    writeFileSync(
+      join(repoDir, 'skills-lock.json'),
+      JSON.stringify({
         skills: {
           supersonic: {
-            commit: oldCommit,
             source: OFFICIAL_SKILLS_SOURCE,
-            sourceType: 'github',
+            commit: '1111111111111111111111111111111111111111',
           },
         },
+      }),
+    )
+    saveUpdateState(
+      {
+        skills_last_checked_at: new Date().toISOString(),
+        skills_latest_commit: '2222222222222222222222222222222222222222',
       },
-      null,
-      2,
-    )}\n`
-    writeFileSync(lockPath, lockContent, 'utf8')
-
-    const t0 = Date.parse('2026-12-24T05:00:00.000Z')
-    expect(isSkillsCheckDue({}, t0)).toBe(true)
-
-    server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
-        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.12.0' }),
-      ),
-      http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: newCommit })),
+      cacheDir,
     )
 
-    const workerRes = await runBackgroundUpdateWorker({
-      cacheDir,
-      cwd: repoDir,
-      homeDir,
-      env: {},
-      currentVersion: '0.12.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-      nowMs: t0,
-    })
+    const statePath = join(resolveOtaCacheDir(cacheDir), 'fake-id', 'result.json')
+    mkdirSync(dirname(statePath), { recursive: true })
+    writeFileSync(
+      statePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'updated', latestVersion: '0.55.0' }),
+    )
 
-    expect(workerRes).toEqual({
-      skipped: false,
-      latestVersion: '0.12.0',
-      skillsLatestCommit: newCommit,
-    })
+    const { publicKey } = generateKeyPairSync('ed25519')
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
 
-    // Git-tracked project files are NEVER mutated by background cadence
-    expect(readFileSync(lockPath, 'utf8')).toBe(lockContent)
-    expect(readFileSync(skillMdPath, 'utf8')).toBe('# Tracked Skill\n')
+    const captured: CliAutoUpdateOptions[] = []
+    const stubAutoUpdate = async (opts: CliAutoUpdateOptions) => {
+      captured.push(opts)
+      return { status: opts.enabled ? ('scheduled' as const) : ('skipped' as const), statePath }
+    }
 
-    const state = loadUpdateState(cacheDir)
-    expect(state.skills_latest_commit).toBe(newCommit)
-    expect(isSkillsCheckDue(state, t0 + 60_000)).toBe(false)
-    expect(isSkillsCheckDue(state, t0 + UPDATE_CHECK_INTERVAL_MS)).toBe(true)
-
-    // Interactive TTY surfaces passive skill drift notice without spawning again within 4h
-    const spawned: BackgroundUpdateSpawnSpec[] = []
-    const sched = maybeScheduleAutoUpdate({
+    // 1. Standalone interactive -> enabled: true, verifyArgs: ['--version'], publicKey forwarded, no allowPackageManager
+    const standaloneRes = await enterCliAutoUpdate({
       command: 'status',
       args: [],
       cacheDir,
       cwd: repoDir,
-      homeDir,
       env: {},
       isStdoutTty: true,
-      currentVersion: '0.12.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-      nowMs: t0 + 60_000,
-      spawnBackground: (spec) => {
-        spawned.push(spec)
-      },
+      currentVersion: '0.54.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+      publicKey: publicPem,
+      autoUpdateImpl: stubAutoUpdate,
     })
-    expect(sched.allowed).toBe(true)
-    expect(sched.spawned).toBe(false)
-    expect(sched.skillNotice).not.toBeNull()
-    expect(formatSkillDriftNotice(sched.skillNotice!)).toBe(
-      'Supersonic skills update available — run supersonic update --skills',
-    )
+    expect(standaloneRes.allowed).toBe(true)
+    expect(standaloneRes.notice).toEqual({ kind: 'staged', version: '0.55.0' })
+    expect(standaloneRes.skillNotice?.projectOutdated).toBe(true)
+    expect(captured[0]).toMatchObject({
+      channel: 'standalone',
+      enabled: true,
+      intervalMs: UPDATE_CHECK_INTERVAL_MS,
+      verifyArgs: [...STANDALONE_VERIFY_ARGS],
+      publicKey: publicPem,
+      cacheDir: resolveOtaCacheDir(cacheDir),
+    })
+    expect(captured[0]?.allowPackageManager).toBeUndefined()
 
-    // Machine modes suppress passive skill drift notice
-    for (const suppressedOpts of [
-      { args: ['--json'], env: {}, isStdoutTty: true },
-      { args: [], env: { CI: '1' }, isStdoutTty: true },
-      { args: [], env: { SUPERSONIC_NO_AUTO_UPDATE: '1' }, isStdoutTty: true },
-      { args: [], env: {}, isStdoutTty: false },
-    ]) {
-      const res = maybeScheduleAutoUpdate({
-        command: 'status',
+    // 2. Quiet/machine invocation (mcp, --json, CI=1, CLI_OTA_DISABLE=1) -> STILL calls autoUpdate() with enabled: false
+    const mcpRes = await enterCliAutoUpdate({
+      command: 'mcp',
+      args: [],
+      cacheDir,
+      cwd: repoDir,
+      env: {},
+      isStdoutTty: true,
+      currentVersion: '0.54.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+      autoUpdateImpl: stubAutoUpdate,
+    })
+    expect(mcpRes.allowed).toBe(false)
+    expect(mcpRes.notice).toBeNull()
+    expect(mcpRes.skillNotice).toBeNull()
+    expect(captured[1]).toMatchObject({
+      channel: 'standalone',
+      enabled: false,
+      verifyArgs: [...STANDALONE_VERIFY_ARGS],
+    })
+
+    // 3. Verified global npm/bun/pnpm -> allowPackageManager: true, no verifyArgs
+    for (const [execPath, argv1, expectedChannel] of [
+      [
+        '/usr/local/bin/node',
+        '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        'npm',
+      ],
+      [
+        '/Users/dev/.bun/bin/bun',
+        '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        'bun',
+      ],
+      [
+        '/usr/local/bin/node',
+        '/Users/dev/.local/share/pnpm/global/5/node_modules/@supersonic-hq/cli/dist/index.js',
+        'pnpm',
+      ],
+    ] as const) {
+      captured.length = 0
+      const res = await enterCliAutoUpdate({
+        command: 'tui',
+        args: [],
         cacheDir,
-        cwd: repoDir,
-        homeDir,
-        currentVersion: '0.12.0',
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-        nowMs: t0 + UPDATE_CHECK_INTERVAL_MS,
-        spawnBackground: (spec) => {
-          spawned.push(spec)
-        },
-        ...suppressedOpts,
+        env: {},
+        isStdoutTty: true,
+        currentVersion: '0.54.0',
+        execPath,
+        argv1,
+        autoUpdateImpl: stubAutoUpdate,
+      })
+      expect(res.allowed).toBe(true)
+      expect(captured[0]).toMatchObject({
+        channel: expectedChannel,
+        enabled: true,
+        allowPackageManager: true,
+      })
+      expect(captured[0]?.verifyArgs).toBeUndefined()
+    }
+
+    // 4. Unknown / dev / ephemeral -> NEVER sets allowPackageManager: true
+    for (const [execPath, argv1, expectedChannel] of [
+      ['/opt/homebrew/bin/supersonic', '/$bunfs/root/supersonic', 'unknown'],
+      ['/Users/dev/.asdf/installs/bun/1.4.5/bin/bun', '/repo/packages/cli/src/index.ts', 'dev'],
+      ['/usr/local/bin/node', '/Users/dev/.npm/_npx/123/node_modules/.bin/supersonic', 'ephemeral'],
+    ] as const) {
+      captured.length = 0
+      const res = await enterCliAutoUpdate({
+        command: 'tui',
+        args: [],
+        cacheDir,
+        env: {},
+        isStdoutTty: true,
+        currentVersion: '0.54.0',
+        execPath,
+        argv1,
+        autoUpdateImpl: stubAutoUpdate,
       })
       expect(res.allowed).toBe(false)
-      expect(res.skillNotice).toBeNull()
+      expect(captured[0]?.channel).toBe(expectedChannel)
+      expect(captured[0]?.enabled).toBe(false)
+      expect(captured[0]?.allowPackageManager).toBeUndefined()
     }
-    expect(spawned).toHaveLength(0)
+  })
+
+  it('exercises real cli-ota@0.2.0 session registration and CLI_OTA_BUSY admission error under private cacheDir', async () => {
+    const cacheDir = makeTempDir()
+    const binDir = makeTempDir()
+    const binPath = join(binDir, 'supersonic')
+    writeFileSync(binPath, '#!/bin/sh\necho "0.54.0"\n', { mode: 0o755 })
+
+    // Real cli-ota autoUpdate with enabled: false registers a session-<pid>-* lease under cacheDir/cli-ota/<id>/
+    const res = await enterCliAutoUpdate({
+      command: 'mcp',
+      args: [],
+      cacheDir,
+      env: {},
+      isStdoutTty: false,
+      currentVersion: '0.54.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+    })
+    expect(res.allowed).toBe(false)
+    expect(res.autoUpdateResult.status).toBe('skipped')
+    expect(res.statePath).toBeTruthy()
+
+    const installDir = dirname(res.statePath!)
+    expect(
+      readdirSync(installDir).some((entry) => entry.startsWith(`session-${String(process.pid)}-`)),
+    ).toBe(true)
+
+    // Simulate an active worker in the commit phase -> real cli-ota throws CLI_OTA_BUSY
+    const workerDir = join(installDir, 'worker')
+    mkdirSync(workerDir, { recursive: true })
+    writeFileSync(
+      join(
+        workerDir,
+        `commit-${String(process.pid)}--launch-${String(process.pid)}-00000000-0000-0000-0000-000000000000`,
+      ),
+      '',
+    )
+
+    let caught: unknown
+    try {
+      await enterCliAutoUpdate({
+        command: 'status',
+        args: [],
+        cacheDir,
+        env: {},
+        isStdoutTty: true,
+        currentVersion: '0.54.0',
+        execPath: binPath,
+        argv1: '/$bunfs/root/supersonic',
+      })
+    } catch (err) {
+      caught = err
+    }
+    expect(isCliOtaBusyError(caught)).toBe(true)
+    expect(
+      typeof caught === 'object' &&
+        caught !== null &&
+        'code' in caught &&
+        caught.code === CLI_OTA_BUSY_CODE,
+    ).toBe(true)
   })
 })

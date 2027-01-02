@@ -89,7 +89,7 @@ describe('tui/keys', () => {
     expect(cancelTakeover.state.confirmTakeoverWorker).toBeNull()
   })
 
-  it('triggers reload_update on U only when a staged update is ready in normal cockpit view', () => {
+  it('triggers reload_update on U for staged or self-updatable available updates in normal cockpit view', () => {
     const base = createInitialCockpitState({
       projectId: 'p1',
       boardId: 'b1',
@@ -97,12 +97,26 @@ describe('tui/keys', () => {
       serverUrl: 'https://gosupersonic.sh',
     })
 
-    // No update notice or only available (not staged) -> ignored
+    // No update notice or manual-only available notice (canSelfUpdate: false) -> ignored
     expect(handleCockpitKey(base, 'U').action).toEqual({ type: 'none' })
     expect(
-      handleCockpitKey({ ...base, updateNotice: { kind: 'available', version: '0.55.0' } }, 'U')
-        .action,
+      handleCockpitKey(
+        {
+          ...base,
+          updateNotice: { kind: 'available', version: '0.55.0', canSelfUpdate: false },
+        },
+        'U',
+      ).action,
     ).toEqual({ type: 'none' })
+
+    // Available self-updatable notice -> triggers reload_update (explicit update + relaunch)
+    const available = {
+      ...base,
+      updateNotice: { kind: 'available' as const, version: '0.55.0' },
+    }
+    const availableReload = handleCockpitKey(available, 'U')
+    expect(availableReload.action).toEqual({ type: 'reload_update' })
+    expect(availableReload.state.statusMessage).toContain('0.55.0')
 
     const staged = { ...base, updateNotice: { kind: 'staged' as const, version: '0.55.0' } }
     const reloaded = handleCockpitKey(staged, 'U')

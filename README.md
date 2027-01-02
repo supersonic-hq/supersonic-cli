@@ -61,21 +61,21 @@ supersonic update
 ### Configuration, Credentials & Cache Layout
 
 - `~/.config/supersonic/credentials.json` (`0600`): Multi-server authentication credentials keyed by normalized `server_url` (logging into localhost or staging never overwrites a `https://gosupersonic.sh` login).
-- `~/.cache/supersonic/` (or `$SUPERSONIC_CACHE_DIR` / `$XDG_CACHE_HOME/supersonic`): Auto-update cache (`update-state.json` and `update.lock`).
+- `~/.cache/supersonic/` (or `$SUPERSONIC_CACHE_DIR` / `$XDG_CACHE_HOME/supersonic`): Auto-update cache (`cli-ota/` session leases & `result.json`, plus `update-state.json` for skills drift).
 - `<repo>/.supersonic/.gitignore` (committed): Ignores `config.local.json`, `runs/`, and `worktrees/`.
 - `<repo>/.supersonic/config.json` (committed): Shared team project config (`project_id`, optional `board_id`, `worktree_bootstrap`, `server_url`, plus optional team defaults for `default_agent`, `custom_templates`, and `runner`).
 - `<repo>/.supersonic/config.local.json` (gitignored): Personal/machine overrides merged on top of `.supersonic/config.json` (written sparsely by the TUI `C` runner setup wizard).
 - `<repo>/.supersonic/runs/` (gitignored): Detached worker logs, auto-pruned to the 50 most recent logs and 7 days max age.
-- Machine-wide overrides via environment variables: `SUPERSONIC_THEME` (`auto`/`dark`/`light`), `SUPERSONIC_NO_AUTO_UPDATE=1`, `SUPERSONIC_WEB_OPENER`.
+- Machine-wide overrides via environment variables: `SUPERSONIC_THEME` (`auto`/`dark`/`light`), `SUPERSONIC_NO_AUTO_UPDATE=1`, `CLI_OTA_DISABLE=1`, `SUPERSONIC_WEB_OPENER`.
 
 ### Automatic Updates & Opt-Out
 
-Interactive `supersonic` invocations check for updates at most once every 4 hours (cached in `~/.cache/supersonic/update-state.json`), and long-running `supersonic tui` sessions re-check every 30 minutes while open:
+Every `supersonic` invocation enters `cli-ota` `autoUpdate()` before command dispatch to register an active session under `~/.cache/supersonic/cli-ota/`. Interactive invocations schedule background checks at most once every 4 hours, and long-running `supersonic tui` sessions re-check every 30 minutes while open:
 
-- **Standalone binaries:** Spawn a detached background worker (via `cli-ota`) that verifies `SHA256SUMS.txt` and atomically swaps the binary in place for the next launch, falling back to a passive update notice if the install directory is unwritable or a leftover `.ota.tmp` file exists.
-- **Global npm / Bun / pnpm installs:** Verified global installs run the pinned package-manager upgrade command in the background and stage the new version for the next launch (falling back to a passive `supersonic update` notice on failure or permission errors); unrecognized or third-party installs (e.g., Homebrew, Nix, project-local `node_modules`) are never auto-updated.
-- **Long-running sessions (`supersonic tui`, `supersonic tui --run`):** Show passive update notices (`↑ vX.Y.Z ready · U reload`) and never auto-restart mid-session. Press `U` in the TUI to reload cleanly into the staged update while leaving detached headless runner workers running.
-- **Machine-mode & opt-out:** Automatic checks are always skipped on `supersonic mcp`, `--json` output, `CI=1`/`true`, non-TTY shells, local dev checkouts, `npx`/`bunx` runs, and unrecognized install channels. Disable automatic checks explicitly with `SUPERSONIC_NO_AUTO_UPDATE=1` (manual `supersonic update` always works).
+- **Standalone binaries:** A session-coordinated `cli-ota` background worker downloads the latest release, verifies `SHA256SUMS.txt` (and Ed25519 `SHA256SUMS.txt.sig` when pinned), smoke-checks the staged executable with `--version`, waits for active sessions to exit, keeps a `<binaryPath>.ota.bak` backup, and atomically replaces the binary in place. Launches during the final commit window exit cleanly (`CLI_OTA_BUSY`) asking you to retry.
+- **Global npm / Bun / pnpm installs:** Verified global installs opt into `cli-ota` `allowPackageManager: true` to run the pinned global package-manager upgrade once active sessions exit; unrecognized or third-party installs (e.g., Homebrew, Nix, mise/asdf shims, project-local `node_modules`) are classified as `unknown` and never auto-updated.
+- **Long-running sessions (`supersonic tui`, `supersonic tui --run`):** Show passive update notices (`↑ vX.Y.Z ready · U reload` when already installed, or `↑ vX.Y.Z · U update` when available while open) and never auto-restart mid-session. Press `U` in the TUI to reload immediately (or apply and reload) while leaving detached headless runner workers running.
+- **Machine-mode & opt-out:** Quiet and machine invocations (`supersonic mcp`, `supersonic update`, `--json`, `--help`, `--version`, `CI=1`, `CLI_OTA_DISABLE=1`, `SUPERSONIC_NO_AUTO_UPDATE=1`, non-TTY shells) still register their session lease with `enabled: false` without scheduling new update work (manual `supersonic update` always works).
 
 ## Workspace Layout
 

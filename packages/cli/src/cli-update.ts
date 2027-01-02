@@ -4,7 +4,6 @@ import {
   SUPERSONIC_VERSION,
   SkillsUpdateCommandJsonSchema,
   UpdateCommandJsonSchema,
-  acquireUpdateLock,
   applyStandaloneCliUpdate,
   checkCliUpdate,
   detectInstallChannel,
@@ -17,7 +16,6 @@ import {
   getPackageManagerUpgradeSpec,
   isAutoUpdateDisabledByEnv,
   loadUpdateState,
-  runBackgroundUpdateWorker,
   runPinnedPackageManagerCommand,
   saveUpdateState,
   shortCommitSha,
@@ -41,7 +39,8 @@ Description:
   Check for and install updates to the Supersonic CLI or official agent skills
   (bypasses the 4h auto-update cache).
   - Standalone compiled binaries download the latest GitHub Release binary, verify SHA-256
-    against SHA256SUMS.txt, and atomically replace the binary in place via cli-ota.
+    against SHA256SUMS.txt (plus Ed25519 signature when pinned), smoke-check with --version,
+    and atomically replace the binary in place via cli-ota.
   - Verified global npm/bun/pnpm installs execute the pinned package manager upgrade command.
   - Non-Git-tracked global skills (~/.agents/skills/supersonic*) are refreshed alongside
     CLI updates when installed (respecting --check, --json, and SUPERSONIC_NO_AUTO_UPDATE).
@@ -263,7 +262,6 @@ export async function runUpdateCommand(
     '--check',
     '--dry-run',
     '--json',
-    '--background',
   ])
 
   for (const arg of args) {
@@ -280,7 +278,6 @@ export async function runUpdateCommand(
   const globalScopeFlag = hasFlag(args, '--global') || hasFlag(args, '-g')
   const dryRun = hasFlag(args, '--dry-run')
   const checkOnly = hasFlag(args, '--check')
-  const isBackground = hasFlag(args, '--background')
 
   if (projectScopeFlag && globalScopeFlag) {
     const msg =
@@ -302,40 +299,6 @@ export async function runUpdateCommand(
   const currentVersion = updater.currentVersion ?? SUPERSONIC_VERSION
   const nowMs = updater.now ? updater.now() : Date.now()
   const arch = updater.arch ?? process.arch
-
-  if (isBackground) {
-    try {
-      await runBackgroundUpdateWorker({
-        cacheDir: opts.cacheDir,
-        cwd: opts.cwd,
-        ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
-        env: opts.env,
-        platform: opts.platform,
-        arch,
-        currentVersion,
-        ...(updater.execPath !== undefined ? { execPath: updater.execPath } : {}),
-        ...('argv1' in updater ? { argv1: updater.argv1 } : {}),
-        ...(updater.isBunCompiled !== undefined ? { isBunCompiled: updater.isBunCompiled } : {}),
-        nowMs,
-        ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
-        ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
-        ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
-        ...(updater.runPackageManagerCommand
-          ? { runPackageManagerCommand: updater.runPackageManagerCommand }
-          : {}),
-        ...(updater.skillsUpstreamCommitUrl
-          ? { skillsUpstreamCommitUrl: updater.skillsUpstreamCommitUrl }
-          : {}),
-        ...(updater.checkTimeoutMs !== undefined ? { checkTimeoutMs: updater.checkTimeoutMs } : {}),
-        ...(updater.downloadTimeoutMs !== undefined
-          ? { downloadTimeoutMs: updater.downloadTimeoutMs }
-          : {}),
-      })
-    } catch {
-      // Fail-open background worker: never emit output or crash
-    }
-    return { exitCode: 0, stdout: '', stderr: '' }
-  }
 
   if (skillsMode) {
     const installed = detectInstalledSkills({
@@ -675,38 +638,14 @@ export async function runUpdateCommand(
       return { exitCode: 1, stdout: '', stderr: `Error: ${msg}\n` }
     }
 
-    const lock = acquireUpdateLock(opts.cacheDir, {
-      nowMs,
-      ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
-      ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
-    })
-    if (!lock) {
-      const msg = 'Another supersonic update is already in progress. Try again in a moment.'
-      if (jsonOutput) {
-        return formatUpdateJsonResult(
-          {
-            current_version: currentVersion,
-            latest_version: latestVersion,
-            update_available: true,
-            channel: channelInfo.channel,
-            package_manager: null,
-            action: 'failed',
-            updated: false,
-            installed_plugins: installedPlugins,
-            error: msg,
-          },
-          1,
-        )
-      }
-      return { exitCode: 1, stdout: '', stderr: `${msg}\n` }
-    }
-
     try {
       const swap = await applyStandaloneCliUpdate({
         binaryPath,
         currentVersion,
         platform: opts.platform,
         arch,
+        ...(updater.verifyArgs !== undefined ? { verifyArgs: updater.verifyArgs } : {}),
+        ...('publicKey' in updater ? { publicKey: updater.publicKey } : {}),
         ...(updater.fetchImpl ? { fetchImpl: updater.fetchImpl } : {}),
         ...(updater.checkTimeoutMs !== undefined ? { checkTimeoutMs: updater.checkTimeoutMs } : {}),
         ...(updater.downloadTimeoutMs !== undefined
@@ -724,7 +663,6 @@ export async function runUpdateCommand(
               ...existingState,
               last_checked_at: new Date(nowMs).toISOString(),
               latest_version: swap.latestVersion,
-              staged_version: swap.latestVersion,
               channel: 'standalone',
             },
             opts.cacheDir,
@@ -833,8 +771,6 @@ export async function runUpdateCommand(
         )
       }
       return { exitCode: 1, stdout: '', stderr: `Update failed: ${msg}\n` }
-    } finally {
-      lock.release()
     }
   }
 
@@ -846,13 +782,27 @@ export async function runUpdateCommand(
       ? checkResult.command
       : [fallbackSpec.bin, ...fallbackSpec.args]
 
-  const lock = acquireUpdateLock(opts.cacheDir, {
-    nowMs,
-    ...(updater.pid !== undefined ? { pid: updater.pid } : {}),
-    ...(updater.isPidAlive ? { isPidAlive: updater.isPidAlive } : {}),
-  })
-  if (!lock) {
-    const msg = 'Another supersonic update is already in progress. Try again in a moment.'
+  const upgradeResult = await runPinnedPackageManagerCommand(
+    pinnedCommand,
+    updater.runPackageManagerCommand,
+  )
+
+  if (upgradeResult.ok) {
+    try {
+      const existingState = loadUpdateState(opts.cacheDir)
+      const nextState = {
+        ...existingState,
+        last_checked_at: new Date(nowMs).toISOString(),
+        latest_version: latestVersion,
+        channel: channelInfo.channel,
+      }
+      delete nextState.last_error
+      saveUpdateState(nextState, opts.cacheDir, updater.pid)
+    } catch {
+      // Best-effort cache write
+    }
+
+    const globalSkills = await runGlobalSkillsStep()
     if (jsonOutput) {
       return formatUpdateJsonResult(
         {
@@ -861,95 +811,50 @@ export async function runUpdateCommand(
           update_available: true,
           channel: channelInfo.channel,
           package_manager: pm,
-          action: 'failed',
-          updated: false,
+          action: 'updated',
+          updated: true,
           installed_plugins: installedPlugins,
-          error: msg,
+          ...(globalSkills ? { global_skills: globalSkills } : {}),
+          ...(pluginReminder ? { hint: pluginReminder } : {}),
         },
-        1,
+        0,
       )
     }
-    return { exitCode: 1, stdout: '', stderr: `${msg}\n` }
+
+    const lines = [`Updated supersonic via ${pm}: v${currentVersion} → v${latestVersion}`]
+    if (pluginReminder) {
+      lines.push(pluginReminder)
+    }
+    const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
+    if (globalLine) {
+      lines.push(globalLine)
+    }
+    return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
   }
 
-  try {
-    const upgradeResult = await runPinnedPackageManagerCommand(
-      pinnedCommand,
-      updater.runPackageManagerCommand,
+  const manualHint = `Run manually: ${upgradeResult.spec.displayCommand}`
+  if (jsonOutput) {
+    return formatUpdateJsonResult(
+      {
+        current_version: currentVersion,
+        latest_version: latestVersion,
+        update_available: true,
+        channel: channelInfo.channel,
+        package_manager: pm,
+        action: 'manual_required',
+        updated: false,
+        installed_plugins: installedPlugins,
+        hint: manualHint,
+        ...(upgradeResult.stderr.trim() ? { error: upgradeResult.stderr.trim() } : {}),
+      },
+      1,
     )
-
-    if (upgradeResult.ok) {
-      try {
-        const existingState = loadUpdateState(opts.cacheDir)
-        const nextState = {
-          ...existingState,
-          last_checked_at: new Date(nowMs).toISOString(),
-          latest_version: latestVersion,
-          staged_version: latestVersion,
-          channel: channelInfo.channel,
-        }
-        delete nextState.last_error
-        saveUpdateState(nextState, opts.cacheDir, updater.pid)
-      } catch {
-        // Best-effort cache write
-      }
-
-      const globalSkills = await runGlobalSkillsStep()
-      if (jsonOutput) {
-        return formatUpdateJsonResult(
-          {
-            current_version: currentVersion,
-            latest_version: latestVersion,
-            update_available: true,
-            channel: channelInfo.channel,
-            package_manager: pm,
-            action: 'updated',
-            updated: true,
-            installed_plugins: installedPlugins,
-            ...(globalSkills ? { global_skills: globalSkills } : {}),
-            ...(pluginReminder ? { hint: pluginReminder } : {}),
-          },
-          0,
-        )
-      }
-
-      const lines = [`Updated supersonic via ${pm}: v${currentVersion} → v${latestVersion}`]
-      if (pluginReminder) {
-        lines.push(pluginReminder)
-      }
-      const globalLine = globalSkills ? formatGlobalSkillsLine(globalSkills) : null
-      if (globalLine) {
-        lines.push(globalLine)
-      }
-      return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
-    }
-
-    const manualHint = `Run manually: ${upgradeResult.spec.displayCommand}`
-    if (jsonOutput) {
-      return formatUpdateJsonResult(
-        {
-          current_version: currentVersion,
-          latest_version: latestVersion,
-          update_available: true,
-          channel: channelInfo.channel,
-          package_manager: pm,
-          action: 'manual_required',
-          updated: false,
-          installed_plugins: installedPlugins,
-          hint: manualHint,
-          ...(upgradeResult.stderr.trim() ? { error: upgradeResult.stderr.trim() } : {}),
-        },
-        1,
-      )
-    }
-
-    const errLines = [
-      `Automatic ${pm} upgrade failed (exit ${String(upgradeResult.exitCode)}).`,
-      ...(upgradeResult.stderr.trim() ? [upgradeResult.stderr.trim()] : []),
-      manualHint,
-    ]
-    return { exitCode: 1, stdout: '', stderr: `${errLines.join('\n')}\n` }
-  } finally {
-    lock.release()
   }
+
+  const errLines = [
+    `Automatic ${pm} upgrade failed (exit ${String(upgradeResult.exitCode)}).`,
+    ...(upgradeResult.stderr.trim() ? [upgradeResult.stderr.trim()] : []),
+    manualHint,
+  ]
+  return { exitCode: 1, stdout: '', stderr: `${errLines.join('\n')}\n` }
 }

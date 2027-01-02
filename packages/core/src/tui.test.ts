@@ -1528,7 +1528,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         }
         expect(stripAnsi(availFrame)).toContain('↑ v0.13.0')
         if (width >= 90) {
-          expect(stripAnsi(availFrame)).toContain('↑ v0.13.0 · supersonic update')
+          expect(stripAnsi(availFrame)).toContain('↑ v0.13.0 · U update')
         }
       }
     }
@@ -1550,7 +1550,19 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
       color: 'none',
     })
     expect(snapshotFrame).toBe(stripAnsi(snapshotFrame))
-    expect(snapshotFrame).toContain('↑ v0.13.0 · supersonic update')
+    expect(snapshotFrame).toContain('↑ v0.13.0 · U update')
+
+    const manualFrame = renderCockpit(
+      {
+        ...availableState,
+        updateNotice: { kind: 'available', version: '0.13.0', canSelfUpdate: false },
+      },
+      {
+        width: 90,
+        color: 'none',
+      },
+    )
+    expect(manualFrame).toContain('↑ v0.13.0 · supersonic update')
   })
 
   it('renders the dedicated Workers tab responsively across 60x20, 90x28, 140x40, and NO_COLOR with active workers, paused roles, and scrollable activity log', () => {

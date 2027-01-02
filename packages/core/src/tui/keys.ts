@@ -334,13 +334,22 @@ export function handleCockpitKey(
     }
   }
 
-  // Global: Immediate in-place reload when a staged CLI update is ready ('U')
+  // Global: Immediate in-place reload or update-and-reload when an update is ready/available ('U')
   if (key === 'U') {
     if (state.updateNotice?.kind === 'staged') {
       return {
         state: {
           ...state,
           statusMessage: `Reloading Supersonic v${state.updateNotice.version}…`,
+        },
+        action: { type: 'reload_update' },
+      }
+    }
+    if (state.updateNotice?.kind === 'available' && state.updateNotice.canSelfUpdate !== false) {
+      return {
+        state: {
+          ...state,
+          statusMessage: `Updating Supersonic to v${state.updateNotice.version}…`,
         },
         action: { type: 'reload_update' },
       }

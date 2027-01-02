@@ -3,11 +3,15 @@ import { accessSync, constants as fsConstants, realpathSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import {
   applyUpdate,
+  autoUpdate,
   checkUpdate,
+  type AutoUpdateOptions as CliOtaAutoUpdateOptions,
+  type AutoUpdateResult as CliOtaAutoUpdateResult,
   type InstallChannel as CliOtaInstallChannel,
   type UpdateResult as CliOtaUpdateResult,
 } from 'cli-ota'
 import { z } from 'zod'
+import { SUPERSONIC_OTA_PUBLIC_KEY } from './updater-public-key'
 
 export const GITHUB_REPO = 'supersonic-hq/supersonic-cli'
 export const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
@@ -15,9 +19,11 @@ export const GITHUB_RELEASES_DOWNLOAD_BASE = `https://github.com/${GITHUB_REPO}/
 export const NPM_PACKAGE_NAME = '@supersonic-hq/cli'
 export const BINARY_NAME = 'supersonic'
 
-export const UPDATE_LOCK_STALE_MS = 10 * 60 * 1000
 export const UPDATE_CHECK_TIMEOUT_MS = 2_500
 export const UPDATE_DOWNLOAD_TIMEOUT_MS = 60_000
+export const STANDALONE_VERIFY_ARGS = ['--version'] as const
+export const CLI_OTA_BUSY_CODE = 'CLI_OTA_BUSY'
+export const CLI_OTA_BUSY_MESSAGE = 'An update is being installed. Please retry this command.'
 
 export const InstallChannelSchema = z.enum([
   'standalone',
@@ -43,6 +49,13 @@ export interface ParsedSemver {
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
 export type CliOtaCheckResult = CliOtaUpdateResult
+export type CliAutoUpdateOptions = CliOtaAutoUpdateOptions
+export type CliAutoUpdateResult = CliOtaAutoUpdateResult
+export type CliAutoUpdateImpl = (
+  options: CliOtaAutoUpdateOptions,
+) => Promise<CliOtaAutoUpdateResult>
+
+export { autoUpdate as defaultCliAutoUpdate }
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
 
@@ -52,6 +65,10 @@ export function getErrorCode(err: unknown): string | undefined {
     return typeof code === 'string' ? code : undefined
   }
   return undefined
+}
+
+export function isCliOtaBusyError(err: unknown): boolean {
+  return getErrorCode(err) === CLI_OTA_BUSY_CODE
 }
 
 export function safeRealpath(targetPath: string, custom?: (p: string) => string): string {
@@ -252,6 +269,8 @@ export interface ApplyStandaloneCliUpdateOptions {
   downloadTimeoutMs?: number
   knownLatestVersion?: string
   knownAsset?: string
+  verifyArgs?: readonly string[] | false
+  publicKey?: string | undefined
 }
 
 export type ApplyStandaloneCliUpdateResult =
@@ -369,6 +388,10 @@ export async function applyStandaloneCliUpdate(
     }
   }
 
+  const effectivePublicKey = 'publicKey' in options ? options.publicKey : SUPERSONIC_OTA_PUBLIC_KEY
+  const effectiveVerifyArgs =
+    options.verifyArgs === false ? undefined : (options.verifyArgs ?? STANDALONE_VERIFY_ARGS)
+
   try {
     const result = await applyUpdate({
       repo: GITHUB_REPO,
@@ -380,6 +403,8 @@ export async function applyStandaloneCliUpdate(
       platform,
       arch,
       canApply: () => true,
+      ...(effectiveVerifyArgs ? { verifyArgs: [...effectiveVerifyArgs] } : {}),
+      ...(effectivePublicKey ? { publicKey: effectivePublicKey } : {}),
       ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.downloadTimeoutMs !== undefined ? { timeoutMs: options.downloadTimeoutMs } : {}),
     })

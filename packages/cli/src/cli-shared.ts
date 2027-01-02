@@ -4,7 +4,7 @@ import {
   McpToolError,
   RestApiError,
   type AgentSpawner,
-  type BackgroundUpdateSpawner,
+  type CliAutoUpdateImpl,
   type FetchLike,
   type PackageManagerCommandRunner,
   type SkillsBinaryChecker,
@@ -40,7 +40,11 @@ export interface CliUpdaterOverrides {
   isBunCompiled?: boolean
   arch?: string
   fetchImpl?: FetchLike
-  spawnBackground?: BackgroundUpdateSpawner
+  autoUpdateImpl?: CliAutoUpdateImpl
+  publicKey?: string | undefined
+  verifyArgs?: readonly string[] | false
+  intervalMs?: number
+  reloadRetryDelaysMs?: readonly number[]
   runPackageManagerCommand?: PackageManagerCommandRunner
   runSkillsCommand?: SkillsCommandRunner
   isSkillsBinaryInstalled?: SkillsBinaryChecker
