@@ -10,7 +10,6 @@ import {
   type AgentLaunchSpec,
   type AgentModelCatalogResult,
   type AgentSpawner,
-  type BackgroundUpdateSpawner,
   type BinaryInstalledChecker,
   type BoardListItem,
   type BoardMetadata,
@@ -22,6 +21,7 @@ import {
   type CockpitState,
   type CockpitWorkerItem,
   type CompletedStageInvalidationOptions,
+  type FetchLike,
   type HeadlessSpawner,
   type InstallChannel,
   type OpenWebUrlResult,
@@ -89,6 +89,8 @@ export type InteractiveTakeoverFn = (
 export interface TuiReloadRequest {
   readonly boardId: string
   readonly runnerEnabled: boolean
+  readonly noticeKind: 'staged' | 'available'
+  readonly targetVersion?: string
 }
 
 export interface TuiSessionExitResult {
@@ -160,15 +162,13 @@ export interface InteractiveTuiSessionOptions {
   signalTarget?: Pick<EventEmitter, 'on' | 'off'>
   onBeforeLoop?: () => void | Promise<void>
   updateChannel?: InstallChannel
+  otaStatePath?: string | undefined
   autoUpdateAllowed?: boolean
   currentVersion?: string
+  arch?: string
   updatePollMs?: number
-  updateFollowupDelayMs?: number
-  spawnBackgroundUpdate?: BackgroundUpdateSpawner
-  now?: () => number
-  execPath?: string
-  argv1?: string | undefined
-  isBunCompiled?: boolean
+  updateFetchImpl?: FetchLike
+  updateCheckTimeoutMs?: number
   eventStreamOptions?: Partial<
     Pick<
       SubscribeEventsOptions,

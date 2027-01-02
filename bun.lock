@@ -35,7 +35,7 @@
       "dependencies": {
         "@earendil-works/pi-tui": "^1.10.0",
         "ajv": "^8.20.0",
-        "cli-ota": "^0.1.1",
+        "cli-ota": "^0.2.0",
         "smol-toml": "^1.6.0",
         "zod": "^4.6.7",
       },
@@ -308,7 +308,7 @@
 
     "chai": ["chai@6.3.0", "", {}, "sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg=="],
 
-    "cli-ota": ["cli-ota@0.1.1", "", { "dependencies": { "semver": "^7.8.6" } }, "sha512-B/T4yh2gQsK/SeIef4JALyt1jYdSdrL5II7r5bl+veIHqD6yqUORffJygAfhdVnmdN+EJJ5BNAkCkJUpD2Z44A=="],
+    "cli-ota": ["cli-ota@0.2.0", "", { "dependencies": { "semver": "^7.8.6" } }, "sha512-FnpOKwJL8cEUt3fwpRm5VazYSq/d5dZ0hNRVZLWkIIeTHmjND0YASX9sCu3HW1DxU6TUWZunwXC5VYndw4BZ3w=="],
 
     "cli-width": ["cli-width@4.1.0", "", {}, "sha512-ouuZd4/dm2Sw5Gmqy6bGyNNNe1qt9RpmxveLSO7KcgsTnU7RXfsw+/bukWGo1abgBiMAic068rclZsO4IWmmxQ=="],
 

@@ -15,6 +15,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
+  CLI_OTA_BUSY_CODE,
+  CLI_OTA_BUSY_MESSAGE,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   OFFICIAL_SKILLS_SOURCE,
@@ -26,6 +28,7 @@ import {
   loadUpdateState,
   loadWorkspaceConfig,
   resolveBoardRunnerRoles,
+  resolveOtaCacheDir,
   saveCredential,
   saveLastAccessedBoardId,
   saveLocalConfig,
@@ -35,7 +38,7 @@ import {
   visibleWidth,
   SUPERSONIC_VERSION,
   type AgentLaunchSpec,
-  type BackgroundUpdateSpawnSpec,
+  type CliAutoUpdateOptions,
 } from '@supersonic/core'
 import { FakeBoard, FakeProject } from '@supersonic/core/testing/fake-board'
 import {
@@ -2665,7 +2668,7 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(bunRes.exitCode).toBe(0)
     expect(bunRes.stdout).toContain('Updated supersonic via bun: v0.12.0 → v0.13.0')
     expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@0.13.0'] }])
-    expect(loadUpdateState(configDir).staged_version).toBe('0.13.0')
+    expect(loadUpdateState(configDir).latest_version).toBe('0.13.0')
 
     const failRes = await runCli(['update'], {
       configDir,
@@ -2724,7 +2727,7 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(devJson.updated).toBe(false)
   })
 
-  it('produces zero update checks, zero background spawns, and zero extra stdout/stderr on supersonic mcp, --json, CI, non-TTY, and opt-out', async () => {
+  it('always enters cli-ota@0.2.0 autoUpdate() before dispatch, aborts on CLI_OTA_BUSY, registers quiet sessions with enabled: false, and drives notices & U reload from statePath', async () => {
     const configDir = makeTempDir()
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
@@ -2744,16 +2747,13 @@ describe('supersonic update & hybrid auto-update', () => {
       configDir,
     )
 
-    // Pre-populate a cached newer version in cacheDir so any accidental notice emission would show up immediately
+    // Pre-populate cli-ota result.json under cacheDir/cli-ota so statePath-driven notices can be verified
     const cacheDir = makeTempDir()
-    saveUpdateState(
-      {
-        last_checked_at: '2020-01-01T00:00:00.000Z',
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-      },
-      cacheDir,
+    const otaStatePath = join(resolveOtaCacheDir(cacheDir), 'test-install', 'result.json')
+    mkdirSync(join(resolveOtaCacheDir(cacheDir), 'test-install'), { recursive: true })
+    writeFileSync(
+      otaStatePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'updated', latestVersion: '9.9.9' }),
     )
 
     server.use(
@@ -2795,17 +2795,53 @@ describe('supersonic update & hybrid auto-update', () => {
       }, TEST_MCP),
     )
 
-    const spawned: BackgroundUpdateSpawnSpec[] = []
+    const autoCalls: CliAutoUpdateOptions[] = []
     const standaloneUpdater = {
       currentVersion: '0.12.0',
       execPath: '/usr/local/bin/supersonic',
       argv1: '/$bunfs/root/supersonic',
-      spawnBackground: (spec: BackgroundUpdateSpawnSpec) => {
-        spawned.push(spec)
+      autoUpdateImpl: async (opts: CliAutoUpdateOptions) => {
+        autoCalls.push(opts)
+        return {
+          status: opts.enabled ? ('scheduled' as const) : ('skipped' as const),
+          statePath: otaStatePath,
+        }
       },
     }
 
-    // 1. supersonic mcp: zero update checks, zero spawns, zero extra stdout/stderr bytes
+    // 0. CLI_OTA_BUSY aborts cleanly before command dispatch with exit 1 and stderr message
+    const busyRes = await runCli(['--version'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      updater: {
+        ...standaloneUpdater,
+        autoUpdateImpl: async () => {
+          throw Object.assign(new Error('Installation is being updated.'), {
+            code: CLI_OTA_BUSY_CODE,
+          })
+        },
+      },
+    })
+    expect(busyRes).toEqual({
+      exitCode: 1,
+      stdout: '',
+      stderr: `${CLI_OTA_BUSY_MESSAGE}\n`,
+    })
+
+    // 1. --version and --help still enter autoUpdate() with enabled: false (session registration only)
+    autoCalls.length = 0
+    const verRes = await runCli(['--version'], { cacheDir, env: {}, updater: standaloneUpdater })
+    const helpRes = await runCli(['--help'], { cacheDir, env: {}, updater: standaloneUpdater })
+    expect(verRes.exitCode).toBe(0)
+    expect(helpRes.exitCode).toBe(0)
+    expect(autoCalls).toHaveLength(2)
+    expect(autoCalls.every((c) => c.enabled === false)).toBe(true)
+
+    // 2. supersonic mcp: enters autoUpdate({ enabled: false }), zero extra stdout/stderr bytes
+    autoCalls.length = 0
     const mcpIn = new PassThrough()
     const mcpOut = Object.assign(new PassThrough(), { isTTY: true })
     const mcpChunks: string[] = []
@@ -2814,6 +2850,7 @@ describe('supersonic update & hybrid auto-update', () => {
 
     const mcpRes = await runCli(['mcp'], {
       configDir,
+      cacheDir,
       cwd: workspaceDir,
       homeDir,
       env: {},
@@ -2824,15 +2861,18 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(mcpRes.exitCode).toBe(0)
     expect(mcpRes.stdout).toBe('')
     expect(mcpRes.stderr).toBe('')
-    expect(spawned).toHaveLength(0)
+    expect(autoCalls).toHaveLength(1)
+    expect(autoCalls[0]?.enabled).toBe(false)
     const mcpLines = mcpChunks.join('').trim().split('\n')
     expect(mcpLines).toHaveLength(1)
     expect(() => JSON.parse(mcpLines[0]!)).not.toThrow()
 
-    // 2. supersonic tui --once --json on TTY: zero spawns, pure JSON, zero stderr
+    // 3. supersonic tui --once --json on TTY: enabled: false, pure JSON, zero stderr
+    autoCalls.length = 0
     const ttyForJson = makeMockTty(90, 24)
     const jsonRes = await runCli(['tui', '--once', '--json'], {
       configDir,
+      cacheDir,
       cwd: workspaceDir,
       homeDir,
       env: {},
@@ -2841,12 +2881,19 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(jsonRes.exitCode).toBe(0)
     expect(jsonRes.stderr).toBe('')
-    expect(spawned).toHaveLength(0)
+    expect(autoCalls).toHaveLength(1)
+    expect(autoCalls[0]?.enabled).toBe(false)
     expect(() => TuiBoardSnapshotJsonSchema.parse(JSON.parse(jsonRes.stdout))).not.toThrow()
 
-    // 3. CI=1, SUPERSONIC_NO_AUTO_UPDATE=1, non-TTY -> all suppressed
+    // 4. CI=1, CLI_OTA_DISABLE=1, SUPERSONIC_NO_AUTO_UPDATE=1, non-TTY -> enabled: false & no stderr notice
     const ttyOut = makeMockTty(90, 24).ttyOut
-    for (const testEnv of [{ CI: '1' }, { CI: 'true' }, { SUPERSONIC_NO_AUTO_UPDATE: '1' }]) {
+    for (const testEnv of [
+      { CI: '1' },
+      { CI: 'true' },
+      { CLI_OTA_DISABLE: '1' },
+      { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+    ]) {
+      autoCalls.length = 0
       const res = await runCli(['status'], {
         configDir,
         cacheDir,
@@ -2858,9 +2905,11 @@ describe('supersonic update & hybrid auto-update', () => {
       })
       expect(res.exitCode).toBe(0)
       expect(res.stderr).toBe('')
-      expect(spawned).toHaveLength(0)
+      expect(autoCalls).toHaveLength(1)
+      expect(autoCalls[0]?.enabled).toBe(false)
     }
 
+    autoCalls.length = 0
     const nonTtyRes = await runCli(['status'], {
       configDir,
       cacheDir,
@@ -2872,9 +2921,11 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(nonTtyRes.exitCode).toBe(0)
     expect(nonTtyRes.stderr).toBe('')
-    expect(spawned).toHaveLength(0)
+    expect(autoCalls).toHaveLength(1)
+    expect(autoCalls[0]?.enabled).toBe(false)
 
-    // 4. Interactive TTY with auto_update enabled: spawns detached worker + emits passive notice
+    // 5. Interactive TTY with auto_update enabled: enabled: true + emits passive notice from statePath
+    autoCalls.length = 0
     const activeRes = await runCli(['status'], {
       configDir,
       cacheDir,
@@ -2885,15 +2936,17 @@ describe('supersonic update & hybrid auto-update', () => {
       updater: standaloneUpdater,
     })
     expect(activeRes.exitCode).toBe(0)
-    expect(spawned).toHaveLength(1)
-    expect(spawned[0]?.args).toEqual(['update', '--background'])
-    expect(spawned[0]?.env['SUPERSONIC_CACHE_DIR']).toBe(cacheDir)
-    expect(activeRes.stderr).toContain('Update ready: v9.9.9 staged')
-    // Config dir contains ONLY credentials.json (no update-state.json or update.lock)
+    expect(autoCalls).toHaveLength(1)
+    expect(autoCalls[0]).toMatchObject({
+      channel: 'standalone',
+      enabled: true,
+      verifyArgs: ['--version'],
+      cacheDir: resolveOtaCacheDir(cacheDir),
+    })
+    expect(activeRes.stderr).toContain('Update ready: v9.9.9')
     expect(existsSync(join(configDir, 'update-state.json'))).toBe(false)
-    expect(existsSync(join(cacheDir, 'update-state.json'))).toBe(true)
 
-    // 5. Interactive TUI --once shows passive badge without interrupting
+    // 6. Interactive TUI --once shows passive badge from statePath without interrupting
     const tuiOnceRes = await runCli(['tui', '--once'], {
       configDir,
       cacheDir,
@@ -2905,32 +2958,6 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(tuiOnceRes.exitCode).toBe(0)
     expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · U reload')
-
-    // 6. Background worker executes pinned package manager upgrade and records staged_version
-    const bgCacheDir = makeTempDir()
-    const bgRan: Array<{ bin: string; args: readonly string[] }> = []
-    server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
-        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.15.0' }),
-      ),
-    )
-    const bgRes = await runCli(['update', '--background'], {
-      cacheDir: bgCacheDir,
-      env: {},
-      updater: {
-        currentVersion: '0.12.0',
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
-        runPackageManagerCommand: async (bin, args) => {
-          bgRan.push({ bin, args })
-          return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
-        },
-      },
-    })
-    expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
-    expect(bgRan).toEqual([{ bin: 'npm', args: ['install', '-g', '@supersonic-hq/cli@0.15.0'] }])
-    expect(loadUpdateState(bgCacheDir).latest_version).toBe('0.15.0')
-    expect(loadUpdateState(bgCacheDir).staged_version).toBe('0.15.0')
 
     // 7. Interactive TUI pressing U reloads the updated executable preserving active board, flags, and exit code
     const relaunched: Array<{ command: string; args: readonly string[]; cwd: string }> = []
@@ -2947,10 +2974,7 @@ describe('supersonic update & hybrid auto-update', () => {
       env: {},
       stdin: ttyIn,
       stdout: ttyOutReload,
-      updater: {
-        ...standaloneUpdater,
-        now: () => Date.parse('2020-01-01T00:05:00.000Z'),
-      },
+      updater: standaloneUpdater,
       relaunchProcess: async (spec) => {
         relaunched.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
         return 42
@@ -3009,14 +3033,11 @@ describe('supersonic update & hybrid auto-update', () => {
       },
       configDir,
     )
-    saveUpdateState(
-      {
-        last_checked_at: '2027-01-02T00:00:00.000Z',
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-      },
-      cacheDir,
+    const otaStatePath = join(resolveOtaCacheDir(cacheDir), 'reload-unscoped', 'result.json')
+    mkdirSync(join(resolveOtaCacheDir(cacheDir), 'reload-unscoped'), { recursive: true })
+    writeFileSync(
+      otaStatePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'updated', latestVersion: '9.9.9' }),
     )
 
     const engBoard = new FakeBoard({
@@ -3097,8 +3118,7 @@ describe('supersonic update & hybrid auto-update', () => {
         execPath: '/usr/local/bin/supersonic',
         argv1: '/$bunfs/root/supersonic',
         isBunCompiled: true,
-        now: () => Date.parse('2027-01-02T00:05:00.000Z'),
-        spawnBackground: () => {},
+        autoUpdateImpl: async () => ({ status: 'skipped', statePath: otaStatePath }),
       },
       relaunchProcess: async (spec) => {
         relaunchedSpecs.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
@@ -3187,8 +3207,7 @@ describe('supersonic update & hybrid auto-update', () => {
         execPath: '/usr/local/bin/supersonic',
         argv1: '/$bunfs/root/supersonic',
         isBunCompiled: true,
-        now: () => Date.parse('2027-01-02T00:06:00.000Z'),
-        spawnBackground: () => {},
+        autoUpdateImpl: async () => ({ status: 'skipped', statePath: otaStatePath }),
       },
     })
 
@@ -4272,15 +4291,12 @@ describe('skill drift detection, supersonic update --skills & MCP skills bridge'
 
     const ttyOut = makeMockTty(100, 30).ttyOut
     const nowMs = Date.parse('2026-12-24T06:00:00.000Z')
-    const spawned: BackgroundUpdateSpawnSpec[] = []
     const updater = {
       currentVersion: '0.37.3',
       execPath: '/usr/local/bin/supersonic',
       argv1: '/$bunfs/root/supersonic',
       now: () => nowMs,
-      spawnBackground: (spec: BackgroundUpdateSpawnSpec) => {
-        spawned.push(spec)
-      },
+      autoUpdateImpl: async () => ({ status: 'skipped' as const }),
     }
 
     // 1. Interactive TTY status detects drift, caches upstream commit, emits concise notice, never mutates

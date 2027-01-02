@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SUPERSONIC_VERSION } from '@supersonic/core'
+import { CLI_OTA_BUSY_CODE, CLI_OTA_BUSY_MESSAGE, SUPERSONIC_VERSION } from '@supersonic/core'
 import { createTestServer } from '@supersonic/core/testing/msw'
 import { http, HttpResponse, passthrough } from 'msw'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -55,6 +55,24 @@ describe('CLI main entrypoint', () => {
     const code = await main(['bad-cmd'])
     expect(code).toBe(1)
     expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown command: bad-cmd'))
+  })
+
+  it('aborts main() before dispatch with exit 1 when cli-ota throws CLI_OTA_BUSY', async () => {
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    const code = await main(['--version'], {
+      cacheDir: makeTempDir(),
+      updater: {
+        execPath: '/usr/local/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        autoUpdateImpl: async () => {
+          throw Object.assign(new Error('busy'), { code: CLI_OTA_BUSY_CODE })
+        },
+      },
+    })
+    expect(code).toBe(1)
+    expect(stdoutSpy).not.toHaveBeenCalled()
+    expect(stderrSpy).toHaveBeenCalledWith(`${CLI_OTA_BUSY_MESSAGE}\n`)
   })
 
   it('streams RFC 8628 device URL and user code to process.stdout before OAuth resolves without duplicates', async () => {

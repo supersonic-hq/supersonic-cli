@@ -1,11 +1,14 @@
 import {
+  CLI_OTA_BUSY_MESSAGE,
   SUPERSONIC_VERSION,
+  enterCliAutoUpdate,
   formatCliUpdateNotice,
   formatSkillDriftNotice,
   isAutoUpdateDisabledByEnv,
-  maybeScheduleAutoUpdate,
+  isCliOtaBusyError,
   resolveCacheDir,
   resolveConfigDir,
+  type EnterCliAutoUpdateResult,
   type PassiveSkillDriftNotice,
 } from '@supersonic/core'
 import { AGENT_SETUP_HELP_TEXT, runAgentSetupCommand } from './agent-setup'
@@ -95,10 +98,87 @@ Options:
   -v, --version  Show version
 `
 
+export function extractCliCommandForAutoUpdate(
+  argv: readonly string[],
+  interactive: boolean,
+): { command: string | undefined; args: readonly string[] } {
+  const [rawCommand, ...rawRest] = argv
+  if (!rawCommand) {
+    return interactive ? { command: 'tui', args: [] } : { command: undefined, args: [] }
+  }
+  if (
+    rawCommand === '-h' ||
+    rawCommand === '--help' ||
+    rawCommand === '-v' ||
+    rawCommand === '--version'
+  ) {
+    return { command: rawCommand, args: rawRest }
+  }
+  if (rawCommand.startsWith('-')) {
+    const parsed = splitLeadingOptions(argv)
+    if (!parsed.ok) {
+      return { command: undefined, args: argv }
+    }
+    return { command: parsed.command, args: parsed.rest }
+  }
+  return { command: rawCommand, args: rawRest }
+}
+
 export async function runCli(
   argv: readonly string[],
   ctx: CliRuntimeContext = {},
 ): Promise<CliResult> {
+  const cwd = ctx.cwd ?? process.cwd()
+  const env = ctx.env ?? process.env
+  const platform = ctx.platform ?? process.platform
+  const configDir = ctx.configDir ?? resolveConfigDir(env)
+  const cacheDir = ctx.cacheDir ?? resolveCacheDir(env)
+  const input = ctx.stdin ?? process.stdin
+  const output = ctx.stdout ?? process.stdout
+  const isStdoutTty = Boolean((ctx.stdout as TtyWritable | undefined)?.isTTY)
+  const interactive = isInteractiveTty(input, output)
+  const currentVersion = ctx.updater?.currentVersion ?? SUPERSONIC_VERSION
+
+  // Always enter cli-ota autoUpdate() before argument dispatch/output so every
+  // running process registers an active session and handles CLI_OTA_WORKER / CLI_OTA_VERIFY.
+  const preParsed = extractCliCommandForAutoUpdate(argv, interactive)
+  let autoUpdate: EnterCliAutoUpdateResult
+  try {
+    autoUpdate = await enterCliAutoUpdate({
+      command: preParsed.command,
+      args: preParsed.args,
+      cacheDir,
+      cwd,
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      env,
+      platform,
+      ...(ctx.updater?.arch !== undefined ? { arch: ctx.updater.arch } : {}),
+      isStdoutTty,
+      currentVersion,
+      ...(ctx.updater?.execPath !== undefined ? { execPath: ctx.updater.execPath } : {}),
+      ...(ctx.updater && 'argv1' in ctx.updater ? { argv1: ctx.updater.argv1 } : {}),
+      ...(ctx.updater?.isBunCompiled !== undefined
+        ? { isBunCompiled: ctx.updater.isBunCompiled }
+        : {}),
+      ...(ctx.updater?.intervalMs !== undefined ? { intervalMs: ctx.updater.intervalMs } : {}),
+      ...(ctx.updater && 'publicKey' in ctx.updater ? { publicKey: ctx.updater.publicKey } : {}),
+      ...(ctx.updater?.verifyArgs !== undefined && ctx.updater.verifyArgs !== false
+        ? { verifyArgs: ctx.updater.verifyArgs }
+        : {}),
+      ...(ctx.updater?.fetchImpl ? { fetchImpl: ctx.updater.fetchImpl } : {}),
+      ...(ctx.updater?.autoUpdateImpl ? { autoUpdateImpl: ctx.updater.autoUpdateImpl } : {}),
+    })
+  } catch (err) {
+    if (isCliOtaBusyError(err)) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `${CLI_OTA_BUSY_MESSAGE}\n`,
+      }
+    }
+    throw err
+  }
+
   const [rawCommand, ...rawRest] = argv
 
   if (rawCommand === '-h' || rawCommand === '--help') {
@@ -115,9 +195,7 @@ export async function runCli(
   let subCommandArgs: string[] = rawRest
 
   if (!command) {
-    const input = ctx.stdin ?? process.stdin
-    const output = ctx.stdout ?? process.stdout
-    if (!isInteractiveTty(input, output)) {
+    if (!interactive) {
       return { exitCode: 0, stdout: HELP_TEXT, stderr: '' }
     }
     command = 'tui'
@@ -134,11 +212,6 @@ export async function runCli(
     subCommandArgs = parsed.subArgs
   }
 
-  const cwd = ctx.cwd ?? process.cwd()
-  const env = ctx.env ?? process.env
-  const platform = ctx.platform ?? process.platform
-  const configDir = ctx.configDir ?? resolveConfigDir(env)
-  const cacheDir = ctx.cacheDir ?? resolveCacheDir(env)
   const loginOpenBrowser = ctx.openBrowser ?? defaultOpenBrowser
 
   try {
@@ -147,8 +220,8 @@ export async function runCli(
         cwd,
         configDir,
         env,
-        input: ctx.stdin ?? process.stdin,
-        output: ctx.stdout ?? process.stdout,
+        input,
+        output,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
     }
@@ -165,29 +238,6 @@ export async function runCli(
       })
     }
 
-    const isStdoutTty = Boolean((ctx.stdout as TtyWritable | undefined)?.isTTY)
-
-    const autoUpdate = maybeScheduleAutoUpdate({
-      command,
-      args: rest,
-      cacheDir,
-      cwd,
-      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
-      env,
-      isStdoutTty,
-      ...(ctx.updater?.currentVersion !== undefined
-        ? { currentVersion: ctx.updater.currentVersion }
-        : {}),
-      ...(ctx.updater?.execPath !== undefined ? { execPath: ctx.updater.execPath } : {}),
-      ...(ctx.updater && 'argv1' in ctx.updater ? { argv1: ctx.updater.argv1 } : {}),
-      ...(ctx.updater?.isBunCompiled !== undefined
-        ? { isBunCompiled: ctx.updater.isBunCompiled }
-        : {}),
-      ...(ctx.updater?.now ? { nowMs: ctx.updater.now() } : {}),
-      ...(ctx.updater?.spawnBackground ? { spawnBackground: ctx.updater.spawnBackground } : {}),
-    })
-
-    const currentVersion = ctx.updater?.currentVersion ?? SUPERSONIC_VERSION
     const appendPassiveNotice = (
       res: CliResult,
       extraSkillNotice?: PassiveSkillDriftNotice | null,
@@ -267,6 +317,7 @@ export async function runCli(
         env,
         platform,
         updateNotice: autoUpdate.notice,
+        otaStatePath: autoUpdate.statePath,
         updateChannel: autoUpdate.channelInfo.channel,
         updateBinaryPath: autoUpdate.channelInfo.binaryPath,
         autoUpdateAllowed: autoUpdate.allowed,

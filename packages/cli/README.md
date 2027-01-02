@@ -44,7 +44,7 @@ supersonic setup herdr --dry-run
 - `supersonic` / `supersonic tui` — Open the unified Supersonic TUI app with board stages, Workers tab, in-place role setup (`R` / `C`, saved sparsely to gitignored `.supersonic/config.local.json`), detached headless workers, and on-demand native interactive takeover (`a`) (`--run`, `--configure-runner`, `--once`, `--json`, `--open-human-gates`).
 - `supersonic mcp` — Run the local MCP stdio bridge backed by stored credentials.
 - `supersonic status` — Show authentication, `.supersonic/config.json` resolution, and detected MCP clients.
-- `supersonic update` — Check for (`--check`) or install CLI updates (`--json` supported). Background OTA updates run every 4h (plus 30m checks while `supersonic tui` is open; press `U` in the TUI to reload a staged update). Disable automatic checks with `SUPERSONIC_NO_AUTO_UPDATE=1` (cache stored in `~/.cache/supersonic/`).
+- `supersonic update` — Check for (`--check`) or install CLI updates (`--json` supported). Session-coordinated background OTA updates (`cli-ota`) run every 4h (plus 30m checks while `supersonic tui` is open; press `U` in the TUI to reload or update & reload). Disable automatic checks with `SUPERSONIC_NO_AUTO_UPDATE=1` or `CLI_OTA_DISABLE=1` (cache stored in `~/.cache/supersonic/`).
 
 ## License
 

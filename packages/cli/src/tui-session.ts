@@ -4,6 +4,7 @@ import {
   TUI_UPDATE_POLL_INTERVAL_MS,
   TuiAltScreen,
   appendRunnerActivity,
+  checkCliUpdate,
   createHeadlessSpawner,
   deriveCockpitOsc7501State,
   detectColorDepth,
@@ -15,9 +16,9 @@ import {
   handleCockpitMouse,
   isAutoUpdateDisabledByEnv,
   isGitRepository,
-  loadUpdateState,
+  isNewerVersion,
+  loadCliOtaState,
   loadWorkspaceConfig,
-  maybeScheduleAutoUpdate,
   openWebUrl,
   renderCockpitFrame,
   resolveCacheDir,
@@ -212,7 +213,7 @@ export async function runInteractiveTuiSession(
   let cleanedUp = false
   let reloadRequest: TuiReloadRequest | null = null
   let updatePollTimer: ReturnType<typeof setInterval> | null = null
-  let updateFollowupTimer: ReturnType<typeof setTimeout> | null = null
+  let updateCheckInFlight = false
   let remainingWorkersOnExit: CockpitWorkerItem[] = []
   let resolveSessionLoop: (() => void) | null = null
   let rejectSessionLoop: ((err: Error) => void) | null = null
@@ -236,15 +237,19 @@ export async function runInteractiveTuiSession(
     if (!options.autoUpdateAllowed || !options.updateChannel) {
       return current
     }
-    const cached = loadUpdateState(cacheDir)
-    const nextNotice = resolvePassiveUpdateNotice({
-      state: cached,
+    const otaState = loadCliOtaState(options.otaStatePath)
+    const fromStatePath = resolvePassiveUpdateNotice({
+      otaState,
       currentVersion: options.currentVersion ?? SUPERSONIC_VERSION,
       channel: options.updateChannel,
+      platform,
     })
+    const nextNotice =
+      fromStatePath ?? (current.updateNotice?.kind === 'available' ? current.updateNotice : null)
     if (
       current.updateNotice?.kind === nextNotice?.kind &&
-      current.updateNotice?.version === nextNotice?.version
+      current.updateNotice?.version === nextNotice?.version &&
+      current.updateNotice?.canSelfUpdate === nextNotice?.canSelfUpdate
     ) {
       return current
     }
@@ -259,14 +264,10 @@ export async function runInteractiveTuiSession(
       clearInterval(updatePollTimer)
       updatePollTimer = null
     }
-    if (updateFollowupTimer !== null) {
-      clearTimeout(updateFollowupTimer)
-      updateFollowupTimer = null
-    }
   }
 
   const runPeriodicUpdateCheckTick = () => {
-    if (controller.signal.aborted || cleanedUp || takeoverInProgress) {
+    if (controller.signal.aborted || cleanedUp || takeoverInProgress || updateCheckInFlight) {
       return
     }
     if (
@@ -281,48 +282,68 @@ export async function runInteractiveTuiSession(
       return
     }
 
-    const nowFn = options.now ?? Date.now
-    const sched = maybeScheduleAutoUpdate({
-      command: 'tui',
-      args: [],
-      cacheDir,
-      cwd,
-      ...(homeDir ? { homeDir } : {}),
-      env,
-      isStdoutTty: isOutputTty,
-      currentVersion: options.currentVersion ?? SUPERSONIC_VERSION,
-      ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
-      ...('argv1' in options ? { argv1: options.argv1 } : {}),
-      ...(options.isBunCompiled !== undefined ? { isBunCompiled: options.isBunCompiled } : {}),
-      nowMs: nowFn(),
-      ...(options.spawnBackgroundUpdate ? { spawnBackground: options.spawnBackgroundUpdate } : {}),
-    })
-
     const refreshed = refreshPassiveUpdateNotice(state)
     if (refreshed !== state) {
       state = refreshed
       redraw()
     }
+    if (state.updateNotice?.kind === 'staged') {
+      return
+    }
 
-    if (sched.spawned && updateFollowupTimer === null) {
-      const followupMs = options.updateFollowupDelayMs ?? 5_000
-      if (followupMs > 0) {
-        updateFollowupTimer = setTimeout(() => {
-          updateFollowupTimer = null
-          if (controller.signal.aborted || cleanedUp) {
-            return
+    updateCheckInFlight = true
+    const currentVersion = options.currentVersion ?? SUPERSONIC_VERSION
+    const updateChannel = options.updateChannel
+    void checkCliUpdate({
+      channel: updateChannel,
+      currentVersion,
+      platform,
+      ...(options.arch !== undefined ? { arch: options.arch } : {}),
+      ...(options.updateFetchImpl ? { fetchImpl: options.updateFetchImpl } : {}),
+      ...(options.updateCheckTimeoutMs !== undefined
+        ? { timeoutMs: options.updateCheckTimeoutMs }
+        : {}),
+    })
+      .then((check) => {
+        if (controller.signal.aborted || cleanedUp) {
+          return
+        }
+        const fromDisk = refreshPassiveUpdateNotice(state)
+        if (fromDisk !== state) {
+          state = fromDisk
+          redraw()
+        }
+        if (state.updateNotice?.kind === 'staged') {
+          return
+        }
+        if (
+          check.status !== 'current' &&
+          check.status !== 'skipped' &&
+          check.latestVersion &&
+          isNewerVersion(check.latestVersion, currentVersion)
+        ) {
+          const canSelfUpdate = !(updateChannel === 'standalone' && platform === 'win32')
+          const nextNotice = {
+            kind: 'available' as const,
+            version: check.latestVersion,
+            ...(canSelfUpdate ? {} : { canSelfUpdate: false }),
           }
-          const updated = refreshPassiveUpdateNotice(state)
-          if (updated !== state) {
-            state = updated
+          if (
+            state.updateNotice?.kind !== nextNotice.kind ||
+            state.updateNotice?.version !== nextNotice.version ||
+            state.updateNotice?.canSelfUpdate !== nextNotice.canSelfUpdate
+          ) {
+            state = { ...state, updateNotice: nextNotice }
             redraw()
           }
-        }, followupMs)
-        if (typeof updateFollowupTimer.unref === 'function') {
-          updateFollowupTimer.unref()
         }
-      }
-    }
+      })
+      .catch(() => {
+        // Fail-open periodic update discovery while TUI stays open
+      })
+      .finally(() => {
+        updateCheckInFlight = false
+      })
   }
 
   const startPeriodicUpdateChecks = () => {
@@ -509,6 +530,8 @@ export async function runInteractiveTuiSession(
       reloadRequest = {
         boardId: currentBoardId,
         runnerEnabled: state.runnerEnabled,
+        noticeKind: state.updateNotice?.kind ?? 'staged',
+        ...(state.updateNotice?.version ? { targetVersion: state.updateNotice.version } : {}),
       }
       data.clearPendingDocLoadTimer()
       controller.abort()

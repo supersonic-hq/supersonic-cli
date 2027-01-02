@@ -12,7 +12,6 @@ import {
   OSC_11_QUERY,
   SupersonicRestClient,
   TUI_THEME_TOKENS,
-  UPDATE_CHECK_INTERVAL_MS,
   buildWorkerLogPath,
   createInitialCockpitState,
   encodeOsc52Clipboard,
@@ -27,12 +26,10 @@ import {
   saveCredential,
   saveLocalConfig,
   saveProjectConfig,
-  saveUpdateState,
   stripAnsi,
   tuiStateFilePath,
   writeWorkerRunManifest,
   type AgentLaunchSpec,
-  type BackgroundUpdateSpawnSpec,
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -7348,18 +7345,15 @@ sys.stdout.buffer.write(b''.join(chunks))
   it('re-invokes background update checks periodically while TUI stays open (respecting 4h TTL & opt-outs) and live-refreshes staged badge', async () => {
     const cwd = makeTempDir()
     const cacheDir = makeTempDir()
-    let nowMs = Date.parse('2027-01-02T00:00:00.000Z')
-
-    // Start with a fresh cache so the first tick does NOT spawn
-    saveUpdateState(
-      {
-        last_checked_at: new Date(nowMs).toISOString(),
-        latest_version: '0.54.0',
-        channel: 'npm',
-      },
-      cacheDir,
+    const otaStatePath = join(cacheDir, 'cli-ota', 'install-1', 'result.json')
+    mkdirSync(dirname(otaStatePath), { recursive: true })
+    writeFileSync(
+      otaStatePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'current', latestVersion: '0.54.0' }),
     )
 
+    let npmChecks = 0
+    let publishNewVersion = false
     server.use(
       http.post(TEST_MCP, () => new HttpResponse(null, { status: 405 })),
       http.get(`${TEST_SERVER}/api/v1/projects/p-1/boards/b-1/tasks`, () =>
@@ -7370,12 +7364,18 @@ sys.stdout.buffer.write(b''.join(chunks))
           total: sampleSnapshot.tasks.length,
         }),
       ),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () => {
+        npmChecks += 1
+        return HttpResponse.json({
+          name: '@supersonic-hq/cli',
+          version: publishNewVersion ? '0.55.0' : '0.54.0',
+        })
+      }),
     )
 
     const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
     const input = new MockTtyInput()
     const output = new MockTtyOutput(120, 30)
-    const spawned: BackgroundUpdateSpawnSpec[] = []
 
     const sessionPromise = runInteractiveTuiSession({
       initialState: createInitialCockpitState({
@@ -7398,36 +7398,26 @@ sys.stdout.buffer.write(b''.join(chunks))
       input,
       output,
       updateChannel: 'npm',
+      otaStatePath,
       autoUpdateAllowed: true,
       currentVersion: '0.54.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
       updatePollMs: 25,
-      updateFollowupDelayMs: 20,
-      now: () => nowMs,
-      spawnBackgroundUpdate: (spec) => {
-        spawned.push(spec)
-        // Simulate background worker finishing and writing staged_version to update-state.json
-        saveUpdateState(
-          {
-            last_checked_at: new Date(nowMs).toISOString(),
-            latest_version: '0.55.0',
-            staged_version: '0.55.0',
-            channel: 'npm',
-          },
-          cacheDir,
-        )
-      },
       eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
     })
 
-    // Fresh within 4h -> zero spawns after a couple periodic ticks
-    await new Promise((r) => setTimeout(r, 70))
-    expect(spawned).toHaveLength(0)
+    // Initially current -> periodic check sees 0.54.0, no update badge
+    await waitUntilCondition(() => npmChecks >= 1)
+    expect(stripAnsi(output.allText())).not.toContain('v0.55.0')
 
-    // Advance virtual clock past 4h TTL -> periodic check triggers background worker & live-refreshes badge
-    nowMs += UPDATE_CHECK_INTERVAL_MS
-    await waitUntilCondition(() => spawned.length === 1)
+    // New release publishes while TUI is open -> badge shows `↑ v0.55.0 · U update`
+    publishNewVersion = true
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('↑ v0.55.0 · U update'))
+
+    // If cli-ota result.json later transitions to status: 'updated' -> badge upgrades to `↑ v0.55.0 ready · U reload`
+    writeFileSync(
+      otaStatePath,
+      JSON.stringify({ checkedAt: Date.now(), status: 'updated', latestVersion: '0.55.0' }),
+    )
     await waitUntilCondition(() =>
       stripAnsi(output.allText()).includes('↑ v0.55.0 ready · U reload'),
     )
@@ -7437,18 +7427,67 @@ sys.stdout.buffer.write(b''.join(chunks))
     const exitResult = await sessionPromise
     expect(exitResult).toEqual({
       reloaded: true,
-      reloadRequest: { boardId: 'b-1', runnerEnabled: false },
+      reloadRequest: {
+        boardId: 'b-1',
+        runnerEnabled: false,
+        noticeKind: 'staged',
+        targetVersion: '0.55.0',
+      },
     })
 
-    // Verify periodic timer was cleared cleanly on reload (no further spawns after advancing clock again)
-    nowMs += UPDATE_CHECK_INTERVAL_MS * 2
+    // Verify periodic timer was cleared cleanly on reload
+    const checksAtExit = npmChecks
     await new Promise((r) => setTimeout(r, 70))
-    expect(spawned).toHaveLength(1)
+    expect(npmChecks).toBe(checksAtExit)
+
+    // Pending-while-open: pressing U while noticeKind is 'available' returns noticeKind: 'available'
+    const availInput = new MockTtyInput()
+    const availOutput = new MockTtyOutput(120, 30)
+    const availPromise = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+        updateNotice: { kind: 'available', version: '0.55.0' },
+      }),
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd,
+      configDir: cacheDir,
+      cacheDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: availInput,
+      output: availOutput,
+      updateChannel: 'npm',
+      autoUpdateAllowed: true,
+      currentVersion: '0.54.0',
+      eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
+    })
+    await waitUntilCondition(() =>
+      stripAnsi(availOutput.allText()).includes('↑ v0.55.0 · U update'),
+    )
+    availInput.write('U')
+    const availExit = await availPromise
+    expect(availExit).toEqual({
+      reloaded: true,
+      reloadRequest: {
+        boardId: 'b-1',
+        runnerEnabled: false,
+        noticeKind: 'available',
+        targetVersion: '0.55.0',
+      },
+    })
 
     // Opt-out via SUPERSONIC_NO_AUTO_UPDATE=1 suppresses periodic checks
+    const checksBeforeOptOut = npmChecks
     const optOutInput = new MockTtyInput()
     const optOutOutput = new MockTtyOutput(120, 30)
-    const optOutSpawns: BackgroundUpdateSpawnSpec[] = []
     const optOutPromise = runInteractiveTuiSession({
       initialState: createInitialCockpitState({
         serverUrl: TEST_SERVER,
@@ -7470,22 +7509,17 @@ sys.stdout.buffer.write(b''.join(chunks))
       input: optOutInput,
       output: optOutOutput,
       updateChannel: 'npm',
+      otaStatePath,
       autoUpdateAllowed: true,
       currentVersion: '0.54.0',
-      execPath: '/usr/local/bin/node',
-      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
       updatePollMs: 20,
-      now: () => nowMs + UPDATE_CHECK_INTERVAL_MS * 3,
-      spawnBackgroundUpdate: (spec) => {
-        optOutSpawns.push(spec)
-      },
       eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
     })
     await new Promise((r) => setTimeout(r, 60))
     optOutInput.write('q')
     const optOutExit = await optOutPromise
     expect(optOutExit).toEqual({ reloaded: false })
-    expect(optOutSpawns).toHaveLength(0)
+    expect(npmChecks).toBe(checksBeforeOptOut)
   })
 
   it('handles one-key U reload cleanly: ignored in modals or unstaged, preserves detached headless workers & runner ON state', async () => {
@@ -7600,7 +7634,12 @@ sys.stdout.buffer.write(b''.join(chunks))
     const result = await sessionPromise
     expect(result).toEqual({
       reloaded: true,
-      reloadRequest: { boardId: 'b-1', runnerEnabled: true },
+      reloadRequest: {
+        boardId: 'b-1',
+        runnerEnabled: true,
+        noticeKind: 'staged',
+        targetVersion: '0.55.0',
+      },
     })
     // Terminal raw mode and alt screen cleanly torn down
     expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(false)
@@ -7745,7 +7784,12 @@ sys.stdout.buffer.write(b''.join(chunks))
     const exitResult = await sessionPromise
     expect(exitResult).toEqual({
       reloaded: true,
-      reloadRequest: { boardId: 'b-1', runnerEnabled: false },
+      reloadRequest: {
+        boardId: 'b-1',
+        runnerEnabled: false,
+        noticeKind: 'staged',
+        targetVersion: '0.55.0',
+      },
     })
   })
 })

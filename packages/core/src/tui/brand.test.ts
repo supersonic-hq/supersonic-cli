@@ -56,6 +56,16 @@ describe('tui/brand', () => {
     const palette = createTuiPalette('truecolor', 'dark')
     const plainPalette = createTuiPalette('none', 'dark')
     expect(selectUpdateBadgeForBudget(state.updateNotice!, 40, palette)).toContain('1.2.3')
+    expect(selectUpdateBadgeForBudget(state.updateNotice!, 40, plainPalette)).toBe(
+      '↑ v1.2.3 · U update',
+    )
+    expect(
+      selectUpdateBadgeForBudget(
+        { kind: 'available', version: '1.2.3', canSelfUpdate: false },
+        40,
+        plainPalette,
+      ),
+    ).toBe('↑ v1.2.3 · supersonic update')
     expect(selectUpdateBadgeForBudget(stagedState.updateNotice!, 40, plainPalette)).toBe(
       '↑ v1.2.4 ready · U reload',
     )

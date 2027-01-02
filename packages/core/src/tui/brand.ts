@@ -211,10 +211,14 @@ function formatUpdateBadge(
   palette: AnsiPalette,
 ): string {
   const versionLabel = `v${notice.version}`
+  const canQuickUpdate = notice.canSelfUpdate !== false
   if (!palette.enabled) {
     if (variant === 'full') {
-      return notice.kind === 'staged'
-        ? `↑ ${versionLabel} ready · U reload`
+      if (notice.kind === 'staged') {
+        return `↑ ${versionLabel} ready · U reload`
+      }
+      return canQuickUpdate
+        ? `↑ ${versionLabel} · U update`
         : `↑ ${versionLabel} · supersonic update`
     }
     if (variant === 'compact') {
@@ -224,8 +228,11 @@ function formatUpdateBadge(
   }
 
   if (variant === 'full') {
-    return notice.kind === 'staged'
-      ? `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready · ')}${palette.boldPaper('U')} ${palette.slate('reload')}`
+    if (notice.kind === 'staged') {
+      return `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready · ')}${palette.boldPaper('U')} ${palette.slate('reload')}`
+    }
+    return canQuickUpdate
+      ? `${palette.teal('↑')} ${palette.paper(versionLabel)} ${palette.slate('· ')}${palette.boldPaper('U')} ${palette.slate('update')}`
       : `${palette.teal('↑')} ${palette.paper(versionLabel)} ${palette.slate('· supersonic update')}`
   }
   if (variant === 'compact') {

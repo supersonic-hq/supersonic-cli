@@ -27,6 +27,7 @@ export interface CockpitTab {
 export interface CockpitUpdateNotice {
   kind: 'staged' | 'available'
   version: string
+  canSelfUpdate?: boolean
 }
 
 export interface CockpitBoardOption {

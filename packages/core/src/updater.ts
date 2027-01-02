@@ -1,16 +1,12 @@
-import { spawn } from 'node:child_process'
 import {
   chmodSync,
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -18,34 +14,36 @@ import { z } from 'zod'
 import { resolveCacheDir, SUPERSONIC_VERSION } from './config'
 import {
   GlobalSkillsRefreshSummarySchema,
-  detectInstalledSkills,
-  discoverLatestSkillsCommit,
   resolvePassiveSkillDriftNotice,
   type PassiveSkillDriftNotice,
 } from './skills-updater'
+import { SUPERSONIC_OTA_PUBLIC_KEY } from './updater-public-key'
 import {
   BINARY_NAME,
+  CLI_OTA_BUSY_CODE,
+  CLI_OTA_BUSY_MESSAGE,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   GITHUB_REPO,
   InstallChannelSchema,
   NPM_PACKAGE_NAME,
   PackageManagerSchema,
+  STANDALONE_VERIFY_ARGS,
   UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_DOWNLOAD_TIMEOUT_MS,
-  UPDATE_LOCK_STALE_MS,
   applyStandaloneCliUpdate,
   checkCliUpdate,
   compareSemver,
+  defaultCliAutoUpdate,
   defaultIsPidAlive,
   defaultPackageManagerCommandRunner,
   formatOtaTempExistsHint,
   formatUnsupportedStandaloneHint,
   formatUnwritableBinaryHint,
   formatWindowsStandaloneHint,
-  getErrorCode,
   getPackageManagerUpgradeSpec,
   isBinaryDirWritable,
+  isCliOtaBusyError,
   isNewerVersion,
   normalizeVersion,
   parseSemver,
@@ -55,6 +53,9 @@ import {
   type ApplyStandaloneCliUpdateOptions,
   type ApplyStandaloneCliUpdateResult,
   type CheckCliUpdateOptions,
+  type CliAutoUpdateImpl,
+  type CliAutoUpdateOptions,
+  type CliAutoUpdateResult,
   type CliOtaCheckResult,
   type FetchLike,
   type InstallChannel,
@@ -67,18 +68,22 @@ import {
 
 export {
   BINARY_NAME,
+  CLI_OTA_BUSY_CODE,
+  CLI_OTA_BUSY_MESSAGE,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   GITHUB_REPO,
   InstallChannelSchema,
   NPM_PACKAGE_NAME,
   PackageManagerSchema,
+  STANDALONE_VERIFY_ARGS,
+  SUPERSONIC_OTA_PUBLIC_KEY,
   UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_DOWNLOAD_TIMEOUT_MS,
-  UPDATE_LOCK_STALE_MS,
   applyStandaloneCliUpdate,
   checkCliUpdate,
   compareSemver,
+  defaultCliAutoUpdate,
   defaultPackageManagerCommandRunner,
   formatOtaTempExistsHint,
   formatUnsupportedStandaloneHint,
@@ -86,6 +91,7 @@ export {
   formatWindowsStandaloneHint,
   getPackageManagerUpgradeSpec,
   isBinaryDirWritable,
+  isCliOtaBusyError,
   isNewerVersion,
   normalizeVersion,
   parseSemver,
@@ -94,6 +100,9 @@ export {
   type ApplyStandaloneCliUpdateOptions,
   type ApplyStandaloneCliUpdateResult,
   type CheckCliUpdateOptions,
+  type CliAutoUpdateImpl,
+  type CliAutoUpdateOptions,
+  type CliAutoUpdateResult,
   type CliOtaCheckResult,
   type FetchLike,
   type InstallChannel,
@@ -107,7 +116,7 @@ export {
 export const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
 export const TUI_UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
 export const UPDATE_STATE_FILENAME = 'update-state.json'
-export const UPDATE_LOCK_FILENAME = 'update.lock'
+export const CLI_OTA_CACHE_SUBDIR = 'cli-ota'
 
 export const InstalledPluginTargetSchema = z.enum(['herdr', 'orca', 'rex'])
 export type InstalledPluginTarget = z.infer<typeof InstalledPluginTargetSchema>
@@ -115,7 +124,6 @@ export type InstalledPluginTarget = z.infer<typeof InstalledPluginTargetSchema>
 export const UpdateStateSchema = z.object({
   last_checked_at: z.string().optional(),
   latest_version: z.string().optional(),
-  staged_version: z.string().optional(),
   channel: InstallChannelSchema.optional(),
   last_error: z.string().optional(),
   skills_last_checked_at: z.string().optional(),
@@ -123,6 +131,25 @@ export const UpdateStateSchema = z.object({
   skills_last_error: z.string().optional(),
 })
 export type UpdateState = z.infer<typeof UpdateStateSchema>
+
+export const CliOtaStateStatusSchema = z.enum([
+  'available',
+  'current',
+  'skipped',
+  'manual',
+  'updated',
+  'deferred',
+  'error',
+])
+export type CliOtaStateStatus = z.infer<typeof CliOtaStateStatusSchema>
+
+export const CliOtaStateSchema = z.object({
+  checkedAt: z.number(),
+  status: CliOtaStateStatusSchema,
+  latestVersion: z.string().optional(),
+  reason: z.string().optional(),
+})
+export type CliOtaState = z.infer<typeof CliOtaStateSchema>
 
 export const UpdateCommandActionSchema = z.enum([
   'up_to_date',
@@ -198,6 +225,7 @@ function isThirdPartyManagedBinaryPath(normPath: string): boolean {
     normPath.includes('/scoop/') ||
     normPath.includes('/.asdf/shims/') ||
     normPath.includes('/.mise/shims/') ||
+    normPath.includes('/mise/shims/') ||
     normPath.includes('/.volta/') ||
     normPath.includes('/.proto/shims/')
   )
@@ -217,6 +245,7 @@ function isThirdPartyManagedJsPath(normPath: string): boolean {
     normPath.includes('/yarn/global/') ||
     normPath.includes('/.asdf/shims/') ||
     normPath.includes('/.mise/shims/') ||
+    normPath.includes('/mise/shims/') ||
     normPath.includes('/.proto/shims/') ||
     normPath.includes('/snap/') ||
     normPath.includes('/flatpak/') ||
@@ -430,8 +459,17 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
   return normalized === '1' || normalized === 'true'
 }
 
+function isCliOtaEnvEnabled(value: string | undefined): boolean {
+  const trimmed = value?.trim()
+  return Boolean(trimmed) && !/^(0|false)$/i.test(trimmed!)
+}
+
 export function isAutoUpdateDisabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isTruthyEnvFlag(env['SUPERSONIC_NO_AUTO_UPDATE']) || isTruthyEnvFlag(env['CI'])
+  return (
+    isTruthyEnvFlag(env['SUPERSONIC_NO_AUTO_UPDATE']) ||
+    isCliOtaEnvEnabled(env['CLI_OTA_DISABLE']) ||
+    isCliOtaEnvEnabled(env['CI'])
+  )
 }
 
 export interface ShouldRunAutoUpdateOptions {
@@ -464,7 +502,9 @@ export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolea
         arg.startsWith('--json=') ||
         arg === '--print-url' ||
         arg === '-h' ||
-        arg === '--help',
+        arg === '--help' ||
+        arg === '-v' ||
+        arg === '--version',
     )
   ) {
     return false
@@ -483,6 +523,56 @@ export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolea
   }
 
   return true
+}
+
+export function resolveOtaCacheDir(cacheDir: string = resolveCacheDir()): string {
+  return join(cacheDir, CLI_OTA_CACHE_SUBDIR)
+}
+
+export function loadCliOtaState(statePath: string | undefined): CliOtaState | null {
+  if (!statePath || !existsSync(statePath)) {
+    return null
+  }
+  try {
+    const raw = readFileSync(statePath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    const validated = CliOtaStateSchema.safeParse(parsed)
+    return validated.success ? validated.data : null
+  } catch {
+    return null
+  }
+}
+
+export function isCliOtaCommitInProgress(
+  statePathOrDir: string | undefined,
+  isPidAlive: (pid: number) => boolean = defaultIsPidAlive,
+): boolean {
+  if (!statePathOrDir) {
+    return false
+  }
+  const installDir = statePathOrDir.endsWith('.json') ? dirname(statePathOrDir) : statePathOrDir
+  const workerDir = join(installDir, 'worker')
+  let entries: string[]
+  try {
+    entries = readdirSync(workerDir)
+  } catch {
+    return false
+  }
+  for (const name of entries) {
+    if (!name.startsWith('commit-')) {
+      continue
+    }
+    const parts = name.split('-')
+    const workerPid = Number(parts[1])
+    const managerPid = parts[2] ? Number(parts[2]) : NaN
+    const workerAlive = Number.isSafeInteger(workerPid) && workerPid > 0 && isPidAlive(workerPid)
+    const managerAlive =
+      Number.isSafeInteger(managerPid) && managerPid > 0 && isPidAlive(managerPid)
+    if (workerAlive || managerAlive) {
+      return true
+    }
+  }
+  return false
 }
 
 export function updateStateFilePath(cacheDir: string = resolveCacheDir()): string {
@@ -529,21 +619,6 @@ export function saveUpdateState(
   return statePath
 }
 
-export function isUpdateCheckDue(
-  state: UpdateState,
-  nowMs: number = Date.now(),
-  intervalMs: number = UPDATE_CHECK_INTERVAL_MS,
-): boolean {
-  if (!state.last_checked_at) {
-    return true
-  }
-  const lastMs = Date.parse(state.last_checked_at)
-  if (!Number.isFinite(lastMs)) {
-    return true
-  }
-  return nowMs - lastMs >= intervalMs
-}
-
 export function isSkillsCheckDue(
   state: UpdateState,
   nowMs: number = Date.now(),
@@ -557,138 +632,6 @@ export function isSkillsCheckDue(
     return true
   }
   return nowMs - lastMs >= intervalMs
-}
-
-const LockFileSchema = z.object({
-  pid: z.number().int().positive().optional(),
-  created_at: z.string().optional(),
-})
-
-export interface UpdateLockHandle {
-  lockPath: string
-  release: () => void
-}
-
-export interface AcquireUpdateLockOptions {
-  nowMs?: number
-  staleMs?: number
-  pid?: number
-  isPidAlive?: (pid: number) => boolean
-}
-
-function isLockStale(
-  lockPath: string,
-  nowMs: number,
-  staleMs: number,
-  currentPid: number,
-  isPidAlive: (pid: number) => boolean,
-): boolean {
-  let createdMs: number | undefined
-  let lockPid: number | undefined
-
-  try {
-    const raw = readFileSync(lockPath, 'utf8')
-    const parsed = LockFileSchema.safeParse(JSON.parse(raw))
-    if (parsed.success) {
-      lockPid = parsed.data.pid
-      if (parsed.data.created_at) {
-        const ts = Date.parse(parsed.data.created_at)
-        if (Number.isFinite(ts)) {
-          createdMs = ts
-        }
-      }
-    }
-  } catch {
-    // Fall back to mtime check if lock file is unreadable or partially written
-  }
-
-  if (createdMs === undefined) {
-    try {
-      createdMs = statSync(lockPath).mtimeMs
-    } catch {
-      return false
-    }
-  }
-
-  if (nowMs - createdMs >= staleMs) {
-    return true
-  }
-
-  if (lockPid !== undefined && lockPid !== currentPid && !isPidAlive(lockPid)) {
-    return true
-  }
-
-  return false
-}
-
-export function acquireUpdateLock(
-  cacheDir: string = resolveCacheDir(),
-  options: AcquireUpdateLockOptions = {},
-): UpdateLockHandle | null {
-  const nowMs = options.nowMs ?? Date.now()
-  const staleMs = options.staleMs ?? UPDATE_LOCK_STALE_MS
-  const pid = options.pid ?? process.pid
-  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive
-
-  mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
-  const lockPath = join(cacheDir, UPDATE_LOCK_FILENAME)
-
-  const tryCreate = (): UpdateLockHandle | null => {
-    let fd: number | undefined
-    try {
-      fd = openSync(lockPath, 'wx', 0o600)
-      const payload = JSON.stringify({
-        pid,
-        created_at: new Date(nowMs).toISOString(),
-      })
-      writeSync(fd, `${payload}\n`, null, 'utf8')
-      closeSync(fd)
-      fd = undefined
-      let released = false
-      return {
-        lockPath,
-        release: () => {
-          if (released) {
-            return
-          }
-          released = true
-          try {
-            rmSync(lockPath, { force: true })
-          } catch {
-            // Best-effort cleanup
-          }
-        },
-      }
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd)
-        } catch {
-          // Ignore close errors
-        }
-      }
-      if (getErrorCode(err) === 'EEXIST') {
-        return null
-      }
-      throw err
-    }
-  }
-
-  const firstAttempt = tryCreate()
-  if (firstAttempt) {
-    return firstAttempt
-  }
-
-  if (isLockStale(lockPath, nowMs, staleMs, pid, isPidAlive)) {
-    try {
-      rmSync(lockPath, { force: true })
-    } catch {
-      return null
-    }
-    return tryCreate()
-  }
-
-  return null
 }
 
 export interface DetectInstalledPluginsOptions {
@@ -739,46 +682,39 @@ export function formatPluginRefreshReminder(
   return `Detected installed host ${noun} (${targets.join(', ')}); refresh if needed: ${cmds}`
 }
 
-export interface BackgroundUpdateSpawnSpec {
-  command: string
-  args: readonly string[]
-  env: NodeJS.ProcessEnv
-}
-
-export type BackgroundUpdateSpawner = (spec: BackgroundUpdateSpawnSpec) => void
-
-export function defaultBackgroundUpdateSpawner(spec: BackgroundUpdateSpawnSpec): void {
-  const child = spawn(spec.command, [...spec.args], {
-    detached: true,
-    stdio: 'ignore',
-    env: spec.env,
-    shell: false,
-  })
-  child.on('error', () => {
-    // Fail-open: suppress async ENOENT/EACCES spawn errors so foreground CLI sessions never crash
-  })
-  child.unref()
-}
-
 export interface PassiveUpdateNotice {
   kind: 'staged' | 'available'
   version: string
+  canSelfUpdate?: boolean
 }
 
 export function resolvePassiveUpdateNotice(params: {
-  state: UpdateState
+  otaState: CliOtaState | null | undefined
   currentVersion: string
   channel: InstallChannel
+  platform?: NodeJS.Platform
 }): PassiveUpdateNotice | null {
-  const { state, currentVersion, channel } = params
+  const { otaState, currentVersion, channel, platform = process.platform } = params
   if (channel === 'dev' || channel === 'ephemeral' || channel === 'unknown') {
     return null
   }
-  if (state.staged_version && isNewerVersion(state.staged_version, currentVersion)) {
-    return { kind: 'staged', version: state.staged_version }
+  if (!otaState?.latestVersion || !isNewerVersion(otaState.latestVersion, currentVersion)) {
+    return null
   }
-  if (state.latest_version && isNewerVersion(state.latest_version, currentVersion)) {
-    return { kind: 'available', version: state.latest_version }
+  if (otaState.status === 'updated') {
+    return { kind: 'staged', version: otaState.latestVersion }
+  }
+  if (
+    otaState.status === 'available' ||
+    otaState.status === 'manual' ||
+    otaState.status === 'deferred'
+  ) {
+    const canSelfUpdate = !(channel === 'standalone' && platform === 'win32')
+    return {
+      kind: 'available',
+      version: otaState.latestVersion,
+      ...(canSelfUpdate ? {} : { canSelfUpdate: false }),
+    }
   }
   return null
 }
@@ -788,50 +724,55 @@ export function formatRunnerUpdateNotice(
   currentVersion: string,
 ): string {
   if (notice.kind === 'staged') {
-    return `Update ready: v${notice.version} staged — restart supersonic tui to apply.`
+    return `Update ready: v${notice.version} installed — restart supersonic tui to apply.`
   }
   return `Update available: v${currentVersion} → v${notice.version} — run "supersonic update" and restart supersonic tui.`
 }
 
 export function formatCliUpdateNotice(notice: PassiveUpdateNotice, currentVersion: string): string {
   if (notice.kind === 'staged') {
-    return `Update ready: v${notice.version} staged — will apply on next launch (or press U in supersonic tui).`
+    return `Update ready: v${notice.version} installed — will apply on next launch (or press U in supersonic tui).`
   }
   return `Update available: v${currentVersion} → v${notice.version} — run "supersonic update"`
 }
 
-export interface ScheduleAutoUpdateOptions {
+export interface EnterCliAutoUpdateOptions {
   command?: string | undefined
   args?: readonly string[]
   cacheDir: string
   cwd?: string
   homeDir?: string
   env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  arch?: string
   isStdoutTty?: boolean
   currentVersion?: string
   execPath?: string
   argv1?: string | undefined
   isBunCompiled?: boolean
-  nowMs?: number
-  spawnBackground?: BackgroundUpdateSpawner
+  intervalMs?: number
+  publicKey?: string | undefined
+  verifyArgs?: readonly string[]
+  fetchImpl?: FetchLike
+  autoUpdateImpl?: CliAutoUpdateImpl
 }
 
-export interface ScheduleAutoUpdateResult {
+export interface EnterCliAutoUpdateResult {
   allowed: boolean
   channelInfo: InstallChannelInfo
+  autoUpdateResult: CliAutoUpdateResult
+  statePath: string | undefined
   notice: PassiveUpdateNotice | null
   skillNotice: PassiveSkillDriftNotice | null
-  spawned: boolean
 }
 
-export function maybeScheduleAutoUpdate(
-  options: ScheduleAutoUpdateOptions,
-): ScheduleAutoUpdateResult {
+export async function enterCliAutoUpdate(
+  options: EnterCliAutoUpdateOptions,
+): Promise<EnterCliAutoUpdateResult> {
   const env = options.env ?? process.env
   const currentVersion = options.currentVersion ?? SUPERSONIC_VERSION
   const execPath = options.execPath ?? process.execPath
   const argv1 = 'argv1' in options ? options.argv1 : process.argv[1]
-  const nowMs = options.nowMs ?? Date.now()
 
   const channelInfo = detectInstallChannel({
     execPath,
@@ -848,289 +789,67 @@ export function maybeScheduleAutoUpdate(
     channel: channelInfo.channel,
   })
 
+  const isGlobalManager =
+    channelInfo.channel === 'npm' || channelInfo.channel === 'bun' || channelInfo.channel === 'pnpm'
+  const otaCacheDir = resolveOtaCacheDir(options.cacheDir)
+
+  const effectivePublicKey = 'publicKey' in options ? options.publicKey : SUPERSONIC_OTA_PUBLIC_KEY
+  const autoOptions: CliAutoUpdateOptions = {
+    repo: GITHUB_REPO,
+    packageName: NPM_PACKAGE_NAME,
+    binaryName: BINARY_NAME,
+    currentVersion,
+    channel: channelInfo.channel,
+    enabled: allowed,
+    intervalMs: options.intervalMs ?? UPDATE_CHECK_INTERVAL_MS,
+    cacheDir: otaCacheDir,
+    ...(channelInfo.channel === 'standalone' && channelInfo.binaryPath
+      ? { binaryPath: channelInfo.binaryPath }
+      : {}),
+    ...(channelInfo.channel === 'standalone'
+      ? { verifyArgs: [...(options.verifyArgs ?? STANDALONE_VERIFY_ARGS)] }
+      : {}),
+    ...(isGlobalManager ? { allowPackageManager: true } : {}),
+    ...(effectivePublicKey ? { publicKey: effectivePublicKey } : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(options.arch !== undefined ? { arch: options.arch } : {}),
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  }
+
+  const autoUpdateFn = options.autoUpdateImpl ?? defaultCliAutoUpdate
+  const autoUpdateResult = await autoUpdateFn(autoOptions)
+
   if (!allowed) {
     return {
       allowed: false,
       channelInfo,
+      autoUpdateResult,
+      statePath: autoUpdateResult.statePath,
       notice: null,
       skillNotice: null,
-      spawned: false,
     }
   }
 
-  const state = loadUpdateState(options.cacheDir)
+  const otaState = loadCliOtaState(autoUpdateResult.statePath)
   const notice = resolvePassiveUpdateNotice({
-    state,
+    otaState,
     currentVersion,
     channel: channelInfo.channel,
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
   })
+  const skillState = loadUpdateState(options.cacheDir)
   const skillNotice = resolvePassiveSkillDriftNotice({
-    upstreamCommit: state.skills_latest_commit ?? null,
+    upstreamCommit: skillState.skills_latest_commit ?? null,
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
   })
 
-  const hasLockedSkills =
-    options.cwd !== undefined || options.homeDir !== undefined
-      ? (() => {
-          const snap = detectInstalledSkills({
-            cwd: options.cwd ?? process.cwd(),
-            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-          })
-          return snap.project.commits.length > 0 || snap.global.commits.length > 0
-        })()
-      : false
-
-  let spawned = false
-  if (isUpdateCheckDue(state, nowMs) || (hasLockedSkills && isSkillsCheckDue(state, nowMs))) {
-    const spawner = options.spawnBackground ?? defaultBackgroundUpdateSpawner
-    const childEnv: NodeJS.ProcessEnv = {
-      ...env,
-      SUPERSONIC_CACHE_DIR: options.cacheDir,
-    }
-    const spec: BackgroundUpdateSpawnSpec =
-      channelInfo.channel === 'standalone' && channelInfo.binaryPath
-        ? {
-            command: channelInfo.binaryPath,
-            args: ['update', '--background'],
-            env: childEnv,
-          }
-        : argv1
-          ? {
-              command: execPath,
-              args: [argv1, 'update', '--background'],
-              env: childEnv,
-            }
-          : {
-              command: execPath,
-              args: ['update', '--background'],
-              env: childEnv,
-            }
-    try {
-      spawner(spec)
-      spawned = true
-    } catch {
-      // Fail-open: never disrupt user CLI invocation
-    }
-  }
-
   return {
     allowed: true,
     channelInfo,
+    autoUpdateResult,
+    statePath: autoUpdateResult.statePath,
     notice,
     skillNotice,
-    spawned,
-  }
-}
-
-export interface RunBackgroundUpdateOptions {
-  cacheDir: string
-  cwd?: string
-  homeDir?: string
-  env?: NodeJS.ProcessEnv
-  platform?: NodeJS.Platform
-  arch?: string
-  currentVersion?: string
-  execPath?: string
-  argv1?: string | undefined
-  isBunCompiled?: boolean
-  nowMs?: number
-  pid?: number
-  isPidAlive?: (pid: number) => boolean
-  fetchImpl?: FetchLike
-  runPackageManagerCommand?: PackageManagerCommandRunner
-  skillsUpstreamCommitUrl?: string
-  checkTimeoutMs?: number
-  downloadTimeoutMs?: number
-}
-
-export interface RunBackgroundUpdateResult {
-  skipped: boolean
-  reason?: string
-  latestVersion?: string
-  stagedVersion?: string
-  skillsLatestCommit?: string
-}
-
-export async function runBackgroundUpdateWorker(
-  options: RunBackgroundUpdateOptions,
-): Promise<RunBackgroundUpdateResult> {
-  const env = options.env ?? process.env
-  const currentVersion = options.currentVersion ?? SUPERSONIC_VERSION
-  const nowMs = options.nowMs ?? Date.now()
-
-  if (isAutoUpdateDisabledByEnv(env)) {
-    return { skipped: true, reason: 'disabled' }
-  }
-
-  const channelInfo = detectInstallChannel({
-    ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
-    ...('argv1' in options ? { argv1: options.argv1 } : {}),
-    env,
-    ...(options.isBunCompiled !== undefined ? { isBunCompiled: options.isBunCompiled } : {}),
-  })
-
-  if (
-    channelInfo.channel === 'dev' ||
-    channelInfo.channel === 'ephemeral' ||
-    channelInfo.channel === 'unknown'
-  ) {
-    return { skipped: true, reason: channelInfo.channel }
-  }
-
-  const lock = acquireUpdateLock(options.cacheDir, {
-    nowMs,
-    ...(options.pid !== undefined ? { pid: options.pid } : {}),
-    ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
-  })
-  if (!lock) {
-    return { skipped: true, reason: 'locked' }
-  }
-
-  try {
-    const existing = loadUpdateState(options.cacheDir)
-    const cliDue = isUpdateCheckDue(existing, nowMs)
-    const hasLockedSkills =
-      options.cwd !== undefined || options.homeDir !== undefined
-        ? (() => {
-            const snap = detectInstalledSkills({
-              cwd: options.cwd ?? process.cwd(),
-              ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-            })
-            return snap.project.commits.length > 0 || snap.global.commits.length > 0
-          })()
-        : false
-    const skillsDue = hasLockedSkills && isSkillsCheckDue(existing, nowMs)
-
-    if (!cliDue && !skillsDue) {
-      return { skipped: true, reason: 'cache_fresh' }
-    }
-
-    const nextState: UpdateState = { ...existing }
-    let cliCheckFailed = false
-
-    if (cliDue) {
-      try {
-        if (channelInfo.channel === 'standalone' && channelInfo.binaryPath) {
-          const swap = await applyStandaloneCliUpdate({
-            binaryPath: channelInfo.binaryPath,
-            currentVersion,
-            ...(options.platform !== undefined ? { platform: options.platform } : {}),
-            ...(options.arch !== undefined ? { arch: options.arch } : {}),
-            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-            ...(options.checkTimeoutMs !== undefined
-              ? { checkTimeoutMs: options.checkTimeoutMs }
-              : {}),
-            ...(options.downloadTimeoutMs !== undefined
-              ? { downloadTimeoutMs: options.downloadTimeoutMs }
-              : {}),
-          })
-
-          nextState.last_checked_at = new Date(nowMs).toISOString()
-          nextState.channel = 'standalone'
-
-          if (swap.status === 'updated') {
-            nextState.latest_version = swap.latestVersion
-            nextState.staged_version = swap.latestVersion
-            delete nextState.last_error
-          } else if (swap.status === 'current') {
-            nextState.latest_version = swap.latestVersion
-            delete nextState.last_error
-          } else if (swap.status === 'unwritable' || swap.status === 'ota_temp_exists') {
-            if (swap.latestVersion) {
-              nextState.latest_version = swap.latestVersion
-            }
-            delete nextState.staged_version
-            nextState.last_error = swap.hint
-          } else if (swap.status === 'manual') {
-            if (swap.latestVersion) {
-              nextState.latest_version = swap.latestVersion
-            }
-            delete nextState.staged_version
-            delete nextState.last_error
-          } else {
-            // unsupported_platform
-            delete nextState.staged_version
-            delete nextState.last_error
-          }
-        } else {
-          const check = await checkCliUpdate({
-            channel: channelInfo.channel,
-            currentVersion,
-            ...(options.platform !== undefined ? { platform: options.platform } : {}),
-            ...(options.arch !== undefined ? { arch: options.arch } : {}),
-            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-            ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
-          })
-
-          nextState.last_checked_at = new Date(nowMs).toISOString()
-          nextState.channel = channelInfo.channel
-          if (check.latestVersion) {
-            nextState.latest_version = check.latestVersion
-          }
-
-          if (
-            check.status === 'manual' &&
-            check.command &&
-            check.command.length > 0 &&
-            check.latestVersion
-          ) {
-            const upgrade = await runPinnedPackageManagerCommand(
-              check.command,
-              options.runPackageManagerCommand,
-            )
-            if (upgrade.ok) {
-              nextState.staged_version = check.latestVersion
-              delete nextState.last_error
-            } else {
-              delete nextState.staged_version
-              nextState.last_error =
-                upgrade.stderr.trim() ||
-                `Automatic ${channelInfo.channel} upgrade failed (exit ${String(upgrade.exitCode)})`
-            }
-          } else {
-            delete nextState.last_error
-          }
-        }
-      } catch (err) {
-        cliCheckFailed = true
-        const msg = err instanceof Error ? err.message : String(err)
-        nextState.last_checked_at = new Date(nowMs).toISOString()
-        nextState.channel = channelInfo.channel
-        nextState.last_error = msg
-      }
-    }
-
-    // Passive skills commit drift check (STRICTLY read-only: never mutates project or global skills)
-    if (skillsDue) {
-      try {
-        const latestCommit = await discoverLatestSkillsCommit({
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
-          ...(options.skillsUpstreamCommitUrl
-            ? { upstreamCommitUrl: options.skillsUpstreamCommitUrl }
-            : {}),
-        })
-        nextState.skills_last_checked_at = new Date(nowMs).toISOString()
-        nextState.skills_latest_commit = latestCommit
-        delete nextState.skills_last_error
-      } catch (err) {
-        nextState.skills_last_checked_at = new Date(nowMs).toISOString()
-        nextState.skills_last_error = err instanceof Error ? err.message : String(err)
-      }
-    }
-
-    saveUpdateState(nextState, options.cacheDir, options.pid)
-    return {
-      skipped: false,
-      ...(cliCheckFailed ? { reason: 'check_failed' } : {}),
-      ...(nextState.latest_version ? { latestVersion: nextState.latest_version } : {}),
-      ...(nextState.staged_version ? { stagedVersion: nextState.staged_version } : {}),
-      ...(nextState.skills_latest_commit
-        ? { skillsLatestCommit: nextState.skills_latest_commit }
-        : {}),
-    }
-  } finally {
-    lock.release()
   }
 }
