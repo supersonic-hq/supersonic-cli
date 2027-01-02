@@ -39,8 +39,8 @@ Description:
   Check for and install updates to the Supersonic CLI or official agent skills
   (bypasses the 4h auto-update cache).
   - Standalone compiled binaries download the latest GitHub Release binary, verify SHA-256
-    against SHA256SUMS.txt (plus Ed25519 signature when pinned), smoke-check with --version,
-    and atomically replace the binary in place via cli-ota.
+    against SHA256SUMS.txt and its pinned Ed25519 signature (SHA256SUMS.txt.sig), smoke-check
+    with --version, and atomically replace the binary in place via cli-ota.
   - Verified global npm/bun/pnpm installs execute the pinned package manager upgrade command.
   - Non-Git-tracked global skills (~/.agents/skills/supersonic*) are refreshed alongside
     CLI updates when installed (respecting --check, --json, and SUPERSONIC_NO_AUTO_UPDATE).

@@ -216,7 +216,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: release-assets
         run: sha256sum supersonic-* > SHA256SUMS.txt
-      - name: Sign release checksums (Ed25519)
+      - name: Sign and verify release checksums (Ed25519)
         working-directory: release-assets
         shell: bash
         env:
@@ -224,15 +224,20 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set +x
-          set -eo pipefail
-          if [ -z "${OTA_SIGNING_KEY:-}" ]; then
-            echo "OTA_SIGNING_KEY is not configured; skipping SHA256SUMS.txt.sig generation (Phase 1)."
-            exit 0
+          set -euo pipefail
+          if [ -z "${OTA_SIGNING_KEY:-}" ] || [ -z "${OTA_SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "Error: secrets.OTA_SIGNING_KEY is required to sign SHA256SUMS.txt.sig." >&2
+            exit 1
           fi
           export -n OTA_SIGNING_KEY
           printf '%s\n' "$OTA_SIGNING_KEY" | \
             node ../tools/sign-release.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
-          test -s SHA256SUMS.txt.sig
+          unset OTA_SIGNING_KEY
+          if [ ! -s SHA256SUMS.txt.sig ]; then
+            echo "Error: SHA256SUMS.txt.sig was not produced." >&2
+            exit 1
+          fi
+          node ../tools/verify-release-signature.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
