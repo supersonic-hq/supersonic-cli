@@ -135,8 +135,8 @@ describe('worker-stream-agents record parsers', () => {
     )
     expect(ocEvents.find((e) => e.type === 'error')?.message).toBe('provider timeout')
 
-    // Factory covers all 5 official agents
-    for (const id of ['claude-code', 'codex', 'antigravity', 'pi', 'opencode'] as const) {
+    // Factory covers all 6 official agents
+    for (const id of ['claude-code', 'codex', 'antigravity', 'pi', 'opencode', 'grok'] as const) {
       expect(createRecordParserForOfficialAgent(id).sessionId).toBeUndefined()
     }
   })

@@ -68,6 +68,11 @@ export const KNOWN_AGENT_MODELS: Readonly<
     { id: 'gpt-6-luna', label: 'gpt-6-luna', source: 'known' },
     { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', source: 'known' },
   ],
+  grok: [
+    { id: 'grok-4.7', label: 'grok-4.7', detail: 'default', source: 'known' },
+    { id: 'grok-4.6', label: 'grok-4.6', source: 'known' },
+    { id: 'grok-4.5', label: 'grok-4.5', source: 'known' },
+  ],
 }
 
 /**
@@ -180,6 +185,52 @@ export function parseOpencodeModelsOutput(stdout: string): AgentModelOption[] {
   return results
 }
 
+/**
+ * Parses live `grok models` stdout (`Available models:` section with `- <id>` / `* <id> (default)`
+ * bullet lines), skipping the meta `- default` entry, preserving default detail and order, and
+ * deduplicating model IDs.
+ */
+export function parseGrokModelsOutput(stdout: string): AgentModelOption[] {
+  const lines = stdout.split(/\r?\n/)
+  const hasAvailableHeader = lines.some((line) => /^available models:\s*$/i.test(line.trim()))
+  let inAvailableSection = !hasAvailableHeader
+  const seen = new Set<string>()
+  const results: AgentModelOption[] = []
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) {
+      continue
+    }
+    if (/^available models:\s*$/i.test(trimmed)) {
+      inAvailableSection = true
+      continue
+    }
+    if (!inAvailableSection) {
+      continue
+    }
+    const match = /^([*-])\s+(\S+)(?:\s+\(([^)]+)\))?\s*$/.exec(trimmed)
+    if (!match) {
+      continue
+    }
+    const bullet = match[1]
+    const id = match[2]!
+    const parenDetail = match[3]?.trim()
+    if (id.toLowerCase() === 'default' || seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+    const detail = parenDetail || (bullet === '*' ? 'default' : undefined)
+    results.push({
+      id,
+      label: id,
+      ...(detail ? { detail } : {}),
+      source: 'discovered',
+    })
+  }
+  return results
+}
+
 const MODEL_PROBE_SPECS: Readonly<
   Partial<Record<OfficialMcpClientId, AgentModelProbeCommandSpec>>
 > = {
@@ -197,6 +248,11 @@ const MODEL_PROBE_SPECS: Readonly<
     command: 'opencode',
     args: ['models'],
     parse: parseOpencodeModelsOutput,
+  },
+  grok: {
+    command: 'grok',
+    args: ['models'],
+    parse: parseGrokModelsOutput,
   },
 }
 
@@ -348,7 +404,7 @@ export interface ProbeAgentModelsOptions {
 
 /**
  * Bounded, non-blocking model discovery for an agent:
- * - For `antigravity`, `pi`, and `opencode`: executes their live model-list command with a strict timeout.
+ * - For `antigravity`, `pi`, `opencode`, and `grok`: executes their live model-list command with a strict timeout.
  * - For `claude-code` and `codex`: returns curated official aliases/models immediately.
  * - Always resolves (never throws); falls back gracefully to known models or empty list with status `'error'`.
  */

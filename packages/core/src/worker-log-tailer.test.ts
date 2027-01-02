@@ -139,7 +139,7 @@ describe('worker-log-tailer', () => {
     expect(second.events[0]).toMatchObject({ type: 'session', sessionId: 'ses_fresh' })
   })
 
-  it('supports one-shot readWorkerLogEvents (reopening TUI after restart) and extractWorkerSessionIdFromLog across all 5 official agents + custom', () => {
+  it('supports one-shot readWorkerLogEvents (reopening TUI after restart) and extractWorkerSessionIdFromLog across all 6 official agents + custom', () => {
     const dir = makeTempDir()
 
     const fixtures: Array<{ agent: string; line: string; expectedSessionId?: string }> = [
@@ -167,6 +167,11 @@ describe('worker-log-tailer', () => {
         agent: 'opencode',
         line: JSON.stringify({ type: 'step_start', sessionID: 'opencode-ses-5' }),
         expectedSessionId: 'opencode-ses-5',
+      },
+      {
+        agent: 'grok',
+        line: JSON.stringify({ type: 'system', subtype: 'init', session_id: 'grok-uuid-6' }),
+        expectedSessionId: 'grok-uuid-6',
       },
       {
         agent: 'custom-bot',

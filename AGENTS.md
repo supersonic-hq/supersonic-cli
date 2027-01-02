@@ -14,7 +14,7 @@ Follow Supersonic domain terminology consistently:
 
 - **Agent** / **connected agent** / **MCP client** (never _harness_).
 - **API key**, **Task**, **Claim**, **Lease**, **Checkpoint**, **Handoff**, **Human-gated**, **Role-locked stage**.
-- **Officially supported MCP clients** (canonical order): **Claude Code**, **Codex**, **Antigravity**, **Pi**, and **OpenCode** (plus **Standard MCP** custom templates).
+- **Officially supported MCP clients** (canonical order): **Claude Code**, **Codex**, **Antigravity**, **Pi**, **OpenCode**, and **Grok CLI** (plus **Standard MCP** custom templates).
 - **Human-gate security boundary:** Never store static human-approval credentials in shell environments. Surface human-gated tasks and open browser deep-links to the web app instead.
 
 ## Third-Party & Plugin Integrations

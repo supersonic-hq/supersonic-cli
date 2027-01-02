@@ -306,6 +306,7 @@ export function detectAvailableAgents(options: {
   const mcpDetections = detectAllMcpClients({
     workspaceDir: options.workspaceDir,
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options.env ? { env: options.env } : {}),
   })
   const mcpById = new Map<OfficialMcpClientId, (typeof mcpDetections)[number]>(
     mcpDetections.map((entry) => [entry.clientId, entry]),

@@ -13,6 +13,7 @@ import {
   mcpEndpointForServer,
   normalizeServerUrl,
   parseSupersonicProjectConfig,
+  resolveGrokHomeDir,
   saveProjectConfig,
   stripJsoncComments,
   type OfficialMcpClientId,
@@ -89,13 +90,14 @@ export interface AgentSetupResult {
 }
 
 export const AGENT_SETUP_HELP_TEXT = `Usage:
-  supersonic agent setup [claude-code|codex|antigravity|pi|opencode] [options]
+  supersonic agent setup [claude-code|codex|antigravity|pi|opencode|grok] [options]
 
 Description:
   Detect installed official coding agents, configure native Remote Streamable HTTP
   MCP (https://gosupersonic.sh/mcp) or CLI + Skills mode (default for Pi; opt-in
-  via --cli-only for Claude Code and OpenCode), install official agent skills
-  (supersonic-hq/supersonic-agent-skills), and write or validate .supersonic/config.json.
+  via --cli-only for Claude Code, OpenCode, and Grok CLI), install official agent
+  skills (supersonic-hq/supersonic-agent-skills), and write or validate
+  .supersonic/config.json.
 
 Clients (canonical order):
   claude-code    Claude Code (.mcp.json or ~/.claude.json; supports --cli-only)
@@ -103,9 +105,10 @@ Clients (canonical order):
   antigravity    Antigravity (.agents/mcp_config.json or ~/.gemini/config/mcp_config.json)
   pi             Pi (CLI + Skills mode by default — zero always-on MCP schema tax)
   opencode       OpenCode (opencode.json or ~/.config/opencode/opencode.json; supports --cli-only)
+  grok           Grok CLI (.grok/config.toml or \${GROK_HOME:-~/.grok}/config.toml; supports --cli-only)
 
 Options:
-  --cli-only         Use CLI + Skills mode instead of Remote MCP (default for pi; opt-in for claude-code, opencode)
+  --cli-only         Use CLI + Skills mode instead of Remote MCP (default for pi; opt-in for claude-code, opencode, grok)
   --scope SCOPE      Where to write client MCP config: project (default) or user
   --project ID       Write/update project_id in .supersonic/config.json
   --board ID         Write/update board_id in .supersonic/config.json
@@ -127,7 +130,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function resolveClientTargetPath(
   clientId: OfficialMcpClientId,
   scope: AgentSetupScope,
-  dirs: { homeDir: string; workspaceDir: string },
+  dirs: { homeDir: string; workspaceDir: string; env?: NodeJS.ProcessEnv },
 ): string | undefined {
   switch (clientId) {
     case 'claude-code':
@@ -146,6 +149,10 @@ function resolveClientTargetPath(
       return scope === 'user'
         ? join(dirs.homeDir, '.config', 'opencode', 'opencode.json')
         : join(dirs.workspaceDir, 'opencode.json')
+    case 'grok':
+      return scope === 'user'
+        ? join(resolveGrokHomeDir(dirs.homeDir, dirs.env), 'config.toml')
+        : join(dirs.workspaceDir, '.grok', 'config.toml')
     case 'pi':
       return undefined
     default:
@@ -155,7 +162,7 @@ function resolveClientTargetPath(
 
 function isClientInstalled(
   clientId: OfficialMcpClientId,
-  dirs: { homeDir: string; workspaceDir: string },
+  dirs: { homeDir: string; workspaceDir: string; env?: NodeJS.ProcessEnv },
   isBinaryInstalled: BinaryInstalledChecker,
 ): boolean {
   const spec = OFFICIAL_MCP_CLIENT_SPECS.find((item) => item.id === clientId)!
@@ -177,6 +184,8 @@ function isClientInstalled(
       return existsSync(join(dirs.homeDir, '.pi'))
     case 'opencode':
       return existsSync(join(dirs.homeDir, '.config', 'opencode'))
+    case 'grok':
+      return existsSync(resolveGrokHomeDir(dirs.homeDir, dirs.env))
     default:
       return false
   }
@@ -241,7 +250,7 @@ function planAndWriteJsonMcpConfig(
   return existed ? 'update' : 'create'
 }
 
-function planAndWriteCodexTomlConfig(
+function planAndWriteTomlMcpConfig(
   filePath: string,
   mcpEndpoint: string,
   dryRun: boolean,
@@ -291,7 +300,7 @@ function formatTextReport(report: AgentSetupReport): string {
 
   if (report.clients.length === 0) {
     lines.push(
-      '  (none detected — pass an explicit client: claude-code, codex, antigravity, pi, or opencode)',
+      '  (none detected — pass an explicit client: claude-code, codex, antigravity, pi, opencode, or grok)',
     )
   } else {
     for (const client of report.clients) {
@@ -416,7 +425,7 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
     if (positionals.length > 1) {
       return fail(
         'too_many_args',
-        'Expected at most one client name: claude-code, codex, antigravity, pi, or opencode.',
+        'Expected at most one client name: claude-code, codex, antigravity, pi, opencode, or grok.',
       )
     }
     if (explicitClient !== undefined && !isOfficialClientId(explicitClient)) {
@@ -431,18 +440,24 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
       explicitClient !== undefined &&
       explicitClient !== 'pi' &&
       explicitClient !== 'claude-code' &&
-      explicitClient !== 'opencode'
+      explicitClient !== 'opencode' &&
+      explicitClient !== 'grok'
     ) {
       return fail(
         'cli_only_unsupported',
-        `--cli-only is supported for pi (default), claude-code, and opencode—not ${explicitClient}.`,
+        `--cli-only is supported for pi (default), claude-code, opencode, and grok—not ${explicitClient}.`,
       )
     }
 
     const homeDir = options.homeDir ?? homedir()
+    const effectiveEnv = options.env ?? (options.homeDir === undefined ? process.env : undefined)
     const isBinaryInstalled = options.isBinaryInstalled ?? defaultBinaryInstalledChecker
     const runCommand = options.runCommand ?? defaultSetupCommandRunner
-    const dirs = { homeDir, workspaceDir: options.cwd }
+    const dirs = {
+      homeDir,
+      workspaceDir: options.cwd,
+      ...(effectiveEnv ? { env: effectiveEnv } : {}),
+    }
 
     const serverUrl = normalizeServerUrl(serverUrlArg ?? DEFAULT_SERVER_URL)
     const mcpEndpoint = mcpEndpointForServer(serverUrl)
@@ -459,7 +474,8 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
       const detected = isClientInstalled(clientId, dirs, isBinaryInstalled)
 
       const useCliOnly =
-        clientId === 'pi' || (cliOnly && (clientId === 'claude-code' || clientId === 'opencode'))
+        clientId === 'pi' ||
+        (cliOnly && (clientId === 'claude-code' || clientId === 'opencode' || clientId === 'grok'))
 
       if (useCliOnly) {
         clientReports.push({
@@ -475,8 +491,8 @@ export async function runAgentSetupCommand(options: AgentSetupOptions): Promise<
 
       const configPath = resolveClientTargetPath(clientId, scope, dirs)!
       const action =
-        clientId === 'codex'
-          ? planAndWriteCodexTomlConfig(configPath, mcpEndpoint, dryRun)
+        clientId === 'codex' || clientId === 'grok'
+          ? planAndWriteTomlMcpConfig(configPath, mcpEndpoint, dryRun)
           : planAndWriteJsonMcpConfig(configPath, clientId, mcpEndpoint, dryRun)
 
       clientReports.push({

@@ -5750,4 +5750,168 @@ describe('AutonomousQueueRunner lease-expired hung worker reaper & circuit break
       rmSync(repoRoot, { recursive: true, force: true })
     }
   })
+
+  it('runs a stateful Grok CLI worker lifecycle with deterministic --session-id, --model, --reasoning-effort, stream-json NDJSON capture, and exact takeover resume (ENG-449)', async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'supersonic-runner-eng449-'))
+    try {
+      const board = new FakeBoard({
+        projectId: 'p-449',
+        boardId: 'b-449',
+        roles: ['developer'],
+        tasks: [
+          {
+            id: 't-grok-449',
+            key: 'ENG-449',
+            title: 'Grok CLI first-class runner lifecycle',
+            status: 'Ready',
+            role: 'developer',
+          },
+        ],
+      })
+      server.use(...board.createHandlers())
+
+      const workerClient = new McpClient({ endpoint: DEFAULT_MCP_ENDPOINT, token: 'tok' })
+      const spawnedSpecs: Array<{ command: string; args: string[]; sessionId?: string }> = []
+      const finishedManifests: WorkerRunManifest[] = []
+
+      const runner = new AutonomousQueueRunner({
+        endpoint: DEFAULT_MCP_ENDPOINT,
+        token: 'tok',
+        projectId: 'p-449',
+        boards: [
+          {
+            boardId: 'b-449',
+            boardKey: 'ENG',
+            boardName: 'Engineering',
+            roles: {
+              developer: {
+                agent: 'grok',
+                model: 'grok-4.7',
+                thinking: 'high',
+                max_concurrency: 1,
+                worktree: false,
+              },
+            },
+          },
+        ],
+        repoRoot,
+        sessionIdPollMs: 15,
+        cooldownMs: 0,
+        worktreeProvider: makeMemoryWorktreeProvider(true),
+        onRunFinished: (manifest) => {
+          finishedManifests.push(manifest)
+        },
+        spawner: (spec) => {
+          spawnedSpecs.push({
+            command: spec.command,
+            args: [...spec.args],
+            ...(spec.sessionId ? { sessionId: spec.sessionId } : {}),
+          })
+          const taskKey = spec.env['SUPERSONIC_TASK_KEY'] ?? 'ENG-449'
+          const runId = spec.env['SUPERSONIC_RUN_ID'] ?? 'run'
+          const logPath = buildWorkerLogPath(repoRoot, taskKey, runId)
+          mkdirSync(join(repoRoot, '.supersonic', 'runs'), { recursive: true })
+          writeFileSync(
+            logPath,
+            [
+              JSON.stringify({
+                type: 'system',
+                subtype: 'init',
+                session_id: spec.sessionId,
+                model: 'grok-4.7',
+              }),
+              JSON.stringify({
+                type: 'assistant',
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: 'Working on ENG-449.' }],
+                },
+                session_id: spec.sessionId,
+              }),
+              JSON.stringify({
+                type: 'result',
+                subtype: 'success',
+                is_error: false,
+                result: 'Completed ENG-449.',
+                session_id: spec.sessionId,
+                usage: { inputTokens: 1200, outputTokens: 80 },
+              }),
+            ].join('\n') + '\n',
+            'utf8',
+          )
+
+          return {
+            pid: 50449,
+            target: { host: 'headless', target: logPath, logPath },
+            waitForExit: async () => {
+              const taskId = spec.env['SUPERSONIC_TASK_ID']!
+              const claimed = await workerClient.claimTask('p-449', 'b-449', taskId, runId)
+              if (claimed.lease_id) {
+                await workerClient.callTool('handoff', {
+                  project_id: 'p-449',
+                  board_id: 'b-449',
+                  task_id: taskId,
+                  lease_id: claimed.lease_id,
+                  run_id: runId,
+                  status: 'Done',
+                  role: 'developer',
+                  checkpoint: 'Completed Grok CLI stateful lifecycle',
+                })
+              }
+              return { exitCode: 0 }
+            },
+          }
+        },
+      })
+
+      const launched = await runner.drainAllRoles()
+      expect(launched).toBe(1)
+      await runner.waitForIdle()
+
+      expect(spawnedSpecs).toHaveLength(1)
+      const launchedSpec = spawnedSpecs[0]!
+      expect(launchedSpec.command).toBe('grok')
+      expect(launchedSpec.sessionId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      )
+      expect(launchedSpec.args.slice(0, 10)).toEqual([
+        '--always-approve',
+        '--session-id',
+        launchedSpec.sessionId,
+        '--output-format',
+        'stream-json',
+        '--model',
+        'grok-4.7',
+        '--reasoning-effort',
+        'high',
+        '-p',
+      ])
+
+      const manifest = finishedManifests[0]
+      expect(manifest?.agent).toBe('grok')
+      expect(manifest?.sessionId).toBe(launchedSpec.sessionId)
+      expect(manifest?.status).toBe('completed')
+
+      const resume = buildAgentResumeSpec({
+        agent: 'grok',
+        model: 'grok-4.7',
+        thinking: 'high',
+        worktreePath: repoRoot,
+        permissions: 'auto',
+        ...(manifest?.sessionId ? { sessionId: manifest.sessionId } : {}),
+      })
+      expect(resume.mode).toBe('exact_session')
+      expect(resume.args).toEqual([
+        '--always-approve',
+        '--model',
+        'grok-4.7',
+        '--reasoning-effort',
+        'high',
+        '--resume',
+        launchedSpec.sessionId,
+      ])
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
 })
