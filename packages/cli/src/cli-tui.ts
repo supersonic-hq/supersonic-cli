@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import {
   AutonomousQueueRunner,
@@ -9,6 +10,7 @@ import {
   createHeadlessSpawner,
   createInitialCockpitState,
   detectColorDepth,
+  detectInstallChannel,
   detectTerminalEnvironment,
   emitOsc7501,
   formatRunnerUpdateNotice,
@@ -47,6 +49,7 @@ import {
   parseRepeatableFlagValues,
   type CliResult,
   type CliRuntimeContext,
+  type TuiReloadSpawnSpec,
 } from './cli-shared'
 import {
   buildTuiBoardSnapshotJson,
@@ -166,6 +169,161 @@ export function resolveEnabledRunnerBoardsSafe(
   return resolved
 }
 
+const RELOAD_STRIP_BOOL_FLAGS = new Set([
+  '--run',
+  '--configure-runner',
+  '--once',
+  '--json',
+  '--headless',
+  '--open-human-gates',
+])
+
+const RELOAD_STRIP_VALUE_FLAGS = new Set(['--project', '--board'])
+
+export function buildTuiReloadArgs(params: {
+  originalArgs: readonly string[]
+  projectId: string
+  activeBoardId: string
+  scopedBoardIds?: readonly string[]
+  runnerEnabled: boolean
+}): string[] {
+  const preserved: string[] = []
+  const args = params.originalArgs
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!
+    if (RELOAD_STRIP_BOOL_FLAGS.has(token)) {
+      continue
+    }
+    const eqIdx = token.indexOf('=')
+    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token
+    if (RELOAD_STRIP_VALUE_FLAGS.has(flagName)) {
+      if (eqIdx < 0 && i + 1 < args.length) {
+        i += 1
+      }
+      continue
+    }
+    preserved.push(token)
+  }
+
+  preserved.push('--project', params.projectId)
+
+  if (
+    params.scopedBoardIds &&
+    params.scopedBoardIds.length > 1 &&
+    params.scopedBoardIds.includes(params.activeBoardId)
+  ) {
+    preserved.push('--board', params.activeBoardId)
+    for (const id of params.scopedBoardIds) {
+      if (id !== params.activeBoardId) {
+        preserved.push('--board', id)
+      }
+    }
+  } else {
+    preserved.push('--board', params.activeBoardId)
+  }
+
+  if (params.runnerEnabled) {
+    preserved.push('--run')
+  }
+
+  return preserved
+}
+
+export function buildTuiReloadSpawnSpec(params: {
+  originalArgs: readonly string[]
+  projectId: string
+  activeBoardId: string
+  scopedBoardIds?: readonly string[]
+  runnerEnabled: boolean
+  cwd: string
+  env: NodeJS.ProcessEnv
+  updateChannel?: InstallChannel
+  binaryPath?: string | null
+  execPath?: string
+  argv1?: string | undefined
+  isBunCompiled?: boolean
+}): TuiReloadSpawnSpec {
+  const reloadArgs = buildTuiReloadArgs({
+    originalArgs: params.originalArgs,
+    projectId: params.projectId,
+    activeBoardId: params.activeBoardId,
+    ...(params.scopedBoardIds ? { scopedBoardIds: params.scopedBoardIds } : {}),
+    runnerEnabled: params.runnerEnabled,
+  })
+
+  const execPath = params.execPath ?? process.execPath
+  const argv1 = 'argv1' in params ? params.argv1 : process.argv[1]
+  const resolvedChannel =
+    params.updateChannel !== undefined && params.binaryPath !== undefined
+      ? { channel: params.updateChannel, binaryPath: params.binaryPath }
+      : detectInstallChannel({
+          execPath,
+          argv1,
+          env: params.env,
+          ...(params.isBunCompiled !== undefined ? { isBunCompiled: params.isBunCompiled } : {}),
+        })
+
+  if (resolvedChannel.channel === 'standalone' && resolvedChannel.binaryPath) {
+    return {
+      command: resolvedChannel.binaryPath,
+      args: ['tui', ...reloadArgs],
+      cwd: params.cwd,
+      env: params.env,
+    }
+  }
+
+  if (argv1) {
+    return {
+      command: execPath,
+      args: [argv1, 'tui', ...reloadArgs],
+      cwd: params.cwd,
+      env: params.env,
+    }
+  }
+
+  return {
+    command: execPath,
+    args: ['tui', ...reloadArgs],
+    cwd: params.cwd,
+    env: params.env,
+  }
+}
+
+function ignoreParentSigint(): void {
+  // Child owns the terminal foreground and handles SIGINT directly
+}
+
+export function defaultRelaunchTuiProcess(spec: TuiReloadSpawnSpec): Promise<number> {
+  return new Promise((resolveExit, rejectExit) => {
+    process.on('SIGINT', ignoreParentSigint)
+    const cleanupSignal = () => {
+      process.off('SIGINT', ignoreParentSigint)
+    }
+
+    const child = spawn(spec.command, [...spec.args], {
+      cwd: spec.cwd,
+      env: spec.env,
+      stdio: 'inherit',
+      shell: false,
+    })
+
+    child.once('error', (err) => {
+      cleanupSignal()
+      rejectExit(err)
+    })
+
+    child.once('exit', (code, sig) => {
+      cleanupSignal()
+      if (typeof code === 'number') {
+        resolveExit(code)
+        return
+      }
+      resolveExit(sig === 'SIGINT' ? 130 : sig === 'SIGTERM' ? 143 : 1)
+    })
+  })
+}
+
 export async function runTuiCommand(
   args: readonly string[],
   ctx: CliRuntimeContext & {
@@ -176,6 +334,7 @@ export async function runTuiCommand(
     platform: NodeJS.Platform
     updateNotice?: PassiveUpdateNotice | null
     updateChannel?: InstallChannel
+    updateBinaryPath?: string | null
     autoUpdateAllowed?: boolean
     currentVersion?: string
   },
@@ -807,7 +966,7 @@ export async function runTuiCommand(
     }
   }
 
-  await runInteractiveTuiSession({
+  const sessionResult = await runInteractiveTuiSession({
     initialState: state,
     client,
     endpoint,
@@ -843,7 +1002,37 @@ export async function runTuiCommand(
     ...(ctx.updateChannel ? { updateChannel: ctx.updateChannel } : {}),
     ...(ctx.autoUpdateAllowed !== undefined ? { autoUpdateAllowed: ctx.autoUpdateAllowed } : {}),
     ...(ctx.currentVersion ? { currentVersion: ctx.currentVersion } : {}),
+    ...(ctx.updater?.updatePollMs !== undefined ? { updatePollMs: ctx.updater.updatePollMs } : {}),
+    ...(ctx.updater?.spawnBackground ? { spawnBackgroundUpdate: ctx.updater.spawnBackground } : {}),
+    ...(ctx.updater?.now ? { now: ctx.updater.now } : {}),
+    ...(ctx.updater?.execPath !== undefined ? { execPath: ctx.updater.execPath } : {}),
+    ...(ctx.updater && 'argv1' in ctx.updater ? { argv1: ctx.updater.argv1 } : {}),
+    ...(ctx.updater?.isBunCompiled !== undefined
+      ? { isBunCompiled: ctx.updater.isBunCompiled }
+      : {}),
   })
+
+  if (sessionResult.reloaded && sessionResult.reloadRequest) {
+    const spec = buildTuiReloadSpawnSpec({
+      originalArgs: args,
+      projectId,
+      activeBoardId: sessionResult.reloadRequest.boardId,
+      ...(scopedBoardIds ? { scopedBoardIds } : {}),
+      runnerEnabled: sessionResult.reloadRequest.runnerEnabled,
+      cwd: ctx.cwd,
+      env: ctx.env,
+      ...(ctx.updateChannel !== undefined ? { updateChannel: ctx.updateChannel } : {}),
+      ...(ctx.updateBinaryPath !== undefined ? { binaryPath: ctx.updateBinaryPath } : {}),
+      ...(ctx.updater?.execPath !== undefined ? { execPath: ctx.updater.execPath } : {}),
+      ...(ctx.updater && 'argv1' in ctx.updater ? { argv1: ctx.updater.argv1 } : {}),
+      ...(ctx.updater?.isBunCompiled !== undefined
+        ? { isBunCompiled: ctx.updater.isBunCompiled }
+        : {}),
+    })
+    const relaunch = ctx.relaunchProcess ?? defaultRelaunchTuiProcess
+    const exitCode = await relaunch(spec)
+    return { exitCode, stdout: '', stderr: '' }
+  }
 
   return { exitCode: 0, stdout: '', stderr: '' }
 }

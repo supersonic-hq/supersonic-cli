@@ -1511,7 +1511,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
         }
         expect(stripAnsi(stagedFrame)).toContain('↑ v0.13.0')
         if (width >= 90) {
-          expect(stripAnsi(stagedFrame)).toContain('↑ v0.13.0 ready · restart')
+          expect(stripAnsi(stagedFrame)).toContain('↑ v0.13.0 ready · U reload')
         }
 
         const availFrame = renderCockpit(availableState, {
@@ -1543,7 +1543,7 @@ describe('TUI cockpit state, rendering, and keybindings', () => {
     for (const line of compactFrame.split('\n')) {
       expect(visibleLength(line)).toBeLessThanOrEqual(90)
     }
-    expect(stripAnsi(compactFrame)).toContain('↑ v0.13.0 ready · restart')
+    expect(stripAnsi(compactFrame)).toContain('↑ v0.13.0 ready · U reload')
 
     const snapshotFrame = renderCockpit(availableState, {
       width: 90,

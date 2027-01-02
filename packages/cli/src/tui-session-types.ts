@@ -10,6 +10,7 @@ import {
   type AgentLaunchSpec,
   type AgentModelCatalogResult,
   type AgentSpawner,
+  type BackgroundUpdateSpawner,
   type BinaryInstalledChecker,
   type BoardListItem,
   type BoardMetadata,
@@ -85,6 +86,16 @@ export type InteractiveTakeoverFn = (
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: 'inherit' },
 ) => BackgroundChildProcess
 
+export interface TuiReloadRequest {
+  readonly boardId: string
+  readonly runnerEnabled: boolean
+}
+
+export interface TuiSessionExitResult {
+  readonly reloaded: boolean
+  readonly reloadRequest?: TuiReloadRequest
+}
+
 export interface InteractiveTuiSessionOptions {
   initialState: CockpitState
   client: Pick<
@@ -151,6 +162,13 @@ export interface InteractiveTuiSessionOptions {
   updateChannel?: InstallChannel
   autoUpdateAllowed?: boolean
   currentVersion?: string
+  updatePollMs?: number
+  updateFollowupDelayMs?: number
+  spawnBackgroundUpdate?: BackgroundUpdateSpawner
+  now?: () => number
+  execPath?: string
+  argv1?: string | undefined
+  isBunCompiled?: boolean
   eventStreamOptions?: Partial<
     Pick<
       SubscribeEventsOptions,

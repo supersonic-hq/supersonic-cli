@@ -334,6 +334,20 @@ export function handleCockpitKey(
     }
   }
 
+  // Global: Immediate in-place reload when a staged CLI update is ready ('U')
+  if (key === 'U') {
+    if (state.updateNotice?.kind === 'staged') {
+      return {
+        state: {
+          ...state,
+          statusMessage: `Reloading Supersonic v${state.updateNotice.version}…`,
+        },
+        action: { type: 'reload_update' },
+      }
+    }
+    return { state, action: { type: 'none' } }
+  }
+
   // Global: Configure runner roles in-place
   if (key === 'C') {
     return {

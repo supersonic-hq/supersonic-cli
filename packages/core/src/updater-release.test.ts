@@ -1,4 +1,17 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { http, HttpResponse } from 'msw'
@@ -7,32 +20,30 @@ import { createTestServer } from './testing/msw'
 import {
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
-  assertHttpsDownloadUrl,
-  assertValidReleaseTag,
-  cleanupStaleUpdateTempFiles,
+  applyStandaloneCliUpdate,
+  checkCliUpdate,
   compareSemver,
-  computeBufferSha256,
-  discoverLatestVersion,
   getPackageManagerUpgradeSpec,
+  isBinaryDirWritable,
   isNewerVersion,
   normalizeVersion,
-  parseReleaseTagFromLocation,
   parseSemver,
-  parseSha256Sums,
-  resolveReleaseAssetName,
-  selfUpdateStandaloneBinary,
+  runPinnedPackageManagerCommand,
   upgradeViaPackageManager,
-  validateNpmRegistryUrl,
-  verifySha256Hex,
 } from './updater-release'
 
 const server = createTestServer()
 const tempDirs: string[] = []
+const lockedDirsToRestore: string[] = []
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-updater-release-'))
   tempDirs.push(dir)
   return dir
+}
+
+function sha256(data: Uint8Array): string {
+  return createHash('sha256').update(data).digest('hex').toLowerCase()
 }
 
 beforeAll(() => {
@@ -41,6 +52,12 @@ beforeAll(() => {
 
 afterEach(() => {
   server.resetHandlers()
+  while (lockedDirsToRestore.length > 0) {
+    const dir = lockedDirsToRestore.pop()
+    if (dir && existsSync(dir)) {
+      chmodSync(dir, 0o755)
+    }
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir) {
@@ -53,11 +70,11 @@ afterAll(() => {
   server.close()
 })
 
-describe('updater-release semver, URL validation, and checksum helpers', () => {
-  it('validates release tags, normalizes semver, and compares prerelease versions', () => {
-    expect(assertValidReleaseTag('v1.2.3-rc.1')).toBe('v1.2.3-rc.1')
-    expect(() => assertValidReleaseTag('../bad')).toThrow(/Invalid release tag/)
+describe('updater-release semver helpers', () => {
+  it('normalizes, parses, and compares semver versions including prereleases', () => {
     expect(normalizeVersion('v2.0.1+meta')).toBe('2.0.1')
+    expect(normalizeVersion('not-a-version')).toBeNull()
+    expect(parseSemver('invalid')).toBeNull()
     expect(parseSemver('2.0.1-alpha.1')).toEqual({
       major: 2,
       minor: 0,
@@ -65,44 +82,17 @@ describe('updater-release semver, URL validation, and checksum helpers', () => {
       prerelease: ['alpha', 1],
     })
     expect(compareSemver('2.0.1', '2.0.1-alpha.1')).toBeGreaterThan(0)
+    expect(compareSemver('0.13.0-rc.2', '0.13.0-rc.1')).toBeGreaterThan(0)
+    expect(compareSemver('0.13.0-1', '0.13.0-alpha')).toBeLessThan(0)
+    expect(() => compareSemver('bad', '0.12.0')).toThrow(/Invalid semver/)
     expect(isNewerVersion('2.1.0', '2.0.9')).toBe(true)
     expect(isNewerVersion('2.0.0', '2.0.9')).toBe(false)
-  })
-
-  it('validates registry/download URLs, release locations, asset names, and SHA-256 sums', () => {
-    expect(validateNpmRegistryUrl('https://registry.example.com///')).toBe(
-      'https://registry.example.com',
-    )
-    expect(() => validateNpmRegistryUrl('ftp://bad.example.com')).toThrow(
-      /Unsupported npm registry protocol/,
-    )
-    expect(assertHttpsDownloadUrl('https://example.com/bin').protocol).toBe('https:')
-    expect(() => assertHttpsDownloadUrl('http://example.com/bin')).toThrow(/HTTPS is required/)
-
-    expect(
-      parseReleaseTagFromLocation(
-        'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.48.0',
-      ),
-    ).toEqual({ tag: 'v0.48.0', version: '0.48.0' })
-    expect(parseReleaseTagFromLocation('https://github.com/other/path')).toBeNull()
-
-    expect(resolveReleaseAssetName('darwin', 'arm64')).toBe('supersonic-darwin-arm64')
-    expect(resolveReleaseAssetName('linux', 'x64')).toBe('supersonic-linux-x64')
-    expect(resolveReleaseAssetName('win32', 'x64')).toBeNull()
-
-    const data = Buffer.from('binary-bytes')
-    const hash = computeBufferSha256(data)
-    expect(verifySha256Hex(hash, hash.toUpperCase())).toBe(true)
-    expect(verifySha256Hex(hash, '0'.repeat(64))).toBe(false)
-    expect(verifySha256Hex('not-hex', hash)).toBe(false)
-
-    const sums = parseSha256Sums(`# comment\n${hash}  *dist/supersonic-darwin-arm64\n`)
-    expect(sums.get('supersonic-darwin-arm64')).toBe(hash)
+    expect(isNewerVersion(undefined, '2.0.9')).toBe(false)
   })
 })
 
-describe('updater-release discovery, self-update, and package manager upgrade', () => {
-  it('discovers latest release via GitHub redirect and npm registry through MSW', async () => {
+describe('updater-release cli-ota integration via MSW', () => {
+  it('discovers latest release via GitHub redirect and npm registry through cli-ota checkUpdate', async () => {
     server.use(
       http.head(
         GITHUB_RELEASES_LATEST_URL,
@@ -110,107 +100,280 @@ describe('updater-release discovery, self-update, and package manager upgrade', 
           new HttpResponse(null, {
             status: 302,
             headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.49.0',
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
             },
           }),
       ),
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.49.1' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.55.1' }),
       ),
     )
 
-    const gh = await discoverLatestVersion({ channel: 'standalone' })
-    expect(gh).toEqual({ version: '0.49.0', tag: 'v0.49.0', source: 'github' })
+    const gh = await checkCliUpdate({
+      channel: 'standalone',
+      currentVersion: '0.54.0',
+      platform: 'darwin',
+      arch: 'arm64',
+    })
+    expect(gh).toEqual({
+      status: 'available',
+      latestVersion: '0.55.0',
+      asset: 'supersonic-darwin-arm64',
+    })
 
-    const npm = await discoverLatestVersion({ channel: 'npm', env: {} })
-    expect(npm).toEqual({ version: '0.49.1', tag: 'v0.49.1', source: 'npm' })
+    const npm = await checkCliUpdate({
+      channel: 'npm',
+      currentVersion: '0.54.0',
+    })
+    expect(npm).toEqual({
+      status: 'manual',
+      latestVersion: '0.55.1',
+      command: ['npm', 'install', '-g', '@supersonic-hq/cli@0.55.1'],
+    })
+
+    const bunCheck = await checkCliUpdate({
+      channel: 'bun',
+      currentVersion: '0.54.0',
+    })
+    expect(bunCheck).toEqual({
+      status: 'manual',
+      latestVersion: '0.55.1',
+      command: ['bun', 'add', '-g', '@supersonic-hq/cli@0.55.1'],
+    })
+
+    const current = await checkCliUpdate({
+      channel: 'pnpm',
+      currentVersion: '0.55.1',
+    })
+    expect(current).toEqual({
+      status: 'current',
+      latestVersion: '0.55.1',
+    })
+
+    // Non-updatable channels skip without network I/O
+    for (const skippedChannel of ['dev', 'ephemeral', 'unknown'] as const) {
+      expect(
+        await checkCliUpdate({
+          channel: skippedChannel,
+          currentVersion: '0.54.0',
+        }),
+      ).toEqual({ status: 'skipped', reason: skippedChannel })
+    }
   })
 
-  it('verifies SHA-256 and atomically swaps standalone binary, and cleans stale temp files', async () => {
-    const dir = makeTempDir()
-    const binPath = join(dir, 'supersonic')
-    writeFileSync(binPath, 'old-binary')
-    writeFileSync(join(dir, '.supersonic.update.999999.tmp'), 'stale')
+  it('verifies SHA-256 and atomically swaps standalone binary via cli-ota applyUpdate, preserving symlinks', async () => {
+    const realDir = makeTempDir()
+    const linkDir = makeTempDir()
+    const realBin = join(realDir, 'supersonic-real')
+    const linkBin = join(linkDir, 'supersonic')
+    writeFileSync(realBin, 'old-standalone-binary', { mode: 0o755 })
+    symlinkSync(realBin, linkBin)
 
-    const payload = Buffer.from('new-standalone-binary-v0.49.0')
-    const expectedSha = computeBufferSha256(payload)
+    const payload = Buffer.from('#!/bin/sh\necho "new-standalone-binary-v0.55.0"\n', 'utf8')
+    const expectedSha = sha256(payload)
     const assetName = 'supersonic-darwin-arm64'
 
     server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.49.0/SHA256SUMS.txt`, () =>
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/SHA256SUMS.txt`, () =>
         HttpResponse.text(`${expectedSha}  ${assetName}\n`),
       ),
       http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.49.0/${assetName}`,
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.55.0/${assetName}`,
         () => new HttpResponse(payload, { status: 200 }),
       ),
     )
 
-    const res = await selfUpdateStandaloneBinary({
-      binaryPath: binPath,
-      tag: 'v0.49.0',
+    const res = await applyStandaloneCliUpdate({
+      binaryPath: linkBin,
+      currentVersion: '0.54.0',
       platform: 'darwin',
       arch: 'arm64',
-      pid: 12345,
-      isPidAlive: () => false,
     })
     expect(res).toEqual({
       status: 'updated',
-      binaryPath: expect.stringContaining('supersonic'),
-      assetName,
-      sha256: expectedSha,
+      binaryPath: realpathSync(realBin),
+      latestVersion: '0.55.0',
+      asset: assetName,
     })
-    expect(readFileSync(binPath, 'utf8')).toBe('new-standalone-binary-v0.49.0')
-    expect(cleanupStaleUpdateTempFiles(dir, { currentPid: 12345, isPidAlive: () => false })).toBe(0)
+    expect(lstatSync(linkBin).isSymbolicLink()).toBe(true)
+    expect(readFileSync(realBin).equals(payload)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(statSync(realBin).mode & 0o777).toBe(0o755)
+    }
+    expect(readdirSync(realDir)).toEqual(['supersonic-real'])
 
     // Checksum mismatch leaves disk binary untouched
     server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.50.0/SHA256SUMS.txt`, () =>
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.56.0',
+            },
+          }),
+      ),
+      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/SHA256SUMS.txt`, () =>
         HttpResponse.text(`${'a'.repeat(64)}  ${assetName}\n`),
       ),
       http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.50.0/${assetName}`,
+        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.56.0/${assetName}`,
         () => new HttpResponse(Buffer.from('tampered'), { status: 200 }),
       ),
     )
     await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.50.0',
+      applyStandaloneCliUpdate({
+        binaryPath: realBin,
+        currentVersion: '0.55.0',
         platform: 'darwin',
         arch: 'arm64',
-        pid: 12345,
       }),
-    ).rejects.toThrow(/SHA-256 checksum mismatch/)
-    expect(readFileSync(binPath, 'utf8')).toBe('new-standalone-binary-v0.49.0')
+    ).rejects.toThrow(/SHA-256 mismatch/)
+    expect(readFileSync(realBin).equals(payload)).toBe(true)
+    expect(readdirSync(realDir)).toEqual(['supersonic-real'])
+  })
 
-    // Unsupported platform returns structured result
-    const unsupported = await selfUpdateStandaloneBinary({
+  it('preserves leftover .ota.tmp on EEXIST and surfaces manual cleanup hint', async () => {
+    const dir = makeTempDir()
+    const binPath = join(dir, 'supersonic')
+    const realBinPath = realpathSync(dir)
+    writeFileSync(binPath, 'original-v0.54.0', { mode: 0o755 })
+    const tempPath = `${join(realBinPath, 'supersonic')}.ota.tmp`
+    writeFileSync(tempPath, 'interrupted-staging-file', { mode: 0o600 })
+
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
+            },
+          }),
+      ),
+    )
+
+    const result = await applyStandaloneCliUpdate({
       binaryPath: binPath,
-      tag: 'v0.49.0',
-      platform: 'win32',
+      currentVersion: '0.54.0',
+      platform: 'darwin',
+      arch: 'arm64',
+    })
+
+    expect(result.status).toBe('ota_temp_exists')
+    if (result.status === 'ota_temp_exists') {
+      expect(result.tempPath).toBe(tempPath)
+      expect(result.latestVersion).toBe('0.55.0')
+      expect(result.hint).toContain('.ota.tmp')
+      expect(result.hint).toContain('rm ')
+    }
+    // Safety contract: existing .ota.tmp MUST NOT be deleted or overwritten
+    expect(readFileSync(tempPath, 'utf8')).toBe('interrupted-staging-file')
+    expect(readFileSync(binPath, 'utf8')).toBe('original-v0.54.0')
+  })
+
+  it('handles unwritable directories, Windows manual guidance, and unsupported platforms', async () => {
+    const dir = makeTempDir()
+    const binPath = join(dir, 'supersonic')
+    writeFileSync(binPath, 'v0.54.0', { mode: 0o755 })
+
+    // Unsupported platform skips without network
+    const unsupported = await applyStandaloneCliUpdate({
+      binaryPath: binPath,
+      currentVersion: '0.54.0',
+      platform: 'freebsd',
       arch: 'x64',
     })
     expect(unsupported.status).toBe('unsupported_platform')
+
+    // Windows returns manual guidance
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
+            },
+          }),
+      ),
+    )
+    const winRes = await applyStandaloneCliUpdate({
+      binaryPath: binPath,
+      currentVersion: '0.54.0',
+      platform: 'win32',
+      arch: 'x64',
+    })
+    expect(winRes.status).toBe('manual')
+    if (winRes.status === 'manual') {
+      expect(winRes.latestVersion).toBe('0.55.0')
+      expect(winRes.hint).toContain('Windows')
+    }
+
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      chmodSync(dir, 0o555)
+      lockedDirsToRestore.push(dir)
+      expect(isBinaryDirWritable(binPath)).toBe(false)
+
+      const unwritable = await applyStandaloneCliUpdate({
+        binaryPath: binPath,
+        currentVersion: '0.54.0',
+        platform: 'darwin',
+        arch: 'arm64',
+      })
+      expect(unwritable.status).toBe('unwritable')
+      if (unwritable.status === 'unwritable') {
+        expect(unwritable.latestVersion).toBe('0.55.0')
+        expect(unwritable.hint).toContain('Cannot write to')
+        expect(unwritable.hint).toContain('sudo install')
+      }
+    }
   })
 
-  it('builds and executes package manager upgrade specs', async () => {
-    expect(getPackageManagerUpgradeSpec('bun').displayCommand).toBe(
-      'bun add -g @supersonic-hq/cli@latest',
+  it('builds and executes pinned package manager upgrade commands', async () => {
+    expect(getPackageManagerUpgradeSpec('bun', '0.55.0').displayCommand).toBe(
+      'bun add -g @supersonic-hq/cli@0.55.0',
     )
-    expect(getPackageManagerUpgradeSpec('pnpm').displayCommand).toBe(
-      'pnpm add -g @supersonic-hq/cli@latest',
+    expect(getPackageManagerUpgradeSpec('pnpm', '0.55.0').displayCommand).toBe(
+      'pnpm add -g @supersonic-hq/cli@0.55.0',
     )
-    expect(getPackageManagerUpgradeSpec('npm').displayCommand).toBe(
-      'npm install -g @supersonic-hq/cli@latest',
+    expect(getPackageManagerUpgradeSpec('npm', '0.55.0').displayCommand).toBe(
+      'npm install -g @supersonic-hq/cli@0.55.0',
     )
 
     const ran: Array<{ bin: string; args: readonly string[] }> = []
-    const res = await upgradeViaPackageManager('bun', async (bin, args) => {
-      ran.push({ bin, args })
-      return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
-    })
+    const res = await runPinnedPackageManagerCommand(
+      ['pnpm', 'add', '-g', '@supersonic-hq/cli@0.55.0'],
+      async (bin, args) => {
+        ran.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+      },
+    )
     expect(res.ok).toBe(true)
-    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@latest'] }])
+    expect(ran).toEqual([{ bin: 'pnpm', args: ['add', '-g', '@supersonic-hq/cli@0.55.0'] }])
+
+    const viaPm = await upgradeViaPackageManager(
+      'bun',
+      async (bin, args) => {
+        ran.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+      },
+      '0.55.0',
+    )
+    expect(viaPm.ok).toBe(true)
+    expect(viaPm.spec.displayCommand).toBe('bun add -g @supersonic-hq/cli@0.55.0')
   })
 })

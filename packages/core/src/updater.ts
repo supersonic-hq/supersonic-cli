@@ -13,7 +13,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { resolveCacheDir, SUPERSONIC_VERSION } from './config'
 import {
@@ -24,7 +24,7 @@ import {
   type PassiveSkillDriftNotice,
 } from './skills-updater'
 import {
-  DEFAULT_NPM_REGISTRY,
+  BINARY_NAME,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   GITHUB_REPO,
@@ -34,32 +34,28 @@ import {
   UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_DOWNLOAD_TIMEOUT_MS,
   UPDATE_LOCK_STALE_MS,
-  UPDATE_TEMP_PREFIX,
-  UPDATE_TEMP_SUFFIX,
-  assertHttpsDownloadUrl,
-  assertValidReleaseTag,
-  cleanupStaleUpdateTempFiles,
+  applyStandaloneCliUpdate,
+  checkCliUpdate,
   compareSemver,
-  computeBufferSha256,
   defaultIsPidAlive,
   defaultPackageManagerCommandRunner,
-  discoverLatestVersion,
+  formatOtaTempExistsHint,
+  formatUnsupportedStandaloneHint,
+  formatUnwritableBinaryHint,
+  formatWindowsStandaloneHint,
   getErrorCode,
   getPackageManagerUpgradeSpec,
   isBinaryDirWritable,
   isNewerVersion,
   normalizeVersion,
-  parseReleaseTagFromLocation,
   parseSemver,
-  parseSha256Sums,
-  resolveReleaseAssetName,
+  runPinnedPackageManagerCommand,
   safeRealpath,
-  selfUpdateStandaloneBinary,
   upgradeViaPackageManager,
-  validateNpmRegistryUrl,
-  verifySha256Hex,
-  type DiscoverLatestVersionOptions,
-  type DiscoveredRelease,
+  type ApplyStandaloneCliUpdateOptions,
+  type ApplyStandaloneCliUpdateResult,
+  type CheckCliUpdateOptions,
+  type CliOtaCheckResult,
   type FetchLike,
   type InstallChannel,
   type PackageManager,
@@ -67,12 +63,10 @@ import {
   type PackageManagerCommandRunner,
   type PackageManagerUpgradeSpec,
   type ParsedSemver,
-  type SelfUpdateStandaloneOptions,
-  type SelfUpdateStandaloneResult,
 } from './updater-release'
 
 export {
-  DEFAULT_NPM_REGISTRY,
+  BINARY_NAME,
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
   GITHUB_REPO,
@@ -82,29 +76,25 @@ export {
   UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_DOWNLOAD_TIMEOUT_MS,
   UPDATE_LOCK_STALE_MS,
-  UPDATE_TEMP_PREFIX,
-  UPDATE_TEMP_SUFFIX,
-  assertHttpsDownloadUrl,
-  assertValidReleaseTag,
-  cleanupStaleUpdateTempFiles,
+  applyStandaloneCliUpdate,
+  checkCliUpdate,
   compareSemver,
-  computeBufferSha256,
   defaultPackageManagerCommandRunner,
-  discoverLatestVersion,
+  formatOtaTempExistsHint,
+  formatUnsupportedStandaloneHint,
+  formatUnwritableBinaryHint,
+  formatWindowsStandaloneHint,
   getPackageManagerUpgradeSpec,
   isBinaryDirWritable,
   isNewerVersion,
   normalizeVersion,
-  parseReleaseTagFromLocation,
   parseSemver,
-  parseSha256Sums,
-  resolveReleaseAssetName,
-  selfUpdateStandaloneBinary,
+  runPinnedPackageManagerCommand,
   upgradeViaPackageManager,
-  validateNpmRegistryUrl,
-  verifySha256Hex,
-  type DiscoverLatestVersionOptions,
-  type DiscoveredRelease,
+  type ApplyStandaloneCliUpdateOptions,
+  type ApplyStandaloneCliUpdateResult,
+  type CheckCliUpdateOptions,
+  type CliOtaCheckResult,
   type FetchLike,
   type InstallChannel,
   type PackageManager,
@@ -112,11 +102,10 @@ export {
   type PackageManagerCommandRunner,
   type PackageManagerUpgradeSpec,
   type ParsedSemver,
-  type SelfUpdateStandaloneOptions,
-  type SelfUpdateStandaloneResult,
 }
 
-export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+export const TUI_UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
 export const UPDATE_STATE_FILENAME = 'update-state.json'
 export const UPDATE_LOCK_FILENAME = 'update.lock'
 
@@ -193,6 +182,161 @@ function runtimeBaseName(execPath: string): string {
   return base.endsWith('.exe') ? base.slice(0, -4) : base
 }
 
+function isThirdPartyManagedBinaryPath(normPath: string): boolean {
+  return (
+    normPath.includes('/cellar/') ||
+    normPath.includes('/opt/homebrew/') ||
+    normPath.includes('/homebrew/') ||
+    normPath.includes('/linuxbrew/') ||
+    normPath.includes('/nix/store/') ||
+    normPath.includes('/.nix-profile/') ||
+    normPath.includes('/nix/var/nix/') ||
+    normPath.includes('/etc/profiles/per-user/') ||
+    normPath.includes('/opt/local/') ||
+    normPath.includes('/snap/') ||
+    normPath.includes('/flatpak/') ||
+    normPath.includes('/scoop/') ||
+    normPath.includes('/.asdf/shims/') ||
+    normPath.includes('/.mise/shims/') ||
+    normPath.includes('/.volta/') ||
+    normPath.includes('/.proto/shims/')
+  )
+}
+
+function isThirdPartyManagedJsPath(normPath: string): boolean {
+  return (
+    normPath.includes('/cellar/') ||
+    normPath.includes('/homebrew/opt/') ||
+    normPath.includes('/linuxbrew/opt/') ||
+    normPath.includes('/nix/store/') ||
+    normPath.includes('/.nix-profile/') ||
+    normPath.includes('/nix/var/nix/') ||
+    normPath.includes('/etc/profiles/per-user/') ||
+    normPath.includes('/.volta/') ||
+    normPath.includes('/.yarn/') ||
+    normPath.includes('/yarn/global/') ||
+    normPath.includes('/.asdf/shims/') ||
+    normPath.includes('/.mise/shims/') ||
+    normPath.includes('/.proto/shims/') ||
+    normPath.includes('/snap/') ||
+    normPath.includes('/flatpak/') ||
+    normPath.includes('/scoop/')
+  )
+}
+
+function hasProjectPackageJsonAboveNodeModules(rawPath: string): boolean {
+  if (!rawPath) {
+    return false
+  }
+  const normalized = rawPath.replaceAll('\\', '/')
+  const idx = normalized.toLowerCase().lastIndexOf('/node_modules/')
+  if (idx <= 0) {
+    return false
+  }
+  const parentDir = rawPath.slice(0, idx)
+  try {
+    return existsSync(join(parentDir, 'package.json'))
+  } catch {
+    return false
+  }
+}
+
+function isVerifiedGlobalBunPath(normRaw: string, normResolved: string): boolean {
+  const paths = [normRaw, normResolved]
+  if (
+    paths.some((p) => p.includes('/.bun/install/global/') || p.includes('/bun/install/global/'))
+  ) {
+    return true
+  }
+  const isBunBinRaw = normRaw.includes('/.bun/bin/') || normRaw.includes('/bun/bin/')
+  if (
+    isBunBinRaw &&
+    (!normResolved ||
+      normResolved.includes('/.bun/') ||
+      normResolved.includes('/bun/install/global/'))
+  ) {
+    return true
+  }
+  return false
+}
+
+function isVerifiedGlobalPnpmPath(
+  normRaw: string,
+  normResolved: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const paths = [normRaw, normResolved]
+  if (
+    paths.some(
+      (p) =>
+        p.includes('/pnpm/global/') ||
+        p.includes('/pnpm-global/') ||
+        p.includes('/.local/share/pnpm/global/') ||
+        p.includes('/library/pnpm/global/') ||
+        p.includes('/appdata/local/pnpm/global/'),
+    )
+  ) {
+    return true
+  }
+  const pnpmHome = env['PNPM_HOME']?.trim()
+  if (pnpmHome) {
+    const normHome = normalizePathForMatch(pnpmHome).replace(/\/+$/, '')
+    if (normHome && paths.some((p) => p.startsWith(`${normHome}/`))) {
+      return true
+    }
+  }
+  return false
+}
+
+function isVerifiedGlobalNpmPath(
+  rawArgv1: string,
+  resolvedArgv1: string,
+  normRaw: string,
+  normResolved: string,
+  execPath: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const paths = [normRaw, normResolved]
+  const rawCandidates = [rawArgv1, resolvedArgv1]
+
+  const isGlobalPrefixMatch = (p: string): boolean => {
+    if (p.includes('/lib/node_modules/')) {
+      return true
+    }
+    if (p.includes('/appdata/roaming/npm/node_modules/') || p.includes('/npm/node_modules/')) {
+      return true
+    }
+    const npmPrefix = (env['npm_config_prefix'] ?? env['NPM_CONFIG_PREFIX'])?.trim()
+    if (npmPrefix) {
+      const normPrefix = normalizePathForMatch(npmPrefix).replace(/\/+$/, '')
+      if (
+        normPrefix &&
+        (p.startsWith(`${normPrefix}/lib/node_modules/`) ||
+          p.startsWith(`${normPrefix}/node_modules/`))
+      ) {
+        return true
+      }
+    }
+    // Windows Node installation prefix (e.g. C:/Program Files/nodejs/node_modules/...)
+    const execDir = normalizePathForMatch(dirname(execPath)).replace(/\/+$/, '')
+    if (execDir && p.startsWith(`${execDir}/node_modules/`)) {
+      return true
+    }
+    return false
+  }
+
+  if (!paths.some(isGlobalPrefixMatch)) {
+    return false
+  }
+
+  // Guard against project directories that happen to be named `lib` or `npm`
+  if (rawCandidates.some((candidate) => hasProjectPackageJsonAboveNodeModules(candidate))) {
+    return false
+  }
+
+  return true
+}
+
 export function detectInstallChannel(
   options: DetectInstallChannelOptions = {},
 ): InstallChannelInfo {
@@ -207,10 +351,19 @@ export function detectInstallChannel(
         (!argv1 || !/\.(?:[cm]?[jt]sx?)$/i.test(argv1))))
 
   if (bunCompiled) {
+    const resolvedExec = safeRealpath(execPath, options.resolveRealPath)
+    const normExec = normalizePathForMatch(execPath)
+    const normResolvedExec = normalizePathForMatch(resolvedExec)
+    if (
+      isThirdPartyManagedBinaryPath(normExec) ||
+      isThirdPartyManagedBinaryPath(normResolvedExec)
+    ) {
+      return { channel: 'unknown', packageManager: null, binaryPath: null }
+    }
     return {
       channel: 'standalone',
       packageManager: null,
-      binaryPath: safeRealpath(execPath, options.resolveRealPath),
+      binaryPath: resolvedExec,
     }
   }
 
@@ -248,37 +401,25 @@ export function detectInstallChannel(
     return { channel: 'dev', packageManager: null, binaryPath: null }
   }
 
-  // Global / installed JS package manager detection
-  if (
-    combinedPaths.some(
-      (p) => p.includes('/.bun/') || p.includes('/bun/install/global/') || p.includes('/bun/bin/'),
-    )
-  ) {
+  // Reject third-party package managers & shims (Homebrew Cellar, Nix, Volta, Yarn, asdf/mise shims)
+  if (combinedPaths.some((p) => isThirdPartyManagedJsPath(p))) {
+    return { channel: 'unknown', packageManager: null, binaryPath: null }
+  }
+
+  // Verified global JS package manager detection only — never guess or fall back to npm
+  if (isVerifiedGlobalBunPath(normRaw, normResolved)) {
     return { channel: 'bun', packageManager: 'bun', binaryPath: null }
   }
 
-  if (
-    combinedPaths.some(
-      (p) =>
-        p.includes('/pnpm/') ||
-        p.includes('/.pnpm/') ||
-        p.includes('/pnpm-global/') ||
-        p.includes('/.local/share/pnpm/'),
-    )
-  ) {
+  if (isVerifiedGlobalPnpmPath(normRaw, normResolved, env)) {
     return { channel: 'pnpm', packageManager: 'pnpm', binaryPath: null }
   }
 
-  if (combinedPaths.some((p) => p.includes('/node_modules/'))) {
+  if (isVerifiedGlobalNpmPath(rawArgv1, resolvedArgv1, normRaw, normResolved, execPath, env)) {
     return { channel: 'npm', packageManager: 'npm', binaryPath: null }
   }
 
-  const execBase = runtimeBaseName(execPath)
-  if (execBase === 'bun') {
-    return { channel: 'bun', packageManager: 'bun', binaryPath: null }
-  }
-
-  return { channel: 'npm', packageManager: 'npm', binaryPath: null }
+  return { channel: 'unknown', packageManager: null, binaryPath: null }
 }
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
@@ -337,7 +478,7 @@ export function shouldRunAutoUpdate(options: ShouldRunAutoUpdateOptions): boolea
     return false
   }
 
-  if (channel === 'dev' || channel === 'ephemeral') {
+  if (channel === 'dev' || channel === 'ephemeral' || channel === 'unknown') {
     return false
   }
 
@@ -630,11 +771,10 @@ export function resolvePassiveUpdateNotice(params: {
   channel: InstallChannel
 }): PassiveUpdateNotice | null {
   const { state, currentVersion, channel } = params
-  if (
-    channel === 'standalone' &&
-    state.staged_version &&
-    isNewerVersion(state.staged_version, currentVersion)
-  ) {
+  if (channel === 'dev' || channel === 'ephemeral' || channel === 'unknown') {
+    return null
+  }
+  if (state.staged_version && isNewerVersion(state.staged_version, currentVersion)) {
     return { kind: 'staged', version: state.staged_version }
   }
   if (state.latest_version && isNewerVersion(state.latest_version, currentVersion)) {
@@ -655,7 +795,7 @@ export function formatRunnerUpdateNotice(
 
 export function formatCliUpdateNotice(notice: PassiveUpdateNotice, currentVersion: string): string {
   if (notice.kind === 'staged') {
-    return `Update ready: v${notice.version} staged — will apply on next launch.`
+    return `Update ready: v${notice.version} staged — will apply on next launch (or press U in supersonic tui).`
   }
   return `Update available: v${currentVersion} → v${notice.version} — run "supersonic update"`
 }
@@ -798,8 +938,7 @@ export interface RunBackgroundUpdateOptions {
   pid?: number
   isPidAlive?: (pid: number) => boolean
   fetchImpl?: FetchLike
-  githubLatestUrl?: string
-  downloadBaseUrl?: string
+  runPackageManagerCommand?: PackageManagerCommandRunner
   skillsUpstreamCommitUrl?: string
   checkTimeoutMs?: number
   downloadTimeoutMs?: number
@@ -831,7 +970,11 @@ export async function runBackgroundUpdateWorker(
     ...(options.isBunCompiled !== undefined ? { isBunCompiled: options.isBunCompiled } : {}),
   })
 
-  if (channelInfo.channel === 'dev' || channelInfo.channel === 'ephemeral') {
+  if (
+    channelInfo.channel === 'dev' ||
+    channelInfo.channel === 'ephemeral' ||
+    channelInfo.channel === 'unknown'
+  ) {
     return { skipped: true, reason: channelInfo.channel }
   }
 
@@ -868,46 +1011,97 @@ export async function runBackgroundUpdateWorker(
 
     if (cliDue) {
       try {
-        const discovered = await discoverLatestVersion({
-          channel: channelInfo.channel,
-          env,
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
-          ...(options.githubLatestUrl ? { githubLatestUrl: options.githubLatestUrl } : {}),
-        })
+        if (channelInfo.channel === 'standalone' && channelInfo.binaryPath) {
+          const swap = await applyStandaloneCliUpdate({
+            binaryPath: channelInfo.binaryPath,
+            currentVersion,
+            ...(options.platform !== undefined ? { platform: options.platform } : {}),
+            ...(options.arch !== undefined ? { arch: options.arch } : {}),
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.checkTimeoutMs !== undefined
+              ? { checkTimeoutMs: options.checkTimeoutMs }
+              : {}),
+            ...(options.downloadTimeoutMs !== undefined
+              ? { downloadTimeoutMs: options.downloadTimeoutMs }
+              : {}),
+          })
 
-        nextState.last_checked_at = new Date(nowMs).toISOString()
-        nextState.latest_version = discovered.version
-        nextState.channel = channelInfo.channel
-        delete nextState.last_error
+          nextState.last_checked_at = new Date(nowMs).toISOString()
+          nextState.channel = 'standalone'
 
-        if (
-          channelInfo.channel === 'standalone' &&
-          channelInfo.binaryPath &&
-          isNewerVersion(discovered.version, currentVersion)
-        ) {
-          try {
-            const swap = await selfUpdateStandaloneBinary({
-              binaryPath: channelInfo.binaryPath,
-              tag: discovered.tag,
-              ...(options.platform !== undefined ? { platform: options.platform } : {}),
-              ...(options.arch !== undefined ? { arch: options.arch } : {}),
-              ...(options.pid !== undefined ? { pid: options.pid } : {}),
-              nowMs,
-              ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
-              ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-              ...(options.downloadBaseUrl ? { downloadBaseUrl: options.downloadBaseUrl } : {}),
-              ...(options.downloadTimeoutMs !== undefined
-                ? { timeoutMs: options.downloadTimeoutMs }
-                : {}),
-            })
-            if (swap.status === 'updated') {
-              nextState.staged_version = discovered.version
-            } else if (swap.status === 'unwritable') {
+          if (swap.status === 'updated') {
+            nextState.latest_version = swap.latestVersion
+            nextState.staged_version = swap.latestVersion
+            delete nextState.last_error
+          } else if (swap.status === 'current') {
+            nextState.latest_version = swap.latestVersion
+            if (
+              nextState.staged_version &&
+              !isNewerVersion(nextState.staged_version, currentVersion)
+            ) {
               delete nextState.staged_version
             }
-          } catch (err) {
-            nextState.last_error = err instanceof Error ? err.message : String(err)
+            delete nextState.last_error
+          } else if (swap.status === 'unwritable' || swap.status === 'ota_temp_exists') {
+            if (swap.latestVersion) {
+              nextState.latest_version = swap.latestVersion
+            }
+            delete nextState.staged_version
+            nextState.last_error = swap.hint
+          } else if (swap.status === 'manual') {
+            if (swap.latestVersion) {
+              nextState.latest_version = swap.latestVersion
+            }
+            delete nextState.staged_version
+            delete nextState.last_error
+          } else {
+            // unsupported_platform
+            delete nextState.staged_version
+            delete nextState.last_error
+          }
+        } else {
+          const check = await checkCliUpdate({
+            channel: channelInfo.channel,
+            currentVersion,
+            ...(options.platform !== undefined ? { platform: options.platform } : {}),
+            ...(options.arch !== undefined ? { arch: options.arch } : {}),
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.checkTimeoutMs !== undefined ? { timeoutMs: options.checkTimeoutMs } : {}),
+          })
+
+          nextState.last_checked_at = new Date(nowMs).toISOString()
+          nextState.channel = channelInfo.channel
+          if (check.latestVersion) {
+            nextState.latest_version = check.latestVersion
+          }
+
+          if (
+            check.status === 'manual' &&
+            check.command &&
+            check.command.length > 0 &&
+            check.latestVersion
+          ) {
+            const upgrade = await runPinnedPackageManagerCommand(
+              check.command,
+              options.runPackageManagerCommand,
+            )
+            if (upgrade.ok) {
+              nextState.staged_version = check.latestVersion
+              delete nextState.last_error
+            } else {
+              delete nextState.staged_version
+              nextState.last_error =
+                upgrade.stderr.trim() ||
+                `Automatic ${channelInfo.channel} upgrade failed (exit ${String(upgrade.exitCode)})`
+            }
+          } else {
+            if (
+              nextState.staged_version &&
+              !isNewerVersion(nextState.staged_version, currentVersion)
+            ) {
+              delete nextState.staged_version
+            }
+            delete nextState.last_error
           }
         }
       } catch (err) {

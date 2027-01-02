@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -20,7 +22,6 @@ import {
   SkillsUpdateCommandJsonSchema,
   UpdateCommandJsonSchema,
   LOCAL_CONFIG_FILENAME,
-  computeBufferSha256,
   getLastAccessedBoardId,
   loadUpdateState,
   loadWorkspaceConfig,
@@ -2465,7 +2466,7 @@ describe('supersonic update & hybrid auto-update', () => {
     )
 
     const newBinary = Buffer.from('#!/bin/sh\necho "0.13.0"\n', 'utf8')
-    const newHash = computeBufferSha256(newBinary)
+    const newHash = createHash('sha256').update(newBinary).digest('hex').toLowerCase()
 
     server.use(
       http.head(
@@ -2584,8 +2585,33 @@ describe('supersonic update & hybrid auto-update', () => {
     expect(badRes.exitCode).toBe(1)
     const badJson = UpdateCommandJsonSchema.parse(JSON.parse(badRes.stdout))
     expect(badJson.action).toBe('failed')
-    expect(badJson.error).toContain('SHA-256 checksum mismatch')
+    expect(badJson.error).toContain('SHA-256 mismatch')
     expect(readFileSync(binPath, 'utf8')).toBe('original-safe-binary')
+
+    // Leftover <binaryPath>.ota.tmp returns manual_required without deleting .ota.tmp
+    const otaTempPath = `${realpathSync(binPath)}.ota.tmp`
+    writeFileSync(otaTempPath, 'crashed-ota-staging', { mode: 0o600 })
+    try {
+      const eexistRes = await runCli(['update', '--json'], {
+        configDir,
+        cacheDir: configDir,
+        env: {},
+        platform: 'linux',
+        updater: {
+          currentVersion: '0.12.0',
+          execPath: binPath,
+          argv1: '/$bunfs/root/supersonic',
+          arch: 'x64',
+        },
+      })
+      expect(eexistRes.exitCode).toBe(1)
+      const eexistJson = UpdateCommandJsonSchema.parse(JSON.parse(eexistRes.stdout))
+      expect(eexistJson.action).toBe('manual_required')
+      expect(eexistJson.hint).toContain('.ota.tmp')
+      expect(readFileSync(otaTempPath, 'utf8')).toBe('crashed-ota-staging')
+    } finally {
+      rmSync(otaTempPath, { force: true })
+    }
 
     if (process.platform !== 'win32' && process.getuid?.() !== 0) {
       chmodSync(binDir, 0o555)
@@ -2615,8 +2641,8 @@ describe('supersonic update & hybrid auto-update', () => {
     const homeDir = makeTempDir()
 
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.13.0' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.13.0' }),
       ),
     )
 
@@ -2638,7 +2664,8 @@ describe('supersonic update & hybrid auto-update', () => {
     })
     expect(bunRes.exitCode).toBe(0)
     expect(bunRes.stdout).toContain('Updated supersonic via bun: v0.12.0 → v0.13.0')
-    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@latest'] }])
+    expect(ran).toEqual([{ bin: 'bun', args: ['add', '-g', '@supersonic-hq/cli@0.13.0'] }])
+    expect(loadUpdateState(configDir).staged_version).toBe('0.13.0')
 
     const failRes = await runCli(['update'], {
       configDir,
@@ -2658,7 +2685,26 @@ describe('supersonic update & hybrid auto-update', () => {
       },
     })
     expect(failRes.exitCode).toBe(1)
-    expect(failRes.stderr).toContain('npm install -g @supersonic-hq/cli@latest')
+    expect(failRes.stderr).toContain('npm install -g @supersonic-hq/cli@0.13.0')
+
+    // Unknown channel (e.g. Homebrew or project-local node_modules) surfaces manual_required without mutating
+    const unknownRes = await runCli(['update', '--json'], {
+      configDir,
+      cacheDir: configDir,
+      homeDir,
+      env: {},
+      updater: {
+        currentVersion: '0.12.0',
+        execPath: '/opt/homebrew/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+      },
+    })
+    expect(unknownRes.exitCode).toBe(1)
+    const unknownJson = UpdateCommandJsonSchema.parse(JSON.parse(unknownRes.stdout))
+    expect(unknownJson.channel).toBe('unknown')
+    expect(unknownJson.action).toBe('manual_required')
+    expect(unknownJson.updated).toBe(false)
+    expect(unknownJson.hint).toContain('Homebrew')
 
     // Dev / ephemeral skips mutation cleanly
     const devRes = await runCli(['update', '--json'], {
@@ -2858,13 +2904,14 @@ describe('supersonic update & hybrid auto-update', () => {
       updater: standaloneUpdater,
     })
     expect(tuiOnceRes.exitCode).toBe(0)
-    expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · restart')
+    expect(stripAnsi(tuiOnceRes.stdout)).toContain('↑ v9.9.9 ready · U reload')
 
-    // 6. Background worker flag executes silently and updates XDG cache for npm without mutating
+    // 6. Background worker executes pinned package manager upgrade and records staged_version
     const bgCacheDir = makeTempDir()
+    const bgRan: Array<{ bin: string; args: readonly string[] }> = []
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.15.0' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.15.0' }),
       ),
     )
     const bgRes = await runCli(['update', '--background'], {
@@ -2874,10 +2921,61 @@ describe('supersonic update & hybrid auto-update', () => {
         currentVersion: '0.12.0',
         execPath: '/usr/local/bin/node',
         argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        runPackageManagerCommand: async (bin, args) => {
+          bgRan.push({ bin, args })
+          return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+        },
       },
     })
     expect(bgRes).toEqual({ exitCode: 0, stdout: '', stderr: '' })
+    expect(bgRan).toEqual([{ bin: 'npm', args: ['install', '-g', '@supersonic-hq/cli@0.15.0'] }])
     expect(loadUpdateState(bgCacheDir).latest_version).toBe('0.15.0')
+    expect(loadUpdateState(bgCacheDir).staged_version).toBe('0.15.0')
+
+    // 7. Interactive TUI pressing U reloads the updated executable preserving active board, flags, and exit code
+    const relaunched: Array<{ command: string; args: readonly string[]; cwd: string }> = []
+    const ttyIn = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => ttyIn,
+    })
+    const ttyOutReload = makeMockTty(120, 30).ttyOut
+    const tuiReloadPromise = runCli(['tui', '--theme', 'dark'], {
+      configDir,
+      cacheDir,
+      cwd: workspaceDir,
+      homeDir,
+      env: {},
+      stdin: ttyIn,
+      stdout: ttyOutReload,
+      updater: {
+        ...standaloneUpdater,
+        now: () => Date.parse('2020-01-01T00:05:00.000Z'),
+      },
+      relaunchProcess: async (spec) => {
+        relaunched.push({ command: spec.command, args: spec.args, cwd: spec.cwd })
+        return 42
+      },
+    })
+    setTimeout(() => {
+      ttyIn.write('U')
+    }, 60)
+    const tuiReloadRes = await tuiReloadPromise
+    expect(tuiReloadRes.exitCode).toBe(42)
+    expect(relaunched).toEqual([
+      {
+        command: '/usr/local/bin/supersonic',
+        args: [
+          'tui',
+          '--theme',
+          'dark',
+          '--project',
+          '1c4f7a99-49f2-4b51-90a8-cfa74e4d18f7',
+          '--board',
+          'c4a60829-f2ef-41bc-a26e-80e4ba66c873',
+        ],
+        cwd: workspaceDir,
+      },
+    ])
   })
 
   it('supports supersonic tui --view <docs|calendar|workers>, --doc <id>, and --once --json for docs and calendar', async () => {
@@ -4177,8 +4275,8 @@ describe('skill drift detection, supersonic update --skills & MCP skills bridge'
     writeGlobalSkillsFixture(homeDir, OLD_SKILL_COMMIT)
 
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.37.3' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.37.3' }),
       ),
       http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: NEW_SKILL_COMMIT })),
     )

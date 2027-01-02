@@ -214,7 +214,7 @@ function formatUpdateBadge(
   if (!palette.enabled) {
     if (variant === 'full') {
       return notice.kind === 'staged'
-        ? `↑ ${versionLabel} ready · restart`
+        ? `↑ ${versionLabel} ready · U reload`
         : `↑ ${versionLabel} · supersonic update`
     }
     if (variant === 'compact') {
@@ -225,7 +225,7 @@ function formatUpdateBadge(
 
   if (variant === 'full') {
     return notice.kind === 'staged'
-      ? `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready · restart')}`
+      ? `${palette.teal('↑')} ${palette.tealHi(versionLabel)} ${palette.slate('ready · ')}${palette.boldPaper('U')} ${palette.slate('reload')}`
       : `${palette.teal('↑')} ${palette.paper(versionLabel)} ${palette.slate('· supersonic update')}`
   }
   if (variant === 'compact') {

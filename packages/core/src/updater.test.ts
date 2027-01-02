@@ -1,16 +1,14 @@
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,42 +24,32 @@ import { createTestServer } from './testing/msw'
 import {
   GITHUB_RELEASES_DOWNLOAD_BASE,
   GITHUB_RELEASES_LATEST_URL,
+  InstallChannelSchema,
+  TUI_UPDATE_POLL_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   UPDATE_LOCK_STALE_MS,
   acquireUpdateLock,
-  assertHttpsDownloadUrl,
-  assertValidReleaseTag,
-  cleanupStaleUpdateTempFiles,
   compareSemver,
-  computeBufferSha256,
   defaultBackgroundUpdateSpawner,
   detectInstallChannel,
   detectInstalledPlugins,
-  discoverLatestVersion,
   formatCliUpdateNotice,
   formatPluginRefreshReminder,
   formatRunnerUpdateNotice,
   getPackageManagerUpgradeSpec,
   isAutoUpdateDisabledByEnv,
-  isBinaryDirWritable,
   isNewerVersion,
   isSkillsCheckDue,
   isUpdateCheckDue,
   loadUpdateState,
   maybeScheduleAutoUpdate,
   normalizeVersion,
-  parseReleaseTagFromLocation,
   parseSemver,
-  parseSha256Sums,
   resolvePassiveUpdateNotice,
-  resolveReleaseAssetName,
   runBackgroundUpdateWorker,
   saveUpdateState,
-  selfUpdateStandaloneBinary,
   shouldRunAutoUpdate,
   upgradeViaPackageManager,
-  validateNpmRegistryUrl,
-  verifySha256Hex,
   type BackgroundUpdateSpawnSpec,
 } from './updater'
 
@@ -73,6 +61,10 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'supersonic-updater-'))
   tempDirs.push(dir)
   return dir
+}
+
+function sha256(data: Uint8Array): string {
+  return createHash('sha256').update(data).digest('hex').toLowerCase()
 }
 
 beforeAll(() => {
@@ -99,7 +91,13 @@ afterAll(() => {
   server.close()
 })
 
-describe('semver utilities', () => {
+describe('semver utilities & constants', () => {
+  it('uses 4h update TTL, 30m TUI poll cadence, and includes unknown in InstallChannelSchema', () => {
+    expect(UPDATE_CHECK_INTERVAL_MS).toBe(4 * 60 * 60 * 1000)
+    expect(TUI_UPDATE_POLL_INTERVAL_MS).toBe(30 * 60 * 1000)
+    expect(InstallChannelSchema.parse('unknown')).toBe('unknown')
+  })
+
   it('parses, normalizes, and compares semver versions including prereleases', () => {
     expect(normalizeVersion('v0.12.0')).toBe('0.12.0')
     expect(normalizeVersion('0.12.1-beta.2+build.9')).toBe('0.12.1-beta.2')
@@ -130,7 +128,7 @@ describe('detectInstallChannel', () => {
     const dir = makeTempDir()
     const realBin = join(dir, 'supersonic-real')
     const linkBin = join(dir, 'supersonic')
-    writeFileSync(realBin, 'bin')
+    writeFileSync(realBin, 'bin', { mode: 0o755 })
     symlinkSync(realBin, linkBin)
 
     const info = detectInstallChannel({
@@ -144,11 +142,28 @@ describe('detectInstallChannel', () => {
     expect(info.binaryPath).toContain('supersonic-real')
   })
 
-  it('detects npm, bun, pnpm global installs', () => {
+  it('detects verified global npm, bun, and pnpm installs', () => {
     expect(
       detectInstallChannel({
         execPath: '/usr/local/bin/node',
         argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      }),
+    ).toEqual({ channel: 'npm', packageManager: 'npm', binaryPath: null })
+
+    expect(
+      detectInstallChannel({
+        execPath: '/opt/homebrew/bin/node',
+        argv1: '/opt/homebrew/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      }),
+    ).toEqual({ channel: 'npm', packageManager: 'npm', binaryPath: null })
+
+    expect(
+      detectInstallChannel({
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1:
+          'C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@supersonic-hq\\cli\\dist\\index.js',
         env: {},
       }),
     ).toEqual({ channel: 'npm', packageManager: 'npm', binaryPath: null })
@@ -169,6 +184,121 @@ describe('detectInstallChannel', () => {
         env: {},
       }),
     ).toEqual({ channel: 'pnpm', packageManager: 'pnpm', binaryPath: null })
+
+    expect(
+      detectInstallChannel({
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/Library/pnpm/global/5/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      }),
+    ).toEqual({ channel: 'pnpm', packageManager: 'pnpm', binaryPath: null })
+
+    expect(
+      detectInstallChannel({
+        execPath: '/usr/local/bin/node',
+        argv1: '/custom/pnpm-home/supersonic',
+        env: { PNPM_HOME: '/custom/pnpm-home' },
+      }),
+    ).toEqual({ channel: 'pnpm', packageManager: 'pnpm', binaryPath: null })
+  })
+
+  it('classifies Homebrew, Nix, third-party shims, project-local node_modules, and ambiguous paths as unknown', () => {
+    const unknownCases = [
+      // Homebrew standalone & Cellar
+      {
+        execPath: '/opt/homebrew/Cellar/supersonic/0.54.0/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        env: {},
+      },
+      {
+        execPath: '/opt/homebrew/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        env: {},
+      },
+      {
+        execPath: '/usr/local/bin/node',
+        argv1:
+          '/opt/homebrew/Cellar/supersonic-cli/0.54.0/libexec/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      // Nix store & profile
+      {
+        execPath: '/nix/store/abc123-supersonic-0.54.0/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        env: {},
+      },
+      {
+        execPath: '/nix/store/xyz-node/bin/node',
+        argv1: '/nix/store/abc-supersonic/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      // Third-party shims / Yarn / Volta
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/.volta/tools/image/packages/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/.config/yarn/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/.asdf/shims/supersonic',
+        env: {},
+      },
+      // Project-local node_modules (npm, bun, pnpm)
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/Users/dev/my-app/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      {
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/my-app/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      {
+        execPath: '/usr/local/bin/node',
+        argv1:
+          '/Users/dev/my-app/node_modules/.pnpm/@supersonic-hq+cli@0.54.0/node_modules/@supersonic-hq/cli/dist/index.js',
+        env: {},
+      },
+      // Unrecognized custom script paths (must NOT fall back to npm or bun)
+      {
+        execPath: '/usr/local/bin/node',
+        argv1: '/opt/custom-tools/supersonic.js',
+        env: {},
+      },
+      {
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/opt/custom-tools/supersonic.js',
+        env: {},
+      },
+    ]
+
+    for (const c of unknownCases) {
+      expect(detectInstallChannel(c)).toEqual({
+        channel: 'unknown',
+        packageManager: null,
+        binaryPath: null,
+      })
+    }
+
+    // Real project directory literally named `lib` containing package.json must also resolve to unknown
+    const fakeRepo = join(makeTempDir(), 'lib')
+    const localDist = join(fakeRepo, 'node_modules', '@supersonic-hq', 'cli', 'dist', 'index.js')
+    mkdirSync(join(fakeRepo, 'node_modules', '@supersonic-hq', 'cli', 'dist'), { recursive: true })
+    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"lib"}\n')
+    writeFileSync(localDist, '// local')
+    expect(
+      detectInstallChannel({
+        execPath: '/usr/local/bin/node',
+        argv1: localDist,
+        env: {},
+      }),
+    ).toEqual({ channel: 'unknown', packageManager: null, binaryPath: null })
   })
 
   it('detects ephemeral npx/bunx/dlx and local dev checkouts or workspace symlinks', () => {
@@ -216,7 +346,7 @@ describe('detectInstallChannel', () => {
 })
 
 describe('shouldRunAutoUpdate guards', () => {
-  it('enforces strict machine-mode, opt-out, non-TTY, CI, and dev/ephemeral guards', () => {
+  it('enforces strict machine-mode, opt-out, non-TTY, CI, and dev/ephemeral/unknown guards', () => {
     const base = {
       command: 'status',
       args: [] as string[],
@@ -241,7 +371,10 @@ describe('shouldRunAutoUpdate guards', () => {
     expect(shouldRunAutoUpdate({ ...base, isStdoutTty: false })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, channel: 'dev' })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, channel: 'ephemeral' })).toBe(false)
+    expect(shouldRunAutoUpdate({ ...base, channel: 'unknown' })).toBe(false)
     expect(shouldRunAutoUpdate({ ...base, channel: 'npm' })).toBe(true)
+    expect(shouldRunAutoUpdate({ ...base, channel: 'bun' })).toBe(true)
+    expect(shouldRunAutoUpdate({ ...base, channel: 'pnpm' })).toBe(true)
 
     expect(isAutoUpdateDisabledByEnv({ SUPERSONIC_NO_AUTO_UPDATE: 'TRUE' })).toBe(true)
     expect(isAutoUpdateDisabledByEnv({ SUPERSONIC_NO_AUTO_UPDATE: '0' })).toBe(false)
@@ -249,7 +382,7 @@ describe('shouldRunAutoUpdate guards', () => {
 })
 
 describe('update state cache and lockfile', () => {
-  it('persists update-state.json with 24h TTL and fails open on corrupt JSON', () => {
+  it('persists update-state.json with 4h TTL and fails open on corrupt JSON', () => {
     const configDir = makeTempDir()
     expect(loadUpdateState(configDir)).toEqual({})
     expect(isUpdateCheckDue({}, 1_000_000)).toBe(true)
@@ -286,7 +419,6 @@ describe('update state cache and lockfile', () => {
     })
     expect(lock1).not.toBeNull()
 
-    // Live holder blocks second acquisition
     const lock2 = acquireUpdateLock(configDir, {
       nowMs: t0 + 10_000,
       pid: 4243,
@@ -294,7 +426,6 @@ describe('update state cache and lockfile', () => {
     })
     expect(lock2).toBeNull()
 
-    // Dead PID lock is recovered immediately
     const lock3 = acquireUpdateLock(configDir, {
       nowMs: t0 + 10_000,
       pid: 4243,
@@ -302,7 +433,6 @@ describe('update state cache and lockfile', () => {
     })
     expect(lock3).not.toBeNull()
 
-    // Age-stale lock is recovered even if PID check returns true
     const lock4 = acquireUpdateLock(configDir, {
       nowMs: t0 + UPDATE_LOCK_STALE_MS + 60_000,
       pid: 4244,
@@ -314,418 +444,7 @@ describe('update state cache and lockfile', () => {
   })
 })
 
-describe('channel-matched version discovery via MSW', () => {
-  it('parses standalone latest tag from GitHub HEAD 302 redirect without using REST API', async () => {
-    expect(
-      parseReleaseTagFromLocation(
-        'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.2',
-      ),
-    ).toEqual({ tag: 'v0.13.2', version: '0.13.2' })
-
-    server.use(
-      http.head(
-        GITHUB_RELEASES_LATEST_URL,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: {
-              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.13.0',
-            },
-          }),
-      ),
-    )
-
-    const discovered = await discoverLatestVersion({ channel: 'standalone' })
-    expect(discovered).toEqual({ version: '0.13.0', tag: 'v0.13.0', source: 'github' })
-  })
-
-  it('queries npm registry respecting npm_config_registry and rejecting unsafe schemes', async () => {
-    expect(validateNpmRegistryUrl('https://registry.example.test/')).toBe(
-      'https://registry.example.test',
-    )
-    expect(validateNpmRegistryUrl('http://127.0.0.1:4873')).toBe('http://127.0.0.1:4873')
-    expect(() => validateNpmRegistryUrl('file:///etc/passwd')).toThrow(/Unsupported npm registry/)
-    expect(() => validateNpmRegistryUrl('not a url')).toThrow(/Invalid npm registry/)
-    expect(() => assertHttpsDownloadUrl('http://github.com/evil')).toThrow(/HTTPS is required/)
-
-    server.use(
-      http.get('https://mirror.registry.test/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.14.1' }),
-      ),
-    )
-
-    const discovered = await discoverLatestVersion({
-      channel: 'npm',
-      env: { npm_config_registry: 'https://mirror.registry.test/' },
-    })
-    expect(discovered).toEqual({ version: '0.14.1', tag: 'v0.14.1', source: 'npm' })
-  })
-})
-
-describe('standalone binary self-update', () => {
-  it('parses SHA256SUMS.txt, verifies digest, sets 0755, atomically swaps, and cleans stale temp files', async () => {
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    writeFileSync(binPath, 'old-binary-v0.12.0', { mode: 0o755 })
-
-    // Create a stale temp file from a dead PID and an active temp file from our PID
-    const staleTmp = join(binDir, '.supersonic.update.99999.tmp')
-    writeFileSync(staleTmp, 'partial-old-download')
-    const oldDate = new Date(Date.now() - UPDATE_LOCK_STALE_MS - 60_000)
-    utimesSync(staleTmp, oldDate, oldDate)
-
-    const newPayload = Buffer.from('#!/bin/sh\necho "supersonic 0.13.0"\n', 'utf8')
-    const expectedHash = computeBufferSha256(newPayload)
-    const sumsContent = [
-      `${expectedHash}  supersonic-darwin-arm64`,
-      `${'a'.repeat(64)}  supersonic-linux-x64`,
-    ].join('\n')
-
-    expect(parseSha256Sums(sumsContent).get('supersonic-darwin-arm64')).toBe(expectedHash)
-    expect(verifySha256Hex(expectedHash, expectedHash.toUpperCase())).toBe(true)
-    expect(verifySha256Hex(expectedHash, 'b'.repeat(64))).toBe(false)
-    expect(resolveReleaseAssetName('darwin', 'arm64')).toBe('supersonic-darwin-arm64')
-    expect(resolveReleaseAssetName('darwin', 'x64')).toBe('supersonic-darwin-x64')
-    expect(resolveReleaseAssetName('linux', 'arm64')).toBe('supersonic-linux-arm64')
-    expect(resolveReleaseAssetName('linux', 'x64')).toBe('supersonic-linux-x64')
-    expect(resolveReleaseAssetName('win32', 'x64')).toBeNull()
-
-    server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(sumsContent),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
-        () =>
-          new HttpResponse(newPayload, {
-            status: 200,
-            headers: { 'content-type': 'application/octet-stream' },
-          }),
-      ),
-    )
-
-    const result = await selfUpdateStandaloneBinary({
-      binaryPath: binPath,
-      tag: 'v0.13.0',
-      platform: 'darwin',
-      arch: 'arm64',
-      pid: 7777,
-      isPidAlive: () => false,
-    })
-
-    expect(result).toEqual({
-      status: 'updated',
-      binaryPath: realpathSync(binPath),
-      assetName: 'supersonic-darwin-arm64',
-      sha256: expectedHash,
-    })
-    expect(readFileSync(binPath).equals(newPayload)).toBe(true)
-    if (process.platform !== 'win32') {
-      expect(statSync(binPath).mode & 0o777).toBe(0o755)
-    }
-    expect(existsSync(staleTmp)).toBe(false)
-    expect(readdirSync(binDir)).toEqual(['supersonic'])
-  })
-
-  it('verifies SHA-256 in memory before touching disk and leaves zero temp files on mismatch', async () => {
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    const original = Buffer.from('original-binary-v0.12.0')
-    writeFileSync(binPath, original, { mode: 0o755 })
-
-    const tamperedPayload = Buffer.from('tampered-binary-bytes')
-    const wrongHash = '0'.repeat(64)
-
-    server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${wrongHash}  supersonic-linux-x64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-linux-x64`,
-        () => new HttpResponse(tamperedPayload, { status: 200 }),
-      ),
-    )
-
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.13.0',
-        platform: 'linux',
-        arch: 'x64',
-        pid: 8888,
-      }),
-    ).rejects.toThrow(/SHA-256 checksum mismatch/)
-
-    expect(readFileSync(binPath).equals(original)).toBe(true)
-    expect(readdirSync(binDir)).toEqual(['supersonic'])
-
-    // Pre-create tempPath for current PID: mismatch MUST reject before writeFileSync('wx') is attempted
-    const sentinelTmp = join(binDir, '.supersonic.update.8888.tmp')
-    writeFileSync(sentinelTmp, 'sentinel-untouched', { mode: 0o600 })
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.13.0',
-        platform: 'linux',
-        arch: 'x64',
-        pid: 8888,
-      }),
-    ).rejects.toThrow(/SHA-256 checksum mismatch/)
-    expect(readFileSync(sentinelTmp, 'utf8')).toBe('sentinel-untouched')
-  })
-
-  it('enforces O_EXCL (flag wx) on tempPath and cleans tempPath on rename error', async () => {
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    const original = Buffer.from('original-binary-v0.12.0')
-    writeFileSync(binPath, original, { mode: 0o755 })
-
-    const newPayload = Buffer.from('#!/bin/sh\necho "v0.13.0"\n', 'utf8')
-    const expectedHash = computeBufferSha256(newPayload)
-
-    server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${expectedHash}  supersonic-darwin-arm64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
-        () => new HttpResponse(newPayload, { status: 200 }),
-      ),
-    )
-
-    // Pre-existing file at tempPath for current PID must trigger EEXIST and not be overwritten or unlinked
-    const preExistingTmp = join(binDir, '.supersonic.update.8889.tmp')
-    writeFileSync(preExistingTmp, 'do-not-clobber', { mode: 0o600 })
-
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.13.0',
-        platform: 'darwin',
-        arch: 'arm64',
-        pid: 8889,
-      }),
-    ).rejects.toThrow(/EEXIST/)
-    expect(readFileSync(preExistingTmp, 'utf8')).toBe('do-not-clobber')
-    expect(readFileSync(binPath).equals(original)).toBe(true)
-
-    // Remove sentinel and verify rename failure (target is a directory) unlinks tempPath cleanly
-    rmSync(preExistingTmp)
-    const dirTarget = join(binDir, 'target-dir')
-    mkdirSync(dirTarget)
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: dirTarget,
-        tag: 'v0.13.0',
-        platform: 'darwin',
-        arch: 'arm64',
-        pid: 8890,
-      }),
-    ).rejects.toThrow()
-    expect(existsSync(join(binDir, '.supersonic.update.8890.tmp'))).toBe(false)
-  })
-
-  it('rejects post-redirect HTTP downgrade for SHA256SUMS.txt and binary downloads', async () => {
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    const original = Buffer.from('original-binary-v0.12.0')
-    writeFileSync(binPath, original, { mode: 0o755 })
-
-    const payload = Buffer.from('downgraded-binary')
-    const hash = computeBufferSha256(payload)
-
-    // Case 1: SHA256SUMS.txt redirects HTTPS -> HTTP
-    server.use(
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: { location: 'http://insecure.example.test/SHA256SUMS.txt' },
-          }),
-      ),
-      http.get('http://insecure.example.test/SHA256SUMS.txt', () =>
-        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
-      ),
-    )
-
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.13.0',
-        platform: 'darwin',
-        arch: 'arm64',
-        pid: 8891,
-      }),
-    ).rejects.toThrow(/HTTPS is required/)
-
-    // Case 2: Binary download redirects HTTPS -> HTTP
-    server.resetHandlers()
-    server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${hash}  supersonic-darwin-arm64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
-        () =>
-          new HttpResponse(null, {
-            status: 302,
-            headers: { location: 'http://insecure.example.test/supersonic-darwin-arm64' },
-          }),
-      ),
-      http.get(
-        'http://insecure.example.test/supersonic-darwin-arm64',
-        () => new HttpResponse(payload, { status: 200 }),
-      ),
-    )
-
-    await expect(
-      selfUpdateStandaloneBinary({
-        binaryPath: binPath,
-        tag: 'v0.13.0',
-        platform: 'darwin',
-        arch: 'arm64',
-        pid: 8892,
-      }),
-    ).rejects.toThrow(/HTTPS is required/)
-
-    expect(readFileSync(binPath).equals(original)).toBe(true)
-    expect(readdirSync(binDir)).toEqual(['supersonic'])
-  })
-
-  it('rejects invalid release tags before making any network requests', async () => {
-    expect(assertValidReleaseTag('v0.13.0')).toBe('v0.13.0')
-    expect(assertValidReleaseTag('0.13.0')).toBe('0.13.0')
-    expect(assertValidReleaseTag('v0.13.0-rc.1')).toBe('v0.13.0-rc.1')
-
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    writeFileSync(binPath, 'original', { mode: 0o755 })
-
-    const invalidTags = [
-      '',
-      'latest',
-      '../v0.13.0',
-      'v0.13.0/../../evil',
-      'v0.13.0?foo=bar',
-      'v0.13.0#frag',
-      'v0.13.0-..',
-      'v0.13.0%2f..',
-    ]
-
-    let fetched = false
-    for (const tag of invalidTags) {
-      await expect(
-        selfUpdateStandaloneBinary({
-          binaryPath: binPath,
-          tag,
-          platform: 'darwin',
-          arch: 'arm64',
-          fetchImpl: async () => {
-            fetched = true
-            return new Response('should not run')
-          },
-        }),
-      ).rejects.toThrow(/Invalid release tag/)
-    }
-    expect(fetched).toBe(false)
-  })
-
-  it('resolves symlinked binaryPath and atomically updates the real target binary', async () => {
-    const realDir = makeTempDir()
-    const linkDir = makeTempDir()
-    const realBin = join(realDir, 'supersonic-real')
-    const linkBin = join(linkDir, 'supersonic')
-    writeFileSync(realBin, 'old-real-binary', { mode: 0o755 })
-    symlinkSync(realBin, linkBin)
-
-    const newPayload = Buffer.from('#!/bin/sh\necho "updated-real-binary"\n', 'utf8')
-    const expectedHash = computeBufferSha256(newPayload)
-
-    server.use(
-      http.get(`${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/SHA256SUMS.txt`, () =>
-        HttpResponse.text(`${expectedHash}  supersonic-darwin-arm64\n`),
-      ),
-      http.get(
-        `${GITHUB_RELEASES_DOWNLOAD_BASE}/v0.13.0/supersonic-darwin-arm64`,
-        () => new HttpResponse(newPayload, { status: 200 }),
-      ),
-    )
-
-    const result = await selfUpdateStandaloneBinary({
-      binaryPath: linkBin,
-      tag: 'v0.13.0',
-      platform: 'darwin',
-      arch: 'arm64',
-      pid: 8893,
-    })
-
-    expect(result).toEqual({
-      status: 'updated',
-      binaryPath: realpathSync(realBin),
-      assetName: 'supersonic-darwin-arm64',
-      sha256: expectedHash,
-    })
-    expect(lstatSync(linkBin).isSymbolicLink()).toBe(true)
-    expect(readFileSync(realBin).equals(newPayload)).toBe(true)
-    expect(readFileSync(linkBin).equals(newPayload)).toBe(true)
-    if (process.platform !== 'win32') {
-      expect(statSync(realBin).mode & 0o777).toBe(0o755)
-    }
-    expect(readdirSync(linkDir)).toEqual(['supersonic'])
-    expect(readdirSync(realDir)).toEqual(['supersonic-real'])
-  })
-
-  it('falls back cleanly without downloading when binary parent dir is unwritable', async () => {
-    if (process.platform === 'win32' || process.getuid?.() === 0) {
-      return
-    }
-    const binDir = makeTempDir()
-    const binPath = join(binDir, 'supersonic')
-    writeFileSync(binPath, 'root-owned-sim', { mode: 0o755 })
-    chmodSync(binDir, 0o555)
-    lockedDirsToRestore.push(binDir)
-
-    expect(isBinaryDirWritable(binPath)).toBe(false)
-
-    let fetched = false
-    const result = await selfUpdateStandaloneBinary({
-      binaryPath: binPath,
-      tag: 'v0.13.0',
-      platform: 'darwin',
-      arch: 'arm64',
-      fetchImpl: async () => {
-        fetched = true
-        return new Response('should not run')
-      },
-    })
-
-    expect(fetched).toBe(false)
-    expect(result.status).toBe('unwritable')
-    if (result.status === 'unwritable') {
-      expect(result.hint).toContain('Cannot write to')
-      expect(result.hint).toContain('sudo install')
-    }
-  })
-
-  it('cleans stale temp files without deleting active PID temp files', () => {
-    const binDir = makeTempDir()
-    const deadTmp = join(binDir, '.supersonic.update.11111.tmp')
-    const ownTmp = join(binDir, '.supersonic.update.22222.tmp')
-    writeFileSync(deadTmp, 'dead')
-    writeFileSync(ownTmp, 'active')
-
-    const removed = cleanupStaleUpdateTempFiles(binDir, {
-      currentPid: 22222,
-      isPidAlive: (pid) => pid === 22222,
-    })
-    expect(removed).toBe(1)
-    expect(existsSync(deadTmp)).toBe(false)
-    expect(existsSync(ownTmp)).toBe(true)
-  })
-})
-
-describe('package manager upgrades, plugin detection, and hybrid background scheduling', () => {
+describe('background OTA worker lifecycle & passive notices', () => {
   it('runs exact upgrade commands for bun, pnpm, and npm with failure fallback', async () => {
     expect(getPackageManagerUpgradeSpec('bun').displayCommand).toBe(
       'bun add -g @supersonic-hq/cli@latest',
@@ -738,12 +457,16 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     )
 
     const calls: Array<{ bin: string; args: readonly string[] }> = []
-    const ok = await upgradeViaPackageManager('pnpm', async (bin, args) => {
-      calls.push({ bin, args })
-      return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
-    })
+    const ok = await upgradeViaPackageManager(
+      'pnpm',
+      async (bin, args) => {
+        calls.push({ bin, args })
+        return { ok: true, exitCode: 0, stdout: 'upgraded', stderr: '' }
+      },
+      '0.55.0',
+    )
     expect(ok.ok).toBe(true)
-    expect(calls).toEqual([{ bin: 'pnpm', args: ['add', '-g', '@supersonic-hq/cli@latest'] }])
+    expect(calls).toEqual([{ bin: 'pnpm', args: ['add', '-g', '@supersonic-hq/cli@0.55.0'] }])
 
     const fail = await upgradeViaPackageManager('npm', async () => ({
       ok: false,
@@ -778,7 +501,24 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     )
   })
 
-  it('schedules detached background checks when stale and formats passive notices', async () => {
+  it('resolves staged notices for both standalone and global npm/bun/pnpm channels', () => {
+    const state = {
+      latest_version: '0.55.0',
+      staged_version: '0.55.0',
+    }
+    for (const channel of ['standalone', 'npm', 'bun', 'pnpm'] as const) {
+      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel })).toEqual({
+        kind: 'staged',
+        version: '0.55.0',
+      })
+      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.55.0', channel })).toBeNull()
+    }
+    for (const channel of ['dev', 'ephemeral', 'unknown'] as const) {
+      expect(resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel })).toBeNull()
+    }
+  })
+
+  it('schedules detached background checks when stale (4h TTL), swaps standalone binary via cli-ota, and formats notices', async () => {
     const configDir = makeTempDir()
     const binDir = makeTempDir()
     const binPath = join(binDir, 'supersonic')
@@ -809,9 +549,8 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(spawned[0]?.args).toEqual(['update', '--background'])
     expect(spawned[0]?.env['SUPERSONIC_CACHE_DIR']).toBe(configDir)
 
-    // Background worker downloads, verifies, swaps, and writes staged_version
-    const newBin = Buffer.from('v0.13.0-bin')
-    const hash = computeBufferSha256(newBin)
+    const newBin = Buffer.from('#!/bin/sh\necho "v0.13.0-bin"\n', 'utf8')
+    const hash = sha256(newBin)
     server.use(
       http.head(
         GITHUB_RELEASES_LATEST_URL,
@@ -850,7 +589,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     })
     expect(readFileSync(binPath).equals(newBin)).toBe(true)
 
-    // Subsequent launch within 24h does NOT spawn again, and exposes staged notice for old running process
+    // Subsequent launch within 4h does NOT spawn again, and exposes staged notice
     const sched2 = maybeScheduleAutoUpdate({
       command: 'tui',
       args: [],
@@ -860,7 +599,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
       currentVersion: '0.12.0',
       execPath: binPath,
       argv1: '/$bunfs/root/supersonic',
-      nowMs: t0 + 60_000,
+      nowMs: t0 + UPDATE_CHECK_INTERVAL_MS - 1_000,
       spawnBackground: (spec) => {
         spawned.push(spec)
       },
@@ -870,6 +609,23 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(formatCliUpdateNotice(sched2.notice!, '0.12.0')).toContain('v0.13.0 staged')
     expect(formatRunnerUpdateNotice(sched2.notice!, '0.12.0')).toContain('restart supersonic tui')
 
+    // After 4h TTL elapses, schedules again
+    const sched3 = maybeScheduleAutoUpdate({
+      command: 'tui',
+      args: [],
+      cacheDir: configDir,
+      env: {},
+      isStdoutTty: true,
+      currentVersion: '0.12.0',
+      execPath: binPath,
+      argv1: '/$bunfs/root/supersonic',
+      nowMs: t0 + UPDATE_CHECK_INTERVAL_MS,
+      spawnBackground: (spec) => {
+        spawned.push(spec)
+      },
+    })
+    expect(sched3.spawned).toBe(true)
+
     // Once running v0.13.0, passive notice automatically clears
     expect(
       resolvePassiveUpdateNotice({
@@ -878,6 +634,212 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
         channel: 'standalone',
       }),
     ).toBeNull()
+  })
+
+  it('handles unwritable binary dir and EEXIST .ota.tmp in background worker without deleting .ota.tmp', async () => {
+    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
+    server.use(
+      http.head(
+        GITHUB_RELEASES_LATEST_URL,
+        () =>
+          new HttpResponse(null, {
+            status: 302,
+            headers: {
+              location: 'https://github.com/supersonic-hq/supersonic-cli/releases/tag/v0.55.0',
+            },
+          }),
+      ),
+    )
+
+    // Case 1: Leftover <binaryPath>.ota.tmp -> preserve .ota.tmp + record hint + latest_version
+    const cacheDir1 = makeTempDir()
+    const binDir1 = makeTempDir()
+    const binPath1 = join(binDir1, 'supersonic')
+    writeFileSync(binPath1, 'v0.54.0-bin', { mode: 0o755 })
+    const otaTmp = `${realpathSync(binPath1)}.ota.tmp`
+    writeFileSync(otaTmp, 'partial-crash-file', { mode: 0o600 })
+
+    const eexistRes = await runBackgroundUpdateWorker({
+      cacheDir: cacheDir1,
+      env: {},
+      platform: 'darwin',
+      arch: 'arm64',
+      currentVersion: '0.54.0',
+      execPath: binPath1,
+      argv1: '/$bunfs/root/supersonic',
+      nowMs: t0,
+    })
+    expect(eexistRes.skipped).toBe(false)
+    expect(eexistRes.latestVersion).toBe('0.55.0')
+    expect(eexistRes.stagedVersion).toBeUndefined()
+    expect(readFileSync(otaTmp, 'utf8')).toBe('partial-crash-file')
+    const state1 = loadUpdateState(cacheDir1)
+    expect(state1.last_error).toContain('.ota.tmp')
+    expect(state1.staged_version).toBeUndefined()
+    expect(
+      resolvePassiveUpdateNotice({
+        state: state1,
+        currentVersion: '0.54.0',
+        channel: 'standalone',
+      }),
+    ).toEqual({ kind: 'available', version: '0.55.0' })
+
+    // Case 2: Unwritable directory -> fallback to available notice without throwing
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const cacheDir2 = makeTempDir()
+      const binDir2 = makeTempDir()
+      const binPath2 = join(binDir2, 'supersonic')
+      writeFileSync(binPath2, 'v0.54.0-bin', { mode: 0o755 })
+      chmodSync(binDir2, 0o555)
+      lockedDirsToRestore.push(binDir2)
+
+      const unwritableRes = await runBackgroundUpdateWorker({
+        cacheDir: cacheDir2,
+        env: {},
+        platform: 'darwin',
+        arch: 'arm64',
+        currentVersion: '0.54.0',
+        execPath: binPath2,
+        argv1: '/$bunfs/root/supersonic',
+        nowMs: t0,
+      })
+      expect(unwritableRes.skipped).toBe(false)
+      expect(unwritableRes.latestVersion).toBe('0.55.0')
+      expect(unwritableRes.stagedVersion).toBeUndefined()
+      const state2 = loadUpdateState(cacheDir2)
+      expect(state2.last_error).toContain('Cannot write to')
+      expect(
+        resolvePassiveUpdateNotice({
+          state: state2,
+          currentVersion: '0.54.0',
+          channel: 'standalone',
+        }),
+      ).toEqual({ kind: 'available', version: '0.55.0' })
+    }
+  })
+
+  it('auto-updates verified global npm, bun, and pnpm installs in background worker and falls back on error', async () => {
+    const t0 = Date.parse('2026-12-21T08:00:00.000Z')
+    server.use(
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.55.0' }),
+      ),
+    )
+
+    const cases = [
+      {
+        channel: 'npm' as const,
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        expectedBin: 'npm',
+        expectedArgs: ['install', '-g', '@supersonic-hq/cli@0.55.0'],
+      },
+      {
+        channel: 'bun' as const,
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/@supersonic-hq/cli/dist/index.js',
+        expectedBin: 'bun',
+        expectedArgs: ['add', '-g', '@supersonic-hq/cli@0.55.0'],
+      },
+      {
+        channel: 'pnpm' as const,
+        execPath: '/usr/local/bin/node',
+        argv1:
+          '/Users/dev/.local/share/pnpm/global/5/node_modules/@supersonic-hq/cli/dist/index.js',
+        expectedBin: 'pnpm',
+        expectedArgs: ['add', '-g', '@supersonic-hq/cli@0.55.0'],
+      },
+    ]
+
+    for (const c of cases) {
+      const cacheDir = makeTempDir()
+      const ran: Array<{ bin: string; args: readonly string[] }> = []
+      const res = await runBackgroundUpdateWorker({
+        cacheDir,
+        env: {},
+        currentVersion: '0.54.0',
+        execPath: c.execPath,
+        argv1: c.argv1,
+        nowMs: t0,
+        runPackageManagerCommand: async (bin, args) => {
+          ran.push({ bin, args })
+          return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' }
+        },
+      })
+      expect(res).toEqual({
+        skipped: false,
+        latestVersion: '0.55.0',
+        stagedVersion: '0.55.0',
+      })
+      expect(ran).toEqual([{ bin: c.expectedBin, args: c.expectedArgs }])
+      const state = loadUpdateState(cacheDir)
+      expect(state.staged_version).toBe('0.55.0')
+      expect(state.last_error).toBeUndefined()
+      expect(
+        resolvePassiveUpdateNotice({ state, currentVersion: '0.54.0', channel: c.channel }),
+      ).toEqual({ kind: 'staged', version: '0.55.0' })
+    }
+
+    // Failure / permission error falls back to `available` notice with `last_error`
+    const failCache = makeTempDir()
+    const failRes = await runBackgroundUpdateWorker({
+      cacheDir: failCache,
+      env: {},
+      currentVersion: '0.54.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      nowMs: t0,
+      runPackageManagerCommand: async () => ({
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'EACCES: permission denied',
+      }),
+    })
+    expect(failRes).toEqual({
+      skipped: false,
+      latestVersion: '0.55.0',
+    })
+    const failState = loadUpdateState(failCache)
+    expect(failState.staged_version).toBeUndefined()
+    expect(failState.last_error).toContain('EACCES')
+    expect(
+      resolvePassiveUpdateNotice({ state: failState, currentVersion: '0.54.0', channel: 'npm' }),
+    ).toEqual({ kind: 'available', version: '0.55.0' })
+
+    // Unknown / CI / opt-out channels skip cleanly without mutating
+    expect(
+      await runBackgroundUpdateWorker({
+        cacheDir: makeTempDir(),
+        env: {},
+        currentVersion: '0.54.0',
+        execPath: '/opt/homebrew/bin/supersonic',
+        argv1: '/$bunfs/root/supersonic',
+        nowMs: t0,
+      }),
+    ).toEqual({ skipped: true, reason: 'unknown' })
+
+    expect(
+      await runBackgroundUpdateWorker({
+        cacheDir: makeTempDir(),
+        env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        nowMs: t0,
+      }),
+    ).toEqual({ skipped: true, reason: 'disabled' })
+
+    expect(
+      await runBackgroundUpdateWorker({
+        cacheDir: makeTempDir(),
+        env: { CI: 'true' },
+        currentVersion: '0.54.0',
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+        nowMs: t0,
+      }),
+    ).toEqual({ skipped: true, reason: 'disabled' })
   })
 
   it('suppresses async ENOENT errors in defaultBackgroundUpdateSpawner without crashing', async () => {
@@ -903,7 +865,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     }
   })
 
-  it('tracks 24h skill drift cadence in background worker without ever mutating project skills', async () => {
+  it('tracks 4h skill drift cadence in background worker without ever mutating project or global skills', async () => {
     const cacheDir = makeTempDir()
     const repoDir = makeTempDir()
     const homeDir = makeTempDir()
@@ -934,8 +896,8 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(isSkillsCheckDue({}, t0)).toBe(true)
 
     server.use(
-      http.get('https://registry.npmjs.org/@supersonic-hq/cli/latest', () =>
-        HttpResponse.json({ version: '0.12.0' }),
+      http.get('https://registry.npmjs.org/@supersonic-hq%2Fcli/latest', () =>
+        HttpResponse.json({ name: '@supersonic-hq/cli', version: '0.12.0' }),
       ),
       http.get(SKILLS_UPSTREAM_COMMIT_URL, () => HttpResponse.json({ sha: newCommit })),
     )
@@ -966,7 +928,7 @@ describe('package manager upgrades, plugin detection, and hybrid background sche
     expect(isSkillsCheckDue(state, t0 + 60_000)).toBe(false)
     expect(isSkillsCheckDue(state, t0 + UPDATE_CHECK_INTERVAL_MS)).toBe(true)
 
-    // Interactive TTY surfaces passive skill drift notice without spawning again within 24h
+    // Interactive TTY surfaces passive skill drift notice without spawning again within 4h
     const spawned: BackgroundUpdateSpawnSpec[] = []
     const sched = maybeScheduleAutoUpdate({
       command: 'status',

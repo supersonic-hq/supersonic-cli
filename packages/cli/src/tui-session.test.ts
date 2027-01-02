@@ -12,6 +12,7 @@ import {
   OSC_11_QUERY,
   SupersonicRestClient,
   TUI_THEME_TOKENS,
+  UPDATE_CHECK_INTERVAL_MS,
   buildWorkerLogPath,
   createInitialCockpitState,
   encodeOsc52Clipboard,
@@ -26,10 +27,12 @@ import {
   saveCredential,
   saveLocalConfig,
   saveProjectConfig,
+  saveUpdateState,
   stripAnsi,
   tuiStateFilePath,
   writeWorkerRunManifest,
   type AgentLaunchSpec,
+  type BackgroundUpdateSpawnSpec,
   type BoardSnapshot,
   type WorktreeProvider,
 } from '@supersonic/core'
@@ -5023,7 +5026,7 @@ sys.stdout.buffer.write(b''.join(chunks))
     )
     inputEmpty.write('q')
     project.closeStreams()
-    await expect(emptyPromise).resolves.toBeUndefined()
+    await expect(emptyPromise).resolves.toEqual({ reloaded: false })
   })
 
   it('switches viewed boards via b and board pill without interrupting multi-board workers, persists last_board_id to cacheDir, and jumps cross-board from 3 Calendar (ENG-318)', async () => {
@@ -7340,5 +7343,271 @@ sys.stdout.buffer.write(b''.join(chunks))
 
     input.write('q')
     await sessionPromise
+  })
+
+  it('re-invokes background update checks periodically while TUI stays open (respecting 4h TTL & opt-outs) and live-refreshes staged badge', async () => {
+    const cwd = makeTempDir()
+    const cacheDir = makeTempDir()
+    let nowMs = Date.parse('2027-01-02T00:00:00.000Z')
+
+    // Start with a fresh cache so the first tick does NOT spawn
+    saveUpdateState(
+      {
+        last_checked_at: new Date(nowMs).toISOString(),
+        latest_version: '0.54.0',
+        channel: 'npm',
+      },
+      cacheDir,
+    )
+
+    server.use(
+      http.post(TEST_MCP, () => new HttpResponse(null, { status: 405 })),
+      http.get(`${TEST_SERVER}/api/v1/projects/p-1/boards/b-1/tasks`, () =>
+        HttpResponse.json({
+          board: sampleSnapshot.board,
+          items: sampleSnapshot.tasks,
+          next: null,
+          total: sampleSnapshot.tasks.length,
+        }),
+      ),
+    )
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 30)
+    const spawned: BackgroundUpdateSpawnSpec[] = []
+
+    const sessionPromise = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+      }),
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd,
+      configDir: cacheDir,
+      cacheDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      updateChannel: 'npm',
+      autoUpdateAllowed: true,
+      currentVersion: '0.54.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      updatePollMs: 25,
+      updateFollowupDelayMs: 20,
+      now: () => nowMs,
+      spawnBackgroundUpdate: (spec) => {
+        spawned.push(spec)
+        // Simulate background worker finishing and writing staged_version to update-state.json
+        saveUpdateState(
+          {
+            last_checked_at: new Date(nowMs).toISOString(),
+            latest_version: '0.55.0',
+            staged_version: '0.55.0',
+            channel: 'npm',
+          },
+          cacheDir,
+        )
+      },
+      eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
+    })
+
+    // Fresh within 4h -> zero spawns after a couple periodic ticks
+    await new Promise((r) => setTimeout(r, 70))
+    expect(spawned).toHaveLength(0)
+
+    // Advance virtual clock past 4h TTL -> periodic check triggers background worker & live-refreshes badge
+    nowMs += UPDATE_CHECK_INTERVAL_MS
+    await waitUntilCondition(() => spawned.length === 1)
+    await waitUntilCondition(() =>
+      stripAnsi(output.allText()).includes('↑ v0.55.0 ready · U reload'),
+    )
+
+    // Pressing U immediately reloads without confirmation!
+    input.write('U')
+    const exitResult = await sessionPromise
+    expect(exitResult).toEqual({
+      reloaded: true,
+      reloadRequest: { boardId: 'b-1', runnerEnabled: false },
+    })
+
+    // Verify periodic timer was cleared cleanly on reload (no further spawns after advancing clock again)
+    nowMs += UPDATE_CHECK_INTERVAL_MS * 2
+    await new Promise((r) => setTimeout(r, 70))
+    expect(spawned).toHaveLength(1)
+
+    // Opt-out via SUPERSONIC_NO_AUTO_UPDATE=1 suppresses periodic checks
+    const optOutInput = new MockTtyInput()
+    const optOutOutput = new MockTtyOutput(120, 30)
+    const optOutSpawns: BackgroundUpdateSpawnSpec[] = []
+    const optOutPromise = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: sampleSnapshot,
+      }),
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd,
+      configDir: cacheDir,
+      cacheDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1' },
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input: optOutInput,
+      output: optOutOutput,
+      updateChannel: 'npm',
+      autoUpdateAllowed: true,
+      currentVersion: '0.54.0',
+      execPath: '/usr/local/bin/node',
+      argv1: '/usr/local/lib/node_modules/@supersonic-hq/cli/dist/index.js',
+      updatePollMs: 20,
+      now: () => nowMs + UPDATE_CHECK_INTERVAL_MS * 3,
+      spawnBackgroundUpdate: (spec) => {
+        optOutSpawns.push(spec)
+      },
+      eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    optOutInput.write('q')
+    const optOutExit = await optOutPromise
+    expect(optOutExit).toEqual({ reloaded: false })
+    expect(optOutSpawns).toHaveLength(0)
+  })
+
+  it('handles one-key U reload cleanly: ignored in modals or unstaged, preserves detached headless workers & runner ON state', async () => {
+    const cwd = makeGitTempDir()
+    const cacheDir = makeTempDir()
+    saveLocalConfig(cwd, {
+      runner: {
+        boards: {
+          'b-1': {
+            enabled: true,
+            roles: {
+              developer: { agent: 'codex', max_concurrency: 1 },
+            },
+          },
+        },
+      },
+    })
+
+    const fakeBoard = new FakeBoard({
+      endpoint: TEST_MCP,
+      projectId: 'p-1',
+      boardId: 'b-1',
+      roles: ['developer'],
+      tasks: [
+        {
+          id: 't-1',
+          key: 'ENG-1',
+          title: 'Active task during reload',
+          status: 'Ready',
+          role: 'developer',
+        },
+      ],
+    })
+    server.use(...fakeBoard.createHandlers())
+
+    const client = new SupersonicRestClient({ serverUrl: TEST_SERVER, token: 'tok' })
+    const input = new MockTtyInput()
+    const output = new MockTtyOutput(120, 30)
+    const killedPids: number[] = []
+    let workerStarted = false
+    const workerExitGate = createGate()
+
+    const initialSnap = fakeBoard.listTasks({ include_completed: false })
+    const sessionPromise = runInteractiveTuiSession({
+      initialState: createInitialCockpitState({
+        serverUrl: TEST_SERVER,
+        projectId: 'p-1',
+        boardId: 'b-1',
+        snapshot: {
+          board: initialSnap.board,
+          tasks: initialSnap.items,
+          stage_counts: initialSnap.stage_counts,
+        },
+        runnerConfigured: true,
+        updateNotice: { kind: 'staged', version: '0.55.0' },
+      }),
+      client,
+      endpoint: TEST_MCP,
+      token: 'tok',
+      projectId: 'p-1',
+      boardId: 'b-1',
+      cwd,
+      configDir: cacheDir,
+      cacheDir,
+      env: {},
+      environment: { isSsh: false, isHeadless: false, canOpenLocalBrowser: true },
+      emitOscStatus: false,
+      input,
+      output,
+      autoStartRunner: true,
+      killProcess: (pid) => {
+        killedPids.push(pid)
+        return true
+      },
+      spawner: () => {
+        workerStarted = true
+        return {
+          pid: 55123,
+          waitForExit: async () => {
+            await workerExitGate.promise
+            return { exitCode: 0, signal: null }
+          },
+        }
+      },
+      worktreeProvider: {
+        ensureWorktree: async ({ taskKey }) => ({
+          path: join(cwd, '.supersonic', 'worktrees', taskKey),
+          inPlace: false,
+          created: true,
+          bootstrapped: false,
+        }),
+        isClean: async () => true,
+        removeWorktree: async () => ({ removed: true }),
+      },
+      eventStreamOptions: { maxFallbackPolls: 0, fallbackPollMs: 60_000 },
+    })
+
+    // Wait for runner to dispatch the worker
+    await waitUntilCondition(() => workerStarted)
+
+    // Opening Help (?) and pressing U must NOT trigger reload
+    input.write('?')
+    await waitUntilCondition(() => stripAnsi(output.allText()).includes('Refresh / reload update'))
+    input.write('U')
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Close Help (Esc), then press U in normal view -> immediate reload preserving runner ON state
+    input.write('\u001b')
+    await new Promise((r) => setTimeout(r, 20))
+    input.write('U')
+
+    const result = await sessionPromise
+    expect(result).toEqual({
+      reloaded: true,
+      reloadRequest: { boardId: 'b-1', runnerEnabled: true },
+    })
+    // Terminal raw mode and alt screen cleanly torn down
+    expect(input.rawModeCalls[input.rawModeCalls.length - 1]).toBe(false)
+    expect(output.allText()).toContain(LEAVE_ALT_SCREEN)
+    // Detached headless runner worker MUST remain running (never killed!)
+    expect(killedPids).toEqual([])
+
+    workerExitGate.resolve()
   })
 })

@@ -268,6 +268,7 @@ export async function runCli(
         platform,
         updateNotice: autoUpdate.notice,
         updateChannel: autoUpdate.channelInfo.channel,
+        updateBinaryPath: autoUpdate.channelInfo.binaryPath,
         autoUpdateAllowed: autoUpdate.allowed,
         currentVersion,
       })

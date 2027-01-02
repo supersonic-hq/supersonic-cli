@@ -24,6 +24,15 @@ export interface CliResult {
   stderr: string
 }
 
+export interface TuiReloadSpawnSpec {
+  command: string
+  args: readonly string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+}
+
+export type TuiRelaunchFn = (spec: TuiReloadSpawnSpec) => Promise<number>
+
 export interface CliUpdaterOverrides {
   currentVersion?: string
   execPath?: string
@@ -40,9 +49,8 @@ export interface CliUpdaterOverrides {
   pid?: number
   checkTimeoutMs?: number
   downloadTimeoutMs?: number
-  githubLatestUrl?: string
-  downloadBaseUrl?: string
   skillsUpstreamCommitUrl?: string
+  updatePollMs?: number
 }
 
 export interface CliRuntimeContext {
@@ -63,6 +71,7 @@ export interface CliRuntimeContext {
   setupAssetsDir?: string
   setupRunCommand?: SetupCommandRunner
   isBinaryInstalled?: BinaryInstalledChecker
+  relaunchProcess?: TuiRelaunchFn
   updater?: CliUpdaterOverrides
 }
 

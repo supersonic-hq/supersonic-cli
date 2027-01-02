@@ -86,4 +86,65 @@ describe('tui/keys', () => {
     expect(cancelTakeover.action).toEqual({ type: 'none' })
     expect(cancelTakeover.state.confirmTakeoverWorker).toBeNull()
   })
+
+  it('triggers reload_update on U only when a staged update is ready in normal cockpit view', () => {
+    const base = createInitialCockpitState({
+      projectId: 'p1',
+      boardId: 'b1',
+      snapshot: makeSnapshot(),
+      serverUrl: 'https://gosupersonic.sh',
+    })
+
+    // No update notice or only available (not staged) -> ignored
+    expect(handleCockpitKey(base, 'U').action).toEqual({ type: 'none' })
+    expect(
+      handleCockpitKey({ ...base, updateNotice: { kind: 'available', version: '0.55.0' } }, 'U')
+        .action,
+    ).toEqual({ type: 'none' })
+
+    const staged = { ...base, updateNotice: { kind: 'staged' as const, version: '0.55.0' } }
+    const reloaded = handleCockpitKey(staged, 'U')
+    expect(reloaded.action).toEqual({ type: 'reload_update' })
+    expect(reloaded.state.statusMessage).toContain('0.55.0')
+
+    // Ignored inside help modal, board switcher, confirmation prompts, docs search input, and runner setup
+    expect(handleCockpitKey({ ...staged, showHelp: true }, 'U').action).toEqual({ type: 'none' })
+    expect(
+      handleCockpitKey(
+        {
+          ...staged,
+          boardSwitcher: { selectedIndex: 0, scrollOffset: 0 },
+        },
+        'U',
+      ).action,
+    ).toEqual({ type: 'none' })
+    expect(
+      handleCockpitKey(
+        {
+          ...staged,
+          activeView: 'docs',
+          docs: { ...staged.docs, searchActive: true },
+        },
+        'U',
+      ).action,
+    ).toEqual({ type: 'none' })
+    const worker: CockpitWorkerItem = {
+      taskId: 't1',
+      taskKey: 'ENG-1',
+      role: 'developer',
+      agent: 'codex',
+      runId: 'run-1',
+      worktreePath: '/tmp/repo/.supersonic/worktrees/ENG-1',
+      state: 'working',
+      host: 'headless',
+      target: 'headless:100',
+      startedAt: 1000,
+    }
+    expect(handleCockpitKey({ ...staged, confirmStopWorker: worker }, 'U').action).toEqual({
+      type: 'none',
+    })
+    expect(handleCockpitKey({ ...staged, confirmTakeoverWorker: worker }, 'U').action).toEqual({
+      type: 'none',
+    })
+  })
 })

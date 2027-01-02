@@ -97,9 +97,9 @@ export const HELP_ACTION_ENTRIES: readonly HelpEntry[] = [
     compactDesc: 'Open selected / gate',
   },
   {
-    key: 'r',
-    compactKey: 'r',
-    desc: 'Refresh active view',
+    key: 'r / U',
+    compactKey: 'r / U',
+    desc: 'Refresh / reload update',
   },
   {
     key: 'R / C',
