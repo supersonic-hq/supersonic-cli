@@ -7,6 +7,7 @@ import {
   getThinkingLevelsForAgent,
   isThinkingLevelValidForAgent,
   parseAgyModelsOutput,
+  parseGrokModelsOutput,
   parseOpencodeModelsOutput,
   parsePiListModelsOutput,
   probeAgentModels,
@@ -20,6 +21,26 @@ const okAgyRunner: ModelProbeCommandRunner = async (command, args) => {
   return {
     exitCode: 0,
     stdout: 'gemini-4-neon-high\tGemini Neon (High)\n',
+    stderr: '',
+  }
+}
+
+const okGrokRunner: ModelProbeCommandRunner = async (command, args) => {
+  expect(command).toBe('grok')
+  expect(args).toEqual(['models'])
+  return {
+    exitCode: 0,
+    stdout: [
+      'You are logged in with x.ai.',
+      '',
+      'Default model: grok-4.7',
+      '',
+      'Available models:',
+      '  - default',
+      '  * grok-4.7 (default)',
+      '  - grok-4.6',
+      '',
+    ].join('\n'),
     stderr: '',
   }
 }
@@ -118,21 +139,50 @@ describe('agent-models parsers & catalogs', () => {
     ])
   })
 
+  it('parses live grok models output, skips meta default, preserves default detail and order, and deduplicates', () => {
+    const stdout = [
+      'You are logged in with cursor.com.',
+      '',
+      'Default model: grok-4.7',
+      '',
+      'Available models:',
+      '  - default',
+      '  * grok-4.7 (default)',
+      '  - grok-4.6',
+      '  - composer-2.5',
+      '  - grok-4.6',
+      '  * grok-4.5',
+    ].join('\n')
+
+    expect(parseGrokModelsOutput(stdout)).toEqual([
+      { id: 'grok-4.7', label: 'grok-4.7', detail: 'default', source: 'discovered' },
+      { id: 'grok-4.6', label: 'grok-4.6', source: 'discovered' },
+      { id: 'composer-2.5', label: 'composer-2.5', source: 'discovered' },
+      { id: 'grok-4.5', label: 'grok-4.5', detail: 'default', source: 'discovered' },
+    ])
+  })
+
   it('returns verified known models and thinking levels per official agent and custom fallback', () => {
     expect(getKnownModelsForAgent('claude-code').map((m) => m.id)).toEqual(
       KNOWN_AGENT_MODELS['claude-code']?.map((m) => m.id),
     )
     expect(getKnownModelsForAgent('codex').length).toBeGreaterThan(0)
+    expect(getKnownModelsForAgent('grok').map((m) => m.id)).toContain('grok-4.7')
     expect(getKnownModelsForAgent('custom-bot')).toEqual([])
 
     expect(supportsLiveModelDiscovery('antigravity')).toBe(true)
     expect(supportsLiveModelDiscovery('pi')).toBe(true)
     expect(supportsLiveModelDiscovery('opencode')).toBe(true)
+    expect(supportsLiveModelDiscovery('grok')).toBe(true)
     expect(supportsLiveModelDiscovery('claude-code')).toBe(false)
     expect(supportsLiveModelDiscovery('codex')).toBe(false)
     expect(getModelProbeSpecForAgent('antigravity')?.command).toBe('agy')
     expect(getModelProbeSpecForAgent('pi')?.args).toEqual(['--list-models'])
     expect(getModelProbeSpecForAgent('opencode')?.args).toEqual(['models'])
+    expect(getModelProbeSpecForAgent('grok')).toMatchObject({
+      command: 'grok',
+      args: ['models'],
+    })
 
     expect(getThinkingLevelsForAgent('claude-code')).toEqual([
       'low',
@@ -170,6 +220,7 @@ describe('agent-models parsers & catalogs', () => {
       'xhigh',
       'max',
     ])
+    expect(getThinkingLevelsForAgent('grok')).toEqual(['low', 'medium', 'high', 'xhigh'])
     expect(getThinkingLevelsForAgent('my-custom-agent')).toEqual(DEFAULT_CUSTOM_THINKING_LEVELS)
     expect(getThinkingLevelsForAgent(null)).toEqual([])
 
@@ -177,6 +228,9 @@ describe('agent-models parsers & catalogs', () => {
     expect(isThinkingLevelValidForAgent('claude-code', 'off')).toBe(false)
     expect(isThinkingLevelValidForAgent('claude-code', 'ultracode')).toBe(true)
     expect(isThinkingLevelValidForAgent('antigravity', 'ultracode')).toBe(false)
+    expect(isThinkingLevelValidForAgent('grok', 'xhigh')).toBe(true)
+    expect(isThinkingLevelValidForAgent('grok', 'max')).toBe(false)
+    expect(isThinkingLevelValidForAgent('grok', 'off')).toBe(false)
     expect(isThinkingLevelValidForAgent('claude-code', 'high')).toBe(true)
     expect(isThinkingLevelValidForAgent('claude-code', undefined)).toBe(true)
     expect(isThinkingLevelValidForAgent('my-custom-agent', 'any-custom')).toBe(true)
@@ -191,6 +245,18 @@ describe('agent-models parsers & catalogs', () => {
     const okRes = await probeAgentModels('antigravity', { runCommand: okAgyRunner })
     expect(okRes.status).toBe('ready')
     expect(okRes.models.map((m) => m.id)).toEqual(['gemini-4-neon-high'])
+
+    const grokOkRes = await probeAgentModels('grok', { runCommand: okGrokRunner })
+    expect(grokOkRes.status).toBe('ready')
+    expect(grokOkRes.models).toEqual([
+      { id: 'grok-4.7', label: 'grok-4.7', detail: 'default', source: 'discovered' },
+      { id: 'grok-4.6', label: 'grok-4.6', source: 'discovered' },
+    ])
+
+    const grokFailRes = await probeAgentModels('grok', { runCommand: failRunner })
+    expect(grokFailRes.status).toBe('error')
+    expect(grokFailRes.error).toContain('not logged in')
+    expect(grokFailRes.models.map((m) => m.id)).toContain('grok-4.7')
 
     const timeoutRes = await probeAgentModels('pi', { runCommand: timeoutRunner })
     expect(timeoutRes.status).toBe('error')

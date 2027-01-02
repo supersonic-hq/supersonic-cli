@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -77,6 +77,7 @@ describe('cli-account commands and parsers', () => {
         })
       ).stdout,
     ).toBe(MCP_HELP_TEXT)
+    expect(MCP_HELP_TEXT).toContain('Grok CLI')
     expect((await runOpenCommand(['--help'], baseOpts)).stdout).toBe(OPEN_HELP_TEXT)
   })
 
@@ -188,6 +189,52 @@ describe('cli-account commands and parsers', () => {
           },
         ],
       },
+    })
+  })
+
+  it('forwards env to detect Grok CLI MCP config under GROK_HOME even when homeDir is explicit', async () => {
+    const dir = makeTempDir()
+    const cwd = join(dir, 'repo')
+    const homeDir = join(dir, 'home')
+    const grokHome = join(dir, 'custom-grok-home')
+    const configDir = join(dir, 'cfg')
+    const cacheDir = join(dir, 'cache')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(grokHome, { recursive: true })
+    const grokConfigPath = join(grokHome, 'config.toml')
+    writeFileSync(
+      grokConfigPath,
+      '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+      'utf8',
+    )
+
+    const { result: humanRes } = await runStatusCommand([], {
+      cwd,
+      homeDir,
+      configDir,
+      cacheDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1', GROK_HOME: grokHome },
+    })
+    expect(humanRes.exitCode).toBe(0)
+    expect(humanRes.stdout).toContain(`Grok CLI: configured (${grokConfigPath})`)
+
+    const { result: jsonRes } = await runStatusCommand(['--json'], {
+      cwd,
+      homeDir,
+      configDir,
+      cacheDir,
+      env: { SUPERSONIC_NO_AUTO_UPDATE: '1', GROK_HOME: grokHome },
+    })
+    expect(jsonRes.exitCode).toBe(0)
+    expect(JSON.parse(jsonRes.stdout)).toMatchObject({
+      mcp_clients: expect.arrayContaining([
+        expect.objectContaining({
+          client_id: 'grok',
+          configured: true,
+          config_path: grokConfigPath,
+        }),
+      ]),
     })
   })
 })

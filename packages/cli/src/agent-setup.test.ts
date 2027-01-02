@@ -31,7 +31,7 @@ afterEach(() => {
 })
 
 describe('supersonic agent setup', () => {
-  it('previews all 5 official clients in --dry-run mode without writing files or running commands', async () => {
+  it('previews all 6 official clients in --dry-run mode without writing files or running commands', async () => {
     const { cwd, homeDir } = makeWorkspace()
     const executed: string[][] = []
 
@@ -58,6 +58,7 @@ describe('supersonic agent setup', () => {
         { clientId: 'antigravity', mode: 'remote-mcp' },
         { clientId: 'pi', mode: 'cli-only' },
         { clientId: 'opencode', mode: 'remote-mcp' },
+        { clientId: 'grok', mode: 'remote-mcp' },
       ],
       skills: { status: 'dry-run', repo: OFFICIAL_SKILLS_REPO },
       project_config: { status: 'dry-run' },
@@ -68,14 +69,21 @@ describe('supersonic agent setup', () => {
     expect(existsSync(join(cwd, '.codex', 'config.toml'))).toBe(false)
     expect(existsSync(join(cwd, '.agents', 'mcp_config.json'))).toBe(false)
     expect(existsSync(join(cwd, 'opencode.json'))).toBe(false)
+    expect(existsSync(join(cwd, '.grok', 'config.toml'))).toBe(false)
     expect(existsSync(join(cwd, PROJECT_CONFIG_FILENAME))).toBe(false)
   })
 
-  it('writes Remote Streamable HTTP MCP configs for claude-code, codex, antigravity, opencode, CLI+Skills for pi, installs skills, and writes .supersonic/config.json', async () => {
+  it('writes Remote Streamable HTTP MCP configs for claude-code, codex, antigravity, opencode, grok, CLI+Skills for pi, installs skills, and writes .supersonic/config.json', async () => {
     const { cwd, homeDir } = makeWorkspace()
-    // Seed existing Codex TOML and Claude JSON to verify non-destructive merging
+    // Seed existing Codex TOML, Grok TOML, and Claude JSON to verify non-destructive merging
     mkdirSync(join(cwd, '.codex'), { recursive: true })
     writeFileSync(join(cwd, '.codex', 'config.toml'), 'model = "gpt-5.4"\n', 'utf8')
+    mkdirSync(join(cwd, '.grok'), { recursive: true })
+    writeFileSync(
+      join(cwd, '.grok', 'config.toml'),
+      '[mcp_servers.existing]\nurl = "https://example.com/other"\n',
+      'utf8',
+    )
     writeFileSync(
       join(cwd, '.mcp.json'),
       JSON.stringify({ mcpServers: { other: { type: 'http', url: 'https://example.com/mcp' } } }),
@@ -132,6 +140,13 @@ describe('supersonic agent setup', () => {
       },
     })
 
+    // Verify Grok CLI .grok/config.toml preserved existing server and added [mcp_servers.supersonic]
+    const grokToml = readFileSync(join(cwd, '.grok', 'config.toml'), 'utf8')
+    expect(grokToml).toContain('[mcp_servers.existing]')
+    expect(grokToml).toContain('url = "https://example.com/other"')
+    expect(grokToml).toContain('[mcp_servers.supersonic]')
+    expect(grokToml).toContain('url = "https://gosupersonic.sh/mcp"')
+
     // Verify .supersonic/config.json and .supersonic/.gitignore
     expect(JSON.parse(readFileSync(join(cwd, PROJECT_CONFIG_FILENAME), 'utf8'))).toEqual({
       project_id: PROJECT_ID,
@@ -140,6 +155,66 @@ describe('supersonic agent setup', () => {
     expect(readFileSync(join(cwd, '.supersonic', '.gitignore'), 'utf8')).toBe(
       'config.local.json\nruns/\nworktrees/\n',
     )
+  })
+
+  it('supports grok --scope user (respecting GROK_HOME), ~/.grok detection, and --cli-only opt-in', async () => {
+    const { cwd, homeDir } = makeWorkspace()
+    const customGrokHome = join(homeDir, 'custom-grok-home')
+    mkdirSync(customGrokHome, { recursive: true })
+    writeFileSync(join(customGrokHome, 'config.toml'), '[models]\ndefault = "grok-4.7"\n', 'utf8')
+    saveProjectConfig(cwd, { project_id: PROJECT_ID, board_id: BOARD_ID })
+
+    // User scope writes to ${GROK_HOME}/config.toml preserving existing TOML keys
+    const userRes = await runAgentSetupCommand({
+      args: ['grok', '--scope', 'user', '--skip-skills', '--json'],
+      cwd,
+      homeDir,
+      env: { GROK_HOME: customGrokHome },
+      isBinaryInstalled: () => false,
+    })
+    expect(userRes.exitCode).toBe(0)
+    expect(JSON.parse(userRes.stdout)).toMatchObject({
+      scope: 'user',
+      clients: [
+        {
+          clientId: 'grok',
+          displayName: 'Grok CLI',
+          detected: true,
+          mode: 'remote-mcp',
+          action: 'update',
+          configPath: join(customGrokHome, 'config.toml'),
+        },
+      ],
+    })
+    const updatedUserToml = readFileSync(join(customGrokHome, 'config.toml'), 'utf8')
+    expect(updatedUserToml).toContain('default = "grok-4.7"')
+    expect(updatedUserToml).toContain('url = "https://gosupersonic.sh/mcp"')
+
+    // Re-running is idempotent (unchanged)
+    const idempotentRes = await runAgentSetupCommand({
+      args: ['grok', '--scope', 'user', '--skip-skills', '--json'],
+      cwd,
+      homeDir,
+      env: { GROK_HOME: customGrokHome },
+      isBinaryInstalled: () => false,
+    })
+    expect(idempotentRes.exitCode).toBe(0)
+    expect(JSON.parse(idempotentRes.stdout)).toMatchObject({
+      clients: [{ clientId: 'grok', action: 'unchanged' }],
+    })
+
+    // --cli-only opt-in for grok skips writing ./.grok/config.toml
+    const cliOnlyRes = await runAgentSetupCommand({
+      args: ['grok', '--cli-only', '--skip-skills', '--json'],
+      cwd,
+      homeDir,
+      isBinaryInstalled: (bin) => bin === 'grok',
+    })
+    expect(cliOnlyRes.exitCode).toBe(0)
+    expect(JSON.parse(cliOnlyRes.stdout)).toMatchObject({
+      clients: [{ clientId: 'grok', mode: 'cli-only', action: 'cli-only' }],
+    })
+    expect(existsSync(join(cwd, '.grok', 'config.toml'))).toBe(false)
   })
 
   it('supports --cli-only opt-in for opencode and claude-code without writing MCP config', async () => {

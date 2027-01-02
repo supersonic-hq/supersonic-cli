@@ -284,4 +284,65 @@ describe('tui-runner-setup-pickers', () => {
       }
     }
   })
+
+  it('exposes Grok CLI with live model discovery and low|medium|high|xhigh reasoning effort levels in Runner Setup', () => {
+    const agentsWithGrok = [
+      ...AGENTS,
+      {
+        id: 'grok',
+        displayName: 'Grok CLI',
+        binary: 'grok',
+        installed: true,
+        mcpConfigured: true,
+        isCustom: false,
+      },
+    ]
+
+    let setup = createRunnerSetupState({
+      board: BOARD,
+      workspaceConfig: mergeWorkspaceConfigs(undefined, undefined),
+      agents: agentsWithGrok,
+    })
+
+    // Installed grok starts in 'idle' status so the TUI triggers live `grok models` discovery
+    expect(setup.modelCatalogs['grok']?.status).toBe('idle')
+
+    // Switching from claude-code with thinking='max' to grok resets incompatible thinking
+    const switched = updateRoleWithAgentChange(
+      {
+        role: 'developer',
+        enabled: true,
+        agent: 'claude-code',
+        model: 'opus',
+        thinking: 'max',
+        maxConcurrency: 1,
+        worktree: true,
+      },
+      'grok',
+    )
+    expect(switched.nextRole.agent).toBe('grok')
+    expect(switched.nextRole.model).toBeUndefined()
+    expect(switched.nextRole.thinking).toBeUndefined()
+    expect(switched.notice).toContain('not supported by grok')
+
+    // Thinking picker exposes exactly (default), low, medium, high, xhigh
+    setup = {
+      ...setup,
+      boards: setup.boards.map((b) => ({
+        ...b,
+        roles: b.roles.map((r, i) => (i === 0 ? { ...r, agent: 'grok' } : r)),
+      })),
+    }
+    setup = { ...setup, roles: setup.boards[0]!.roles }
+    setup = openThinkingPickerForRole(setup, 0)
+    const palette = createTuiPalette('none', 'dark')
+    const rendered = renderThinkingPickerOverlay(setup, 90, 14, palette, 2, 90)
+    const plain = rendered.lines.map(stripAnsi).join('\n')
+    expect(plain).toContain('Select Thinking · developer (grok)')
+    expect(plain).toContain('low')
+    expect(plain).toContain('medium')
+    expect(plain).toContain('high')
+    expect(plain).toContain('xhigh')
+    expect(plain).not.toContain('ultracode')
+  })
 })

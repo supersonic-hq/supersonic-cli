@@ -41,6 +41,9 @@ supersonic login
 supersonic login --device
 supersonic login --api-key-stdin < ~/.supersonic-api-key
 
+# Configure coding agents (claude-code, codex, antigravity, pi, opencode, grok), Remote HTTP MCP, and official skills
+supersonic agent setup
+
 # Inspect auth, .supersonic/config.json project config, and detected MCP clients
 supersonic status
 

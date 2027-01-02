@@ -1,4 +1,5 @@
 import type { OfficialMcpClientId } from './agent-clients'
+import { createGrokRecordParser } from './worker-stream-grok'
 import {
   buildStreamErrorEvent,
   buildStreamToolCallEvent,
@@ -1066,6 +1067,8 @@ export function createOpenCodeRecordParser(): AgentRecordParser {
   }
 }
 
+export { createGrokRecordParser }
+
 export function createRecordParserForOfficialAgent(agent: OfficialMcpClientId): AgentRecordParser {
   switch (agent) {
     case 'claude-code':
@@ -1078,6 +1081,8 @@ export function createRecordParserForOfficialAgent(agent: OfficialMcpClientId): 
       return createPiRecordParser()
     case 'opencode':
       return createOpenCodeRecordParser()
+    case 'grok':
+      return createGrokRecordParser()
     default: {
       const exhaustive: never = agent
       return exhaustive

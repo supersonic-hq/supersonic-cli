@@ -99,13 +99,14 @@ describe('runner-wizard helpers', () => {
     expect(isBinaryOnPath('codex', { PATH: winBinDir, PATHEXT: '.EXE;.CMD' }, 'win32')).toBe(true)
   })
 
-  it('detects all 5 official coding agents in canonical order plus custom templates', () => {
+  it('detects all 6 official coding agents in canonical order plus custom templates', () => {
     const workspaceDir = makeTempDir('supersonic-ws-')
     const homeDir = makeTempDir('supersonic-home-')
     const binDir = makeTempDir('supersonic-path-')
 
     createFakeExecutable(binDir, 'codex')
     createFakeExecutable(binDir, 'agy')
+    createFakeExecutable(binDir, 'grok')
 
     writeFileSync(
       join(workspaceDir, '.mcp.json'),
@@ -120,6 +121,11 @@ describe('runner-wizard helpers', () => {
       join(workspaceDir, '.codex', 'config.toml'),
       '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
     )
+    mkdirSync(join(workspaceDir, '.grok'), { recursive: true })
+    writeFileSync(
+      join(workspaceDir, '.grok', 'config.toml'),
+      '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+    )
 
     const detected = detectAvailableAgents({
       workspaceDir,
@@ -132,7 +138,7 @@ describe('runner-wizard helpers', () => {
       },
     })
 
-    expect(detected.slice(0, 5).map((a) => a.id)).toEqual([...OFFICIAL_MCP_CLIENTS])
+    expect(detected.slice(0, 6).map((a) => a.id)).toEqual([...OFFICIAL_MCP_CLIENTS])
     expect(detected[0]).toMatchObject({
       id: 'claude-code',
       displayName: 'Claude Code',
@@ -164,9 +170,16 @@ describe('runner-wizard helpers', () => {
       installed: false,
       mcpConfigured: false,
     })
-    expect(detected.slice(5).map((a) => a.id)).toEqual(['alpha-bot', 'zebra-bot'])
-    expect(detected[5]?.installed).toBe(true)
-    expect(detected[6]?.installed).toBe(false)
+    expect(detected[5]).toMatchObject({
+      id: 'grok',
+      displayName: 'Grok CLI',
+      installed: true,
+      mcpConfigured: true,
+      isCustom: false,
+    })
+    expect(detected.slice(6).map((a) => a.id)).toEqual(['alpha-bot', 'zebra-bot'])
+    expect(detected[6]?.installed).toBe(true)
+    expect(detected[7]?.installed).toBe(false)
   })
 
   it('discovers board roles with stage-role additions and fallback defaults', () => {

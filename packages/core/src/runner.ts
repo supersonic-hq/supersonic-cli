@@ -117,6 +117,7 @@ export interface QueueRunnerOptions {
   globalMaxConcurrency?: number
   repoRoot: string
   homeDir?: string
+  env?: NodeJS.ProcessEnv
   cooldownMs?: number
   postHandoffGraceMs?: number
   leaseExpiredGraceMs?: number
@@ -745,6 +746,7 @@ export class AutonomousQueueRunner {
         projectId: this.options.projectId,
         repoRoot: this.options.repoRoot,
         ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
+        ...(this.options.env ? { env: this.options.env } : {}),
         ...(this.options.worktreeBootstrap
           ? { worktreeBootstrap: this.options.worktreeBootstrap }
           : {}),

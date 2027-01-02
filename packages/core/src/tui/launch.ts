@@ -45,6 +45,7 @@ export async function launchTaskFromCockpit(options: LaunchTaskFromCockpitOption
       checkpoint: options.task.checkpoint ?? null,
     },
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options.env ? { env: options.env } : {}),
     workspaceDir: options.repoRoot,
     ...(options.customTemplates ? { customTemplates: options.customTemplates } : {}),
   })

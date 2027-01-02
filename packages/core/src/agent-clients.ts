@@ -12,15 +12,25 @@ export const OFFICIAL_MCP_CLIENTS = [
   'antigravity',
   'pi',
   'opencode',
+  'grok',
 ] as const
 
 export type OfficialMcpClientId = (typeof OFFICIAL_MCP_CLIENTS)[number]
+
+export function resolveGrokHomeDir(homeDir: string, env?: NodeJS.ProcessEnv): string {
+  const grokHome = env?.['GROK_HOME']?.trim()
+  return grokHome ? grokHome : join(homeDir, '.grok')
+}
 
 export interface OfficialMcpClientSpec {
   id: OfficialMcpClientId
   displayName: string
   binary: string
-  configPaths: (dirs: { homeDir: string; workspaceDir: string }) => string[]
+  configPaths: (dirs: {
+    homeDir: string
+    workspaceDir: string
+    env?: NodeJS.ProcessEnv
+  }) => string[]
 }
 
 export const OFFICIAL_MCP_CLIENT_SPECS: readonly OfficialMcpClientSpec[] = [
@@ -69,6 +79,18 @@ export const OFFICIAL_MCP_CLIENT_SPECS: readonly OfficialMcpClientSpec[] = [
       join(workspaceDir, 'opencode.json'),
       join(homeDir, '.config', 'opencode', 'opencode.jsonc'),
       join(homeDir, '.config', 'opencode', 'opencode.json'),
+    ],
+  },
+  {
+    id: 'grok',
+    displayName: 'Grok CLI',
+    binary: 'grok',
+    // Strictly checks Grok-owned TOML configs (./.grok/config.toml and ${GROK_HOME:-~/.grok}/config.toml)
+    // rather than Grok's lower-priority compat fallbacks (.mcp.json, ~/.claude.json, .cursor/mcp.json),
+    // so detection unambiguously reflects Grok-owned configuration.
+    configPaths: ({ homeDir, workspaceDir, env }) => [
+      join(workspaceDir, '.grok', 'config.toml'),
+      join(resolveGrokHomeDir(homeDir, env), 'config.toml'),
     ],
   },
 ] as const
@@ -315,6 +337,49 @@ export const OFFICIAL_AGENT_PRESETS: Readonly<Record<OfficialMcpClientId, Declar
         },
       },
     },
+    grok: {
+      id: 'grok',
+      command: 'grok',
+      supportsDeterministicSessionId: true,
+      run: {
+        auto: [
+          '--always-approve',
+          '--session-id',
+          '{{session_id}}',
+          '--output-format',
+          'stream-json',
+          '-p',
+          '{{prompt}}',
+        ],
+        prompt: [
+          '--session-id',
+          '{{session_id}}',
+          '--output-format',
+          'stream-json',
+          '-p',
+          '{{prompt}}',
+        ],
+      },
+      resume: {
+        auto: ['--always-approve', '--continue'],
+        prompt: ['--continue'],
+      },
+      modelArgFlag: '--model',
+      modelArgInsertBefore: '-p',
+      thinkingArg: { kind: 'flag', flag: '--reasoning-effort', insertBefore: '-p' },
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+      supportsResumeModelAndThinking: true,
+      resumeArgInsertBefore: ['--continue', '--resume', '{{takeover_prompt}}'],
+      resumeBySessionId: {
+        auto: ['--always-approve', '--resume', '{{session_id}}'],
+        prompt: ['--resume', '{{session_id}}'],
+      },
+      resumeSafeFallbackKind: 'seeded_interactive',
+      resumeSafeFallback: {
+        auto: ['--always-approve', '{{takeover_prompt}}'],
+        prompt: ['{{takeover_prompt}}'],
+      },
+    },
   } as const
 
 export interface McpConfigDetectionResult {
@@ -396,7 +461,7 @@ function detectEntryInFile(
 
   const raw = readFileSync(filePath, 'utf8')
   try {
-    if (clientId === 'codex') {
+    if (clientId === 'codex' || clientId === 'grok') {
       const parsed = asRecord(parseToml(raw))
       const servers = asRecord(parsed?.['mcp_servers'])
       const entry = asRecord(servers?.['supersonic'])
@@ -459,12 +524,17 @@ function detectEntryInFile(
 
 export function detectMcpClientConfig(
   clientId: OfficialMcpClientId,
-  dirs: { homeDir?: string; workspaceDir: string },
+  dirs: { homeDir?: string; workspaceDir: string; env?: NodeJS.ProcessEnv },
 ): McpConfigDetectionResult {
   const spec = OFFICIAL_MCP_CLIENT_SPECS.find((s) => s.id === clientId)!
   const homeDir = dirs.homeDir ?? homedir()
+  const env = dirs.env ?? (dirs.homeDir === undefined ? process.env : undefined)
 
-  for (const configPath of spec.configPaths({ homeDir, workspaceDir: dirs.workspaceDir })) {
+  for (const configPath of spec.configPaths({
+    homeDir,
+    workspaceDir: dirs.workspaceDir,
+    ...(env ? { env } : {}),
+  })) {
     const detected = detectEntryInFile(clientId, configPath)
     if (detected.found) {
       return {
@@ -487,6 +557,7 @@ export function detectMcpClientConfig(
 export function detectAllMcpClients(dirs: {
   homeDir?: string
   workspaceDir: string
+  env?: NodeJS.ProcessEnv
 }): McpConfigDetectionResult[] {
   return OFFICIAL_MCP_CLIENTS.map((id) => detectMcpClientConfig(id, dirs))
 }
@@ -599,6 +670,7 @@ export interface BuildLaunchSpecOptions {
   task: TaskPromptInput
   permissions?: AgentPermissionMode
   homeDir?: string
+  env?: NodeJS.ProcessEnv
   workspaceDir: string
   customTemplates?: Record<string, CustomAgentTemplate>
 }
@@ -812,6 +884,7 @@ export function buildAgentLaunchSpec(options: BuildLaunchSpecOptions): AgentLaun
     const detection = detectMcpClientConfig(options.agent, {
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       workspaceDir: options.workspaceDir,
+      ...(options.env ? { env: options.env } : {}),
     })
     const presetEnv = preset.env?.[permissions] ?? {}
     const mcpSetupHint = detection.configured

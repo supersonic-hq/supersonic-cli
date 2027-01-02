@@ -498,7 +498,7 @@ function summarizeGenericRecord(record: Readonly<Record<string, unknown>>): stri
 
 /**
  * Extracts a concise human-readable target from `toolArgs` across `claude-code`,
- * `codex`, `antigravity`, `pi`, `opencode`, and Supersonic MCP tools.
+ * `codex`, `antigravity`, `pi`, `opencode`, `grok`, and Supersonic MCP tools.
  */
 export function summarizeToolCallTarget(
   toolName: string | undefined,
@@ -526,6 +526,7 @@ export function summarizeToolCallTarget(
     normalized === 'view_file' ||
     normalized === 'edit_file' ||
     normalized === 'edit' ||
+    normalized === 'search_replace' ||
     normalized === 'multi_edit' ||
     normalized === 'multiedit' ||
     normalized === 'write_file' ||
@@ -552,6 +553,7 @@ export function summarizeToolCallTarget(
       'AbsolutePath',
       'TargetFile',
       'DirectoryPath',
+      'target_directory',
       'SearchPath',
       'filename',
       'file',
@@ -571,6 +573,7 @@ export function summarizeToolCallTarget(
 
   if (
     normalized === 'run_command' ||
+    normalized === 'run_terminal_command' ||
     normalized === 'bash' ||
     normalized === 'shell' ||
     normalized === 'command_execution' ||

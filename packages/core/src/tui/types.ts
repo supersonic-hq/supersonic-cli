@@ -381,6 +381,7 @@ export interface LaunchTaskFromCockpitOptions {
   permissions?: AgentPermissionMode
   repoRoot: string
   homeDir?: string
+  env?: NodeJS.ProcessEnv
   inPlace?: boolean
   worktreeBootstrap?: string
   customTemplates?: Record<string, CustomAgentTemplate>

@@ -81,7 +81,7 @@ export const MCP_HELP_TEXT = `Usage:
 
 Description:
   Fallback local JSON-RPC 2.0 stdio bridge for stdio-only MCP hosts.
-  For Claude Code, Codex, Antigravity, and OpenCode, prefer native Remote
+  For Claude Code, Codex, Antigravity, OpenCode, and Grok CLI, prefer native Remote
   Streamable HTTP (https://gosupersonic.sh/mcp) via "supersonic agent setup".
   Forwards MCP calls using stored credentials and injects run_id into lease calls.
 
@@ -705,6 +705,7 @@ export async function runStatusCommand(
   const clients = detectAllMcpClients({
     workspaceDir: opts.cwd,
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
   })
   lines.push('MCP Clients:')
   for (const client of clients) {

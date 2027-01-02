@@ -33,13 +33,20 @@ afterEach(() => {
   }
 })
 
-describe('MCP client config detection (audited 5 clients)', () => {
-  it('lists the 5 official clients in canonical order', () => {
-    expect(OFFICIAL_MCP_CLIENTS).toEqual(['claude-code', 'codex', 'antigravity', 'pi', 'opencode'])
+describe('MCP client config detection (audited 6 clients)', () => {
+  it('lists the 6 official clients in canonical order', () => {
+    expect(OFFICIAL_MCP_CLIENTS).toEqual([
+      'claude-code',
+      'codex',
+      'antigravity',
+      'pi',
+      'opencode',
+      'grok',
+    ])
     expect(Object.keys(OFFICIAL_AGENT_PRESETS)).toEqual([...OFFICIAL_MCP_CLIENTS])
   })
 
-  it('detects existing Supersonic MCP configuration across all 5 client schemas', () => {
+  it('detects existing Supersonic MCP configuration across all 6 client schemas', () => {
     const homeDir = makeTempDir()
     const workspaceDir = makeTempDir()
 
@@ -93,6 +100,12 @@ describe('MCP client config detection (audited 5 clients)', () => {
       }`,
     )
 
+    mkdirSync(join(homeDir, '.grok'), { recursive: true })
+    writeFileSync(
+      join(homeDir, '.grok', 'config.toml'),
+      `[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n`,
+    )
+
     const results = detectAllMcpClients({ homeDir, workspaceDir })
     expect(results.map((r) => r.clientId)).toEqual([...OFFICIAL_MCP_CLIENTS])
     for (const res of results) {
@@ -100,6 +113,60 @@ describe('MCP client config detection (audited 5 clients)', () => {
       expect(res.configPath).toBeTruthy()
     }
     expect(results[4]?.transport).toBe('remote')
+    expect(results[5]?.transport).toBe('http')
+  })
+
+  it('detects Grok CLI config strictly from ./.grok/config.toml and ${GROK_HOME:-~/.grok}/config.toml with project priority', () => {
+    const homeDir = makeTempDir()
+    const workspaceDir = makeTempDir()
+    const customGrokHome = makeTempDir()
+
+    // Claude .mcp.json alone must NOT falsely mark Grok CLI as configured
+    writeFileSync(
+      join(workspaceDir, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          supersonic: { type: 'http', url: 'https://gosupersonic.sh/mcp' },
+        },
+      }),
+    )
+    expect(detectMcpClientConfig('grok', { homeDir, workspaceDir }).configured).toBe(false)
+
+    // Custom GROK_HOME/config.toml with stdio transport
+    writeFileSync(
+      join(customGrokHome, 'config.toml'),
+      `[mcp_servers.supersonic]\ncommand = "supersonic"\nargs = ["mcp"]\n`,
+    )
+    const fromEnv = detectMcpClientConfig('grok', {
+      homeDir,
+      workspaceDir,
+      env: { GROK_HOME: customGrokHome },
+    })
+    expect(fromEnv).toMatchObject({
+      clientId: 'grok',
+      displayName: 'Grok CLI',
+      configured: true,
+      configPath: join(customGrokHome, 'config.toml'),
+      transport: 'stdio',
+    })
+
+    // Project ./.grok/config.toml overrides user/GROK_HOME config
+    mkdirSync(join(workspaceDir, '.grok'), { recursive: true })
+    writeFileSync(
+      join(workspaceDir, '.grok', 'config.toml'),
+      `[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n`,
+    )
+    const fromProject = detectMcpClientConfig('grok', {
+      homeDir,
+      workspaceDir,
+      env: { GROK_HOME: customGrokHome },
+    })
+    expect(fromProject).toMatchObject({
+      clientId: 'grok',
+      configured: true,
+      configPath: join(workspaceDir, '.grok', 'config.toml'),
+      transport: 'http',
+    })
   })
 
   it('strips line and block comments from JSONC without corrupting URLs inside strings', () => {
@@ -275,6 +342,31 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     const opencodePrompt = specFor('opencode', 'prompt')
     expect(opencodePrompt.args).toEqual(['run', '--format', 'json', opencodePrompt.prompt])
     expect(opencodePrompt.env['OPENCODE_PERMISSION']).toBeUndefined()
+
+    // 6. Grok CLI (supports deterministic --session-id <uuid> + --output-format stream-json -p detached NDJSON)
+    const grokAuto = specFor('grok', 'auto')
+    const expectedGrokSessionId = deriveDeterministicSessionId('grok', sampleTask.runId)!
+    expect(grokAuto.command).toBe('grok')
+    expect(grokAuto.sessionId).toBe(expectedGrokSessionId)
+    expect(grokAuto.args).toEqual([
+      '--always-approve',
+      '--session-id',
+      expectedGrokSessionId,
+      '--output-format',
+      'stream-json',
+      '-p',
+      grokAuto.prompt,
+    ])
+    const grokPrompt = specFor('grok', 'prompt')
+    expect(grokPrompt.sessionId).toBe(expectedGrokSessionId)
+    expect(grokPrompt.args).toEqual([
+      '--session-id',
+      expectedGrokSessionId,
+      '--output-format',
+      'stream-json',
+      '-p',
+      grokPrompt.prompt,
+    ])
   })
 
   it('omits mcpSetupHint when Supersonic MCP config is already detected', () => {
@@ -383,6 +475,18 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       fallbackToShell: false,
     })
     expect(ocPrompt.env['OPENCODE_PERMISSION']).toBeUndefined()
+
+    // 6. Grok CLI
+    expect(resumeFor('grok', 'auto')).toMatchObject({
+      command: 'grok',
+      args: ['--always-approve', '--continue'],
+      fallbackToShell: false,
+    })
+    expect(resumeFor('grok', 'prompt')).toMatchObject({
+      command: 'grok',
+      args: ['--continue'],
+      fallbackToShell: false,
+    })
   })
 
   it('supports custom_templates with optional resume argv override and $SHELL fallback', () => {
@@ -447,11 +551,12 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     ).toThrow(/Unknown agent preset/)
   })
 
-  it('emits verified --model flags alongside deterministic --session-id on all 5 official presets when model is set and omits --model when unset', () => {
+  it('emits verified --model flags alongside deterministic --session-id on all 6 official presets when model is set and omits --model when unset', () => {
     const homeDir = makeTempDir()
     const workspaceDir = makeTempDir()
     const expectedClaudeSessionId = deriveDeterministicSessionId('claude-code', sampleTask.runId)!
     const expectedPiSessionId = deriveDeterministicSessionId('pi', sampleTask.runId)!
+    const expectedGrokSessionId = deriveDeterministicSessionId('grok', sampleTask.runId)!
 
     const cases: ReadonlyArray<{
       agent: (typeof OFFICIAL_MCP_CLIENTS)[number]
@@ -580,6 +685,32 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
           prompt,
         ],
       },
+      {
+        agent: 'grok',
+        model: 'grok-4.7',
+        expectedSessionId: expectedGrokSessionId,
+        expectedAuto: (prompt) => [
+          '--always-approve',
+          '--session-id',
+          expectedGrokSessionId,
+          '--output-format',
+          'stream-json',
+          '--model',
+          'grok-4.7',
+          '-p',
+          prompt,
+        ],
+        expectedPrompt: (prompt) => [
+          '--session-id',
+          expectedGrokSessionId,
+          '--output-format',
+          'stream-json',
+          '--model',
+          'grok-4.7',
+          '-p',
+          prompt,
+        ],
+      },
     ]
 
     for (const entry of cases) {
@@ -703,6 +834,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     const rfcUuid = '550e8400-e29b-41d4-a716-446655440000'
     expect(deriveDeterministicSessionId('claude-code', rfcUuid)).toBe(rfcUuid)
     expect(deriveDeterministicSessionId('pi', rfcUuid.toUpperCase())).toBe(rfcUuid)
+    expect(deriveDeterministicSessionId('grok', rfcUuid.toUpperCase())).toBe(rfcUuid)
 
     // Non-UUID runId deterministically hashes into a valid RFC 4122 UUIDv5
     const derived1 = deriveDeterministicSessionId('claude-code', 'run-custom-123')
@@ -711,6 +843,11 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(derived1).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     )
+    const derivedGrok = deriveDeterministicSessionId('grok', 'run-custom-123')
+    expect(derivedGrok).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    expect(derivedGrok).not.toBe(derived1)
     expect(deriveDeterministicSessionId('codex', rfcUuid)).toBeUndefined()
     expect(deriveDeterministicSessionId('antigravity', rfcUuid)).toBeUndefined()
     expect(deriveDeterministicSessionId('opencode', rfcUuid)).toBeUndefined()
@@ -787,6 +924,20 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
       args: ['--session', 'ses_abc123'],
       mode: 'exact_session',
       sessionId: 'ses_abc123',
+    })
+
+    expect(
+      buildAgentResumeSpec({
+        agent: 'grok',
+        worktreePath: '/tmp/repo',
+        permissions: 'auto',
+        sessionId: rfcUuid,
+      }),
+    ).toMatchObject({
+      command: 'grok',
+      args: ['--always-approve', '--resume', rfcUuid],
+      mode: 'exact_session',
+      sessionId: rfcUuid,
     })
 
     // Safe fallbacks when in-place run without sessionId is superseded
@@ -888,6 +1039,23 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(opencodeFallback.args[1]).toContain(sampleTask.taskId)
     expect(opencodeFallback.env['OPENCODE_PERMISSION']).toBe(OPENCODE_ALLOW_ALL_PERMISSION_JSON)
 
+    const grokFallback = buildAgentResumeSpec({
+      agent: 'grok',
+      worktreePath: '/tmp/repo',
+      permissions: 'auto',
+      safeFallback: true,
+      supersededBy,
+      taskContext: fallbackCtx,
+    })
+    expect(grokFallback.command).toBe('grok')
+    expect(grokFallback.mode).toBe('safe_fallback')
+    expect(grokFallback.fallbackKind).toBe('seeded_interactive')
+    expect(grokFallback.args[0]).toBe('--always-approve')
+    expect(grokFallback.args[1]).toContain('read_task')
+    expect(grokFallback.args[1]).toContain(sampleTask.taskId)
+    expect(grokFallback.args[1]).toContain('ENG-346')
+    expect(grokFallback.warning).toContain('fresh interactive session')
+
     // Direct helper smoke check
     const promptText = buildTaskTakeoverPrompt({
       ...fallbackCtx,
@@ -898,7 +1066,7 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     expect(promptText).toContain('mode: "resume"')
   })
 
-  it('assembles verified model and thinking/effort CLI flags for all 5 official agents on run and resume', () => {
+  it('assembles verified model and thinking/effort CLI flags for all 6 official agents on run and resume', () => {
     const workspaceDir = makeTempDir()
     const homeDir = makeTempDir()
     const task = {
@@ -1141,7 +1309,84 @@ describe('declarative agent presets (buildAgentLaunchSpec & buildAgentResumeSpec
     })
     expect(opencodeResume.args).toEqual(['--continue'])
 
-    // 6. Custom templates expand {{model}} and {{thinking}} cleanly (and no-op when omitted)
+    // 6. Grok CLI: --output-format stream-json --model <m> --reasoning-effort <level> -p on run, and forwarded before --continue/--resume/{{takeover_prompt}}
+    const grokRun = buildAgentLaunchSpec({
+      agent: 'grok',
+      model: 'grok-4.7',
+      thinking: 'xhigh',
+      task,
+      permissions: 'auto',
+      homeDir,
+      workspaceDir,
+    })
+    expect(grokRun.args.slice(0, 10)).toEqual([
+      '--always-approve',
+      '--session-id',
+      task.runId,
+      '--output-format',
+      'stream-json',
+      '--model',
+      'grok-4.7',
+      '--reasoning-effort',
+      'xhigh',
+      '-p',
+    ])
+    expect(grokRun.mcpConfigured).toBe(false)
+    expect(grokRun.mcpSetupHint).toContain('supersonic agent setup grok')
+
+    // Forwarding env honors GROK_HOME even when homeDir is explicitly provided
+    const customGrokHome = makeTempDir()
+    const customGrokConfigPath = join(customGrokHome, 'config.toml')
+    writeFileSync(
+      customGrokConfigPath,
+      '[mcp_servers.supersonic]\nurl = "https://gosupersonic.sh/mcp"\n',
+      'utf8',
+    )
+    const grokWithEnv = buildAgentLaunchSpec({
+      agent: 'grok',
+      task,
+      permissions: 'auto',
+      homeDir,
+      env: { GROK_HOME: customGrokHome },
+      workspaceDir,
+    })
+    expect(grokWithEnv.mcpConfigured).toBe(true)
+    expect(grokWithEnv.detectedConfigPath).toBe(customGrokConfigPath)
+    expect(grokWithEnv.mcpSetupHint).toBeUndefined()
+    const grokResumeExact = buildAgentResumeSpec({
+      agent: 'grok',
+      model: 'grok-4.7',
+      thinking: 'high',
+      worktreePath: task.worktreePath,
+      permissions: 'auto',
+      sessionId: task.runId,
+    })
+    expect(grokResumeExact.args).toEqual([
+      '--always-approve',
+      '--model',
+      'grok-4.7',
+      '--reasoning-effort',
+      'high',
+      '--resume',
+      task.runId,
+    ])
+    const grokResumeFallback = buildAgentResumeSpec({
+      agent: 'grok',
+      model: 'grok-4.7',
+      thinking: 'medium',
+      worktreePath: task.worktreePath,
+      permissions: 'prompt',
+      safeFallback: true,
+    })
+    expect(grokResumeFallback.args.slice(0, 4)).toEqual([
+      '--model',
+      'grok-4.7',
+      '--reasoning-effort',
+      'medium',
+    ])
+    expect(grokResumeFallback.args[4]).toContain('read_task')
+
+    // 7. Custom templates expand {{model}} and {{thinking}} cleanly (and no-op when omitted)
     const customRun = buildAgentLaunchSpec({
       agent: 'my-bot',
       model: 'custom-m',
